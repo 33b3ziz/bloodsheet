@@ -114,6 +114,9 @@ STRUCTURE=6 node parity/edits.mjs build/bloodsheet 1 6 /tmp/plain/*.xlsx
 node parity/calls.mjs build/bloodsheet 1 100 /tmp/books/*.xlsx
 EDITS=0.5 node parity/calls.mjs build/bloodsheet 1 40 /tmp/books/*.xlsx  # half of them change something
 
+# Formulas about the date while nobody says what day it is, package against package
+node parity/clock.mjs build/package/dist $REFERENCE/node_modules/@betteroffice/xlsx/dist 1 25 /tmp/books/*.xlsx
+
 # Exports made straight from files, and Markdown made from exports
 node parity/exports.mjs build/bloodsheet 1 30 /tmp/books/*.xlsx
 

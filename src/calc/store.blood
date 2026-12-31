@@ -43,6 +43,12 @@ fn Calc.outcome_of(mut c: Calc, formula: u32) -> Worked {
     if c.waits_for is .Some(_) { return Worked { gap } }
     if c.uses_other_book { return Worked {} }
     let is_spent = c.spent_errors > 0
+    // Which parts of it count may depend on the date, so without one none of them is certain.
+    if c.now is .None && cell.is_loose {
+        let held: Vec<str> = []
+        c.add_unknown(mut held, own_root)
+        if held.len() > 0 { note_names(mut gap, held) }
+    }
     if is_spent {
         c.report.limited.push(CellPlace { sheet, row: at.row, col: at.col })
         let known = c.cells[formula.to_u64()].missing.clone()

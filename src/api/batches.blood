@@ -36,7 +36,8 @@ struct Staged {
 fn Document.validate_edits(mut d: Document, request: std.json.Value) -> str fails { BadRequest } {
     let own = read_batch(request, true)?
     d.check_protection(own.protection)?
-    if own.now is .Some(_) { d.session.calculation.now = own.now }
+    // Not even a workbook with a context of its own has a clock here.
+    d.session.calculation.now = own.now
     try {
         d.check_batch(own)?
         let outcome = if own.steps.len() == 1 && own.steps[0].operation.is_structural() { d.try_structure(own)? } else {
@@ -51,7 +52,9 @@ fn Document.validate_edits(mut d: Document, request: std.json.Value) -> str fail
 fn Document.apply_batch(mut d: Document, request: std.json.Value) -> str fails { BadRequest } {
     let own = read_batch(request, d.context is .None)?
     d.check_protection(own.protection)?
-    if own.now is .Some(_) { d.session.calculation.now = own.now }
+    // Batches don't look at the clock, so that the same ones always make the same workbook.
+    let fixed: Option<f64> = if d.context is .Some(context) { context.now } else { .None }
+    d.session.calculation.now = if own.now is .Some(_) { own.now } else { fixed }
     try {
         d.check_batch(own)?
         let base = d.version()

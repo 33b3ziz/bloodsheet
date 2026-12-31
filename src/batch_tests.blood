@@ -43,3 +43,28 @@ test "steps that write the same cells, and batches for another version, are refu
     assert batch_answer(mut document, "applyEditsJson", "test-0", "$TYPE_SEVEN,$TYPE_SEVEN")?.contains("\"conflictingStepIndex\":0")
     assert batch_answer(mut document, "applyEditsJson", "test-9", TYPE_SEVEN)?.contains("\"code\":\"stale-version\"")
 }
+
+fn typing_step(place: str, input: str) -> str { "{'op':'setCellInputs','inputs':[['$input']],'target':{'sheetId':'sheet:0','range':{'kind':'a1','a1':'$place'}}}" }
+
+/// Types into D4 on `day`, the way `call` does.
+fn type_on(mut document: bloodsheet.api.Document, day: f64, call: str) fails { bloodsheet.api.BadRequest, std.json.Bad } {
+    let _ = document.call(bloodsheet.api.Call.of(std.json.Value.parse(call)?), bloodsheet.api.Moment { now: day })?
+}
+
+test "batches don't look at the clock" {
+    let document = chart_document()?
+    let read = READ_D4.replace("D4", "D5")
+    type_on(mut document, 45_000.0, "[\"editCellJson\",${std.json.encode("{\"sheet\":0,\"row\":4,\"col\":3,\"input\":\"=TODAY()+0*D4\"}")}]")?
+    assert answer(mut document, read)?.contains("\"value\":45000")
+    let batch = "{\"expectVersion\":\"${document.version()}\",\"steps\":[${TYPE_SEVEN.replace("'", "\"")}]}"
+    type_on(mut document, 45_001.0, "[\"applyEditsJson\",${std.json.encode(batch)}]")?
+    assert answer(mut document, read)?.contains("\"value\":45000")
+    type_on(mut document, 45_002.0, "[\"editCellJson\",${std.json.encode("{\"sheet\":0,\"row\":3,\"col\":3,\"input\":\"8\"}")}]")?
+    assert answer(mut document, read)?.contains("\"value\":45002")
+}
+
+test "without a date, nothing in a formula about it is certain" {
+    let document = chart_document()?
+    let _ = batch_answer(mut document, "applyEditsJson", "test-0", typing_step("D5", "=IF(TODAY()>1,ZEBRA(1),APE(1))"))?
+    assert answer(mut document, READ_D4)?.contains("\"functions\":[\"APE\",\"ZEBRA\"]")
+}

@@ -323,9 +323,12 @@ fn Calc.note_early(mut c: Calc, formula: u32) {
     let _ = c.early.put(formula, reads)
 }
 
+/// Names are kept in order.
 fn add_name(mut names: Vec<str>, move name: str) {
-    for known in names { if known == name { return } }
-    names.push(name)
+    let place: u64 = 0
+    while place < names.len() && names[place] < name { place += 1 }
+    if place < names.len() && names[place] == name { return }
+    names.insert(place, name) ?? return
 }
 
 /// The same for a cell that an array formula fills, or several of them.

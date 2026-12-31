@@ -2,7 +2,7 @@
 // the same JavaScript calls. Every workbook gets processes of its own, one library after the other.
 //   node benchmark.mjs OURS THEIRS FILES…      OURS and THEIRS are dist folders of the package
 //   RUNS=5 is how many processes there are for each, of which the middle result counts.
-//   JSON=1 prints all numbers for other programs.
+//   JSON=1 prints all numbers for other programs, with null for what a library refuses to do.
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
@@ -40,7 +40,13 @@ async function measure(dist, file) {
   const time = (name, work, times = 1) => {
     const start = performance.now()
     let last
-    for (let i = 0; i < times; i++) last = work(i)
+    try {
+      for (let i = 0; i < times; i++) last = work(i)
+    } catch (error) {
+      if (error instanceof WebAssembly.RuntimeError) throw error
+      results[name] = null
+      return undefined
+    }
     results[name] = (performance.now() - start) / times
     return last
   }
@@ -67,7 +73,7 @@ async function measure(dist, file) {
   time('insert a row', () => book.applyOps([{ type: 'insertRows', sheet, at: 5, count: 1 }]))
   time('save', () => book.save())
   const exported = time('export 2,000 rows', () => book.exportStructured({ scope: [{ sheet, range: 'A1:J2000' }], maxBytes: MOST_EXPORTED }))
-  if (!exported.ok) throw new Error(JSON.stringify(exported))
+  if (exported && !exported.ok) throw new Error(JSON.stringify(exported))
   book.dispose()
   results['MB at most'] = memory()
 
@@ -91,11 +97,15 @@ function compare(ours, theirs, file) {
       runs[name].push(JSON.parse(text))
     }
   }
-  const summary = (name, step) => middle(runs[name].map((results) => results[step]))
+  const summary = (name, step) => {
+    const all = runs[name].map((results) => results[step])
+    return all.includes(null) ? null : middle(all)
+  }
   return Object.keys(runs.ours[0]).map((step) => ({ step, ours: summary('ours', step), theirs: summary('theirs', step) }))
 }
 
-const digits = (value) => value.toFixed(value < 10 ? 2 : 0).padStart(9)
+const digits = (value) => (value === null ? 'refused' : value.toFixed(value < 10 ? 2 : 0)).padStart(9)
+const times = (own, other) => (own === null || other === null ? '' : (other / own).toFixed(1))
 
 const [first, ...rest] = process.argv.slice(2)
 if (first === MEASURE) console.log(JSON.stringify(await measure(...rest)))
@@ -108,6 +118,6 @@ else {
       continue
     }
     console.log(`\n${basename(file)}${' '.repeat(Math.max(1, 26 - basename(file).length))}ours   theirs   times`)
-    for (const { step, ours: own, theirs: other } of steps) console.log(`  ${step.padEnd(20)}${digits(own)}${digits(other)}   ${(other / own).toFixed(1)}`)
+    for (const { step, ours: own, theirs: other } of steps) console.log(`  ${step.padEnd(20)}${digits(own)}${digits(other)}   ${times(own, other)}`)
   }
 }
