@@ -1,0 +1,378 @@
+/// How wide columns and how high rows are on the screen and on paper.
+namespace bloodsheet.layout
+
+pub const PIXELS_PER_POINT: f64 = 1.333_333_333_333_333_3
+const SCREEN_DPI: f64 = 96.0
+const POINTS_PER_INCH: f64 = 72.0
+const USUAL_BASE_WIDTH: f64 = 8.0
+const USUAL_POINTS: f64 = 11.0
+const USUAL_ROW_HEIGHT: f64 = 15.0
+const HIGHEST_ROW: f64 = 409.5
+const MOST_INDENT: u32 = 255
+/// Between a cell's edge and its text, in pixels.
+pub const TEXT_GAP: f32 = 2.0
+const PRINTED_TEXT_GAPS: f32 = 5.0
+/// How far two heights may be apart and still count as the same.
+const HAIR: f64 = 1e-9
+
+/// How wide a digit and a space are in some fonts, in parts of the font's size.
+struct FontWidths {
+    names: str
+    digit: f64
+    space: f64
+}
+
+const CALIBRI: FontWidths = FontWidths { names: "|calibri|carlito|", digit: 0.506_835_937_5, space: 0.2261 }
+
+const FONT_WIDTHS: [FontWidths; 15] = [
+    CALIBRI
+    FontWidths { names: "|arial|helvetica|liberation sans|arimo|", digit: 0.5562, space: 0.2778 }
+    FontWidths { names: "|times new roman|liberation serif|tinos|", digit: 0.5, space: 0.25 }
+    FontWidths { names: "|courier new|liberation mono|cousine|", digit: 0.6001, space: 0.6001 }
+    FontWidths { names: "|cambria|caladea|", digit: 0.554, space: 0.2202 }
+    FontWidths { names: "|aptos|", digit: 0.534, space: 0.2031 }
+    FontWidths { names: "|verdana|", digit: 0.6362, space: 0.3516 }
+    FontWidths { names: "|tahoma|", digit: 0.5464, space: 0.3125 }
+    FontWidths { names: "|georgia|", digit: 0.506_835_937_5, space: 0.2412 }
+    FontWidths { names: "|trebuchet ms|", digit: 0.524, space: 0.3013 }
+    FontWidths { names: "|century gothic|", digit: 0.554, space: 0.2769 }
+    FontWidths { names: "|arial narrow|", digit: 0.456, space: 0.228 }
+    FontWidths { names: "|candara|", digit: 0.506_835_937_5, space: 0.2168 }
+    FontWidths { names: "|consolas|", digit: 0.5498, space: 0.5498 }
+    FontWidths { names: "||", digit: 0.506_835_937_5, space: 0.25 }
+]
+
+fn widths_of(family: Option<str>) -> FontWidths {
+    let .Some(name) = family else { return CALIBRI }
+    let wanted = "|${std.text.ascii_lower_str(name.trim())}|"
+    for own in FONT_WIDTHS { if own.names.contains(wanted) { return own.clone() } }
+    FONT_WIDTHS[FONT_WIDTHS.len() - 1].clone()
+}
+
+/// The font that cells without one have. Sizes are told in its digits.
+struct UsualFont {
+    points: f64
+    family: Option<str>
+}
+
+fn usual_font(styles: bloodsheet.model.Styles) -> UsualFont {
+    let font = styles.usual_font()
+    UsualFont { points: known_size(font.points) ?? USUAL_POINTS, family: font.name }
+}
+
+fn known_size(size: Option<f64>) -> Option<f64> {
+    let own = size?
+    if own.is_finite() && own > 0.0 { .Some(own) } else { .None }
+}
+
+/// Turns widths in characters into pixels.
+@derive(Copy)
+struct ColumnScale {
+    digit: f64
+    dpi: f64
+}
+
+fn screen_scale(font: UsualFont) -> ColumnScale { ColumnScale { digit: std.f64.max((widths_of(font.family).digit * font.points * PIXELS_PER_POINT).round(), 1.0), dpi: SCREEN_DPI } }
+
+/// Widths in files are whole 256ths of a character.
+const WIDTH_STEPS: f64 = 256.0
+
+fn ColumnScale.pixels(s: ColumnScale, width: f64) -> f32 { (((WIDTH_STEPS * width + (WIDTH_STEPS / 2.0 / s.digit).floor()) / WIDTH_STEPS * s.digit).floor() * SCREEN_DPI / s.dpi).to_f32() }
+
+fn ColumnScale.usual_pixels(s: ColumnScale, format: bloodsheet.model.SheetFormat) -> f32 {
+    if format.col_width is .Some(width) { return s.pixels(width) }
+    let base = if format.base_col_width is .Some(own) { own.to_f64() } else { USUAL_BASE_WIDTH }
+    (((base * s.digit + 5.0) / 8.0).ceil() * 8.0).to_f32()
+}
+
+fn ColumnScale.width(s: ColumnScale, pixels: f32) -> f64 { (pixels.to_f64() * s.dpi / SCREEN_DPI / s.digit * WIDTH_STEPS).trunc() / WIDTH_STEPS }
+
+/// The width in characters of columns that have none of their own.
+pub fn usual_width(sheet: bloodsheet.model.Sheet, styles: bloodsheet.model.Styles) -> f64 {
+    if sheet.format.col_width is .Some(width) { return width }
+    let scale = screen_scale(usual_font(styles))
+    scale.width(scale.usual_pixels(sheet.format))
+}
+
+/// The height in points the sheet gives rows that have none of their own.
+pub fn usual_height(sheet: bloodsheet.model.Sheet) -> f64 { sheet.format.row_height ?? USUAL_ROW_HEIGHT }
+
+pub fn pixels_of_points(points: f64) -> f32 { (points * PIXELS_PER_POINT).to_f32() }
+
+/// What the layout for paper needs to know about the printer and the usual font.
+pub struct PrintMetrics {
+    pub dpi: f32
+    pub digit_width: f32
+    /// In points.
+    pub row_height: f32
+    pub col_width: Option<f64>
+    pub points: f32
+    pub family: str
+    pub ascent: f32
+    pub descent: f32
+}
+
+/// Heights of rows follow different rules on the screen and on paper.
+@derive(Copy, Eq)
+enum RowFit {
+    Screen
+    Print { dpi: f64 }
+}
+
+/// How high a row has to be for text of a size.
+fn RowFit.height_for(fit: RowFit, points: f64) -> f64 {
+    match fit {
+        .Screen => std.f64.max(((points * 1.4615 - 2.0769) * 4.0).round() / 4.0, 0.0)
+        .Print { dpi } => std.f64.max(((1.2 * points * dpi / POINTS_PER_INCH).round() + 1.0) * POINTS_PER_INCH / dpi, 0.0)
+    }
+}
+
+/// The height a row gets that asks for `height`.
+fn RowFit.given(fit: RowFit, height: f64, scale: Option<f64>) -> f64 {
+    match fit {
+        .Screen => height
+        .Print { dpi } => (height * (scale ?? 1.0) * dpi / POINTS_PER_INCH + HAIR).floor() * POINTS_PER_INCH / dpi
+    }
+}
+
+/// Which row heights were set by a person, where the source tells, and its usual font.
+pub struct RowRules {
+    pub family: str
+    pub custom_rows: std.Set<u32>
+}
+
+/// The usual height of rows, and the lower one that applies while nothing in the sheet has a
+/// larger font.
+fn RowFit.usual(fit: RowFit, sheet: bloodsheet.model.Sheet, height: f64, font: UsualFont, family: Option<str>) -> (f64, Option<f64>) {
+    let .Print { dpi } = fit else { return (height, .None) }
+    let declared: Option<f64> = if sheet.format.has_custom_height { .None } else { sheet.format.row_height }
+    let natural = fit.height_for(font.points)
+    let own = if declared is .Some(_) && (height - natural).abs() <= 1.0 + HAIR { natural } else { fit.given(height, .None) }
+    let .Some(asked) = declared else { return (own, .None) }
+    if family == .Some("Arial") && font.points == 10.0 && asked - natural > 1.0 + HAIR && height - natural > 1.0 + HAIR { return (own, .Some(natural)) }
+    if family == .Some("Calibri") && natural - asked > 1.0 + HAIR {
+        let shrunk = ((asked * natural / USUAL_ROW_HEIGHT * dpi / POINTS_PER_INCH) - 0.5 - HAIR).ceil() * POINTS_PER_INCH / dpi
+        if shrunk >= 1.0 { own = std.f64.min(own, shrunk) }
+    }
+    (own, .None)
+}
+
+/// How much smaller Excel prints rows of a sheet whose usual height is more than its font needs.
+fn height_scale(sheet: bloodsheet.model.Sheet, font: UsualFont, fit: RowFit) -> Option<f64> {
+    if sheet.format.has_custom_height { return .None }
+    let declared = known_size(sheet.format.row_height)?
+    if font.family is .Some(name) && std.text.ascii_lower_str(name) != "calibri" { return .None }
+    let fitted = known_size(.Some(fit.height_for(font.points)))?
+    if fitted < declared { .Some(fitted / declared) } else { .None }
+}
+
+/// What a style means for the height of a row.
+@derive(Copy)
+struct StyleFit {
+    points: f64
+    /// Set when the font needs more than the usual height.
+    height: Option<f64>
+    wraps: bool
+    indent: u32
+}
+
+/// Whether text with this alignment goes on in a new line where the cell ends.
+pub fn wraps(alignment: bloodsheet.model.Alignment) -> bool { alignment.is_wrapped && !alignment.is_shrunk && turn_of(alignment.rotation) == .Straight }
+
+@derive(Copy, Eq)
+pub enum Turn {
+    Straight
+    /// Letters stand below each other.
+    Stacked
+    By { degrees: f32 }
+}
+
+pub fn turn_of(rotation: Option<u32>) -> Turn {
+    let raw = rotation ?? 0
+    if raw == 255 { .Stacked } else if raw >= 1 && raw <= 90 { .By { degrees: raw.to_f32() } } else if raw > 90 && raw <= 180 { .By { degrees: -(raw - 90).to_f32() } } else { .Straight }
+}
+
+/// Fits the heights of rows to what is in them.
+struct RowFitter {
+    fit: RowFit
+    font: UsualFont
+    /// Rows get no lower than this.
+    floor: f64
+    gap: f32
+    indent: f32
+    fits: Vec<StyleFit> = []
+}
+
+/// How far a step of indentation goes in.
+fn indent_step(font: UsualFont, dpi: f64) -> f32 {
+    let space = (widths_of(font.family).space * font.points * dpi / POINTS_PER_INCH).round()
+    (3.0 * space * SCREEN_DPI / dpi).to_f32()
+}
+
+pub fn screen_indent(styles: bloodsheet.model.Styles) -> f32 { indent_step(usual_font(styles), SCREEN_DPI) }
+
+pub fn printed_indent(metrics: PrintMetrics) -> f32 { indent_step(metrics.font(), metrics.dpi.to_f64()) }
+
+fn PrintMetrics.font(m: PrintMetrics) -> UsualFont { UsualFont { points: known_size(.Some(m.points.to_f64())) ?? USUAL_POINTS, family: .Some(m.family.clone()) } }
+
+fn RowFitter.of(styles: bloodsheet.model.Styles, fit: RowFit, move font: UsualFont, floor: f64) -> RowFitter {
+    let fitter = match fit {
+        .Screen => RowFitter { fit, floor, gap: 2.0 * TEXT_GAP, indent: indent_step(font, SCREEN_DPI), font }
+        .Print { dpi } => RowFitter { fit, floor, gap: PRINTED_TEXT_GAPS * (SCREEN_DPI / dpi).to_f32(), indent: indent_step(font, dpi), font }
+    }
+    for style in styles.cells {
+        let points = known_size(styles.font(style).points) ?? fitter.font.points
+        let alignment = style.alignment ?? bloodsheet.model.Alignment {}
+        let indent = if alignment.across == .Some(.Left) || alignment.across == .Some(.Right) { std.num.min(alignment.indent ?? 0, MOST_INDENT) } else { 0 }
+        fitter.fits.push(StyleFit { points, height: fitter.grown(points), wraps: wraps(alignment), indent })
+    }
+    fitter
+}
+
+/// The height for a font, if it is more than rows have anyway.
+fn RowFitter.grown(f: RowFitter, points: f64) -> Option<f64> {
+    let height = f.fit.height_for(points)
+    let is_larger = f.fit == .Screen || points > f.font.points
+    if is_larger && height > f.floor { .Some(height) } else { .None }
+}
+
+fn RowFitter.of_style(f: RowFitter, style: Option<u32>) -> StyleFit {
+    if style is .Some(own) && own.to_u64() < f.fits.len() { return f.fits[own.to_u64()] }
+    StyleFit { points: f.font.points, height: f.grown(f.font.points), wraps: false, indent: 0 }
+}
+
+/// The height of a cell whose text goes on over several lines.
+fn RowFitter.wrapped_height(f: RowFitter, own: StyleFit, text: str, width: f32) -> Option<f64> {
+    if width <= 0.0 { return .None }
+    let lines = guessed_lines(text, std.f32.max(width - f.gap - own.indent.to_f32() * f.indent, 0.0), own.points)
+    if lines < 2 { return .None }
+    let height = std.f64.min(f.fit.height_for(own.points) * lines.to_f64(), HIGHEST_ROW)
+    if height > f.floor { .Some(height) } else { .None }
+}
+
+fn taller(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    if a is .Some(x) && b is .Some(y) { .Some(std.f64.max(x, y)) } else if a is .Some(_) { a } else { b }
+}
+
+/// A sheet's rows and columns in pixels.
+pub struct Grid {
+    pub cols: Sizes
+    pub rows: Sizes
+}
+
+/// How a sheet is laid out on the screen.
+pub fn screen_grid(book: bloodsheet.model.Workbook, sheet: u32) -> Grid {
+    let own = book.sheets[sheet.to_u64()]
+    let font = usual_font(book.styles)
+    let scale = screen_scale(font)
+    grid_of(book, own, GridInput { usual_col: scale.usual_pixels(own.format), usual_row: usual_height(own), scale, fit: .Screen }, font, .None)
+}
+
+/// How a sheet is laid out on paper.
+pub fn printed_grid(book: bloodsheet.model.Workbook, sheet: u32, metrics: PrintMetrics, rules: Option<RowRules>) -> Grid {
+    let dpi = metrics.dpi.to_f64()
+    let scale = ColumnScale { digit: metrics.digit_width.to_f64(), dpi }
+    let usual_col = if metrics.col_width is .Some(width) { scale.pixels(width) } else { ((USUAL_BASE_WIDTH * scale.digit + 5.0) * SCREEN_DPI / dpi).to_f32() }
+    grid_of(book, book.sheets[sheet.to_u64()], GridInput { usual_col, usual_row: metrics.row_height.to_f64(), scale, fit: .Print { dpi } }, metrics.font(), rules)
+}
+
+@derive(Copy)
+struct GridInput {
+    usual_col: f32
+    /// In points.
+    usual_row: f64
+    scale: ColumnScale
+    fit: RowFit
+}
+
+fn grid_of(book: bloodsheet.model.Workbook, sheet: bloodsheet.model.Sheet, input: GridInput, move font: UsualFont, rules: Option<RowRules>) -> Grid {
+    let cols = Sizes { usual: input.usual_col, limit: bloodsheet.model.MAX_COLS }
+    sheet.col_widths.for_each({ col, width => cols.add(col, if width <= 0.0 { 0.0 } else { input.scale.pixels(width) }) })
+    let family: Option<str> = if rules is .Some(own) { .Some(own.family.clone()) } else { .None }
+    let (usual, lower) = input.fit.usual(sheet, input.usual_row, font, family)
+    let scale = height_scale(sheet, font, input.fit)
+    let is_open = input.fit == .Screen && sheet.format.row_height is .Some(height) && !(height > 0.0 && height <= HIGHEST_ROW)
+    let floor = if is_open { std.f64.NEG_INFINITY } else { lower ?? usual }
+    let fitter = RowFitter.of(book.styles, input.fit, font, floor)
+    let (usual_row, fitted) = fitter.fitted_rows(book, sheet, cols, usual, lower)
+    let rows = Sizes { usual: if sheet.format.hides_rows { 0.0 } else { pixels_of_points(usual_row) }, limit: bloodsheet.model.MAX_ROWS }
+    let shrinks = if rules is .Some(own) { own.family == "Calibri" } else { false }
+    for row in sized_rows(sheet, fitted) {
+        let own = sheet.row_heights.get_cloned(row)
+        if shrinks && rules is .Some(known) && own is .Some(height) && height > 0.0 && known.custom_rows.contains(row) {
+            let shrunk = (height * 14.0 / 15.0 + 0.1).floor()
+            if shrunk >= 1.0 { rows.add(row, pixels_of_points(shrunk)); continue }
+        }
+        let height = if sheet.format.hides_rows { if own is .Some(asked) { input.fit.given(asked, .None) } else { usual_row } } else if own is .Some(asked) { input.fit.given(asked, scale) } else { fitted.get_cloned(row) ?? continue }
+        rows.add(row, if sheet.hides_row(row) { 0.0 } else { pixels_of_points(height) })
+    }
+    Grid { cols, rows }
+}
+
+/// The rows that aren't as high as the others.
+fn sized_rows(sheet: bloodsheet.model.Sheet, fitted: std.BTreeMap<u32, f64>) -> Vec<u32> {
+    let places = std.BTreeMap.new<u32, bool>()
+    sheet.row_heights.for_each({ row, _ => places.insert(row, true) })
+    fitted.for_each({ row, _ => places.insert(row, true) })
+    if sheet.format.hides_rows {
+        for row in sheet.rows { places.insert(row.row, true) }
+        sheet.row_styles.for_each({ row, _ => places.insert(row, true) })
+    }
+    places.keys_cloned()
+}
+
+fn merge_corners(sheet: bloodsheet.model.Sheet) -> std.Map<(u32, u32), bool> {
+    let corners = std.Map.new<(u32, u32), bool>()
+    for merge in sheet.merges { let _ = corners.put((merge.start.row, merge.start.col), merge.end.row > merge.start.row) }
+    corners
+}
+
+/// The heights of rows that need more than the usual one, and that one.
+fn RowFitter.fitted_rows(f: RowFitter, book: bloodsheet.model.Workbook, sheet: bloodsheet.model.Sheet, cols: Sizes, usual: f64, lower: Option<f64>) -> (f64, std.BTreeMap<u32, f64>) {
+    let fitted = std.BTreeMap.new<u32, f64>()
+    if sheet.format.has_custom_height { return (usual, fitted) }
+    let has_taller_font = false
+    sheet.row_styles.for_each({ row, style =>
+        if !sheet.row_heights.contains(row) && !is_full(sheet, row) {
+            let own = f.of_style(.Some(style))
+            if own.points > f.font.points && !sheet.hides_row(row) { has_taller_font = true }
+            if own.height is .Some(height) { fitted.insert(row, height) }
+        }
+    })
+    let corners = merge_corners(sheet)
+    for row in sheet.rows {
+        if sheet.row_heights.contains(row.row) { continue }
+        let height = fitted.get_cloned(row.row)
+        for cell in row.cells {
+            let spans_rows: Option<bool> = if corners.len() == 0 { .None } else { corners.get_cloned((row.row, cell.col)) }
+            let own = f.of_style(cell.style)
+            if spans_rows == .Some(true) && lower is .None { continue }
+            if lower is .Some(_) && f.of_style(.Some(cell.style ?? 0)).points > f.font.points && !sheet.hides_row(row.row) { has_taller_font = true }
+            if spans_rows == .Some(true) { continue }
+            height = taller(height, own.height)
+            if !own.wraps || spans_rows is .Some(_) { continue }
+            if cell.value is .Text { id } { height = taller(height, f.text_height(book, cell, own, id, cols.size(cell.col))) }
+        }
+        if height is .Some(known) { fitted.insert(row.row, known) }
+    }
+    if !has_taller_font { return (lower ?? usual, fitted) }
+    let kept = std.BTreeMap.new<u32, f64>()
+    fitted.for_each({ row, height => if height > usual { kept.insert(row, height) } })
+    (usual, kept)
+}
+
+/// The height of text over several lines as its number format shows it.
+fn RowFitter.text_height(f: RowFitter, book: bloodsheet.model.Workbook, cell: bloodsheet.model.Cell, own: StyleFit, text: u32, width: f32) -> Option<f64> {
+    let id = book.styles.format_id(cell.style)
+    let raw = book.texts[text.to_u64()]
+    if id == bloodsheet.model.GENERAL { return f.wrapped_height(own, raw, width) }
+    let shown = bloodsheet.format.Format.parse(bloodsheet.format.code_of(book.styles, id)).show_text(raw)
+    for mark in shown.marks { if mark.is_fill { return .None } }
+    f.wrapped_height(own, shown.text, width)
+}
+
+/// Whether every cell of a row is there.
+fn is_full(sheet: bloodsheet.model.Sheet, row: u32) -> bool {
+    let at = sheet.first_row_from(row)
+    at < sheet.rows.len() && sheet.rows[at].row == row && sheet.rows[at].cells.len() == bloodsheet.model.MAX_COLS.to_u64()
+}

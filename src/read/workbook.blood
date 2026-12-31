@@ -13,7 +13,7 @@ const NAMESPACES: [str; 2] = ["http://schemas.openxmlformats.org/spreadsheetml/2
 struct ListedSheet {
     name: str
     relation: Option<str>
-    is_hidden: bool
+    visibility: bloodsheet.model.Visibility
 }
 
 pub fn read_workbook(file: [u8]) -> bloodsheet.model.Workbook fails { BadWorkbook } {
@@ -34,7 +34,8 @@ pub fn read_workbook(file: [u8]) -> bloodsheet.model.Workbook fails { BadWorkboo
         }
         book.sheets.push(package.read_sheet(listed[i].name.clone(), path, found, relation, i.to_u32(), mut book)?)
         book.sheets[i].origin = .Some(i.to_u32())
-        book.sheets[i].is_hidden = listed[i].is_hidden
+        book.sheets[i].facts.visibility = listed[i].visibility
+        book.sheets[i].facts.kind = kind_of_sheet(relation)
     }
     if book.styles.cells.len() == 0 && names_first_style(book) { book.styles.cells.push(bloodsheet.model.CellStyle {}) }
     check_workbook(book)?
@@ -77,7 +78,10 @@ fn Package.sheet_part(p: Package, relation: Option<Relation>, index: u64) -> (st
 
 fn Package.read_sheet(p: Package, name: str, path: str, found: Option<u64>, relation: Option<Relation>, index: u32, mut book: bloodsheet.model.Workbook) -> bloodsheet.model.Sheet fails { BadWorkbook } {
     // Sheets that hold only a chart have no cells.
-    if relation is .Some(own) && own.kind is .Some(_) && !own.is_kind("worksheet") { return bloodsheet.model.Sheet { name: name.clone() } }
+    if relation is .Some(own) && own.kind is .Some(_) && !own.is_kind("worksheet") {
+        let facts = if found is .Some(place) { read_facts(p.bytes(place)?.view_of())? } else { bloodsheet.model.SheetFacts {} }
+        return bloodsheet.model.Sheet { name: name.clone(), facts }
+    }
     let .Some(place) = found else { fail BadWorkbook { reason: "The file has no $path" } }
     let relations = p.relations(path)?
     let sheet = read_worksheet(p.bytes(place)?.view_of(), name.clone(), relations, mut book)?
@@ -128,7 +132,7 @@ fn read_workbook_part(part: Vec<u8>, mut book: bloodsheet.model.Workbook) -> Vec
                     book.active_sheet = r.whole("activeTab") ?? 0
                 }
                 else if r.is("sheet") && list_depth > 0 && r.depth == list_depth + 1 {
-                    listed.push(ListedSheet { name: without_x_escapes(r.attribute_or("name", "")?), relation: r.attribute("id")?, is_hidden: r.attribute_or("state", "visible")? != "visible" })
+                    listed.push(ListedSheet { name: without_x_escapes(r.attribute_or("name", "")?), relation: r.attribute("id")?, visibility: visibility_of(r.attribute_or("state", "visible")?) })
                 }
                 else if r.is("definedName") {
                     let name = read_name(mut r)?

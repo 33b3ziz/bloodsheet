@@ -21,7 +21,14 @@ pub struct CellRange {
 }
 
 @derive(Copy)
-pub struct BadAddress {}
+pub struct BadAddress {
+    /// It is well written, but no sheet reaches that far.
+    is_outside: bool = false
+}
+
+const PAST_ALL_ROWS: u64 = 1_000_000_000
+
+pub fn BadAddress.reason(problem: BadAddress) -> str { if problem.is_outside { "address out of sheet bounds" } else { "malformed address" } }
 
 /// Reads `B7` or `$B$7`. Letters have to be capitals.
 pub fn CellRef.parse(text: [u8]) -> CellRef fails { BadAddress } {
@@ -32,7 +39,7 @@ pub fn CellRef.parse(text: [u8]) -> CellRef fails { BadAddress } {
     let col: u32 = 0
     while at < text.len() && std.text.is_ascii_upper(text[at]) {
         col = col * LETTERS + (text[at] - 'A').to_u32() + 1
-        if col > MAX_COLS { fail BadAddress {} }
+        if col > MAX_COLS { fail BadAddress { is_outside: true } }
         at += 1
     }
     if at == first_letter { fail BadAddress {} }
@@ -41,11 +48,11 @@ pub fn CellRef.parse(text: [u8]) -> CellRef fails { BadAddress } {
     let first_digit = at
     let row: u64 = 0
     while at < text.len() && std.text.is_ascii_digit(text[at]) {
-        row = row * 10 + (text[at] - '0').to_u64()
-        if row > MAX_ROWS.to_u64() { fail BadAddress {} }
+        row = std.num.min(row * 10 + (text[at] - '0').to_u64(), PAST_ALL_ROWS)
         at += 1
     }
-    if at == first_digit || at != text.len() || row == 0 { fail BadAddress {} }
+    if at == first_digit || at != text.len() { fail BadAddress {} }
+    if row == 0 || row > MAX_ROWS.to_u64() { fail BadAddress { is_outside: true } }
     CellRef { row: row.to_u32() - 1, col: col - 1, is_row_fixed, is_col_fixed }
 }
 
@@ -106,4 +113,13 @@ pub fn CellRange.overlaps(a: CellRange, b: CellRange) -> bool {
 
 pub fn CellRange.area(range: CellRange) -> u64 {
     (range.end.row - range.start.row + 1).to_u64() * (range.end.col - range.start.col + 1).to_u64()
+}
+
+/// The smallest range that has both in it.
+pub fn CellRange.with(range: CellRange, other: Option<CellRange>) -> CellRange {
+    let .Some(own) = other else { return range }
+    CellRange {
+        start: CellRef { row: std.num.min(range.start.row, own.start.row), col: std.num.min(range.start.col, own.start.col) }
+        end: CellRef { row: std.num.max(range.end.row, own.end.row), col: std.num.max(range.end.col, own.end.col) }
+    }
 }

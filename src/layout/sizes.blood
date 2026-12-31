@@ -1,0 +1,81 @@
+/// Where rows or columns are, in pixels.
+namespace bloodsheet.layout
+
+/// The sizes of all rows or columns of a sheet. Few of them have a size of their own.
+pub struct Sizes {
+    places: Vec<u32> = []
+    sizes: Vec<f32> = []
+    /// What the sizes before each one come to, and then all of them.
+    sums: Vec<f64> = [0.0]
+    usual: f32
+    limit: u32
+}
+
+/// Sizes are added from first to last.
+fn Sizes.add(mut s: Sizes, place: u32, size: f32) {
+    s.places.push(place)
+    s.sizes.push(size)
+    s.sums.push(s.sums[s.sums.len() - 1] + size.to_f64())
+}
+
+/// How many of the sizes that are known come before `place`.
+fn Sizes.known_before(s: Sizes, place: u32) -> u64 {
+    let low: u64 = 0
+    let high = s.places.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if s.places[middle] < place { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// The place after the last one with a size of its own.
+fn Sizes.end(s: Sizes) -> u32 { if s.places.len() == 0 { 0 } else { s.places[s.places.len() - 1] + 1 } }
+
+pub fn Sizes.size(s: Sizes, place: u32) -> f32 {
+    let at = s.known_before(place)
+    if at < s.places.len() && s.places[at] == place { s.sizes[at] } else { s.usual }
+}
+
+/// Where a row or column begins.
+pub fn Sizes.start(s: Sizes, place: u32) -> f32 {
+    let known = s.known_before(place)
+    (s.sums[known] + s.usual.to_f64() * (place.to_u64() - known).to_f64()).to_f32()
+}
+
+/// The row or column that has `position` in it.
+pub fn Sizes.at(s: Sizes, position: f32) -> u32 {
+    if !(position >= 0.0) { return 0 }
+    let end = s.end()
+    if position >= s.start(end) { return s.at_after(position, end) }
+    let low: u32 = 0
+    let high = end
+    while low < high {
+        let middle = (low + high) / 2
+        if position < s.start(middle + 1) { high = middle } else { low = middle + 1 }
+    }
+    low
+}
+
+/// The same for a position behind all sizes that are known.
+fn Sizes.at_after(s: Sizes, position: f32, end: u32) -> u32 {
+    if s.usual == 0.0 { return end }
+    let place = std.num.min(std.f32.min((position - s.start(end)) / s.usual, s.limit.to_f32()).to_u32_sat() + end, s.limit * 2)
+    while place > end && position < s.start(place) { place -= 1 }
+    while place < s.limit * 2 && position >= s.start(place + 1) { place += 1 }
+    place
+}
+
+/// The last row or column that can be seen.
+pub fn Sizes.last_shown(s: Sizes) -> Option<u32> {
+    let is_usual_shown = s.usual > 0.0
+    if is_usual_shown && s.end() < s.limit { return .Some(s.limit - 1) }
+    let expected = s.end()
+    for i in 0..s.places.len() {
+        let at = s.places.len() - 1 - i
+        if is_usual_shown && s.places[at] + 1 < expected { return .Some(expected - 1) }
+        if s.sizes[at] > 0.0 { return .Some(s.places[at]) }
+        expected = s.places[at]
+    }
+    if is_usual_shown && expected > 0 { .Some(expected - 1) } else { .None }
+}

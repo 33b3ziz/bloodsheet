@@ -20,8 +20,8 @@ pub struct CalcOptions {
 const MOST_ROUNDS: u64 = 4
 
 /// Works out every formula of a workbook.
-pub fn calculate(move book: bloodsheet.model.Workbook, options: CalcOptions) -> bloodsheet.model.Workbook {
-    if book.formulas.len() == 0 { return book }
+pub fn calculate(move book: bloodsheet.model.Workbook, options: CalcOptions) -> Calculated {
+    if book.formulas.len() == 0 { return Calculated { book } }
     let c = Calc { book, now: options.now, seed: options.seed, waits: options.waits }
     c.prepare()
     c.note_fills()
@@ -36,7 +36,8 @@ pub fn calculate(move book: bloodsheet.model.Workbook, options: CalcOptions) -> 
         is_open = c.stale(mut pass, network)
         for i in 0..is_open.len() { if is_open[i] { c.cells[network.formulas[i].to_u64()].progress = .Waiting } }
     }
-    c.book
+    let report = c.finished_report()
+    Calculated { book: c.book, report }
 }
 
 fn Calc.prepare(mut c: Calc) {

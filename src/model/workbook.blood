@@ -88,7 +88,7 @@ pub struct Sheet {
     pub name: str
     /// Which sheet of the file it was read from. New sheets are from none.
     pub origin: Option<u32> = .None
-    pub is_hidden: bool = false
+    pub facts: SheetFacts = SheetFacts {}
     /// From top to bottom, without rows that have no cells.
     pub rows: Vec<Row> = []
     pub frozen: Option<FrozenPane> = .None
@@ -237,4 +237,25 @@ pub fn Sheet.inherited_style(sheet: Sheet, row: u32, col: u32) -> Option<u32> {
         if run.first <= col && col <= run.last { return .Some(run.style) }
     }
     .None
+}
+
+/// Whether a row is hidden. Sheets can hide every row that nothing is said about.
+pub fn Sheet.hides_row(sheet: Sheet, row: u32) -> bool {
+    if sheet.row_heights.get_cloned(row) is .Some(height) { return height <= 0.0 }
+    sheet.format.hides_rows && !sheet.row_styles.contains(row) && !sheet.row_place(row).1
+}
+
+pub fn Sheet.hides_col(sheet: Sheet, col: u32) -> bool { (sheet.col_widths.get_cloned(col) ?? 1.0) <= 0.0 }
+
+/// The smallest range with every cell, link and merged range in it.
+pub fn Sheet.used_range(sheet: Sheet) -> Option<CellRange> {
+    let used: Option<CellRange> = .None
+    for row in sheet.rows {
+        if row.cells.len() == 0 { continue }
+        let own = CellRange { start: CellRef { row: row.row, col: row.cells[0].col }, end: CellRef { row: row.row, col: row.cells[row.cells.len() - 1].col } }
+        used = .Some(own.with(used))
+    }
+    for link in sheet.hyperlinks { used = .Some(link.range.with(used)) }
+    for merge in sheet.merges { used = .Some(merge.with(used)) }
+    used
 }

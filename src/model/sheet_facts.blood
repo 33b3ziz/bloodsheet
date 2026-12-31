@@ -1,0 +1,81 @@
+/// What a file says about a sheet besides its cells and looks.
+namespace bloodsheet.model
+
+@derive(Copy, Eq)
+pub enum SheetKind {
+    Worksheet
+    /// Holds nothing but a chart.
+    Chartsheet
+    Dialogsheet
+    Macrosheet
+    Other
+}
+
+@derive(Copy, Eq)
+pub enum Visibility {
+    Visible
+    Hidden
+    /// Hidden so that people can't show it again themselves.
+    VeryHidden
+    /// The file says something nobody knows.
+    Unknown
+}
+
+/// Headers and footers as the file has them, with codes such as `&P`. Blank ones are left out.
+pub struct HeaderFooter {
+    pub differs_first: bool = false
+    pub differs_even: bool = false
+    pub scales: bool = true
+    pub aligns: bool = true
+    pub odd: HeaderPair = HeaderPair {}
+    pub even: HeaderPair = HeaderPair {}
+    pub first: HeaderPair = HeaderPair {}
+}
+
+pub struct HeaderPair {
+    pub header: Option<str> = .None
+    pub footer: Option<str> = .None
+}
+
+pub fn HeaderPair.is_blank(pair: HeaderPair) -> bool { pair.header is .None && pair.footer is .None }
+
+pub struct SheetFacts {
+    pub kind: SheetKind = .Worksheet
+    pub visibility: Visibility = .Visible
+    /// What people may still do if the sheet is protected, such as `formatCells`.
+    pub allowed: Option<Vec<str>> = .None
+    pub header_footer: Option<HeaderFooter> = .None
+    /// The cell in the corner when the file was saved, unless that is the first one.
+    pub scrolled_to: Option<CellRef> = .None
+}
+
+/// Whether people can't see a sheet.
+pub fn SheetFacts.is_hidden(facts: SheetFacts) -> bool { facts.visibility == .Hidden || facts.visibility == .VeryHidden }
+
+pub fn SheetFacts.is_protected(facts: SheetFacts) -> bool { facts.allowed is .Some(_) }
+
+/// Whether protection keeps people from doing `action`.
+pub fn SheetFacts.forbids(facts: SheetFacts, action: str) -> bool {
+    let .Some(allowed) = facts.allowed else { return false }
+    for own in allowed { if own == action { return false } }
+    true
+}
+
+pub fn SheetKind.name(kind: SheetKind) -> str {
+    match kind {
+        .Worksheet => "worksheet"
+        .Chartsheet => "chartsheet"
+        .Dialogsheet => "dialogsheet"
+        .Macrosheet => "macrosheet"
+        .Other => "other"
+    }
+}
+
+pub fn Visibility.name(visibility: Visibility) -> str {
+    match visibility {
+        .Visible => "visible"
+        .Hidden => "hidden"
+        .VeryHidden => "veryHidden"
+        .Unknown => "unknown"
+    }
+}

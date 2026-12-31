@@ -1,5 +1,5 @@
 /// Cell styles in the JSON shape of the original engine's API.
-namespace bloodsheet
+namespace bloodsheet.api
 
 /// `thinLine` as `ThinLine`: files and the API spell the same names differently.
 fn capitalized(name: str) -> str { "${std.text.ascii_upper_str(name[0..1].clone())}${name[1..]}" }

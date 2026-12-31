@@ -1,5 +1,5 @@
 /// Prints workbooks as JSON, in the shape the comparison scripts expect.
-namespace bloodsheet
+namespace bloodsheet.api
 
 fn JsonWriter.value(mut json: JsonWriter, book: bloodsheet.model.Workbook, content: bloodsheet.model.Value) {
     json.open('{')
@@ -100,7 +100,12 @@ fn JsonWriter.sheet(mut json: JsonWriter, sheet: bloodsheet.model.Sheet, styles:
         json.close('}')
     }
     json.close(']')
-    json.key("conditionalFormats")
+    json.key("conditionalFormats"); json.rules(sheet, styles, shadowed, index)
+    json.close('}')
+}
+
+/// The conditional formats of a sheet, one after the other.
+fn JsonWriter.rules(mut json: JsonWriter, sheet: bloodsheet.model.Sheet, styles: bloodsheet.model.Styles, shadowed: bloodsheet.formula.ShadowedFunctions, index: u32) {
     json.open('[')
     for format in sheet.conditional_formats {
         for rule in format.rules {
@@ -110,7 +115,6 @@ fn JsonWriter.sheet(mut json: JsonWriter, sheet: bloodsheet.model.Sheet, styles:
         }
     }
     json.close(']')
-    json.close('}')
 }
 
 fn JsonWriter.rule(mut json: JsonWriter, ranges: str, rule: bloodsheet.model.ConditionalRule, formulas: Vec<str>, styles: bloodsheet.model.Styles) {

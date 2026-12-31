@@ -1,5 +1,5 @@
 /// Reads changes to a workbook from JSON, in the shape of the original engine's API.
-namespace bloodsheet
+namespace bloodsheet.api
 
 /// Some changes that are made, and taken back, together.
 pub enum Step {
@@ -10,16 +10,21 @@ pub enum Step {
 }
 
 
-fn bad(what: str) -> bloodsheet.edit.BadEdit { bloodsheet.edit.BadEdit { reason: "The edits are wrong: $what" } }
+/// Why a call can't be answered.
+pub struct BadRequest {
+    pub reason: str
+}
 
-fn whole_field(json: std.json.Value, key: str) -> u32 fails { bloodsheet.edit.BadEdit } {
+fn bad(what: str) -> BadRequest { BadRequest { reason: "The request is wrong: $what" } }
+
+fn whole_field(json: std.json.Value, key: str) -> u32 fails { BadRequest } {
     let .Some(value) = json.get_view(key) else { fail bad("no $key") }
     let number = value.as_u64() ?? fail bad("$key isn't a whole number")
     if number > 4_294_967_295 { fail bad("$key is too large") }
     number.to_u32()
 }
 
-fn text_field(json: std.json.Value, key: str) -> str fails { bloodsheet.edit.BadEdit } { text_if(json, key) ?? fail bad("no $key") }
+fn text_field(json: std.json.Value, key: str) -> str fails { BadRequest } { text_if(json, key) ?? fail bad("no $key") }
 
 fn text_if(json: std.json.Value, key: str) -> Option<str> {
     let value = json.get_view(key)?
@@ -42,18 +47,18 @@ fn whole_or_none(json: std.json.Value, key: str) -> Option<u32> {
     .Some(number.to_u32())
 }
 
-fn cell_field(json: std.json.Value, key: str) -> bloodsheet.model.CellRef fails { bloodsheet.edit.BadEdit } {
+fn cell_field(json: std.json.Value, key: str) -> bloodsheet.model.CellRef fails { BadRequest } {
     let .Some(value) = json.get_view(key) else { fail bad("no $key") }
     bloodsheet.model.CellRef { row: whole_field(value, "row")?, col: whole_field(value, "col")? }
 }
 
-fn range_field(json: std.json.Value, key: str) -> bloodsheet.model.CellRange fails { bloodsheet.edit.BadEdit } {
+fn range_field(json: std.json.Value, key: str) -> bloodsheet.model.CellRange fails { BadRequest } {
     let .Some(value) = json.get_view(key) else { fail bad("no $key") }
     bloodsheet.model.CellRange.between(cell_field(value, "start")?, cell_field(value, "end")?)
 }
 
 /// Reads a list of steps: `{"ops": […]}`, `{"sheet": 0, "inputs": […]}`, `"undo"` or `"redo"`.
-pub fn read_steps(source: str) -> Vec<Step> fails { bloodsheet.edit.BadEdit } {
+pub fn read_steps(source: str) -> Vec<Step> fails { BadRequest } {
     let json = try { std.json.Value.parse(source)? } catch { std.json.Bad => { fail bad("this isn't JSON") } }
     let steps: Vec<Step> = []
     for i in 0..json.len() {
@@ -76,7 +81,7 @@ pub fn read_steps(source: str) -> Vec<Step> fails { bloodsheet.edit.BadEdit } {
     steps
 }
 
-fn read_edit(json: std.json.Value) -> bloodsheet.edit.Edit fails { bloodsheet.edit.BadEdit } {
+fn read_edit(json: std.json.Value) -> bloodsheet.edit.Edit fails { BadRequest } {
     match text_field(json, "type")? {
         "setCell" => read_cell_edit(json)?
         "setColWidth" => .SetColumnWidth { sheet: whole_field(json, "sheet")?, col: whole_field(json, "col")?, width: number_if(json, "width") }
@@ -110,11 +115,11 @@ fn read_edit(json: std.json.Value) -> bloodsheet.edit.Edit fails { bloodsheet.ed
     }
 }
 
-fn address_range(text: str) -> bloodsheet.model.CellRange fails { bloodsheet.edit.BadEdit } { try { bloodsheet.model.CellRange.parse(text)? } catch { bloodsheet.model.BadAddress => { fail bad("$text is no range") } } }
+fn address_range(text: str) -> bloodsheet.model.CellRange fails { BadRequest } { try { bloodsheet.model.CellRange.parse(text)? } catch { bloodsheet.model.BadAddress => { fail bad("$text is no range") } } }
 
-fn rule_number(id: str) -> u32 fails { bloodsheet.edit.BadEdit } { bloodsheet.read.whole_number(std.text.strip_prefix(id, "cf") ?? id) ?? fail bad("an unknown rule $id") }
+fn rule_number(id: str) -> u32 fails { BadRequest } { bloodsheet.read.whole_number(std.text.strip_prefix(id, "cf") ?? id) ?? fail bad("an unknown rule $id") }
 
-fn read_rule(json: std.json.Value) -> bloodsheet.edit.NewRule fails { bloodsheet.edit.BadEdit } {
+fn read_rule(json: std.json.Value) -> bloodsheet.edit.NewRule fails { BadRequest } {
     let formulas: Vec<str> = []
     if json.get_view("formulas") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(item) { formulas.push(item.as_str() ?? "") } } }
     let look = bloodsheet.edit.RuleLook {}
@@ -122,11 +127,11 @@ fn read_rule(json: std.json.Value) -> bloodsheet.edit.NewRule fails { bloodsheet
     bloodsheet.edit.NewRule { range: range_field(json, "range")?, kind: text_field(json, "kind")?, operator: text_if(json, "operator"), formulas, look }
 }
 
-priv fn read_shift(json: std.json.Value, is_row: bool, is_insert: bool) -> bloodsheet.edit.Edit fails { bloodsheet.edit.BadEdit } {
+priv fn read_shift(json: std.json.Value, is_row: bool, is_insert: bool) -> bloodsheet.edit.Edit fails { BadRequest } {
     .ShiftCells { sheet: whole_field(json, "sheet")?, shift: bloodsheet.model.Shift { is_row, is_insert, at: whole_field(json, "at")?, count: whole_field(json, "count")? } }
 }
 
-fn read_cell_edit(json: std.json.Value) -> bloodsheet.edit.Edit fails { bloodsheet.edit.BadEdit } {
+fn read_cell_edit(json: std.json.Value) -> bloodsheet.edit.Edit fails { BadRequest } {
     let .Some(cell) = json.get_view("cell") else { fail bad("no cell") }
     let content: bloodsheet.edit.Content = .Empty
     if cell.get_view("value") is .Some(value) {
@@ -141,25 +146,25 @@ fn read_cell_edit(json: std.json.Value) -> bloodsheet.edit.Edit fails { bloodshe
     .SetCell { sheet: whole_field(json, "sheet")?, at: cell_field(json, "at")?, content, formula: text_if(cell, "formula"), style: whole_or_none(cell, "style") }
 }
 
-fn read_pane(json: std.json.Value) -> Option<bloodsheet.model.FrozenPane> fails { bloodsheet.edit.BadEdit } {
+fn read_pane(json: std.json.Value) -> Option<bloodsheet.model.FrozenPane> fails { BadRequest } {
     let .Some(pane) = json.get_view("pane") else { return .None }
     if pane.is_null() { return .None }
     .Some(bloodsheet.model.FrozenPane { rows: whole_field(pane, "rows")?, cols: whole_field(pane, "cols")?, top_left: cell_field(pane, "top_left")? })
 }
 
-fn read_link(json: std.json.Value) -> bloodsheet.model.Hyperlink fails { bloodsheet.edit.BadEdit } {
+fn read_link(json: std.json.Value) -> bloodsheet.model.Hyperlink fails { BadRequest } {
     let .Some(link) = json.get_view("hyperlink") else { fail bad("no hyperlink") }
     bloodsheet.model.Hyperlink { range: range_field(link, "range")?, target: text_if(link, "external_target"), location: text_if(link, "location"), tooltip: text_if(link, "tooltip"), display: text_if(link, "display") }
 }
 
-fn color_if(json: std.json.Value, key: str) -> Option<u32> fails { bloodsheet.edit.BadEdit } {
+fn color_if(json: std.json.Value, key: str) -> Option<u32> fails { BadRequest } {
     let .Some(text) = text_if(json, key) else { return .None }
     let digits = std.text.strip_prefix(text, "#") ?? text
     if digits.len() != 6 { fail bad("invalid color $text") }
     if bloodsheet.model.parse_rgb(digits) is .Some(color) { .Some(color) } else { fail bad("invalid color $text") }
 }
 
-fn read_patch(json: std.json.Value) -> bloodsheet.edit.LookPatch fails { bloodsheet.edit.BadEdit } {
+fn read_patch(json: std.json.Value) -> bloodsheet.edit.LookPatch fails { BadRequest } {
     let .Some(own) = json.get_view("patch") else { fail bad("no patch") }
     let patch = bloodsheet.edit.LookPatch {
         is_bold: flag_if(own, "bold"), is_italic: flag_if(own, "italic"), is_underlined: flag_if(own, "underline")
@@ -174,7 +179,7 @@ fn read_patch(json: std.json.Value) -> bloodsheet.edit.LookPatch fails { bloodsh
     patch
 }
 
-fn read_border(json: std.json.Value) -> bloodsheet.edit.BorderPatch fails { bloodsheet.edit.BadEdit } {
+fn read_border(json: std.json.Value) -> bloodsheet.edit.BorderPatch fails { BadRequest } {
     let choice: Option<bloodsheet.edit.BorderChoice> = if text_if(json, "preset") is .Some(name) { .Some(match name {
         "all" => .All
         "inner" => .Inner
@@ -192,7 +197,7 @@ fn read_border(json: std.json.Value) -> bloodsheet.edit.BorderPatch fails { bloo
     bloodsheet.edit.BorderPatch { choice, style, color: color_if(json, "color")? }
 }
 
-fn property_named(name: str) -> bloodsheet.edit.Property fails { bloodsheet.edit.BadEdit } {
+fn property_named(name: str) -> bloodsheet.edit.Property fails { BadRequest } {
     match name {
         "bold" => .Bold
         "italic" => .Italic
@@ -210,7 +215,7 @@ fn property_named(name: str) -> bloodsheet.edit.Property fails { bloodsheet.edit
     }
 }
 
-fn read_choice(json: std.json.Value) -> bloodsheet.edit.FormatChoice fails { bloodsheet.edit.BadEdit } {
+fn read_choice(json: std.json.Value) -> bloodsheet.edit.FormatChoice fails { BadRequest } {
     let .Some(format) = json.get_view("format") else { fail bad("no format") }
     match text_field(format, "type")? {
         "automatic" => .Builtin { id: 0 }

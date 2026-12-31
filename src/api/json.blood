@@ -1,5 +1,5 @@
 /// Writes JSON piece by piece. Commas come by themselves.
-namespace bloodsheet
+namespace bloodsheet.api
 
 pub struct JsonWriter {
     out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
@@ -51,3 +51,11 @@ pub fn JsonWriter.text_or_nothing(mut json: JsonWriter, value: Option<str>) { if
 pub fn JsonWriter.whole_or_nothing(mut json: JsonWriter, value: Option<u32>) { if value is .Some(own) { json.whole(own) } else { json.nothing() } }
 pub fn JsonWriter.number_or_nothing(mut json: JsonWriter, value: Option<f64>) { if value is .Some(own) { json.number(own) } else { json.nothing() } }
 pub fn JsonWriter.flag_or_nothing(mut json: JsonWriter, value: Option<bool>) { if value is .Some(own) { json.flag(own) } else { json.nothing() } }
+/// A number with only as many digits as a small float needs.
+pub fn JsonWriter.small(mut json: JsonWriter, value: f32) { json.raw("$value") }
+
+pub fn JsonWriter.texts(mut json: JsonWriter, values: Vec<str>) {
+    json.open('[')
+    for value in values { json.text(value) }
+    json.close(']')
+}

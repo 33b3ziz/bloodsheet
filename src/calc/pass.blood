@@ -74,10 +74,12 @@ fn Calc.close_circle(mut c: Calc, mut pass: Pass, network: Network, circle: [u32
             c.text_left = MOST_TEXT
             let cell = c.cells[formula.to_u64()]
             let is_array = c.book.sheets[cell.sheet.to_u64()].arrays.contains((cell.row, cell.col))
+            c.report.circles.push(CellPlace { sheet: cell.sheet, row: cell.row, col: cell.col })
             c.remembers = false
             c.put_own_value(formula, if is_array { c.text_value("") } else { count(0) })
             c.cells[formula.to_u64()].missing = []
             c.cells[formula.to_u64()].is_answered = false
+            c.cells[formula.to_u64()].is_kept = false
         }
         c.finish(formula)
     }
@@ -104,6 +106,7 @@ fn Calc.write(mut c: Calc, mut pass: Pass, network: Network, formula: u32, move 
         if worked.is_spent && !(c.cells[formula.to_u64()].authored is .None) { if c.own_value(formula) is .Empty { c.put_own_value(formula, wrong(.Num)) } }
         else if worked.range is .Some(range) { c.fill(formula, range, own) } else { c.put_own_value(formula, own.first()) }
     }
+    c.cells[formula.to_u64()].is_kept = gap is .Some(_)
     c.cells[formula.to_u64()].missing = gap ?? []
     c.cells[formula.to_u64()].is_answered = is_answered
 }

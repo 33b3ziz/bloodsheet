@@ -1,0 +1,160 @@
+/// Calls about what is in cells.
+namespace bloodsheet.api
+
+fn JsonWriter.cell_input(mut json: JsonWriter, book: bloodsheet.model.Workbook, shadowed: bloodsheet.formula.ShadowedFunctions, sheet: u32, at: bloodsheet.model.CellRef) {
+    let shown = bloodsheet.edit.shown_input(book, shadowed, sheet, at)
+    json.open('{')
+    json.key("a1"); json.text(bloodsheet.model.CellRef { row: at.row, col: at.col }.a1())
+    json.key("input"); json.text(shown.text)
+    json.key("isFormula"); json.flag(shown.is_formula)
+    if is_in_array(book.sheets[sheet.to_u64()], at) { json.key("isArrayFormula"); json.flag(true) }
+    json.close('}')
+}
+
+/// Whether an array formula fills a cell.
+fn is_in_array(sheet: bloodsheet.model.Sheet, at: bloodsheet.model.CellRef) -> bool {
+    let is_inside = false
+    sheet.arrays.for_each({ _, range => if range.contains(at) { is_inside = true } })
+    is_inside
+}
+
+fn Document.cell(d: Document, args: std.json.Value) -> str fails { BadRequest } {
+    let at = place_field(args)?
+    let sheet = whole_field(args, "sheet")?
+    check_place(at)?
+    let _ = d.sheet_at(sheet)?
+    let json = JsonWriter {}
+    json.cell_input(d.session.book, d.shadowed(), sheet, at)
+    json.text_of()
+}
+
+fn Document.range_cells(d: Document, args: std.json.Value) -> str fails { BadRequest } {
+    let range = typed_range(args)?
+    let sheet = whole_field(args, "sheet")?
+    let _ = d.sheet_at(sheet)?
+    check_range(range)?
+    let shadowed = d.shadowed()
+    let json = JsonWriter {}
+    json.open('{')
+    json.key("cells")
+    json.open('[')
+    for row in range.start.row..=range.end.row {
+        json.open('[')
+        for col in range.start.col..=range.end.col { json.cell_input(d.session.book, shadowed, sheet, bloodsheet.model.CellRef { row, col }) }
+        json.close(']')
+    }
+    json.close(']')
+    json.close('}')
+    json.text_of()
+}
+
+const USUAL_SEARCH_LIMIT: u32 = 1_000
+
+fn Document.search_text(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
+    let query = text_field(args, "query")?
+    let is_exact = flag_if(args, "caseSensitive") ?? false
+    let limit = whole_or_none(args, "limit") ?? USUAL_SEARCH_LIMIT
+    let wanted = if is_exact { query } else { query.lower() }
+    let json = JsonWriter {}
+    json.open('[')
+    let count: u32 = 0
+    for i in 0..d.session.book.sheets.len() {
+        for row in d.session.book.sheets[i].rows {
+            for cell in row.cells {
+                if count >= limit || query == "" { break }
+                let text = d.display.text(d.session.book, cell)
+                if !(if is_exact { text.contains(wanted) } else { text.lower().contains(wanted) }) { continue }
+                count += 1
+                json.open('{')
+                json.key("sheet"); json.whole(i.to_u32())
+                json.key("sheetId"); json.text(sheet_key(i.to_u32()))
+                json.key("sheetName"); json.text(d.session.book.sheets[i].name)
+                json.key("row"); json.whole(row.row)
+                json.key("col"); json.whole(cell.col)
+                json.key("a1"); json.text(bloodsheet.model.CellRef { row: row.row, col: cell.col }.a1())
+                json.key("text"); json.text(text)
+                json.close('}')
+            }
+        }
+    }
+    json.close(']')
+    json.text_of()
+}
+
+fn Document.history_state(d: Document) -> str {
+    let json = JsonWriter {}
+    json.open('{')
+    json.key("canUndo"); json.flag(d.session.can_undo())
+    json.key("canRedo"); json.flag(d.session.can_redo())
+    json.key("undoDepth"); json.raw("${d.session.undo_depth()}")
+    json.key("redoDepth"); json.raw("${d.session.redo_depth()}")
+    json.close('}')
+    json.text_of()
+}
+
+const MOST_NAMES_AT_ONCE: u32 = 100
+
+/// Whether a name counts for a call about `scope`: a sheet, the whole workbook, or everything.
+fn has_scope(name: bloodsheet.model.DefinedName, request: std.json.Value) -> bool {
+    let .Some(scope) = request.get_view("scope") else { return true }
+    if scope.is_null() { return name.sheet is .None }
+    name.sheet == whole_or_none(request, "scope")
+}
+
+fn Document.defined_names(d: Document, request: std.json.Value) -> str fails { BadRequest } {
+    let offset = whole_or_none(request, "offset") ?? 0
+    let limit = whole_or_none(request, "limit") ?? MOST_NAMES_AT_ONCE
+    if limit < 1 || limit > MOST_NAMES_AT_ONCE { fail BadRequest { reason: "limit must be between 1 and $MOST_NAMES_AT_ONCE" } }
+    if whole_or_none(request, "scope") is .Some(scope) && scope.to_u64() >= d.session.book.sheets.len() { fail BadRequest { reason: "scope sheet is out of range" } }
+    let shadowed = d.shadowed()
+    let json = JsonWriter {}
+    let total: u32 = 0
+    json.open('{')
+    json.key("items")
+    json.open('[')
+    for name in d.session.book.names {
+        if !has_scope(name, request) { continue }
+        total += 1
+        if total <= offset || total > offset + limit { continue }
+        json.open('{')
+        json.key("hidden"); json.flag(name.is_hidden)
+        json.key("name"); json.text(name.name)
+        json.key("refersTo"); json.text(bloodsheet.formula.shown_formula(name.formula, shadowed, name.sheet))
+        json.key("scope"); json.whole_or_nothing(name.sheet)
+        json.close('}')
+    }
+    json.close(']')
+    json.key("nextOffset"); json.whole_or_nothing(if offset + limit < total { .Some(offset + limit) } else { .None })
+    json.key("total"); json.whole(total)
+    json.key("version"); json.text(d.version())
+    json.close('}')
+    json.text_of()
+}
+
+fn Document.conditional_formats(d: Document, sheet: u32) -> str fails { BadRequest } {
+    if sheet.to_u64() >= d.session.book.sheets.len() { fail BadRequest { reason: "sheet $sheet not found" } }
+    let json = JsonWriter {}
+    json.rules(d.session.book.sheets[sheet.to_u64()], d.session.book.styles, d.shadowed(), sheet)
+    json.text_of()
+}
+
+const MOST_KEPT_TOLD: u64 = 10_000
+
+fn Document.calculation_status(d: Document) -> str {
+    let report = d.session.report
+    let json = JsonWriter {}
+    json.open('{')
+    json.key("limitedCells"); json.texts([d.address(place) for place in report.limited])
+    if report.is_exhausted { json.key("budgetExhausted"); json.flag(true) }
+    json.key("unevaluatedCells")
+    json.open('[')
+    for i in 0..std.num.min(report.kept.len(), MOST_KEPT_TOLD) {
+        json.open('{')
+        json.key("address"); json.text(d.address(report.kept[i].place))
+        json.key("functions"); json.texts(report.kept[i].functions)
+        json.close('}')
+    }
+    json.close(']')
+    json.close('}')
+    json.text_of()
+}

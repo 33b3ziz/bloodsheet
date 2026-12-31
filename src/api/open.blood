@@ -1,5 +1,5 @@
 /// Opens a workbook ready to be shown.
-namespace bloodsheet
+namespace bloodsheet.api
 
 const NANOSECONDS_PER_SECOND: i64 = 1_000_000_000
 const NANOSECONDS_PER_DAY: f64 = 86_400e9
@@ -20,9 +20,10 @@ pub struct OpenOptions {
     pub calculation: bloodsheet.calc.CalcOptions = bloodsheet.calc.CalcOptions {}
 }
 
-pub fn open_workbook(file: [u8], options: OpenOptions) -> bloodsheet.model.Workbook fails { bloodsheet.read.BadWorkbook } {
+/// Opens a workbook and tells what came of working it out.
+pub fn open_workbook(file: [u8], options: OpenOptions) -> bloodsheet.calc.Calculated fails { bloodsheet.read.BadWorkbook } {
     let book = bloodsheet.read.read_workbook(file)?
-    if options.recalculation == .All || book.needs_calculation { bloodsheet.calc.calculate(book, options.calculation) } else { book }
+    if options.recalculation == .All || book.needs_calculation { bloodsheet.calc.calculate(book, options.calculation) } else { bloodsheet.calc.Calculated { book } }
 }
 
 /// The time on this computer's clock, as days counted from 1900.

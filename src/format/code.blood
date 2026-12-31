@@ -423,3 +423,9 @@ pub fn builtin_code(id: u32) -> Option<str> {
     }
     .Some(code)
 }
+
+/// The code of a number format: the workbook's own, or that of a built-in one.
+pub fn code_of(styles: bloodsheet.model.Styles, id: u32) -> str {
+    if styles.own_code(id) is .Some(own) { return own }
+    builtin_code(id) ?? "General"
+}

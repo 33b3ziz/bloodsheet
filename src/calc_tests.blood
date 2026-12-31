@@ -20,7 +20,7 @@ fn sheet_of(cells: [(str, str)]) -> bloodsheet.model.Workbook fails { bloodsheet
 /// Shows the value of one cell after working out the workbook.
 fn result(move book: bloodsheet.model.Workbook, at: str) -> str fails { bloodsheet.model.BadAddress } {
     let place = bloodsheet.model.CellRef.parse(at)?
-    let done = bloodsheet.calc.calculate(book, bloodsheet.calc.CalcOptions {})
+    let done = bloodsheet.calc.calculate(book, bloodsheet.calc.CalcOptions {}).book
     let .Some(cell) = done.sheets[0].cell(place.row, place.col) else { return "nothing" }
     match cell.value {
         .Empty => "nothing"

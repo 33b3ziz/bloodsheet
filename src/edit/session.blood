@@ -66,19 +66,27 @@ pub struct Session {
     pub book: bloodsheet.model.Workbook
     /// The file it was read from.
     source: Vec<u8>
-    calculation: bloodsheet.calc.CalcOptions
+    pub calculation: bloodsheet.calc.CalcOptions
+    /// What came of the last calculation.
+    pub report: bloodsheet.calc.Report = bloodsheet.calc.Report {}
     undo_steps: Vec<Vec<Restore>> = []
     redo_steps: Vec<Vec<Restore>> = []
 }
 
-pub fn Session.start(move book: bloodsheet.model.Workbook, move source: Vec<u8>, calculation: bloodsheet.calc.CalcOptions) -> Session { Session { book, source, calculation } }
+pub fn Session.start(move opened: bloodsheet.calc.Calculated, move source: Vec<u8>, calculation: bloodsheet.calc.CalcOptions) -> Session { Session { book: opened.book, report: opened.report, source, calculation } }
 
 pub fn Session.save(s: Session) -> Vec<u8> fails { bloodsheet.read.BadWorkbook, bloodsheet.write.CantSave } { bloodsheet.write.save_workbook(s.source.view_of(), s.book)? }
 
 fn Session.calculate(mut s: Session) {
     let book = std.mem.replace(mut s.book, bloodsheet.model.Workbook {})
-    s.book = bloodsheet.calc.calculate(book, s.calculation)
+    let done = bloodsheet.calc.calculate(book, s.calculation)
+    s.book = done.book
+    s.report = done.report
 }
+
+pub fn Session.undo_depth(s: Session) -> u64 { s.undo_steps.len() }
+
+pub fn Session.redo_depth(s: Session) -> u64 { s.redo_steps.len() }
 
 pub fn Session.can_undo(s: Session) -> bool { s.undo_steps.len() > 0 }
 
@@ -177,7 +185,7 @@ fn Session.put_one_back(mut s: Session, move step: Restore) -> Restore {
 /// A copy of a sheet without its cells.
 fn frame_of(sheet: bloodsheet.model.Sheet) -> bloodsheet.model.Sheet {
     bloodsheet.model.Sheet {
-        name: sheet.name.clone(), origin: sheet.origin, is_hidden: sheet.is_hidden, frozen: sheet.frozen, hyperlinks: sheet.hyperlinks.clone()
+        name: sheet.name.clone(), origin: sheet.origin, facts: sheet.facts.clone(), frozen: sheet.frozen, hyperlinks: sheet.hyperlinks.clone()
         conditional_formats: sheet.conditional_formats.clone(), auto_filter: sheet.auto_filter.clone(), merges: sheet.merges.clone()
         col_widths: sheet.col_widths.clone(), row_heights: sheet.row_heights.clone(), hidden_col_widths: sheet.hidden_col_widths.clone()
         hidden_row_heights: sheet.hidden_row_heights.clone(), format: sheet.format, col_styles: sheet.col_styles.clone()

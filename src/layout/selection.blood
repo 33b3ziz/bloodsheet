@@ -1,0 +1,220 @@
+/// Where a selection goes when people jump to the end of their data, and what lies around it.
+namespace bloodsheet.layout
+
+@derive(Copy, Eq)
+pub enum Direction {
+    Up
+    Down
+    Left
+    Right
+}
+
+fn is_filled(cell: bloodsheet.model.Cell) -> bool { cell.formula is .Some(_) || !(cell.value is .Empty) }
+
+fn hides(sheet: bloodsheet.model.Sheet, at: bloodsheet.model.CellRef) -> bool { sheet.hides_row(at.row) || sheet.hides_col(at.col) }
+
+/// The first cell of the merged range `at` is in, or `at` itself.
+pub fn merge_corner(sheet: bloodsheet.model.Sheet, at: bloodsheet.model.CellRef) -> bloodsheet.model.CellRef { if merge_at(sheet, at) is .Some(range) { range.start } else { at } }
+
+pub fn merge_at(sheet: bloodsheet.model.Sheet, at: bloodsheet.model.CellRef) -> Option<bloodsheet.model.CellRange> {
+    for range in sheet.merges { if range.contains(at) { return .Some(range) } }
+    .None
+}
+
+fn add_run(mut runs: Vec<Run>, a: u32, b: u32) { runs.push(Run { first: std.num.min(a, b), last: std.num.max(a, b) }) }
+
+/// Joins runs that overlap or touch.
+fn joined(move runs: Vec<Run>) -> Vec<Run> {
+    std.slice.sort_by(mut runs, { a, b => if a.first < b.first { .Less } else if a.first > b.first { .Greater } else { .Equal } })
+    let own: Vec<Run> = []
+    for run in runs {
+        let end = own.len()
+        if end > 0 && run.first <= own[end - 1].last + 1 { own[end - 1].last = std.num.max(own[end - 1].last, run.last) } else { own.push(run) }
+    }
+    own
+}
+
+/// Searches the rows or columns of one line of cells, always from low numbers to high ones.
+struct Line {
+    axis: ShownAxis
+    is_across: bool
+    is_reversed: bool
+}
+
+fn Line.index(line: Line, at: bloodsheet.model.CellRef) -> u32 { if line.is_across { at.col } else { at.row } }
+
+const FURTHEST: u32 = 0xffff_fffe
+
+fn Line.turned(line: Line, place: u32) -> u32 { if line.is_reversed { FURTHEST - place } else { place } }
+
+/// The places on the line that hold something, or that a merged range covers.
+fn Line.filled(line: Line, sheet: bloodsheet.model.Sheet, at: bloodsheet.model.CellRef) -> Vec<Run> {
+    let runs: Vec<Run> = []
+    let from = if line.is_across { sheet.first_row_from(at.row) } else { 0 }
+    for i in from..sheet.rows.len() {
+        let row = sheet.rows[i]
+        if line.is_across && row.row != at.row { break }
+        let start = if line.is_across { 0 } else { row.first_cell_from(at.col) }
+        for k in start..row.cells.len() {
+            if !line.is_across && row.cells[k].col != at.col { break }
+            let own = bloodsheet.model.CellRef { row: row.row, col: row.cells[k].col }
+            if !is_filled(row.cells[k]) || hides(sheet, own) { continue }
+            let place = line.turned(line.axis.place(line.index(own)))
+            add_run(mut runs, place, place)
+        }
+    }
+    for range in sheet.merges {
+        let is_on_line = if line.is_across { range.start.row <= at.row && at.row <= range.end.row } else { range.start.col <= at.col && at.col <= range.end.col }
+        if !is_on_line { continue }
+        if line.axis.places(line.index(range.start), line.index(range.end)) is .Some(own) { add_run(mut runs, line.turned(own.first), line.turned(own.last)) }
+    }
+    joined(runs)
+}
+
+/// The end of the data in one direction, or where the next data begins.
+pub fn data_edge(sheet: bloodsheet.model.Sheet, at: bloodsheet.model.CellRef, direction: Direction) -> Option<bloodsheet.model.CellRef> {
+    if hides(sheet, at) { return .None }
+    let is_across = direction == .Left || direction == .Right
+    let line = Line { is_across, is_reversed: direction == .Up || direction == .Left, axis: ShownAxis.of(if is_across { hidden_cols(sheet) } else { hidden_rows(sheet) }) }
+    let start = line.axis.place(line.index(at))
+    if merge_at(sheet, at) is .Some(range) && line.axis.places(line.index(range.start), line.index(range.end)) is .Some(own) { start = if line.is_reversed { own.first } else { own.last } }
+    let origin = line.turned(start)
+    for run in line.filled(sheet, at) {
+        if run.last <= origin { continue }
+        let target = line.axis.at(line.turned(if run.first <= origin { run.last } else { run.first }))
+        return .Some(if is_across { bloodsheet.model.CellRef { row: at.row, col: target } } else { bloodsheet.model.CellRef { row: target, col: at.col } })
+    }
+    .None
+}
+
+/// The last cell of a row that holds something, or else the last column in use.
+pub fn row_end(sheet: bloodsheet.model.Sheet, at: bloodsheet.model.CellRef) -> Option<bloodsheet.model.CellRef> {
+    if hides(sheet, at) { return .None }
+    let axis = ShownAxis.of(hidden_cols(sheet))
+    let last: Option<u32> = .None
+    let place = sheet.first_row_from(at.row)
+    if place < sheet.rows.len() && sheet.rows[place].row == at.row {
+        for cell in sheet.rows[place].cells { if cell.col >= at.col && is_filled(cell) && !sheet.hides_col(cell.col) { last = .Some(cell.col) } }
+    }
+    for range in sheet.merges {
+        if range.start.row > at.row || range.end.row < at.row || range.end.col < at.col { continue }
+        if axis.places(range.start.col, range.end.col) is .Some(own) { last = .Some(std.num.max(last ?? 0, axis.at(own.last))) }
+    }
+    if last is .Some(col) { return .Some(bloodsheet.model.CellRef { row: at.row, col }) }
+    let shown = axis.place(sheet.used_range()?.end.col + 1)
+    if shown == 0 { return .None }
+    let col = axis.at(shown - 1)
+    if col > at.col { .Some(bloodsheet.model.CellRef { row: at.row, col }) } else { .None }
+}
+
+/// A block of places, counted without hidden rows and columns.
+@derive(Copy, Eq)
+struct Area {
+    rows: Run
+    cols: Run
+}
+
+/// The block of data around a cell, with empty rows and columns on all sides.
+pub fn data_around(sheet: bloodsheet.model.Sheet, at: bloodsheet.model.CellRef) -> Option<bloodsheet.model.CellRange> {
+    if hides(sheet, at) { return .None }
+    let rows = ShownAxis.of(hidden_rows(sheet))
+    let cols = ShownAxis.of(hidden_cols(sheet))
+    let row = rows.place(at.row)
+    let col = cols.place(at.col)
+    let grower = Grower.of(filled_areas(sheet, rows, cols))
+    let own = grower.grown(Area { rows: Run { first: row, last: row }, cols: Run { first: col, last: col } })?
+    .Some(bloodsheet.model.CellRange {
+        start: bloodsheet.model.CellRef { row: rows.at(own.rows.first), col: cols.at(own.cols.first) }
+        end: bloodsheet.model.CellRef { row: rows.at(own.rows.last), col: cols.at(own.cols.last) }
+    })
+}
+
+fn filled_areas(sheet: bloodsheet.model.Sheet, rows: ShownAxis, cols: ShownAxis) -> Vec<Area> {
+    let areas: Vec<Area> = []
+    for row in sheet.rows {
+        if sheet.hides_row(row.row) { continue }
+        let place = rows.place(row.row)
+        for cell in row.cells {
+            if !is_filled(cell) || sheet.hides_col(cell.col) { continue }
+            let col = cols.place(cell.col)
+            areas.push(Area { rows: Run { first: place, last: place }, cols: Run { first: col, last: col } })
+        }
+    }
+    for range in sheet.merges {
+        let .Some(own_rows) = rows.places(range.start.row, range.end.row) else { continue }
+        let .Some(own_cols) = cols.places(range.start.col, range.end.col) else { continue }
+        areas.push(Area { rows: own_rows, cols: own_cols })
+    }
+    areas
+}
+
+const SIDES: u64 = 4
+
+/// A side of an area, and which area that is.
+@derive(Copy)
+struct Side {
+    place: u32
+    area: u32
+}
+
+/// Grows an area by all others it touches. Every side is looked at once: areas come in the
+/// order of each side, and one touches when all its four sides are within reach.
+struct Grower {
+    areas: Vec<Area>
+    sides: Vec<Vec<Side>>
+}
+
+fn Grower.of(move areas: Vec<Area>) -> Grower {
+    let sides: Vec<Vec<Side>> = []
+    for side in 0..SIDES {
+        let own: Vec<Side> = []
+        for i in 0..areas.len() { own.push(Side { place: side_of(areas[i], side), area: i.to_u32() }) }
+        std.slice.sort_by(mut own, { a, b => if a.place < b.place { .Less } else if a.place > b.place { .Greater } else { .Equal } })
+        sides.push(own)
+    }
+    Grower { areas, sides }
+}
+
+fn side_of(area: Area, side: u64) -> u32 {
+    match side {
+        0 => area.rows.first
+        1 => FURTHEST - area.rows.last
+        2 => area.cols.first
+        _ => FURTHEST - area.cols.last
+    }
+}
+
+/// How far a side of another area may be away to touch this one.
+fn reach_of(area: Area, side: u64) -> u32 {
+    match side {
+        0 => area.rows.last + 1
+        1 => FURTHEST - (std.num.max(area.rows.first, 1) - 1)
+        2 => area.cols.last + 1
+        _ => FURTHEST - (std.num.max(area.cols.first, 1) - 1)
+    }
+}
+
+fn joined_runs(a: Run, b: Run) -> Run { Run { first: std.num.min(a.first, b.first), last: std.num.max(a.last, b.last) } }
+
+/// Nothing if `start` touches no other area.
+fn Grower.grown(grower: Grower, start: Area) -> Option<Area> {
+    let own = start
+    let has_found = false
+    let next: [u64; 4] = [0; 4]
+    let within = std.Vec.filled(grower.areas.len(), 0u8)
+    loop {
+        let before = own
+        for side in 0..SIDES {
+            let reach = reach_of(before, side)
+            while next[side] < grower.areas.len() && grower.sides[side][next[side]].place <= reach {
+                let area = grower.sides[side][next[side]].area.to_u64()
+                next[side] += 1
+                within[area] += 1
+                if within[area].to_u64() < SIDES { continue }
+                has_found = true
+                own = Area { rows: joined_runs(own.rows, grower.areas[area].rows), cols: joined_runs(own.cols, grower.areas[area].cols) }
+            }
+        }
+        if own == before { return if has_found { .Some(own) } else { .None } }
+    }
+}

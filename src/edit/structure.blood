@@ -305,7 +305,7 @@ fn Session.remove_sheet(mut s: Session, index: u32, mut steps: Vec<Restore>) fai
 /// one before.
 fn Session.nearest_shown(s: Session, index: u32) -> u32 {
     let count = s.book.sheets.len().to_u32()
-    for i in index..count { if !s.book.sheets[i.to_u64()].is_hidden { return i } }
-    for i in 0..index { if !s.book.sheets[(index - 1 - i).to_u64()].is_hidden { return index - 1 - i } }
+    for i in index..count { if !s.book.sheets[i.to_u64()].facts.is_hidden() { return i } }
+    for i in 0..index { if !s.book.sheets[(index - 1 - i).to_u64()].facts.is_hidden() { return index - 1 - i } }
     std.num.min(index, count - 1)
 }

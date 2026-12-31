@@ -1,0 +1,59 @@
+/// What came of working out a workbook.
+namespace bloodsheet.calc
+
+@derive(Copy, Eq)
+pub struct CellPlace {
+    pub sheet: u32
+    pub row: u32
+    pub col: u32
+}
+
+/// A formula that kept its value because of functions nobody can work out here.
+pub struct KeptCell {
+    pub place: CellPlace
+    pub functions: Vec<str>
+}
+
+/// Cells are told sheet by sheet and row by row.
+pub struct Report {
+    /// Cells that hold something else than before.
+    pub changed: Vec<CellPlace> = []
+    /// Formulas that depend on themselves.
+    pub circles: Vec<CellPlace> = []
+    /// Formulas given up because they take too much work.
+    pub limited: Vec<CellPlace> = []
+    pub kept: Vec<KeptCell> = []
+    /// Whether the whole workbook took more work than is allowed.
+    pub is_exhausted: bool = false
+}
+
+pub struct Calculated {
+    pub book: bloodsheet.model.Workbook
+    pub report: Report = Report {}
+}
+
+pub fn CellPlace.comes_before(a: CellPlace, b: CellPlace) -> bool {
+    if a.sheet != b.sheet { return a.sheet < b.sheet }
+    if a.row != b.row { a.row < b.row } else { a.col < b.col }
+}
+
+fn compare_places(a: CellPlace, b: CellPlace) -> std.Ordering { if a == b { .Equal } else if a.comes_before(b) { .Less } else { .Greater } }
+
+/// Puts places in order and tells each one once.
+pub fn in_order(move places: Vec<CellPlace>) -> Vec<CellPlace> {
+    std.slice.sort_by(mut places, { a, b => compare_places(a, b) })
+    let kept: Vec<CellPlace> = []
+    for place in places { if kept.len() == 0 || kept[kept.len() - 1] != place { kept.push(place) } }
+    kept
+}
+
+fn Calc.finished_report(mut c: Calc) -> Report {
+    let kept: Vec<KeptCell> = []
+    for formula in c.placed {
+        let cell = c.cells[formula.to_u64()]
+        if !cell.is_kept { continue }
+        kept.push(KeptCell { place: CellPlace { sheet: cell.sheet, row: cell.row, col: cell.col }, functions: cell.missing.clone() })
+    }
+    let report = std.mem.replace(mut c.report, Report {})
+    Report { changed: in_order(report.changed), circles: in_order(report.circles), limited: in_order(report.limited), kept, is_exhausted: c.all_reads_left == 0 }
+}

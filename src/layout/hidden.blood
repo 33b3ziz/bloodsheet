@@ -1,0 +1,94 @@
+/// Which rows and columns are hidden, and how the others count without them.
+namespace bloodsheet.layout
+
+/// Rows or columns next to each other.
+@derive(Copy, Eq, Show)
+pub struct Run {
+    pub first: u32
+    pub last: u32
+}
+
+/// Adds rows or columns behind those that are there already.
+fn extend(mut runs: Vec<Run>, first: u32, last: u32) {
+    let end = runs.len()
+    if end > 0 && runs[end - 1].last + 1 == first { runs[end - 1].last = last } else { runs.push(Run { first, last }) }
+}
+
+pub fn hidden_cols(sheet: bloodsheet.model.Sheet) -> Vec<Run> {
+    let runs: Vec<Run> = []
+    sheet.col_widths.for_each({ col, width => if width <= 0.0 { extend(mut runs, col, col) } })
+    runs
+}
+
+pub fn hidden_rows(sheet: bloodsheet.model.Sheet) -> Vec<Run> {
+    let runs: Vec<Run> = []
+    if !sheet.format.hides_rows {
+        sheet.row_heights.for_each({ row, height => if height <= 0.0 { extend(mut runs, row, row) } })
+        return runs
+    }
+    let next: u32 = 0
+    for row in sized_rows(sheet, std.BTreeMap.new()) {
+        if sheet.hides_row(row) { continue }
+        if row > next { extend(mut runs, next, row - 1) }
+        next = row + 1
+    }
+    if next < bloodsheet.model.MAX_ROWS { extend(mut runs, next, bloodsheet.model.MAX_ROWS - 1) }
+    runs
+}
+
+/// Those from `from` to before `to` that can be seen.
+fn shown_between(runs: Vec<Run>, from: u32, to: u32) -> Vec<Run> {
+    let shown: Vec<Run> = []
+    let next = from
+    for run in runs {
+        if run.last < next { continue }
+        if run.first >= to { break }
+        if run.first > next { shown.push(Run { first: next, last: run.first - 1 }) }
+        next = run.last + 1
+    }
+    if next < to { shown.push(Run { first: next, last: to - 1 }) }
+    shown
+}
+
+/// Counts rows or columns as if the hidden ones weren't there.
+struct ShownAxis {
+    hidden: Vec<Run>
+    /// How many are hidden before each run, and in all.
+    counts: Vec<u32>
+}
+
+fn ShownAxis.of(move hidden: Vec<Run>) -> ShownAxis {
+    let counts: Vec<u32> = [0]
+    for run in hidden { counts.push(counts[counts.len() - 1] + run.last - run.first + 1) }
+    ShownAxis { hidden, counts }
+}
+
+/// The place of `index` among those shown. A hidden one takes the place of the next.
+fn ShownAxis.place(axis: ShownAxis, index: u32) -> u32 {
+    let low: u64 = 0
+    let high = axis.hidden.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if axis.hidden[middle].last < index { low = middle + 1 } else { high = middle }
+    }
+    let partly = if low < axis.hidden.len() && index > axis.hidden[low].first { index - axis.hidden[low].first } else { 0 }
+    index - axis.counts[low] - partly
+}
+
+/// Which one is shown at `place`.
+fn ShownAxis.at(axis: ShownAxis, place: u32) -> u32 {
+    let low: u64 = 0
+    let high = axis.hidden.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if axis.place(axis.hidden[middle].first) <= place { low = middle + 1 } else { high = middle }
+    }
+    place + axis.counts[low]
+}
+
+/// The places of what can be seen from `first` to `last`, if anything can.
+fn ShownAxis.places(axis: ShownAxis, first: u32, last: u32) -> Option<Run> {
+    let start = axis.place(first)
+    let after = axis.place(last + 1)
+    if axis.at(start) <= last && after > start { .Some(Run { first: start, last: after - 1 }) } else { .None }
+}

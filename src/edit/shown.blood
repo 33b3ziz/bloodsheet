@@ -1,0 +1,56 @@
+/// What stands in the formula bar for a cell: typing it again gives the same cell.
+namespace bloodsheet.edit
+
+pub struct Shown {
+    pub text: str
+    pub is_formula: bool = false
+}
+
+pub fn shown_input(book: bloodsheet.model.Workbook, shadowed: bloodsheet.formula.ShadowedFunctions, sheet: u32, at: bloodsheet.model.CellRef) -> Shown {
+    let own = book.sheets[sheet.to_u64()]
+    let .Some(cell) = own.cell(at.row, at.col) else { return Shown { text: "" } }
+    if cell.formula is .Some(id) { return Shown { text: "=${bloodsheet.formula.shown_formula(book.formulas[id.to_u64()], shadowed, .Some(sheet))}", is_formula: true } }
+    let text = match cell.value {
+        .Empty => ""
+        .Number { value } => plain_digits(value)
+        .Bool { value } => if value { "TRUE" } else { "FALSE" }
+        .Error { kind } => kind.text()
+        .Text { id } => {
+            let own_text = book.texts[id.to_u64()].clone()
+            let style = cell.style ?? own.inherited_style(at.row, at.col) ?? 0
+            if stays_text(own_text, bloodsheet.format.code_of(book.styles, book.styles.format_id(.Some(style))), book.date_system) { own_text } else { "'$own_text" }
+        }
+    }
+    Shown { text }
+}
+
+/// A day in a leap year, so that 29 February counts as a date without a year too.
+const LEAP_DAY: f64 = 45_292.0
+
+/// Whether typing `text` gives just that text, in this format and in none.
+fn stays_text(text: str, code: str, system: bloodsheet.model.DateSystem) -> bool {
+    for own in [code.clone(), "General"] {
+        if !is_plain_text(text, own, system, .None) || !is_plain_text(text, own, system, .Some(LEAP_DAY)) { return false }
+    }
+    true
+}
+
+fn is_plain_text(text: str, code: str, system: bloodsheet.model.DateSystem, now: Option<f64>) -> bool { if read_typed(text, code, system, now) is .Text { text: typed } { typed == text } else { false } }
+
+/// A number without an exponent, however many digits that takes.
+pub fn plain_digits(value: f64) -> str {
+    let short = "$value"
+    let mark = short.find("e") ?? return if short.ends_with(".0") { short[0..short.len() - 2].clone() } else { short }
+    let mantissa = short[0..mark].clone()
+    let sign = if mantissa.starts_with("-") { "-" } else { "" }
+    let digits = mantissa.replace("-", "").replace(".", "")
+    let point = (mantissa.replace("-", "").find(".") ?? digits.len()).to_i64()
+    let is_small = short.byte(mark + 1) == '-'
+    let exponent = short[mark + 1..].clone().replace("-", "")
+    let power = (std.text.parse_u64(std.text.strip_prefix(exponent, "+") ?? exponent) ?? 0).to_i64()
+    let place = if is_small { point - power } else { point + power }
+    if place <= 0 { return "${sign}0.${"0".repeat((-place).to_u64())}$digits" }
+    let whole = place.to_u64()
+    if whole >= digits.len() { return "$sign$digits${"0".repeat(whole - digits.len())}" }
+    "$sign${digits[0..whole]}.${digits[whole..]}"
+}

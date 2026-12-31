@@ -1,0 +1,118 @@
+/// The part of a sheet that a window shows.
+namespace bloodsheet.layout
+
+/// A window in pixels. `x` and `y` tell how far the part that isn't frozen is scrolled.
+@derive(Copy)
+pub struct Viewport {
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub height: f32
+}
+
+pub fn Viewport.is_fine(v: Viewport) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.width.is_finite() && v.height.is_finite() && v.width > 0.0 && v.height > 0.0 && (v.x + v.width).is_finite() && (v.y + v.height).is_finite()
+}
+
+/// One row or column in the window.
+@derive(Copy)
+pub struct Track {
+    pub index: u32
+    /// Where it would start if nothing frozen covered it.
+    pub raw_start: f32
+    pub raw_size: f32
+    pub start: f32
+    pub end: f32
+    pub is_frozen: bool
+}
+
+/// The rows or the columns in the window.
+pub struct Axis {
+    pub tracks: Vec<Track> = []
+    pub runs: Vec<Run> = []
+    /// Where the frozen part ends, if there is one and more than it is shown.
+    pub divider: Option<f32> = .None
+    pub frozen: u32
+    pub scroll: f32
+    /// How much paper there is, when this is for printing.
+    pub printed: Option<f32> = .None
+    /// Whether there were more than could be shown.
+    pub is_cut: bool = false
+}
+
+/// What to lay out along one direction.
+@derive(Copy)
+struct AxisInput {
+    frozen: u32
+    scroll: f32
+    extent: f32
+    most: u64
+}
+
+fn Axis.of(sizes: Sizes, hidden: Vec<Run>, input: AxisInput) -> Axis {
+    let frozen = std.num.min(input.frozen, sizes.limit)
+    let axis = Axis { frozen, scroll: if frozen > 0 { std.f32.max(input.scroll, 0.0) } else { input.scroll } }
+    let edge = sizes.start(frozen)
+    axis.add_frozen(sizes, hidden, input)
+    axis.add_scrolled(sizes, hidden, input, edge)
+    for track in axis.tracks { extend(mut axis.runs, track.index, track.index) }
+    if frozen > 0 && edge < input.extent { axis.divider = .Some(edge) }
+    axis
+}
+
+fn Axis.add_frozen(mut axis: Axis, sizes: Sizes, hidden: Vec<Run>, input: AxisInput) {
+    for run in shown_between(hidden, 0, axis.frozen) {
+        for index in run.first..=run.last {
+            let start = sizes.start(index)
+            if start >= input.extent { return }
+            if axis.tracks.len() == input.most { axis.is_cut = true; return }
+            let end = sizes.start(index + 1)
+            axis.tracks.push(Track { index, raw_start: start, raw_size: end - start, start, end, is_frozen: true })
+        }
+    }
+}
+
+fn Axis.add_scrolled(mut axis: Axis, sizes: Sizes, hidden: Vec<Run>, input: AxisInput, edge: f32) {
+    let .Some(last_sized) = sizes.last_shown() else { return }
+    let whole = sizes.start(sizes.limit)
+    if axis.frozen >= sizes.limit || edge >= input.extent || whole - axis.scroll <= edge { return }
+    let origin = edge + axis.scroll
+    let end = std.num.max(last_sized, axis.frozen)
+    let first = std.num.min(std.num.max(sizes.at(origin), axis.frozen), end)
+    let last = std.num.min(std.num.max(sizes.at(std.f32.min(origin + (input.extent - edge), whole)), first), end)
+    for run in shown_between(hidden, first, last + 1) {
+        for index in run.first..=run.last {
+            if axis.tracks.len() == input.most { axis.is_cut = true; return }
+            let raw_start = sizes.start(index) - axis.scroll
+            let raw_end = sizes.start(index + 1) - axis.scroll
+            axis.tracks.push(Track { index, raw_start, raw_size: raw_end - raw_start, start: if axis.frozen > 0 { std.f32.max(raw_start, edge) } else { raw_start }, end: raw_end, is_frozen: false })
+        }
+    }
+}
+
+/// Whether anything from `first` to `last` is in the window.
+pub fn Axis.shows(axis: Axis, first: u32, last: u32) -> bool {
+    for run in axis.runs { if run.first <= last && run.last >= first { return true } }
+    false
+}
+
+pub struct Window {
+    pub rows: Axis
+    pub cols: Axis
+}
+
+/// No window has this many rows.
+const ALL: u64 = 0xffff_ffff
+
+fn Axis.is_past_end(axis: Axis, sizes: Sizes) -> bool { axis.tracks.len() == 0 && sizes.start(sizes.limit) - axis.scroll <= sizes.start(axis.frozen) }
+
+/// Lays out what `viewport` shows of a sheet, but no more than `most_cells`.
+pub fn screen_window(sheet: bloodsheet.model.Sheet, grid: Grid, viewport: Viewport, most_cells: u64) -> Window {
+    let (frozen_rows, frozen_cols): (u32, u32) = if sheet.frozen is .Some(pane) { (pane.rows, pane.cols) } else { (0, 0) }
+    let hidden = hidden_cols(sheet)
+    let cols = Axis.of(grid.cols, hidden, AxisInput { frozen: frozen_cols, scroll: viewport.x, extent: viewport.width, most: ALL })
+    let height = if cols.is_past_end(grid.cols) { 0.0 } else { viewport.height }
+    let rows = Axis.of(grid.rows, hidden_rows(sheet), AxisInput { frozen: frozen_rows, scroll: viewport.y, extent: height, most: most_cells / std.num.max(cols.tracks.len(), 1) })
+    if rows.is_past_end(grid.rows) { cols = Axis.of(grid.cols, hidden, AxisInput { frozen: frozen_cols, scroll: viewport.x, extent: 0.0, most: ALL }) }
+    Window { rows, cols }
+}

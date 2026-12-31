@@ -86,22 +86,25 @@ const OUT_OF_REACH: [str; 18] = [
     "DETECTLANGUAGE", "FIELDVALUE", "IMAGE", "PY", "REGISTER.ID", "RTD", "STOCKHISTORY", "TRANSLATE", "WEBSERVICE"
 ]
 
-fn is_out_of_reach(name: str) -> bool {
+/// How messages name a function that nobody can work out here, if `name` is one.
+fn out_of_reach(name: str) -> Option<str> {
     let bare = bare_function(name)
-    if bare.starts_with("_XLL.") || bare.starts_with("_XLUDF.") { return true }
+    if bare.starts_with("_XLL.") || bare.starts_with("_XLUDF.") { return .Some(spelled_function(name)) }
     while bare.starts_with("_XL") {
-        let point = bare.find(".") ?? return false
+        let point = bare.find(".") ?? return .None
         bare = bare[point + 1..].clone()
     }
-    for known in OUT_OF_REACH { if known == bare { return true } }
-    false
+    for known in OUT_OF_REACH { if known == bare { return .Some(bare) } }
+    .None
 }
 
+/// How messages name a function there is no code for.
+fn missing_name(name: str) -> str { out_of_reach(name) ?? spelled_function(name) }
+
 fn Calc.missing_function(mut c: Calc, name: u32) -> bloodsheet.model.Value {
-    let bare = bare_function(c.script.words[name.to_u64()])
-    let is_known = is_out_of_reach(bare)
-    add_name(mut c.missing, bare)
-    if is_known { return wrong(.Value) }
+    let word = c.script.words[name.to_u64()].clone()
+    add_name(mut c.missing, missing_name(word))
+    if out_of_reach(word) is .Some(_) { return wrong(.Value) }
     c.unsupported += 1
     wrong(.Name)
 }

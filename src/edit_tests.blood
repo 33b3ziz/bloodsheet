@@ -18,8 +18,8 @@ fn small_file() -> Vec<u8> fails { zip.Error } {
 
 fn small_session() -> bloodsheet.edit.Session fails { zip.Error, bloodsheet.read.BadWorkbook } {
     let file = small_file()?
-    let book = open_workbook(file.view_of(), OpenOptions {})?
-    bloodsheet.edit.Session.start(book, file, bloodsheet.calc.CalcOptions { now: .Some(45_292.0) })
+    let opened = bloodsheet.api.open_workbook(file.view_of(), bloodsheet.api.OpenOptions {})?
+    bloodsheet.edit.Session.start(opened, file, bloodsheet.calc.CalcOptions { now: .Some(45_292.0) })
 }
 
 fn entry(row: u32, col: u32, text: str) -> bloodsheet.edit.Entry { bloodsheet.edit.Entry { at: bloodsheet.model.CellRef { row, col }, text: text.clone() } }
@@ -151,7 +151,7 @@ test "what a sheet says about its cells follows them" {
     archive.put("xl/_rels/workbook.xml.rels", RELATIONS, .Stored)?
     archive.put("xl/worksheets/sheet1.xml", RULES, .Stored)?
     let file = archive.to_bytes()
-    let session = bloodsheet.edit.Session.start(open_workbook(file.view_of(), OpenOptions {})?, file, bloodsheet.calc.CalcOptions {})
+    let session = bloodsheet.edit.Session.start(bloodsheet.api.open_workbook(file.view_of(), bloodsheet.api.OpenOptions {})?, file, bloodsheet.calc.CalcOptions {})
     session.apply([.ShiftCells { sheet: 0, shift: bloodsheet.model.Shift { is_row: true, is_insert: true, at: 2, count: 3 } }])?
     let sheet = std.text.from_utf8_lossy(bloodsheet.read.Package.open(session.save()?.view_of())?.bytes(3)?.view_of())
     assert sheet.contains("<c r=\"A9\" cm=\"1\"><v>6</v></c>")

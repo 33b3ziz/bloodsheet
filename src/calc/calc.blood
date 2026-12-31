@@ -58,6 +58,8 @@ struct FormulaCell {
     group: u32 = NO_GROUP
     /// Whether what it refers to can only be told by working it out.
     is_loose: bool = false
+    /// Whether it kept its value for want of anything better.
+    is_kept: bool = false
     /// What it held before anything was worked out, once that is overwritten.
     before: Option<bloodsheet.model.Value> = .None
 }
@@ -127,6 +129,7 @@ pub struct Calc {
     /// Cells array formulas changed in this round, and in all of them.
     moved: Vec<Moved> = []
     all_moved: Vec<Moved> = []
+    report: Report = Report {}
 
     // The rest is about the formula at hand.
     sheet: u32 = 0

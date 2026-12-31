@@ -12,7 +12,8 @@ their formulas, changes cells and how they look, and saves them.
 | Cells, shared strings, formulas' text, cached results | done, checked against the original |
 | Number formats | done, checked against the original (English only) |
 | Styles, themes, palettes, merges, names, conditional formats, frozen panes, filters | read, checked against the original |
-| Links, tables, column and row sizes | read, not checked yet |
+| Links, tables, column and row sizes | read, checked against the original |
+| The API's reading calls: cells, selections, searches, layout, status | done, checked against the original |
 | Charts, pictures, page setup | not started |
 | Calculating formulas | done, checked against the original |
 | Typing into cells, styles, number formats, sizes, hiding, merges, links, names, frozen panes, new and moved sheets, undo | done, checked against the original |
@@ -39,6 +40,7 @@ build/bloodsheet calculate book.xlsx  # works out all formulas, and prints the c
 build/bloodsheet cells book.xlsx      # keeps the results in the file, unless some are missing
 build/bloodsheet looks book.xlsx      # styles, merges, names and so on, as JSON
 build/bloodsheet edit book.xlsx steps.json changed.xlsx
+build/bloodsheet api book.xlsx calls.json   # answers the original's JSON calls
 ```
 
 ## Checking against the original
@@ -64,6 +66,9 @@ RECALCULATE=all node parity/cells.mjs build/bloodsheet /tmp/sums/*.xlsx
 node parity/edits.mjs build/bloodsheet 1 15 /tmp/books/*.xlsx
 TABLES=0 node parity/random-calculations.mjs /tmp/plain 1 50
 STRUCTURE=6 node parity/edits.mjs build/bloodsheet 1 6 /tmp/plain/*.xlsx
+
+# The calls of the API
+node parity/calls.mjs build/bloodsheet 1 100 /tmp/books/*.xlsx
 
 # How long both take
 node parity/speed.mjs build/bloodsheet /tmp/speed 20000

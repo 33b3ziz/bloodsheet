@@ -1,0 +1,158 @@
+/// Breaks text into lines, and guesses how wide it is without a font.
+namespace bloodsheet.layout
+
+/// A part of a text, in bytes.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub from: u64
+    pub to: u64
+}
+
+/// The text without one line break at its end.
+fn text_end(text: str) -> u64 {
+    let end = text.len()
+    if end == 0 || text.byte(end - 1) != '\n' { return end }
+    if end > 1 && text.byte(end - 2) == '\r' { end - 2 } else { end - 1 }
+}
+
+/// The lines `text` takes when it may be `width` wide. `measure` tells how wide a part of it is.
+pub fn wrapped(text: str, width: f32, measure: (Span) -> f32) -> Vec<Span> {
+    let most = if width == width { width } else { std.f32.INFINITY }
+    let lines: Vec<Span> = []
+    let end = text_end(text)
+    let from: u64 = 0
+    loop {
+        let to = from
+        while to < end && text.byte(to) != '\n' { to += 1 }
+        let own = Span { from, to: if to > from && to < end && text.byte(to - 1) == '\r' { to - 1 } else { to } }
+        if to == end && to > from && text.byte(to - 1) == '\r' { own.to = to - 1 }
+        wrap_paragraph(text, own, most, measure, mut lines)
+        if to == end { return lines }
+        let last = lines.len() - 1
+        while lines[last].to > lines[last].from && text.byte(lines[last].to - 1) == ' ' { lines[last].to -= 1 }
+        from = to + 1
+    }
+}
+
+fn wrap_paragraph(text: str, paragraph: Span, width: f32, measure: (Span) -> f32, mut lines: Vec<Span>) {
+    if measure(paragraph) <= width { lines.push(paragraph); return }
+    let from = paragraph.from
+    let line_end: Option<u64> = .None
+    let at = paragraph.from
+    while at < paragraph.to {
+        if text.byte(at) == ' ' { at += 1; continue }
+        let word = Span { from: at, to: at }
+        while word.to < paragraph.to && text.byte(word.to) != ' ' { word.to += 1 }
+        at = word.to
+        if line_end is .Some(end) {
+            if measure(Span { from, to: word.to }) <= width { line_end = .Some(word.to); continue }
+            lines.push(Span { from, to: end })
+            from = word.from
+        }
+        line_end = .Some(word.to)
+        if measure(Span { from, to: word.to }) <= width { continue }
+        from = break_word(text, Span { from, to: word.to }, width, measure, mut lines)
+    }
+    lines.push(Span { from, to: paragraph.to })
+}
+
+/// Breaks a word that is too long for a line between its characters. Gives where the rest begins.
+fn break_word(text: str, word: Span, width: f32, measure: (Span) -> f32, mut lines: Vec<Span>) -> u64 {
+    let ends: Vec<u64> = []
+    let at = word.from
+    while at < word.to {
+        at = std.num.min(std.text.next_grapheme(text, at), word.to)
+        ends.push(at)
+    }
+    let from = word.from
+    let first: u64 = 0
+    loop {
+        let fits = last_fitting(ends, from, first, width, measure) ?? break
+        lines.push(Span { from, to: ends[fits] })
+        from = ends[fits]
+        first = fits + 1
+    }
+    from
+}
+
+/// The last of `ends`, from `first` on, that still fits. None if all do.
+fn last_fitting(ends: Vec<u64>, from: u64, first: u64, width: f32, measure: (Span) -> f32) -> Option<u64> {
+    let fits = first
+    let step: u64 = 1
+    let over: u64 = 0
+    loop {
+        let probe = std.num.min(fits + step, ends.len() - 1)
+        if probe <= fits { return .None }
+        if measure(Span { from, to: ends[probe] }) > width { over = probe; break }
+        fits = probe
+        step *= 2
+    }
+    while over - fits > 1 {
+        let middle = fits + (over - fits) / 2
+        if measure(Span { from, to: ends[middle] }) > width { over = middle } else { fits = middle }
+    }
+    .Some(fits)
+}
+
+const UNITS_PER_EM: f64 = 2048.0
+const WIDE: u32 = 2048
+const DIGIT: u32 = 1038
+const FIRST_ASCII: u32 = 0x20
+const FIRST_LATIN: u32 = 0xa0
+
+/// How wide Calibri's characters are, from the space on.
+const ASCII_WIDTHS: [u32; 95] = [
+    463, 667, 821, 1020, 1038, 1464, 1397, 452, 621, 621, 1020, 1020, 511, 627, 517, 791
+    1038, 1038, 1038, 1038, 1038, 1038, 1038, 1038, 1038, 1038, 548, 548, 1020, 1020, 1020, 949
+    1831, 1185, 1114, 1092, 1260, 1000, 941, 1292, 1276, 516, 653, 1064, 861, 1751, 1322, 1356
+    1058, 1378, 1112, 941, 998, 1314, 1162, 1822, 1063, 998, 959, 628, 791, 628, 1020, 1020
+    596, 981, 1076, 866, 1076, 1019, 625, 964, 1076, 470, 490, 931, 470, 1636, 1076, 1080
+    1076, 1076, 714, 801, 686, 1076, 925, 1464, 887, 927, 809, 644, 943, 644, 1020
+]
+
+const LATIN_WIDTHS: [u32; 96] = [
+    463, 667, 1020, 1038, 1020, 1038, 1020, 1020, 804, 1709, 824, 1049, 1020, 0, 1038, 807
+    694, 1020, 688, 685, 598, 1126, 1200, 517, 629, 504, 865, 1049, 1303, 1375, 1383, 949
+    1185, 1185, 1185, 1185, 1185, 1185, 1563, 1092, 1000, 1000, 1000, 1000, 516, 516, 516, 516
+    1279, 1322, 1356, 1356, 1356, 1356, 1356, 1020, 1359, 1314, 1314, 1314, 1314, 998, 1058, 1080
+    981, 981, 981, 981, 981, 981, 1583, 866, 1019, 1019, 1019, 1019, 470, 470, 470, 470
+    1076, 1076, 1080, 1080, 1080, 1080, 1080, 1020, 1084, 1076, 1076, 1076, 1076, 927, 1076, 927
+]
+
+/// Characters without a width of their own: controls, accents and joiners.
+const NO_WIDTH: [(u32, u32); 6] = [(0, 0x1f), (0x7f, 0x9f), (0x300, 0x36f), (0x200b, 0x200f), (0xfe00, 0xfe0f), (0xfeff, 0xfeff)]
+/// Characters that are as wide as they are high: Chinese, Japanese and Korean ones and emoji.
+const FULL_WIDTH: [(u32, u32); 9] = [(0x1100, 0x115f), (0x2e80, 0xa4cf), (0xac00, 0xd7a3), (0xf900, 0xfaff), (0xfe30, 0xfe4f), (0xff00, 0xff60), (0xffe0, 0xffe6), (0x1f300, 0x1faff), (0x20000, 0x3fffd)]
+
+fn units_of(code: u32) -> u32 {
+    if code >= FIRST_ASCII && code < FIRST_ASCII + 95 { return ASCII_WIDTHS[(code - FIRST_ASCII).to_u64()] }
+    if code >= FIRST_LATIN && code < FIRST_LATIN + 96 { return LATIN_WIDTHS[(code - FIRST_LATIN).to_u64()] }
+    for (first, last) in NO_WIDTH { if code >= first && code <= last { return 0 } }
+    for (first, last) in FULL_WIDTH { if code >= first && code <= last { return WIDE } }
+    DIGIT
+}
+
+fn width_of_units(units: u64, points: f64) -> f32 { (std.num.min(units, 4_294_967_295).to_f64() * points * PIXELS_PER_POINT / UNITS_PER_EM).to_f32() }
+
+/// How many bytes a character takes in UTF-8.
+fn bytes_of(code: u32) -> u64 { if code < 0x80 { 1 } else if code < 0x800 { 2 } else if code < 0x1_0000 { 3 } else { 4 } }
+
+/// How wide a text is about.
+pub fn guessed_width(text: str, points: f64) -> f32 {
+    let units: u64 = 0
+    for letter in std.text.chars(text) { units += units_of(letter).to_u64() }
+    width_of_units(units, points)
+}
+
+/// How many lines a text takes about when it may be `width` wide.
+pub fn guessed_lines(text: str, width: f32, points: f64) -> u64 {
+    // What the characters before each byte come to, so that every part is measured at once.
+    let before: Vec<u64> = [0]
+    let units: u64 = 0
+    for letter in std.text.chars(text) {
+        let own = units_of(letter).to_u64()
+        units += own
+        for _ in 0..bytes_of(letter) { before.push(units) }
+    }
+    wrapped(text, width, { part => width_of_units(before[part.to] - before[part.from], points) }).len()
+}

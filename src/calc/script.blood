@@ -109,10 +109,17 @@ fn Script.add_args(mut script: Script, items: Vec<u32>) -> Args {
 }
 
 /// `name` in capitals without the marks files put before newer functions.
-fn bare_function(name: str) -> str {
+fn bare_function(name: str) -> str { std.text.ascii_upper_str(spelled_function(name)) }
+
+/// The same as it was written.
+fn spelled_function(name: str) -> str {
     let upper = std.text.ascii_upper_str(name)
-    let own = std.text.strip_prefix(upper, "_XLFN.") ?? return upper
-    std.text.strip_prefix(own, "_XLWS.") ?? own
+    let start: u64 = 0
+    for prefix in ["_XLFN.", "_XLWS."] {
+        if !std.bytes.starts_with(upper[start..], prefix) { break }
+        start += prefix.len()
+    }
+    name[start..].clone()
 }
 
 fn Script.function(script: Script, name: str) -> Func { script.functions.lookup_str(bare_function(name)) ?? .Unknown }

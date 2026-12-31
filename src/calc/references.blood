@@ -143,7 +143,7 @@ fn Calc.add_unknown(c: Calc, mut missing: Vec<str>, place: u32) {
             c.add_unknown(mut missing, right)
         }
         .Call { name, function, args } => {
-            if function == .Unknown { add_name(mut missing, bare_function(c.script.words[name.to_u64()])) }
+            if function == .Unknown { add_name(mut missing, missing_name(c.script.words[name.to_u64()])) }
             for i in 0..args.count { c.add_unknown(mut missing, c.arg(args, i)) }
         }
         _ => {}

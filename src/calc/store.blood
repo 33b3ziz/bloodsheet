@@ -36,6 +36,7 @@ fn Calc.worked_out(mut c: Calc, formula: u32) -> Worked {
     if c.uses_other_book { return Worked {} }
     let is_spent = c.spent_errors > 0
     if is_spent {
+        c.report.limited.push(CellPlace { sheet, row: at.row, col: at.col })
         let known = c.cells[formula.to_u64()].missing.clone()
         c.add_unknown(mut known, own_root)
         if known.len() > 0 { note_names(mut gap, known) }
@@ -60,7 +61,7 @@ fn note_names(mut names: Option<Vec<str>>, more: Vec<str>) {
 
 /// Whether nothing is known about any of these functions, not even that they are out of reach.
 fn are_unheard_of(names: Vec<str>) -> bool {
-    for name in names { if is_out_of_reach(name) { return false } }
+    for name in names { if out_of_reach(name) is .Some(_) { return false } }
     names.len() > 0
 }
 
@@ -162,6 +163,7 @@ fn Calc.put_value(mut c: Calc, sheet: u32, row: u32, col: u32, value: bloodsheet
     let before = c.held_value(sheet, row, col)
     if c.is_same(before, stored) { return false }
     c.memory.forget(sheet, row, col)
+    c.report.changed.push(CellPlace { sheet, row, col })
     if stored is .Text { id } && id >= FIRST_NEW_TEXT {
         c.book.texts.push(c.words(id).to_owned())
         stored = .Text { id: c.book.texts.len().to_u32() - 1 }

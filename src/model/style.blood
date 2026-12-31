@@ -377,3 +377,10 @@ pub fn Styles.has_format(styles: Styles, id: u32) -> bool {
     false
 }
 
+
+/// The font cells have that don't name one.
+pub fn Styles.usual_font(styles: Styles) -> Font {
+    let own = styles.own_style(.Some(0))
+    if own.font is .Some(at) && at.to_u64() < styles.fonts.len() { return styles.fonts[at.to_u64()].clone() }
+    if styles.fonts.len() > 0 { styles.fonts[0].clone() } else { Font {} }
+}

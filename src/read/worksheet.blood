@@ -51,6 +51,7 @@ struct SheetReader {
     hyperlink_count: u64 = 0
     shared: SharedFormulas = SharedFormulas {}
     has_seen_view: bool = false
+    facts: FactsReader = FactsReader {}
     rule_count: u32 = 0
     group: Option<bloodsheet.model.ConditionalFormat> = .None
     /// Cells with a type but no result that nevertheless hold something, by row and column.
@@ -67,7 +68,7 @@ fn read_worksheet(part: [u8], move name: str, relations: std.BTreeMap<str, Relat
             .Open => {
                 if r.is("c") { s.read_cell(mut r, mut book, shared_texts)? }
                 else if r.is("row") { s.start_row(r)? }
-                else { s.open(mut r, relations)? }
+                else if !s.facts.open(mut r)? { s.open(mut r, relations)? }
             }
             .Close => s.close(r)
             .Text => ()
@@ -77,6 +78,7 @@ fn read_worksheet(part: [u8], move name: str, relations: std.BTreeMap<str, Relat
     s.shared.settle(mut s.sheet, mut book.formulas)?
     s.sheet.merges = without_overlaps(s.sheet.merges)
     if s.has_unfilled_array() { book.needs_calculation = true }
+    s.sheet.facts = s.facts.done()
     s.sheet
 }
 

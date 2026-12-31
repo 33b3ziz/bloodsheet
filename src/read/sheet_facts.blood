@@ -1,0 +1,119 @@
+/// Reads what a sheet's part says about protection, printing and where it was scrolled to.
+namespace bloodsheet.read
+
+const TOP_LEVEL: u64 = 2
+
+/// The kind of sheet a relation in the workbook leads to.
+fn kind_of_sheet(relation: Option<Relation>) -> bloodsheet.model.SheetKind {
+    let .Some(own) = relation else { return .Worksheet }
+    let .Some(kind) = own.kind else { return .Worksheet }
+    let start = if kind.contains("/") { (std.text.rfind(kind, "/") ?? 0) + 1 } else { 0 }
+    match kind[start..].clone() {
+        "worksheet" => .Worksheet
+        "chartsheet" => .Chartsheet
+        "dialogsheet" => .Dialogsheet
+        "xlMacrosheet" | "xlIntlMacrosheet" => .Macrosheet
+        _ => .Other
+    }
+}
+
+fn visibility_of(state: str) -> bloodsheet.model.Visibility {
+    match state {
+        "visible" => .Visible
+        "hidden" => .Hidden
+        "veryHidden" => .VeryHidden
+        _ => .Unknown
+    }
+}
+
+struct FactsReader {
+    facts: bloodsheet.model.SheetFacts = bloodsheet.model.SheetFacts {}
+    is_in_views: bool = false
+    has_seen_view: bool = false
+    has_pane: bool = false
+    has_seen_lock: bool = false
+    has_seen_header: bool = false
+}
+
+/// Notes what the tag just opened says. True if that took it to the tag's end.
+fn FactsReader.open(mut f: FactsReader, mut r: Reader) -> bool fails { BadWorkbook } {
+    if r.depth == TOP_LEVEL {
+        f.is_in_views = r.is("sheetViews")
+        if r.is("sheetProtection") && !f.has_seen_lock {
+            f.has_seen_lock = true
+            f.facts.allowed = allowed_actions(r)
+        }
+        if r.is("headerFooter") && !f.has_seen_header {
+            f.has_seen_header = true
+            f.facts.header_footer = read_header_footer(mut r)?
+            return true
+        }
+        return false
+    }
+    if r.is("pane") { f.has_pane = true }
+    if f.is_in_views && r.depth == TOP_LEVEL + 1 && r.is("sheetView") && !f.has_seen_view {
+        f.has_seen_view = true
+        if r.attribute("topLeftCell")? is .Some(text) && known_cell(text) is .Some(at) && (at.row > 0 || at.col > 0) { f.facts.scrolled_to = .Some(bloodsheet.model.CellRef { row: at.row, col: at.col }) }
+    }
+    false
+}
+
+fn FactsReader.done(move f: FactsReader) -> bloodsheet.model.SheetFacts {
+    // Panes say themselves what they show.
+    if f.has_pane { f.facts.scrolled_to = .None }
+    f.facts
+}
+
+const ACTIONS: [str; 13] = [
+    "formatCells", "formatColumns", "formatRows", "insertColumns", "insertRows", "insertHyperlinks", "deleteColumns", "deleteRows", "sort", "autoFilter", "pivotTables", "objects", "scenarios"
+]
+
+/// What `sheetProtection` leaves open. Nothing if it isn't switched on.
+fn allowed_actions(r: Reader) -> Option<Vec<str>> {
+    let .Some(is_locked) = r.raw("sheet") else { return .None }
+    if !std.bytes.eq(is_locked, b"1") && !std.bytes.eq(is_locked, b"true") { return .None }
+    let allowed: Vec<str> = []
+    for action in ACTIONS { if is_off(r, action) { allowed.push(action.clone()) } }
+    .Some(allowed)
+}
+
+fn read_header_footer(mut r: Reader) -> Option<bloodsheet.model.HeaderFooter> fails { BadWorkbook } {
+    let own = bloodsheet.model.HeaderFooter {
+        differs_first: r.flag("differentFirst", false), differs_even: r.flag("differentOddEven", false)
+        scales: !is_off(r, "scaleWithDoc"), aligns: !is_off(r, "alignWithMargins")
+    }
+    let outside = r.depth - 1
+    loop {
+        match r.next()? {
+            .Open => {
+                if r.is("oddHeader") { own.odd.header = filled_text(mut r)? }
+                else if r.is("oddFooter") { own.odd.footer = filled_text(mut r)? }
+                else if r.is("evenHeader") { own.even.header = filled_text(mut r)? }
+                else if r.is("evenFooter") { own.even.footer = filled_text(mut r)? }
+                else if r.is("firstHeader") { own.first.header = filled_text(mut r)? }
+                else if r.is("firstFooter") { own.first.footer = filled_text(mut r)? }
+            }
+            .Close => { if r.depth == outside { break } }
+            .Text | .Done => ()
+        }
+    }
+    if own.odd.is_blank() && own.even.is_blank() && own.first.is_blank() { .None } else { .Some(own) }
+}
+
+fn filled_text(mut r: Reader) -> Option<str> fails { BadWorkbook } {
+    let text = r.inner_text()?
+    if text == "" { .None } else { .Some(without_x_escapes(text)) }
+}
+
+/// The facts about a sheet that isn't a worksheet, whose cells are left alone.
+fn read_facts(part: [u8]) -> bloodsheet.model.SheetFacts fails { BadWorkbook } {
+    let f = FactsReader {}
+    let r = Reader.over(part)
+    loop {
+        match r.next()? {
+            .Open => { let _ = f.open(mut r)? }
+            .Close | .Text => ()
+            .Done => return f.done()
+        }
+    }
+}
