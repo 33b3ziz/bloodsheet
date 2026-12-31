@@ -22,8 +22,10 @@ pub fn read_workbook(file: [u8]) -> bloodsheet.model.Workbook fails { BadWorkboo
     let book = bloodsheet.model.Workbook {}
     let listed = read_workbook_part(package.bytes(place)?, mut book)?
     let relations = package.relations(WORKBOOK_PART)?
-    book.texts = read_shared_texts(package.related(relations, "sharedStrings", "xl/sharedStrings.xml")?)?
-    book.styles = read_styles(package.related(relations, "styles", "xl/styles.xml")?, package.related(relations, "theme", "xl/theme/theme1.xml")?)?
+    read_shared_texts(package.related(relations, "sharedStrings", "xl/sharedStrings.xml")?, mut book)?
+    let styles = package.related(relations, "styles", "xl/styles.xml")?
+    book.styles = read_styles(styles, package.related(relations, "theme", "xl/theme/theme1.xml")?)?
+    let looks: Vec<TableLook> = []
     let used: std.Map<u64, bool> = std.Map.new()
     for i in 0..listed.len() {
         let relation: Option<Relation> = if listed[i].relation is .Some(id) { relations.get_cloned(id) } else { .None }
@@ -32,11 +34,12 @@ pub fn read_workbook(file: [u8]) -> bloodsheet.model.Workbook fails { BadWorkboo
             if used.contains(at) { fail BadWorkbook { reason: "Two sheets share the part $path" } }
             let _ = used.put(at, true)
         }
-        book.sheets.push(package.read_sheet(listed[i].name.clone(), path, found, relation, i.to_u32(), mut book)?)
+        book.sheets.push(package.read_sheet(listed[i].name.clone(), path, found, relation, i.to_u32(), mut book, mut looks)?)
         book.sheets[i].origin = .Some(i.to_u32())
         book.sheets[i].facts.visibility = listed[i].visibility
         book.sheets[i].facts.kind = kind_of_sheet(relation)
     }
+    settle_table_looks(mut book, looks, styles)?
     if book.styles.cells.len() == 0 && names_first_style(book) { book.styles.cells.push(bloodsheet.model.CellStyle {}) }
     check_workbook(book)?
     book
@@ -76,7 +79,7 @@ fn Package.sheet_part(p: Package, relation: Option<Relation>, index: u64) -> (st
     (path, p.find_exact(path))
 }
 
-fn Package.read_sheet(p: Package, name: str, path: str, found: Option<u64>, relation: Option<Relation>, index: u32, mut book: bloodsheet.model.Workbook) -> bloodsheet.model.Sheet fails { BadWorkbook } {
+fn Package.read_sheet(p: Package, name: str, path: str, found: Option<u64>, relation: Option<Relation>, index: u32, mut book: bloodsheet.model.Workbook, mut looks: Vec<TableLook>) -> bloodsheet.model.Sheet fails { BadWorkbook } {
     // Sheets that hold only a chart have no cells.
     if relation is .Some(own) && own.kind is .Some(_) && !own.is_kind("worksheet") {
         let facts = if found is .Some(place) { read_facts(p.bytes(place)?.view_of())? } else { bloodsheet.model.SheetFacts {} }
@@ -91,9 +94,11 @@ fn Package.read_sheet(p: Package, name: str, path: str, found: Option<u64>, rela
         let .Some(at) = p.find(resolved(folder_of(path), own.target)) else { continue }
         if used.contains(at) { continue }
         let _ = used.put(at, true)
-        if read_table(p.bytes(at)?.view_of(), index)? is .Some(read) {
-            let table = bloodsheet.model.Table { part: .Some(p.name(at)), ..read.clone() }
+        let (read, look) = read_table(p.bytes(at)?.view_of(), index)?
+        if read is .Some(own_table) {
+            let table = bloodsheet.model.Table { part: .Some(p.name(at)), ..own_table.clone() }
             if book.tables.len() >= MOST_TABLES { fail BadWorkbook { reason: "The workbook has too many tables" } }
+            if look is .Some(own) { looks.push(TableLook { table: book.tables.len(), ..own.clone() }) }
             book.tables.push(table)
         }
     }
@@ -174,23 +179,25 @@ fn read_name(mut r: Reader) -> bloodsheet.model.DefinedName fails { BadWorkbook 
     bloodsheet.model.DefinedName { name, formula: r.inner_text()?, sheet, is_hidden }
 }
 
-fn read_shared_texts(part: Vec<u8>) -> Vec<str> fails { BadWorkbook } {
-    let texts: Vec<str> = []
-    if part.len() == 0 { return texts }
+fn read_shared_texts(part: Vec<u8>, mut book: bloodsheet.model.Workbook) fails { BadWorkbook } {
+    if part.len() == 0 { return }
     let r = Reader.over(part.view_of())
+    let runs = RunReader {}
     loop {
         let event = r.next()?
-        if event == .Done { return texts }
+        if event == .Done { return }
         if event != .Open || !r.is("si") { continue }
-        if texts.len() >= MOST_TEXTS { fail BadWorkbook { reason: "The workbook has too many texts" } }
-        texts.push(read_text_item(mut r)?)
+        if book.texts.len() >= MOST_TEXTS { fail BadWorkbook { reason: "The workbook has too many texts" } }
+        book.texts.push(runs.read(mut r)?)
+        if runs.take() is .Some(own) { let _ = book.rich_texts.put(book.texts.len().to_u32() - 1, own) }
     }
 }
 
 /// A table without a usable range or name is left out.
-fn read_table(part: [u8], sheet: u32) -> Option<bloodsheet.model.Table> fails { BadWorkbook } {
+fn read_table(part: [u8], sheet: u32) -> (Option<bloodsheet.model.Table>, Option<TableLook>) fails { BadWorkbook } {
     let r = Reader.over(part)
     let table: Option<bloodsheet.model.Table> = .None
+    let look: Option<TableLook> = .None
     let columns_depth: u64 = 0
     let columns: Vec<str> = []
     loop {
@@ -198,8 +205,9 @@ fn read_table(part: [u8], sheet: u32) -> Option<bloodsheet.model.Table> fails { 
             .Open => {
                 if r.depth == 1 {
                     table = start_table(r, sheet)?
-                    if table is .None { return .None }
+                    if table is .None { return (.None, .None) }
                 }
+                else if r.is("tableStyleInfo") { look = table_look(r)? }
                 else if r.depth == 2 && r.is("tableColumns") { columns_depth = 2 }
                 else if columns_depth > 0 && r.depth == columns_depth + 1 && r.is("tableColumn") {
                     if columns.len() >= bloodsheet.model.MAX_COLS.to_u64() { fail BadWorkbook { reason: "A table has too many columns" } }
@@ -211,8 +219,8 @@ fn read_table(part: [u8], sheet: u32) -> Option<bloodsheet.model.Table> fails { 
             .Done => break
         }
     }
-    let .Some(own) = table else { return .None }
-    .Some(bloodsheet.model.Table { columns, ..own.clone() })
+    let .Some(own) = table else { return (.None, .None) }
+    (.Some(bloodsheet.model.Table { columns, ..own.clone() }), look)
 }
 
 fn start_table(r: Reader, sheet: u32) -> Option<bloodsheet.model.Table> fails { BadWorkbook } {

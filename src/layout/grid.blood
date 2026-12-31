@@ -260,6 +260,21 @@ pub struct Grid {
     pub rows: Sizes
 }
 
+/// Room for a grid that is somewhere else for now.
+pub fn Grid.none() -> Grid { Grid { cols: Sizes { usual: 0.0, limit: 0 }, rows: Sizes { usual: 0.0, limit: 0 } } }
+
+/// How high a line of text is, on paper if a printer's resolution is given.
+pub fn line_height(points: f64, dpi: Option<f64>) -> f32 {
+    let fit: RowFit = if dpi is .Some(own) { .Print { dpi: own } } else { .Screen }
+    pixels_of_points(fit.height_for(points))
+}
+
+/// The name of the font that cells without one have.
+pub fn usual_family(styles: bloodsheet.model.Styles) -> str {
+    let name = styles.usual_font().name ?? ""
+    if name.trim().is_empty() { "Calibri" } else { name }
+}
+
 /// How a sheet is laid out on the screen.
 pub fn screen_grid(book: bloodsheet.model.Workbook, sheet: u32) -> Grid {
     let own = book.sheets[sheet.to_u64()]

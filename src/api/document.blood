@@ -10,7 +10,7 @@ pub struct Document {
     session: bloodsheet.edit.Session
     /// The moment and the random numbers to calculate with, if they are given.
     context: Option<bloodsheet.calc.CalcOptions> = .None
-    display: Display = Display {}
+    display: bloodsheet.format.Display = bloodsheet.format.Display {}
     /// How sheets that were asked about are laid out.
     laid_out: Vec<LaidOut> = []
     /// Tells this document from all others.
@@ -79,6 +79,9 @@ pub fn Document.call(mut d: Document, call: Call, now: f64) -> str fails { BadRe
         "selectionFormattingJson" => d.selection_formatting(call.json(1)?)?
         "mergedRangesJson" => d.merged_ranges(call.json(1)?)?
         "visibleMergedRangesJson" => d.visible_merged_ranges(call.whole(1)?, call.json(2)?)?
+        "displayListJson" => d.display_list(d.session.book.active_sheet, call.json(1)?)?
+        "displayListForJson" => d.display_list(call.whole(1)?, call.json(2)?)?
+        "displayListCellLimit" => "$MOST_SHOWN_CELLS"
         "historyStateJson" => d.history_state()
         "listDefinedNamesJson" => d.defined_names(call.json(1)?)?
         "conditionalFormatsJson" => d.conditional_formats(call.whole(1)?)?

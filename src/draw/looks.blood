@@ -1,0 +1,224 @@
+/// Works out how cells look: their own style, and under that the style of the table they are in.
+namespace bloodsheet.draw
+
+struct CellFont {
+    points: Option<f32> = .None
+    family: Option<str> = .None
+    is_bold: bool = false
+    is_italic: bool = false
+    underline: bloodsheet.model.Underline = .None
+    is_struck: bool = false
+    color: Option<u32> = .None
+}
+
+struct CellLook {
+    format: u32
+    /// None, if the style names no font.
+    font: Option<CellFont>
+    fill: Paint
+    top: Option<Stroke>
+    left: Option<Stroke>
+    bottom: Option<Stroke>
+    right: Option<Stroke>
+    across: Option<bloodsheet.model.Across>
+    down: Option<bloodsheet.model.Down>
+    indent: u32
+    wraps: bool
+    /// Whether the text stays within the cell.
+    is_kept_in: bool
+    turn: bloodsheet.layout.Turn
+}
+
+const MOST_INDENT: u32 = 255
+const TEXT_COLOR: u32 = 0x000000
+const PAPER_COLOR: u32 = 0xffffff
+
+fn CellLook.has_border(look: CellLook) -> bool { look.top is .Some(_) || look.left is .Some(_) || look.bottom is .Some(_) || look.right is .Some(_) }
+
+/// Whether a cell shows even when nothing is in it.
+fn CellLook.shows_blank(look: CellLook) -> bool { look.fill != .None || look.has_border() }
+
+fn font_of(styles: bloodsheet.model.Styles, style: bloodsheet.model.CellStyle) -> Option<CellFont> {
+    let at = (style.font?).to_u64()
+    if at >= styles.fonts.len() { return .None }
+    let own = styles.fonts[at]
+    .Some(CellFont {
+        points: if own.points is .Some(points) { .Some(points.to_f32()) } else { .None }
+        family: own.name.clone()
+        is_bold: own.is_bold
+        is_italic: own.is_italic
+        underline: own.underline
+        is_struck: own.is_struck
+        color: if own.color is .Some(color) { styles.palette.resolve(color) } else { .None }
+    })
+}
+
+fn color_or(palette: bloodsheet.model.Palette, color: Option<bloodsheet.model.Color>, usual: u32) -> u32 {
+    if color is .Some(own) { palette.resolve(own) ?? usual } else { usual }
+}
+
+fn paint_of(palette: bloodsheet.model.Palette, fill: bloodsheet.model.Fill) -> Paint {
+    match fill {
+        .None => .None
+        .Solid { color } => if palette.resolve(color) is .Some(own) { .Plain { color: own } } else { .None }
+        .Patterned { pattern, front, back } => .Patterned { pattern, front: color_or(palette, front, TEXT_COLOR), back: color_or(palette, back, PAPER_COLOR) }
+    }
+}
+
+fn stroke_of(palette: bloodsheet.model.Palette, line: Option<bloodsheet.model.Line>) -> Option<Stroke> {
+    let own = line?
+    let width: f32 = match own.style {
+        .Thick | .Double => 3.0
+        .Medium | .MediumDashed | .MediumDashDot | .MediumDashDotDot => 2.0
+        _ => 1.0
+    }
+    let is_whole = own.style == .Thin || own.style == .Medium || own.style == .Thick
+    let style: Option<bloodsheet.model.LineStyle> = if is_whole { .None } else { .Some(own.style) }
+    .Some(Stroke { width, color: color_or(palette, own.color, TEXT_COLOR), style })
+}
+
+fn look_of(styles: bloodsheet.model.Styles, id: u32) -> CellLook {
+    let style = styles.own_style(.Some(id))
+    let border = styles.border(style)
+    let alignment = style.alignment ?? bloodsheet.model.Alignment {}
+    let is_indented = alignment.across == .Some(.Left) || alignment.across == .Some(.Right)
+    CellLook {
+        format: styles.format_id(.Some(id))
+        font: font_of(styles, style)
+        fill: paint_of(styles.palette, styles.fill(style))
+        top: stroke_of(styles.palette, border.top)
+        left: stroke_of(styles.palette, border.left)
+        bottom: stroke_of(styles.palette, border.bottom)
+        right: stroke_of(styles.palette, border.right)
+        across: alignment.across
+        down: alignment.down
+        indent: if is_indented { std.num.min(alignment.indent ?? 0, MOST_INDENT) } else { 0 }
+        wraps: bloodsheet.layout.wraps(alignment)
+        is_kept_in: alignment.is_wrapped || alignment.is_shrunk
+        turn: bloodsheet.layout.turn_of(alignment.rotation)
+    }
+}
+
+/// Lays a cell's look over that of its table. What the cell has like every plain cell counts as
+/// not chosen, and gives way to the table.
+fn CellLook.over_table(move look: CellLook, table: bloodsheet.model.StyleChange, plain: CellFont) -> CellLook {
+    if look.fill == .None && table.fill is .Some(color) { look.fill = .Plain { color } }
+    let font = if look.font is .Some(own) { own.clone() } else { CellFont {} }
+    if (look.font is .None || font.color == plain.color) && table.text_color is .Some(color) { font.color = .Some(color) }
+    if font.is_bold == plain.is_bold { font.is_bold = table.is_bold ?? font.is_bold }
+    if font.is_italic == plain.is_italic { font.is_italic = table.is_italic ?? font.is_italic }
+    look.font = .Some(font)
+    look
+}
+
+/// Rows or columns of a table that look different by turns.
+@derive(Copy)
+struct Stripes {
+    first: u32
+    period: u32
+    bits: (u32, u32)
+}
+
+fn stripes_of(table: bloodsheet.model.Table, first: u32, second: u32) -> Stripes {
+    let sizes: (u32, u32) = (1, 1)
+    for element in table.elements {
+        if element.part == first { sizes.0 = std.num.max(element.size, 1) }
+        if element.part == second { sizes.1 = std.num.max(element.size, 1) }
+    }
+    Stripes { first: sizes.0, period: std.u32.saturating_add(sizes.0, sizes.1), bits: (first, second) }
+}
+
+fn Stripes.at(s: Stripes, offset: u32) -> u32 { if offset % s.period < s.first { s.bits.0 } else { s.bits.1 } }
+
+/// A table that has a style, as cells ask about it.
+struct StyledTable {
+    range: bloodsheet.model.CellRange
+    header_rows: u32
+    total_rows: u32
+    rows: Stripes
+    cols: Stripes
+    elements: Vec<bloodsheet.model.TableElement>
+}
+
+fn styled_tables(book: bloodsheet.model.Workbook, sheet: u32) -> Vec<StyledTable> {
+    [StyledTable {
+        range: table.range, header_rows: table.header_rows, total_rows: table.total_rows
+        rows: stripes_of(table, bloodsheet.model.FIRST_ROW_STRIPE, bloodsheet.model.SECOND_ROW_STRIPE)
+        cols: stripes_of(table, bloodsheet.model.FIRST_COLUMN_STRIPE, bloodsheet.model.SECOND_COLUMN_STRIPE)
+        elements: table.elements.clone()
+    } for table in book.tables if table.sheet == sheet && table.elements.len() > 0]
+}
+
+/// The parts of the table that a cell belongs to.
+fn StyledTable.parts_at(table: StyledTable, at: bloodsheet.model.CellRef) -> u32 {
+    let parts = bloodsheet.model.WHOLE_TABLE
+    let is_first = at.col == table.range.start.col
+    let is_last = at.col == table.range.end.col
+    if is_first { parts |= bloodsheet.model.FIRST_COLUMN }
+    if is_last { parts |= bloodsheet.model.LAST_COLUMN }
+    let row = at.row - table.range.start.row
+    if row < table.header_rows {
+        parts |= bloodsheet.model.HEADER_ROW
+        if is_first { parts |= bloodsheet.model.FIRST_HEADER_CELL }
+        if is_last { parts |= bloodsheet.model.LAST_HEADER_CELL }
+    } else if table.range.end.row - at.row < table.total_rows {
+        parts |= bloodsheet.model.TOTAL_ROW
+        if is_first { parts |= bloodsheet.model.FIRST_TOTAL_CELL }
+        if is_last { parts |= bloodsheet.model.LAST_TOTAL_CELL }
+    } else if table.header_rows + table.total_rows <= table.range.end.row - table.range.start.row {
+        parts |= table.rows.at(row - table.header_rows) | table.cols.at(at.col - table.range.start.col)
+    }
+    parts
+}
+
+/// What the table changes about a cell in some of its parts. Later parts go over earlier ones.
+fn StyledTable.change_for(table: StyledTable, parts: u32) -> bloodsheet.model.StyleChange {
+    let change = bloodsheet.model.StyleChange {}
+    for element in table.elements {
+        if parts & element.part == 0 { continue }
+        if element.change.text_color is .Some(_) { change.text_color = element.change.text_color }
+        if element.change.is_bold is .Some(_) { change.is_bold = element.change.is_bold }
+        if element.change.is_italic is .Some(_) { change.is_italic = element.change.is_italic }
+        if element.change.fill is .Some(_) { change.fill = element.change.fill }
+    }
+    change
+}
+
+/// The looks met so far.
+struct Looks {
+    list: Vec<CellLook> = []
+    /// By the style, the table counted from 1, and its parts.
+    known: std.Map<(u32, u32, u32), u32> = std.Map.new()
+    tables: Vec<StyledTable> = []
+}
+
+const NO_TABLE: u32 = 0
+
+/// Where the look of a style is in `list`. Cells without a style have the first one.
+fn Looks.plain(mut looks: Looks, styles: bloodsheet.model.Styles, style: Option<u32>) -> u32 {
+    let id = style ?? 0
+    if looks.known.get_cloned((id, NO_TABLE, 0)) is .Some(at) { return at }
+    looks.add((id, NO_TABLE, 0), look_of(styles, id))
+}
+
+fn Looks.add(mut looks: Looks, key: (u32, u32, u32), move look: CellLook) -> u32 {
+    looks.list.push(look)
+    let at = looks.list.len().to_u32() - 1
+    let _ = looks.known.put(key, at)
+    at
+}
+
+/// Where the look of the cell at `at` is in `list`.
+fn Looks.of_cell(mut looks: Looks, styles: bloodsheet.model.Styles, style: Option<u32>, at: bloodsheet.model.CellRef) -> u32 {
+    for i in 0..looks.tables.len() {
+        if !looks.tables[i].range.contains(at) { continue }
+        let key = (style ?? 0, i.to_u32() + 1, looks.tables[i].parts_at(at))
+        if looks.known.get_cloned(key) is .Some(known) { return known }
+        let usual = looks.plain(styles, .Some(0))
+        let own = looks.plain(styles, style)
+        let plain = if looks.list[usual.to_u64()].font is .Some(font) { font.clone() } else { CellFont {} }
+        let look = looks.list[own.to_u64()].clone().over_table(looks.tables[i].change_for(key.2), plain)
+        return looks.add(key, look)
+    }
+    looks.plain(styles, style)
+}

@@ -1,0 +1,97 @@
+/// What a viewer needs to know besides the commands: where rows, columns and links are.
+namespace bloodsheet.draw
+
+/// The rows or columns in the window by name, unless they simply follow each other.
+fn Canvas.indices(mut c: Canvas, name: str, axis: bloodsheet.layout.Axis) {
+    if axis.runs.len() < 2 { return }
+    c.json.key(name)
+    c.json.open('[')
+    for track in axis.tracks { c.json.whole(track.index) }
+    c.json.close(']')
+}
+
+fn Canvas.runs(mut c: Canvas, name: str, runs: Vec<bloodsheet.layout.Run>) {
+    if runs.len() == 0 { return }
+    c.json.key(name)
+    c.json.open('[')
+    for run in runs {
+        c.json.open('[')
+        c.json.whole(run.first)
+        c.json.whole(run.last)
+        c.json.close(']')
+    }
+    c.json.close(']')
+}
+
+/// Where the first row or column begins and where each ends.
+fn Canvas.offsets(mut c: Canvas, name: str, axis: bloodsheet.layout.Axis) {
+    c.json.key(name)
+    c.json.open('[')
+    if axis.tracks.len() > 0 { c.json.small(axis.tracks[0].start * c.factor) }
+    for track in axis.tracks { c.json.small(track.end * c.factor) }
+    c.json.close(']')
+}
+
+fn Canvas.sizes(mut c: Canvas, name: str, axis: bloodsheet.layout.Axis) {
+    if axis.tracks.len() == 0 { return }
+    c.json.key(name)
+    c.json.open('[')
+    for track in axis.tracks { c.json.small(track.raw_size * c.factor) }
+    c.json.close(']')
+}
+
+fn first_index(axis: bloodsheet.layout.Axis) -> u32 { if axis.tracks.len() == 0 { 0 } else { axis.tracks[0].index } }
+
+fn Frame.grid_facts(mut f: Frame, book: bloodsheet.model.Workbook) {
+    let sheet = book.sheets[f.sheet]
+    f.canvas.json.key("grid")
+    f.canvas.json.open('{')
+    f.canvas.json.key("startRow"); f.canvas.json.whole(first_index(f.rows))
+    f.canvas.json.key("startCol"); f.canvas.json.whole(first_index(f.cols))
+    if f.rows.frozen > 0 { f.canvas.json.key("frozenRows"); f.canvas.json.whole(f.rows.frozen) }
+    if f.cols.frozen > 0 { f.canvas.json.key("frozenCols"); f.canvas.json.whole(f.cols.frozen) }
+    f.canvas.length_if("dividerX", f.cols.divider)
+    f.canvas.length_if("dividerY", f.rows.divider)
+    f.canvas.indices("rowIndices", f.rows)
+    f.canvas.indices("colIndices", f.cols)
+    f.canvas.runs("hiddenRowSpans", bloodsheet.layout.hidden_rows(sheet))
+    f.canvas.runs("hiddenColSpans", bloodsheet.layout.hidden_cols(sheet))
+    f.canvas.offsets("rowOffsets", f.rows)
+    f.canvas.offsets("colOffsets", f.cols)
+    f.canvas.sizes("rowSizes", f.rows)
+    f.canvas.sizes("colSizes", f.cols)
+    f.canvas.json.close('}')
+}
+
+/// The cells in the window that are links.
+fn Frame.link_regions(mut f: Frame, book: bloodsheet.model.Workbook) {
+    let is_open = false
+    for link in book.sheets[f.sheet].hyperlinks {
+        let regions: Vec<bloodsheet.model.CellRange> = []
+        let is_done = false
+        // A link on a merged range counts for all of it, as long as the range is in the window.
+        if f.merge_at(link.range.start) is .Some(index) && f.scrolled.contains(index) && f.merges.ranges[index].start == link.range.start && !link.range.contains(f.merges.ranges[index].end) {
+            regions.push(f.merges.ranges[index])
+            is_done = f.merges.ranges[index].contains(link.range.end)
+        }
+        if !is_done && f.rows.shows(link.range.start.row, link.range.end.row) && f.cols.shows(link.range.start.col, link.range.end.col) { regions.push(link.range) }
+        for range in regions {
+            if !is_open { f.canvas.json.key("hyperlinks"); f.canvas.json.open('[') }
+            is_open = true
+            f.canvas.link_region(range, link)
+        }
+    }
+    if is_open { f.canvas.json.close(']') }
+}
+
+fn Canvas.link_region(mut c: Canvas, range: bloodsheet.model.CellRange, link: bloodsheet.model.Hyperlink) {
+    c.json.open('{')
+    c.json.key("top"); c.json.whole(range.start.row)
+    c.json.key("left"); c.json.whole(range.start.col)
+    c.json.key("bottom"); c.json.whole(range.end.row)
+    c.json.key("right"); c.json.whole(range.end.col)
+    c.word_if("externalTarget", link.target)
+    c.word_if("location", link.location)
+    c.word_if("tooltip", link.tooltip)
+    c.json.close('}')
+}

@@ -1,0 +1,164 @@
+/// Reads the texts of cells, and which of their letters look different from the others.
+namespace bloodsheet.read
+
+const MOST_RUNS: u64 = 100_000
+const MOST_RUNS_IN_TEXT: u64 = 4_096
+const MOST_FONT_NAME_BYTES: u64 = 8_388_608
+
+/// Takes texts apart into runs. A text with anything in it that isn't understood has none, and
+/// after too many runs in all, no more are kept.
+struct RunReader {
+    runs: Vec<bloodsheet.model.RichRun> = []
+    style: bloodsheet.model.RunStyle = bloodsheet.model.RunStyle {}
+    start: u64 = 0
+    count: u64 = 0
+    is_broken: bool = false
+    has_text: bool = false
+    has_style: bool = false
+    runs_left: u64 = MOST_RUNS
+    name_bytes_left: u64 = MOST_FONT_NAME_BYTES
+    is_spent: bool = false
+}
+
+/// Levels of tags inside a text: runs, what is in them, and what is in their style.
+const RUN_LEVEL: u64 = 1
+const PART_LEVEL: u64 = 2
+const STYLE_LEVEL: u64 = 3
+
+/// The text of a shared or inline string up to its closing tag, without hints on how to
+/// pronounce it.
+fn RunReader.read(mut runs: RunReader, mut r: Reader) -> str fails { BadWorkbook } {
+    let outside = r.depth - 1
+    let whole = ""
+    let hint_depth: u64 = 0
+    let is_in_run = false
+    runs.reset()
+    loop {
+        match r.next()? {
+            .Open => {
+                if hint_depth > 0 { continue }
+                let level = r.depth - outside - 1
+                let is_hint = r.is("rPh")
+                if level == RUN_LEVEL && r.is("r") { is_in_run = true; runs.begin(whole.len()) }
+                else if level == PART_LEVEL && is_in_run && r.is("rPr") && !runs.has_style && !runs.has_text { runs.has_style = true }
+                else if level == STYLE_LEVEL && is_in_run && runs.has_style && !is_hint && !r.is("phoneticPr") && !r.is("t") { runs.read_property(r)? }
+                else if !(level == RUN_LEVEL && (is_hint || r.is("phoneticPr"))) && !(level == PART_LEVEL && is_in_run && r.is("t") && !runs.has_text) { runs.is_broken = true }
+                if is_hint { hint_depth = r.depth } else if r.is("t") {
+                    if level == PART_LEVEL && is_in_run { runs.has_text = true }
+                    let text = without_x_escapes(r.inner_text()?)
+                    if whole == "" { whole = text } else { whole.push(text) }
+                }
+            }
+            .Text => { if hint_depth == 0 { whole.push(r.text()?); runs.is_broken = true } }
+            .Close => {
+                if r.depth == outside { return whole }
+                if r.depth < hint_depth { hint_depth = 0 }
+                if r.depth == outside + 1 {
+                    if is_in_run { runs.end(whole.len()) } else if !runs.has_text { runs.is_broken = true }
+                    is_in_run = false
+                }
+            }
+            .Done => return whole
+        }
+    }
+}
+
+fn RunReader.reset(mut runs: RunReader) {
+    if runs.runs.len() > 0 { runs.runs = [] }
+    runs.count = 0
+    runs.is_broken = false
+    runs.has_text = false
+}
+
+fn RunReader.begin(mut runs: RunReader, at: u64) {
+    runs.count += 1
+    if runs.runs_left == 0 { runs.is_spent = true }
+    if runs.is_spent || runs.count > MOST_RUNS_IN_TEXT { runs.is_broken = true } else if !runs.is_broken { runs.runs_left -= 1 }
+    runs.start = at
+    runs.style = bloodsheet.model.RunStyle {}
+    runs.has_text = false
+    runs.has_style = false
+}
+
+fn RunReader.end(mut runs: RunReader, at: u64) {
+    if !runs.has_text { runs.is_broken = true }
+    if !runs.is_broken { runs.runs.push(bloodsheet.model.RichRun { start: runs.start, end: at, style: std.mem.replace(mut runs.style, bloodsheet.model.RunStyle {}) }) }
+}
+
+/// The runs of the text just read, if it has any that make sense.
+fn RunReader.take(mut runs: RunReader) -> Option<Vec<bloodsheet.model.RichRun>> {
+    if runs.is_broken || runs.is_spent || runs.runs.len() == 0 { return .None }
+    .Some(std.mem.replace(mut runs.runs, []))
+}
+
+const RUN_PROPERTIES: [str; 8] = ["rFont", "sz", "b", "i", "strike", "u", "vertAlign", "color"]
+const COLOR_SOURCES: [str; 4] = ["rgb", "theme", "indexed", "auto"]
+
+fn RunReader.read_property(mut runs: RunReader, r: Reader) fails { BadWorkbook } {
+    let is_known = false
+    for name in RUN_PROPERTIES { if r.is(name) { is_known = true } }
+    if !is_known || runs.is_broken { return }
+    let is_understood = if r.is("color") { runs.read_color(r)? } else if r.attribute_count() > (if r.raw("val") is .Some(_) { 1 } else { 0 }) { false } else { runs.read_value(r)? }
+    if !is_understood { runs.is_broken = true }
+}
+
+/// Reads a property that has a single value. False if it makes no sense or comes twice.
+fn RunReader.read_value(mut runs: RunReader, r: Reader) -> bool fails { BadWorkbook } {
+    let value = r.attribute("val")?
+    if r.is("rFont") {
+        let .Some(name) = value else { return false }
+        if runs.style.name is .Some(_) { return false }
+        if name.len() > runs.name_bytes_left { runs.is_spent = true; return false }
+        runs.name_bytes_left -= name.len()
+        runs.style.name = .Some(name)
+        return true
+    }
+    if r.is("sz") {
+        let points = r.number("val") ?? 0.0
+        if runs.style.points is .Some(_) || !points.is_finite() || points <= 0.0 { return false }
+        runs.style.points = .Some(points)
+        return true
+    }
+    if r.is("u") {
+        if runs.style.underline is .Some(_) { return false }
+        runs.style.underline = bloodsheet.model.Underline.named(value ?? "single")
+        return runs.style.underline is .Some(_)
+    }
+    if r.is("vertAlign") {
+        if runs.style.height is .Some(_) { return false }
+        runs.style.height = height_named(value ?? "")
+        return runs.style.height is .Some(_)
+    }
+    let is_set = match value ?? "1" {
+        "1" | "true" => true
+        "0" | "false" => false
+        _ => return false
+    }
+    let had: Option<bool> = .None
+    if r.is("b") { had = runs.style.is_bold; runs.style.is_bold = .Some(is_set) }
+    if r.is("i") { had = runs.style.is_italic; runs.style.is_italic = .Some(is_set) }
+    if r.is("strike") { had = runs.style.is_struck; runs.style.is_struck = .Some(is_set) }
+    had is .None
+}
+
+fn height_named(name: str) -> Option<bloodsheet.model.RunHeight> {
+    match name {
+        "baseline" => .Some(.Normal)
+        "superscript" => .Some(.Raised)
+        "subscript" => .Some(.Lowered)
+        _ => .None
+    }
+}
+
+/// Reads a color, which has to come from exactly one source.
+fn RunReader.read_color(mut runs: RunReader, r: Reader) -> bool fails { BadWorkbook } {
+    let sources: u64 = 0
+    for name in COLOR_SOURCES { if r.raw(name) is .Some(_) { sources += 1 } }
+    let has_tint = r.raw("tint") is .Some(_)
+    let tint = r.number("tint") ?? (if has_tint { std.f64.NAN } else { 0.0 })
+    if runs.style.color is .Some(_) || sources != 1 || r.attribute_count() > sources + (if has_tint { 1 } else { 0 }) || !(tint >= -1.0 && tint <= 1.0) { return false }
+    let color: Option<bloodsheet.model.Color> = if r.attribute_or("auto", "")? == "true" { .Some(.Automatic) } else { r.color()? }
+    runs.style.color = color
+    let .Some(own) = color else { return false }
+    own is .Theme { .. } || tint == 0.0
+}

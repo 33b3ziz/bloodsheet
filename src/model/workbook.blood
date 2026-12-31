@@ -128,8 +128,10 @@ pub struct Table {
     pub columns: Vec<str>
     /// The part of the file it was read from.
     pub part: Option<str> = .None
-    /// What a table made here is to look like.
+    /// The name of the style a table made here is to have.
     pub style: Option<str> = .None
+    /// What its style shows of it, from the lowest part to the highest.
+    pub elements: Vec<TableElement> = []
 }
 
 pub struct Workbook {
@@ -146,6 +148,8 @@ pub struct Workbook {
     pub styles: Styles = Styles {}
     /// Every text in a cell, starting with the file's shared strings.
     pub texts: Vec<str> = []
+    /// The runs of the texts that have some, by their place in `texts`.
+    pub rich_texts: std.Map<u32, Vec<RichRun>> = std.Map.new()
     pub formulas: Vec<str> = []
     /// What happened to sheets, rows and columns since the file was read.
     pub moves: Vec<MoveRecord> = []
@@ -232,6 +236,11 @@ pub fn Sheet.set_value(mut sheet: Sheet, row: u32, col: u32, value: Value) -> bo
 /// The style a cell that isn't there takes from its row or column.
 pub fn Sheet.inherited_style(sheet: Sheet, row: u32, col: u32) -> Option<u32> {
     if sheet.row_styles.get_cloned(row) is .Some(style) { return .Some(style) }
+    sheet.col_style(col)
+}
+
+/// The style of cells in a column that say nothing themselves.
+pub fn Sheet.col_style(sheet: Sheet, col: u32) -> Option<u32> {
     for i in 0..sheet.col_styles.len() {
         let run = sheet.col_styles[sheet.col_styles.len() - 1 - i]
         if run.first <= col && col <= run.last { return .Some(run.style) }

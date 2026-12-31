@@ -52,6 +52,7 @@ struct SheetReader {
     shared: SharedFormulas = SharedFormulas {}
     has_seen_view: bool = false
     facts: FactsReader = FactsReader {}
+    runs: RunReader = RunReader {}
     rule_count: u32 = 0
     group: Option<bloodsheet.model.ConditionalFormat> = .None
     /// Cells with a type but no result that nevertheless hold something, by row and column.
@@ -127,7 +128,7 @@ fn SheetReader.open(mut s: SheetReader, mut r: Reader, relations: std.BTreeMap<s
     else if r.is("sheetFormatPr") { s.read_format(r) }
     else if r.is("sheetView") && !s.has_seen_view {
         s.has_seen_view = true
-        s.sheet.format.hides_gridlines = !r.flag("showGridLines", true)
+        s.sheet.format.hides_gridlines = is_off(r, "showGridLines")
     }
     else if r.depth == 2 && r.is("conditionalFormatting") { s.read_conditional_format(mut r)? }
     else if r.depth == 2 && r.is("autoFilter") { s.read_auto_filter(mut r)? }
@@ -282,10 +283,11 @@ fn SheetReader.read_cell_part(mut s: SheetReader, mut r: Reader, mut cell: OpenC
             if s.wrap_depth > 0 { book.needs_calculation = true }
         }
     } else if r.is("is") {
-        let text = read_text_item(mut r)?
+        let text = s.runs.read(mut r)?
         if cell.kind == .InlineText {
             if text != "" { cell.has_result = true }
             cell.value = pooled(text, mut book)
+            if s.runs.take() is .Some(runs) { let _ = book.rich_texts.put(book.texts.len().to_u32() - 1, runs) }
         }
     }
 }
@@ -340,31 +342,6 @@ fn SheetReader.keep(mut s: SheetReader, open: OpenCell) {
         cell.style = .Some(0)
     }
     s.sheet.set_cell(open.row, cell)
-}
-
-/// The text of a shared or inline string up to its closing tag, without hints on how to
-/// pronounce it.
-fn read_text_item(mut r: Reader) -> str fails { BadWorkbook } {
-    let outside = r.depth - 1
-    let whole = ""
-    let hint_depth: u64 = 0
-    loop {
-        match r.next()? {
-            .Open => {
-                if hint_depth > 0 { continue }
-                if r.is("rPh") { hint_depth = r.depth } else if r.is("t") {
-                    let text = without_x_escapes(r.inner_text()?)
-                    if whole == "" { whole = text } else { whole.push(text) }
-                }
-            }
-            .Text => { if hint_depth == 0 { whole.push(r.text()?) } }
-            .Close => {
-                if r.depth == outside { return whole }
-                if r.depth < hint_depth { hint_depth = 0 }
-            }
-            .Done => return whole
-        }
-    }
 }
 
 fn SheetReader.read_conditional_format(mut s: SheetReader, mut r: Reader) fails { BadWorkbook } {

@@ -1,0 +1,297 @@
+/// Draws the part of a sheet that a window or a sheet of paper shows.
+namespace bloodsheet.draw
+
+/// What drawing on paper needs to know.
+pub struct Paper {
+    pub metrics: bloodsheet.layout.PrintMetrics
+    pub has_gridlines: bool
+}
+
+/// What to draw, and how large.
+pub struct Request {
+    pub sheet: u32
+    pub viewport: bloodsheet.layout.Viewport
+    /// The most cells to draw.
+    pub most_cells: u64
+    pub factor: f32 = 1.0
+    /// Set for drawing on paper rather than on a screen.
+    pub paper: Option<Paper> = .None
+    /// What conditional formats change about cells, by row and column.
+    pub effects: std.BTreeMap<(u32, u32), bloodsheet.model.StyleChange> = std.BTreeMap.new()
+}
+
+/// Where a cell or the merged range it stands for is: whole, and as far as it can be seen.
+@derive(Copy)
+struct CellBox {
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    /// The height of all its rows, wherever they are.
+    whole_height: f32
+    clip: Rect
+}
+
+fn box_of(col: bloodsheet.layout.Stretch, row: bloodsheet.layout.Stretch, whole_height: f32) -> CellBox {
+    CellBox {
+        x: col.raw_start, y: row.raw_start, w: col.raw_end - col.raw_start, h: row.raw_end - row.raw_start, whole_height
+        clip: Rect { x: col.start, y: row.start, w: col.end - col.start, h: row.end - row.start }
+    }
+}
+
+/// A cell in the window.
+@derive(Copy)
+struct Seen {
+    look: u32
+    is_there: bool
+}
+
+/// A cell that has something of its own to draw.
+@derive(Copy)
+struct Anchor {
+    at: bloodsheet.model.CellRef
+    cell: bloodsheet.model.Cell
+    look: u32
+    merge: Option<u64>
+    room: CellBox
+}
+
+/// A merged range whose first cell is scrolled out of the window.
+@derive(Copy)
+struct ScrolledMerge {
+    /// The first of its cells in the window.
+    first: bloodsheet.model.CellRef
+    room: CellBox
+}
+
+/// Everything about a drawing while it is made.
+struct Frame {
+    canvas: Canvas
+    sheet: u64
+    grid: bloodsheet.layout.Grid
+    rows: bloodsheet.layout.Axis
+    cols: bloodsheet.layout.Axis
+    looks: Looks
+    /// The cells in the window, row by row.
+    seen: Vec<Seen> = []
+    merges: RangeIndex
+    links: RangeIndex
+    scrolled: std.Map<u64, ScrolledMerge> = std.Map.new()
+    anchors: Vec<Anchor> = []
+    display: bloodsheet.format.Display
+    effects: std.BTreeMap<(u32, u32), bloodsheet.model.StyleChange>
+    paper: Option<Paper>
+    /// How far one step of indentation goes in.
+    indent: f32
+    /// The font of cells that name none.
+    family: str
+    link_color: u32
+}
+
+const GRIDLINE_COLOR: u32 = 0xd4d4d4
+const DIVIDER_COLOR: u32 = 0x8a8a8a
+const DIVIDER_WIDTH: f32 = 2.0
+/// Where the theme has the color of links.
+const LINK_SLOT: u64 = 10
+
+/// What drawing borrows, and gives back for the next time.
+pub struct Kept {
+    pub grid: bloodsheet.layout.Grid
+    pub display: bloodsheet.format.Display
+}
+
+/// Draws a sheet and writes it as JSON.
+pub fn draw_sheet(book: bloodsheet.model.Workbook, mut request: Request, mut kept: Kept, mut json: bloodsheet.api.JsonWriter) {
+    let frame = Frame.of(book, mut request, mut kept)
+    let viewport = request.viewport
+    std.mem.swap(mut frame.canvas.json, mut json)
+    frame.canvas.json.open('{')
+    frame.canvas.length("width", viewport.width)
+    frame.canvas.length("height", viewport.height)
+    frame.canvas.json.key("commands")
+    frame.canvas.json.open('[')
+    frame.canvas.fill_rect(Rect { x: 0.0, y: 0.0, w: viewport.width, h: viewport.height }, PAPER_COLOR, .None)
+    frame.draw(book, viewport)
+    frame.canvas.json.close(']')
+    frame.grid_facts(book)
+    frame.link_regions(book)
+    frame.canvas.mark_if("truncated", frame.rows.is_cut)
+    frame.canvas.json.close('}')
+    std.mem.swap(mut frame.canvas.json, mut json)
+    std.mem.swap(mut frame.grid, mut kept.grid)
+    std.mem.swap(mut frame.display, mut kept.display)
+}
+
+fn Frame.of(book: bloodsheet.model.Workbook, mut request: Request, mut kept: Kept) -> Frame {
+    let sheet = book.sheets[request.sheet.to_u64()]
+    let grid = std.mem.replace(mut kept.grid, bloodsheet.layout.Grid.none())
+    let window = if request.paper is .Some(_) { bloodsheet.layout.paper_window(sheet, grid, request.viewport) } else { bloodsheet.layout.screen_window(sheet, grid, request.viewport, request.most_cells) }
+    let bloodsheet.layout.Window { rows, cols } = window
+    let paper = std.mem.replace(mut request.paper, .None)
+    let frame = Frame {
+        canvas: Canvas { factor: request.factor }
+        sheet: request.sheet.to_u64()
+        grid
+        looks: Looks { tables: styled_tables(book, request.sheet) }
+        merges: RangeIndex.of(sheet.merges.clone(), rows)
+        links: RangeIndex.of([link.range for link in sheet.hyperlinks], rows)
+        rows, cols
+        display: std.mem.replace(mut kept.display, bloodsheet.format.Display {})
+        effects: std.mem.replace(mut request.effects, std.BTreeMap.new())
+        indent: if paper is .Some(own) { bloodsheet.layout.printed_indent(own.metrics) } else { bloodsheet.layout.screen_indent(book.styles) }
+        family: if paper is .Some(own) { own.metrics.family.clone() } else { bloodsheet.layout.usual_family(book.styles) }
+        paper
+        link_color: book.styles.palette.theme[LINK_SLOT]
+    }
+    frame.look_around(book)
+    frame.find_scrolled_merges(book)
+    frame.find_anchors(book)
+    frame
+}
+
+/// Draws from the back to the front.
+fn Frame.draw(mut f: Frame, book: bloodsheet.model.Workbook, viewport: bloodsheet.layout.Viewport) {
+    let has_gridlines = if f.paper is .Some(paper) { paper.has_gridlines } else { !book.sheets[f.sheet].format.hides_gridlines }
+    let is_paper = f.paper is .Some(_)
+    if is_paper {
+        if has_gridlines { f.gridlines() }
+        f.blank_merges(book)
+    }
+    f.inherited_fills(book)
+    f.own_fills()
+    f.conditional_fills()
+    if !is_paper && has_gridlines { f.gridlines() }
+    if is_paper && has_gridlines { f.paper_edge(viewport) }
+    f.inherited_borders(book)
+    for i in 0..f.anchors.len() { f.borders(book, f.anchors[i].at, f.anchors[i].look, f.anchors[i].merge, f.anchors[i].room) }
+    for i in 0..f.anchors.len() { f.cell_text(book, f.anchors[i]) }
+    f.link_labels(book)
+    f.dividers(viewport)
+}
+
+/// The lines between what is frozen and what scrolls.
+fn Frame.dividers(mut f: Frame, viewport: bloodsheet.layout.Viewport) {
+    let height = if f.rows.is_cut { if f.rows.tracks.len() == 0 { 0.0 } else { f.rows.tracks[f.rows.tracks.len() - 1].end } } else { viewport.height }
+    let stroke = Stroke { width: DIVIDER_WIDTH, color: DIVIDER_COLOR }
+    if f.cols.divider is .Some(x) { f.canvas.line((x, 0.0), (x, height), stroke) }
+    if f.rows.divider is .Some(y) && y < height { f.canvas.line((0.0, y), (viewport.width, y), stroke) }
+}
+
+/// Works out the look of every cell in the window.
+fn Frame.look_around(mut f: Frame, book: bloodsheet.model.Workbook) {
+    let sheet = book.sheets[f.sheet]
+    // Cells that aren't there look like their row, or else like their column.
+    let col_styles: Vec<Option<u32>> = [sheet.col_style(track.index) for track in f.cols.tracks]
+    f.seen.reserve(f.rows.tracks.len() * f.cols.tracks.len())
+    for row in f.rows.tracks {
+        let row_style = sheet.row_styles.get_cloned(row.index)
+        let place = sheet.first_row_from(row.index)
+        let has_cells = place < sheet.rows.len() && sheet.rows[place].row == row.index
+        let next = if has_cells && f.cols.tracks.len() > 0 { sheet.rows[place].first_cell_from(f.cols.tracks[0].index) } else { 0 }
+        for i in 0..f.cols.tracks.len() {
+            let at = bloodsheet.model.CellRef { row: row.index, col: f.cols.tracks[i].index }
+            let style = if row_style is .Some(_) { row_style } else { col_styles[i] }
+            let is_there = false
+            if has_cells {
+                let cells = sheet.rows[place].cells.view_of()
+                while next < cells.len() && cells[next].col < at.col { next += 1 }
+                if next < cells.len() && cells[next].col == at.col {
+                    is_there = true
+                    style = cells[next].style
+                }
+            }
+            f.seen.push(Seen { look: f.looks.of_cell(book.styles, style, at), is_there })
+        }
+    }
+}
+
+/// The look of any cell, in the window or not.
+fn Frame.look_at(mut f: Frame, book: bloodsheet.model.Workbook, at: bloodsheet.model.CellRef) -> u32 {
+    if f.rows.track_of(at.row) is .Some(row) && f.cols.track_of(at.col) is .Some(col) { return f.seen[row * f.cols.tracks.len() + col].look }
+    f.looks.of_cell(book.styles, book.sheets[f.sheet].effective_style(at.row, at.col), at)
+}
+
+/// The merged range that a cell is in.
+fn Frame.merge_at(f: Frame, at: bloodsheet.model.CellRef) -> Option<u64> { if f.merges.ranges.len() == 0 { .None } else { f.merges.at(f.rows.track_of(at.row), at) } }
+
+/// Where a cell is, together with those it is merged with.
+fn Frame.room_at(f: Frame, at: bloodsheet.model.CellRef, merge: Option<u64>) -> Option<CellBox> {
+    if merge is .Some(index) && f.merges.ranges[index].start == at && f.scrolled.get_cloned(index) is .Some(scrolled) { return .Some(scrolled.room) }
+    f.room_in_view(at, merge)
+}
+
+fn Frame.room_in_view(f: Frame, at: bloodsheet.model.CellRef, merge: Option<u64>) -> Option<CellBox> {
+    let end = if merge is .Some(index) { f.merges.ranges[index].end } else { at }
+    let col = f.cols.stretch(f.grid.cols, at.col, end.col)?
+    let row = f.rows.stretch(f.grid.rows, at.row, end.row)?
+    .Some(box_of(col, row, f.grid.rows.start(end.row + 1) - f.grid.rows.start(at.row)))
+}
+
+/// Finds the merged ranges that begin before the scrolled part of the window and show something.
+fn Frame.find_scrolled_merges(mut f: Frame, book: bloodsheet.model.Workbook) {
+    if f.paper is .Some(_) || f.merges.ranges.len() == 0 { return }
+    let row = f.rows.scrolled_line()
+    let col = f.cols.scrolled_line()
+    if (row is .None && col is .None) || f.rows.tracks.len() == 0 || f.cols.tracks.len() == 0 { return }
+    let sheet = book.sheets[f.sheet]
+    for i in 0..f.merges.ranges.len() {
+        let range = f.merges.ranges[i]
+        let crosses = (row is .Some(line) && range.start.row <= line && line <= range.end.row) || (col is .Some(line) && range.start.col <= line && line <= range.end.col)
+        if !crosses || !f.rows.shows(range.start.row, range.end.row) || !f.cols.shows(range.start.col, range.end.col) { continue }
+        if sheet.hides_row(range.start.row) || sheet.hides_col(range.start.col) || !f.has_something(book, range.start) { continue }
+        if f.scrolled_merge(range) is .Some(found) { let _ = f.scrolled.put(i, found) }
+    }
+}
+
+/// Whether there is anything to draw in a merged range that starts at `at`.
+fn Frame.has_something(mut f: Frame, book: bloodsheet.model.Workbook, at: bloodsheet.model.CellRef) -> bool {
+    let sheet = book.sheets[f.sheet]
+    if sheet.cell(at.row, at.col) is .Some(_) { return true }
+    for link in sheet.hyperlinks { if link.range.start == at { return true } }
+    let look = f.look_at(book, at)
+    f.looks.list[look.to_u64()].shows_blank()
+}
+
+fn Frame.scrolled_merge(f: Frame, range: bloodsheet.model.CellRange) -> Option<ScrolledMerge> {
+    if f.grid.rows.size(range.start.row) <= 0.0 || f.grid.cols.size(range.start.col) <= 0.0 { return .None }
+    let (first_row, row) = f.rows.scrolled_stretch(f.grid.rows, range.start.row, range.end.row)?
+    let (first_col, col) = f.cols.scrolled_stretch(f.grid.cols, range.start.col, range.end.col)?
+    let first = bloodsheet.model.CellRef { row: first_row, col: first_col }
+    if first == range.start { return .None }
+    .Some(ScrolledMerge { first, room: box_of(col, row, f.grid.rows.start(range.end.row + 1) - f.grid.rows.start(range.start.row)) })
+}
+
+/// Lists the cells to draw, from top to bottom and from left to right.
+fn Frame.find_anchors(mut f: Frame, book: bloodsheet.model.Workbook) {
+    let sheet = book.sheets[f.sheet]
+    let width = f.cols.tracks.len()
+    for i in 0..f.seen.len() {
+        if !f.seen[i].is_there { continue }
+        let at = bloodsheet.model.CellRef { row: f.rows.tracks[i / width].index, col: f.cols.tracks[i % width].index }
+        let merge = f.merge_at(at)
+        if merge is .Some(index) && f.merges.ranges[index].start != at { continue }
+        f.add_anchor(sheet, at, merge, f.seen[i].look)
+    }
+    let count = f.anchors.len()
+    // Merged ranges can show although their first cell doesn't.
+    for i in 0..f.merges.ranges.len() {
+        let range = f.merges.ranges[i]
+        if f.is_in_window(range.start) || !f.rows.shows(range.start.row, range.end.row) || !f.cols.shows(range.start.col, range.end.col) { continue }
+        let is_drawn = f.paper is .Some(_) || f.scrolled.contains(i) || sheet.hides_row(range.start.row) || sheet.hides_col(range.start.col)
+        if is_drawn { f.add_anchor(sheet, range.start, .Some(i), f.look_at(book, range.start)) }
+    }
+    if f.anchors.len() > count { std.slice.sort_by(mut f.anchors, { a, b => in_reading_order(a.at, b.at) }) }
+}
+
+fn in_reading_order(a: bloodsheet.model.CellRef, b: bloodsheet.model.CellRef) -> std.Ordering {
+    if a.row != b.row { return if a.row < b.row { .Less } else { .Greater } }
+    if a.col < b.col { .Less } else if a.col > b.col { .Greater } else { .Equal }
+}
+
+fn Frame.is_in_window(f: Frame, at: bloodsheet.model.CellRef) -> bool { f.rows.track_of(at.row) is .Some(_) && f.cols.track_of(at.col) is .Some(_) }
+
+fn Frame.add_anchor(mut f: Frame, sheet: bloodsheet.model.Sheet, at: bloodsheet.model.CellRef, merge: Option<u64>, look: u32) {
+    let .Some(cell) = sheet.cell(at.row, at.col) else { return }
+    let .Some(room) = f.room_at(at, merge) else { return }
+    f.anchors.push(Anchor { at, cell, look, merge, room })
+}

@@ -146,6 +146,7 @@ fn Session.check_table(s: Session, sheet: u32, table: NewTable) fails { BadEdit 
 fn Session.add_table(mut s: Session, sheet: u32, table: NewTable, mut steps: Vec<Restore>) fails { BadEdit } {
     s.check_sheet(sheet)?
     s.check_table(sheet, table)?
+    let elements = s.new_table_look(table.style)?
     let columns = s.captions(sheet, table)?
     let range = plain_range(table.range)
     steps.push(.Tables { tables: s.book.tables.clone() })
@@ -159,7 +160,16 @@ fn Session.add_table(mut s: Session, sheet: u32, table: NewTable, mut steps: Vec
             steps.push(s.swap_cell(sheet, at.row, at.col, .Some(bloodsheet.model.Cell { col: at.col, style, value })))
         }
     }
-    s.book.tables.push(bloodsheet.model.Table { name: table.name.clone(), sheet, range, header_rows: if table.has_header { 1 } else { 0 }, total_rows: if table.has_totals { 1 } else { 0 }, columns, style: table.style.clone() })
+    s.book.tables.push(bloodsheet.model.Table { name: table.name.clone(), sheet, range, header_rows: if table.has_header { 1 } else { 0 }, total_rows: if table.has_totals { 1 } else { 0 }, columns, style: table.style.clone(), elements })
+}
+
+const NEW_TABLE_PARTS: u32 = bloodsheet.model.WHOLE_TABLE | bloodsheet.model.HEADER_ROW | bloodsheet.model.TOTAL_ROW | bloodsheet.model.ROW_STRIPES
+
+/// What a new table shows of the style it is to have.
+fn Session.new_table_look(s: Session, style: Option<str>) -> Vec<bloodsheet.model.TableElement> fails { BadEdit } {
+    let .Some(name) = style else { return [] }
+    let .Some(elements) = bloodsheet.model.preset_table_style(name, s.book.styles.palette) else { fail BadEdit { reason: "${bloodsheet.model.quoted(name)} is not a built-in table style" } }
+    [element for element in elements if element.part & NEW_TABLE_PARTS != 0 && element.change != (bloodsheet.model.StyleChange {})]
 }
 
 /// What the columns of a new table are called: what is in its first row, made different where

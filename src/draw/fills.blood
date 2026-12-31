@@ -1,0 +1,84 @@
+/// The backgrounds of cells.
+namespace bloodsheet.draw
+
+/// Where patterns start for a cell, so that they move with it.
+fn Frame.origin_at(f: Frame, at: bloodsheet.model.CellRef) -> (f32, f32) { (if at.col < f.cols.frozen { 0.0 } else { -f.cols.scroll }, if at.row < f.rows.frozen { 0.0 } else { -f.rows.scroll }) }
+
+/// Cells below each other that are filled alike.
+@derive(Copy)
+struct FillRun {
+    start: f32
+    end: f32
+    last: u32
+    paint: Paint
+    origin: f32
+}
+
+/// Fills the cells that aren't there but look like their row, column or table.
+fn Frame.inherited_fills(mut f: Frame, book: bloodsheet.model.Workbook) {
+    let sheet = book.sheets[f.sheet]
+    let usual = f.looks.plain(book.styles, .None)
+    if sheet.col_styles.len() == 0 && sheet.row_styles.len() == 0 && f.looks.tables.len() == 0 && f.looks.list[usual.to_u64()].fill == .None { return }
+    for i in 0..f.cols.tracks.len() { f.fill_column(i) }
+    for i in 0..f.merges.ranges.len() {
+        let at = f.merges.ranges[i].start
+        if f.is_in_window(at) || sheet.cell(at.row, at.col) is .Some(_) { continue }
+        let .Some(room) = f.room_at(at, .Some(i)) else { continue }
+        let look = f.look_at(book, at)
+        f.canvas.paint(room.clip, f.looks.list[look.to_u64()].fill, f.origin_at(at))
+    }
+}
+
+fn Frame.fill_column(mut f: Frame, place: u64) {
+    let col = f.cols.tracks[place]
+    let left = if col.is_frozen { 0.0 } else { -f.cols.scroll }
+    let run: Option<FillRun> = .None
+    for i in 0..f.rows.tracks.len() {
+        let row = f.rows.tracks[i]
+        let at = bloodsheet.model.CellRef { row: row.index, col: col.index }
+        let merge = f.merge_at(at)
+        let seen = f.seen[i * f.cols.tracks.len() + place]
+        let is_inside = merge is .Some(index) && f.merges.ranges[index].start != at
+        let paint: Paint = if seen.is_there || is_inside { .None } else { f.looks.list[seen.look.to_u64()].fill }
+        let top = if row.is_frozen { 0.0 } else { -f.rows.scroll }
+        if run is .Some(open) {
+            let goes_on = paint == open.paint && row.index == open.last + 1 && merge is .None && (paint is .Plain { .. } || open.origin == top)
+            if goes_on { run = .Some(FillRun { end: row.end, last: row.index, ..open }); continue }
+            f.fill_run(col, open, left)
+            run = .None
+        }
+        if paint == .None { continue }
+        if merge is .Some(_) {
+            if f.room_at(at, merge) is .Some(room) { f.canvas.paint(room.clip, paint, (left, top)) }
+        } else { run = .Some(FillRun { start: row.start, end: row.end, last: row.index, paint, origin: top }) }
+    }
+    if run is .Some(open) && open.end > open.start { f.fill_run(col, open, left) }
+}
+
+fn Frame.fill_run(mut f: Frame, col: bloodsheet.layout.Track, run: FillRun, left: f32) { f.canvas.paint(Rect { x: col.start, y: run.start, w: col.end - col.start, h: run.end - run.start }, run.paint, (left, run.origin)) }
+
+fn Frame.own_fills(mut f: Frame) {
+    for anchor in f.anchors { f.canvas.paint(anchor.room.clip, f.looks.list[anchor.look.to_u64()].fill, f.origin_at(anchor.at)) }
+}
+
+/// Fills cells the way conditional formats ask for.
+fn Frame.conditional_fills(mut f: Frame) {
+    for (place, change) in f.effects.entries_cloned() {
+        let .Some(color) = change.fill else { continue }
+        let at = bloodsheet.model.CellRef { row: place.0, col: place.1 }
+        let merge = f.merge_at(at)
+        if merge is .Some(index) && f.merges.ranges[index].start != at { continue }
+        if f.room_at(at, merge) is .Some(room) { f.canvas.fill_rect(room.clip, color, .None) }
+    }
+}
+
+/// On paper, gridlines run below merged cells, which cover them.
+fn Frame.blank_merges(mut f: Frame, book: bloodsheet.model.Workbook) {
+    let .Some(paper) = f.paper else { return }
+    let inset = SCREEN_DPI / paper.metrics.dpi / 2.0
+    for i in 0..book.sheets[f.sheet].merges.len() {
+        let .Some(room) = f.room_at(f.merges.ranges[i].start, .Some(i)) else { continue }
+        let inner = Rect { x: room.x + inset, y: room.y + inset, w: std.f32.max(room.w - 2.0 * inset, 0.0), h: std.f32.max(room.h - 2.0 * inset, 0.0) }
+        f.canvas.fill_rect(inner, PAPER_COLOR, .Some(room.clip))
+    }
+}

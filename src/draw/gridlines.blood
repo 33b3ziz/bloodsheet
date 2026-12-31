@@ -1,0 +1,130 @@
+/// The lines between cells.
+namespace bloodsheet.draw
+
+pub const SCREEN_DPI: f32 = 96.0
+
+/// A place where a gridline can run: before the row or column `index`.
+@derive(Copy)
+struct Boundary {
+    index: u32
+    position: f32
+    is_frozen: bool
+}
+
+/// A part of a gridline.
+@derive(Copy)
+struct Piece {
+    from: f32
+    to: f32
+}
+
+/// Cells merged along a gridline's own direction and across it.
+@derive(Copy)
+struct Cover {
+    first: u32
+    last: u32
+    first_across: u32
+    last_across: u32
+}
+
+fn boundaries_of(axis: bloodsheet.layout.Axis) -> Vec<Boundary> {
+    if axis.tracks.len() == 0 { return [] }
+    let first = axis.tracks[0]
+    let found: Vec<Boundary> = [Boundary { index: first.index, position: first.start, is_frozen: first.is_frozen }]
+    for track in axis.tracks { found.push(Boundary { index: track.index + 1, position: track.end, is_frozen: track.is_frozen }) }
+    found
+}
+
+/// From the start of the first row or column to the end of the last.
+fn extent_of(axis: bloodsheet.layout.Axis) -> Piece {
+    let count = axis.tracks.len()
+    if count == 0 { return Piece { from: 0.0, to: 0.0 } }
+    Piece { from: axis.tracks[0].start, to: axis.tracks[count - 1].end }
+}
+
+/// Where the frozen and the scrolled part of a window show something of `first` to `last`.
+fn pieces_in(axis: bloodsheet.layout.Axis, sizes: bloodsheet.layout.Sizes, first: u32, last: u32) -> Vec<Piece> {
+    let split = axis.frozen_tracks()
+    let pieces: Vec<Piece> = []
+    let parts: Vec<(u64, u64)> = [(0, split), (split, axis.tracks.len())]
+    for (from, to) in parts {
+        if from == to { continue }
+        let start = axis.tracks[from]
+        let end = axis.tracks[to - 1]
+        if first > end.index || last < start.index { continue }
+        let scroll = if start.is_frozen { 0.0 } else { axis.scroll }
+        let lower = std.f32.max(sizes.start(std.num.max(first, start.index)) - scroll, start.start)
+        let upper = std.f32.min(sizes.start(std.num.min(last, end.index) + 1) - scroll, end.end)
+        if upper > lower { pieces.push(Piece { from: lower, to: upper }) }
+    }
+    pieces
+}
+
+/// The pieces of each gridline that merged cells cover, in order.
+fn covered_pieces(lines: Vec<Boundary>, axis: bloodsheet.layout.Axis, sizes: bloodsheet.layout.Sizes, covers: Vec<Cover>, across: bloodsheet.layout.Axis, across_sizes: bloodsheet.layout.Sizes) -> Vec<Vec<Piece>> {
+    let covered: Vec<Vec<Piece>> = [[] for _ in lines]
+    for cover in covers {
+        let pieces = pieces_in(across, across_sizes, cover.first_across, cover.last_across)
+        if pieces.len() == 0 { continue }
+        let lower = sizes.start(cover.first)
+        let upper = sizes.start(cover.last + 1)
+        for i in 0..lines.len() {
+            let line = lines[i]
+            if line.index <= cover.first { continue }
+            if line.index > cover.last { break }
+            let scroll = if line.is_frozen { 0.0 } else { axis.scroll }
+            if lower - scroll < line.position && line.position < upper - scroll { for piece in pieces { covered[i].push(piece) } }
+        }
+    }
+    for i in 0..covered.len() { if covered[i].len() > 1 { std.slice.sort_by(mut covered[i], { a, b => if a.from < b.from { .Less } else if a.from > b.from { .Greater } else { .Equal } }) } }
+    covered
+}
+
+/// What is left of a line without the pieces that are covered.
+fn left_over(whole: Piece, covered: Vec<Piece>) -> Vec<Piece> {
+    if covered.len() == 0 { return [whole] }
+    let left: Vec<Piece> = []
+    let from = whole.from
+    for piece in covered {
+        if piece.from >= whole.to { break }
+        if piece.to <= from { continue }
+        if piece.from > from { left.push(Piece { from, to: piece.from }) }
+        from = piece.to
+    }
+    if from < whole.to { left.push(Piece { from, to: whole.to }) }
+    left
+}
+
+fn Frame.gridlines(mut f: Frame) {
+    if f.rows.is_past_end(f.grid.rows) || f.cols.is_past_end(f.grid.cols) { return }
+    let dpi = if f.paper is .Some(paper) { paper.metrics.dpi } else { SCREEN_DPI }
+    let stroke = Stroke { width: SCREEN_DPI / dpi, color: if f.paper is .Some(_) { TEXT_COLOR } else { GRIDLINE_COLOR } }
+    // On paper, lines run through the middle of a printer's dots.
+    let shift = if f.paper is .Some(_) { stroke.width / 2.0 } else { 0.0 }
+    let shown = [range for range in f.merges.ranges if f.rows.shows(range.start.row, range.end.row) && f.cols.shows(range.start.col, range.end.col)]
+    let upright = boundaries_of(f.cols)
+    let gaps = covered_pieces(upright, f.cols, f.grid.cols, [Cover { first: range.start.col, last: range.end.col, first_across: range.start.row, last_across: range.end.row } for range in shown], f.rows, f.grid.rows)
+    for i in 0..upright.len() {
+        let x = upright[i].position + shift
+        for piece in left_over(extent_of(f.rows), gaps[i]) { f.canvas.line((x, piece.from + shift), (x, piece.to + shift), stroke) }
+    }
+    let level = boundaries_of(f.rows)
+    gaps = covered_pieces(level, f.rows, f.grid.rows, [Cover { first: range.start.row, last: range.end.row, first_across: range.start.col, last_across: range.end.col } for range in shown], f.cols, f.grid.cols)
+    for i in 0..level.len() {
+        let y = level[i].position + shift
+        for piece in left_over(extent_of(f.cols), gaps[i]) { f.canvas.line((piece.from + shift, y), (piece.to + shift, y), stroke) }
+    }
+}
+
+/// The lines around a sheet of paper that has gridlines.
+fn Frame.paper_edge(mut f: Frame, viewport: bloodsheet.layout.Viewport) {
+    let .Some(paper) = f.paper else { return }
+    let stroke = Stroke { width: SCREEN_DPI / paper.metrics.dpi, color: TEXT_COLOR }
+    let near = stroke.width / 2.0
+    let right = viewport.width + near
+    let bottom = viewport.height + near
+    f.canvas.line((near, near), (right, near), stroke)
+    f.canvas.line((near, near), (near, bottom), stroke)
+    f.canvas.line((near, bottom), (right, bottom), stroke)
+    f.canvas.line((right, near), (right, bottom), stroke)
+}

@@ -16,7 +16,7 @@ fn JsonWriter.value(mut json: JsonWriter, book: bloodsheet.model.Workbook, conte
 
 /// Every cell with something in it.
 pub fn dump_cells(book: bloodsheet.model.Workbook) -> str {
-    let display = Display {}
+    let display = bloodsheet.format.Display {}
     let shadowed = bloodsheet.formula.ShadowedFunctions.of(book.names)
     let json = JsonWriter {}
     json.open('[')

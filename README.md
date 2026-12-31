@@ -22,7 +22,8 @@ their formulas, changes cells and how they look, and saves them.
 | Filters, conditional formats, new tables, filling and moving ranges | done, checked against the original |
 | Changing charts, copying formats | not started |
 | Saving without losing anything the engine doesn't know | done for everything that can be changed |
-| Drawing sheets | not started |
+| Drawing sheets: cells, borders, tables, formatted text, links | done, checked against the original |
+| Drawing conditional formats, charts, pictures, printed pages | not started |
 | Text and Markdown export | not started |
 | Working together on one sheet | not started |
 | WebAssembly build and the JavaScript package | not started |
@@ -71,6 +72,9 @@ STRUCTURE=6 node parity/edits.mjs build/bloodsheet 1 6 /tmp/plain/*.xlsx
 # The calls of the API
 node parity/calls.mjs build/bloodsheet 1 100 /tmp/books/*.xlsx
 EDITS=0.5 node parity/calls.mjs build/bloodsheet 1 40 /tmp/books/*.xlsx  # half of them change something
+
+# What sheets look like
+node parity/drawings.mjs build/bloodsheet 1 6 /tmp/looks/*.xlsx
 
 # How long both take
 node parity/speed.mjs build/bloodsheet /tmp/speed 20000

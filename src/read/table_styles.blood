@@ -1,0 +1,93 @@
+/// Reads how a workbook's tables look: which style each names, and the styles it defines itself.
+namespace bloodsheet.read
+
+/// The style a table names, and what it shows of it.
+struct TableLook {
+    /// Which of the workbook's tables it is.
+    table: u64
+    style: str
+    shown: bloodsheet.model.ShownParts
+}
+
+fn table_look(r: Reader) -> Option<TableLook> fails { BadWorkbook } {
+    let .Some(style) = r.attribute("name")? else { return .None }
+    .Some(TableLook { table: 0, style, shown: bloodsheet.model.ShownParts {
+        has_first_column: r.flag("showFirstColumn", false)
+        has_last_column: r.flag("showLastColumn", false)
+        has_row_stripes: r.flag("showRowStripes", false)
+        has_column_stripes: r.flag("showColumnStripes", false)
+    } })
+}
+
+struct NamedTableStyle {
+    name: str
+    elements: Vec<bloodsheet.model.TableElement> = []
+}
+
+/// Gives the tables of a workbook the parts of their styles.
+fn settle_table_looks(mut book: bloodsheet.model.Workbook, looks: Vec<TableLook>, styles: [u8]) fails { BadWorkbook } {
+    if looks.len() == 0 { return }
+    let defined = read_table_styles(styles, book.styles.changes)?
+    let known: std.Map<str, Vec<bloodsheet.model.TableElement>> = std.Map.new()
+    for look in looks {
+        if !known.contains(look.style) { let _ = known.put(look.style.clone(), elements_of(look.style, defined, book.styles.palette)) }
+        if known.get_view(look.style) is .Some(elements) { book.tables[look.table].elements = look.shown.choose(elements) }
+    }
+}
+
+/// The parts of a style, the workbook's own before Excel's, from the lowest to the highest.
+fn elements_of(name: str, defined: Vec<NamedTableStyle>, palette: bloodsheet.model.Palette) -> Vec<bloodsheet.model.TableElement> {
+    let found: Vec<bloodsheet.model.TableElement> = []
+    let is_defined = for style in defined {
+        if style.name != name || style.elements.len() == 0 { continue }
+        found = style.elements.clone()
+        break true
+    } else { false }
+    if !is_defined { found = bloodsheet.model.preset_table_style(name, palette) ?? [] }
+    let painted: u32 = 0
+    for element in found { if element.change != (bloodsheet.model.StyleChange {}) { painted |= element.part } }
+    let kept: Vec<bloodsheet.model.TableElement> = []
+    let bits: u32 = 0
+    // The first of each part that changes anything counts. A wide stripe that changes nothing
+    // still keeps its room.
+    for element in found {
+        let counts = element.change != (bloodsheet.model.StyleChange {}) || (is_wide_stripe(element) && painted & element.part == 0)
+        if !counts || bits & element.part != 0 { continue }
+        bits |= element.part
+        kept.push(element)
+    }
+    std.slice.sort_by(mut kept, { a, b => if a.part < b.part { .Less } else if a.part > b.part { .Greater } else { .Equal } })
+    kept
+}
+
+fn is_wide_stripe(element: bloodsheet.model.TableElement) -> bool { element.size > 1 && element.part & (bloodsheet.model.ROW_STRIPES | bloodsheet.model.COLUMN_STRIPES) != 0 }
+
+fn read_table_styles(part: [u8], changes: Vec<bloodsheet.model.StyleChange>) -> Vec<NamedTableStyle> fails { BadWorkbook } {
+    let styles: Vec<NamedTableStyle> = []
+    if part.len() == 0 { return styles }
+    let r = Reader.over(part)
+    let is_open = false
+    loop {
+        match r.next()? {
+            .Open => {
+                if r.is("tableStyle") {
+                    let name = r.attribute("name")?
+                    is_open = styles.len() < MOST_STYLES && r.flag("table", true) && name is .Some(_)
+                    if is_open { styles.push(NamedTableStyle { name: name ?? "" }) }
+                } else if is_open && r.is("tableStyleElement") {
+                    if table_element(r, changes)? is .Some(element) && styles[styles.len() - 1].elements.len() < MOST_STYLES { styles[styles.len() - 1].elements.push(element) }
+                }
+            }
+            .Close => { if r.is("tableStyle") { is_open = false } }
+            .Text => ()
+            .Done => return styles
+        }
+    }
+}
+
+fn table_element(r: Reader, changes: Vec<bloodsheet.model.StyleChange>) -> Option<bloodsheet.model.TableElement> fails { BadWorkbook } {
+    let .Some(part) = bloodsheet.model.table_part(r.attribute_or("type", "")?) else { return .None }
+    let change = bloodsheet.model.StyleChange {}
+    if r.whole("dxfId") is .Some(id) && id.to_u64() < changes.len() { change = changes[id.to_u64()] }
+    .Some(bloodsheet.model.TableElement { part, size: std.num.max(r.whole("size") ?? 1, 1), change })
+}

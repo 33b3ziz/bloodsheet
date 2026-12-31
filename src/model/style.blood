@@ -301,7 +301,7 @@ pub struct CellStyle {
 }
 
 /// What a conditional format or a table style changes about a cell.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct StyleChange {
     pub text_color: Option<u32> = .None
     pub is_bold: Option<bool> = .None

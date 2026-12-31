@@ -1,0 +1,145 @@
+/// Text in cells whose letters don't all look the same.
+namespace bloodsheet.draw
+
+/// Letters next to each other, counted the way browsers do: in UTF-16. What isn't said about them
+/// is as in the rest of the text.
+pub struct LabelRun {
+    pub start: u32
+    pub end: u32
+    pub family: Option<str> = .None
+    pub size: Option<f32> = .None
+    pub is_bold: Option<bool> = .None
+    pub is_italic: Option<bool> = .None
+    pub underline: Option<bloodsheet.model.Underline> = .None
+    pub is_struck: Option<bool> = .None
+    pub color: Option<u32> = .None
+    pub height: Option<bloodsheet.model.RunHeight> = .None
+}
+
+/// Letters that are written from right to left, and marks that turn others around.
+const RIGHT_TO_LEFT: [(u32, u32); 9] = [(0x590, 0x8ff), (0xfb1d, 0xfdff), (0xfe70, 0xfefc), (0x1_0800, 0x1_0fff), (0x1_e800, 0x1_efff), (0x200f, 0x200f), (0x202b, 0x202b), (0x202e, 0x202e), (0x2067, 0x2067)]
+
+fn runs_right_to_left(text: str) -> bool {
+    for letter in std.text.chars(text) { for (first, last) in RIGHT_TO_LEFT { if letter >= first && letter <= last { return true } } }
+    false
+}
+
+/// The first letter that UTF-16 needs two units for.
+const FIRST_PAIR: u32 = 0x1_0000
+
+/// How many units of UTF-16 come before each byte of `text`, and in all.
+fn units_before(text: str) -> Vec<u32> {
+    let before: Vec<u32> = []
+    let units: u32 = 0
+    for letter in std.text.chars(text) {
+        for _ in 0..bloodsheet.layout.bytes_of(letter) { before.push(units) }
+        units += if letter >= FIRST_PAIR { 2 } else { 1 }
+    }
+    before.push(units)
+    before
+}
+
+const SMALLEST_SIZE: f64 = 1.0
+const LARGEST_SIZE: f64 = 409.0
+
+/// How the runs of a text are drawn. In a link, neither lines nor colors are the runs' own.
+priv fn label_runs(units: Vec<u32>, runs: Vec<bloodsheet.model.RichRun>, palette: bloodsheet.model.Palette, is_link: bool) -> Vec<LabelRun> {
+    let found: Vec<LabelRun> = []
+    for run in runs {
+        let start = units[run.start]
+        let end = units[run.end]
+        if end <= start { continue }
+        let own = LabelRun { start, end, is_bold: run.style.is_bold, is_italic: run.style.is_italic, is_struck: run.style.is_struck, height: run.style.height }
+        if run.style.name is .Some(name) && !name.trim().is_empty() { own.family = .Some(name.clone()) }
+        if run.style.points is .Some(points) && points >= SMALLEST_SIZE && points <= LARGEST_SIZE { own.size = .Some(points.to_f32()) }
+        if !is_link {
+            own.underline = run.style.underline
+            if run.style.color is .Some(color) { own.color = palette.resolve(color) }
+        }
+        found.push(own)
+    }
+    found
+}
+
+/// The smallest and the largest size of letters in a text of `units` letters.
+fn sizes_in(runs: Vec<LabelRun>, size: f32, units: u32) -> (f32, f32) {
+    let covered: u32 = 0
+    let smallest = std.f32.INFINITY
+    let largest = std.f32.NEG_INFINITY
+    for run in runs {
+        covered += run.end - run.start
+        smallest = std.f32.min(smallest, run.size ?? size)
+        largest = std.f32.max(largest, run.size ?? size)
+    }
+    if covered < units { (std.f32.min(smallest, size), std.f32.max(largest, size)) } else { (smallest, largest) }
+}
+
+/// Whether a text fits into its cell when its largest letters are as large as its runs ask for.
+fn Frame.has_room_for_runs(f: Frame, text: str, width: f32, height: f32, size: f32, largest: f32, wraps: bool) -> bool {
+    if !wraps {
+        if f.paper is .Some(paper) {
+            let ratio = largest / paper.metrics.points * SCREEN_DPI / paper.metrics.dpi
+            return paper.metrics.ascent * ratio + paper.metrics.descent * ratio <= height
+        }
+        let own = pixels(largest)
+        return own * ASCENT + own * DESCENT <= height
+    }
+    let room = height + SPARE_HEIGHT
+    let count = bloodsheet.layout.guessed_lines(text, width, size.to_f64())
+    if count.to_f32() * f.line_height(largest) > room { return false }
+    let .Some(rich) = bloodsheet.layout.lines_with_room(room, f.line_height(largest), largest) else { return true }
+    let .Some(plain) = bloodsheet.layout.lines_with_room(room, f.line_height(size), size) else { return rich.to_u64() >= count }
+    rich >= plain || rich.to_u64() >= std.num.min(count, plain.to_u64())
+}
+
+/// Text with runs, and the size its lines are laid out for.
+struct RunLayout {
+    runs: Vec<LabelRun> = []
+    line_size: f32
+    /// Whether the lines have different heights, which a viewer has to work out itself.
+    is_uneven: bool = false
+}
+
+/// The runs of the text in a cell, unless they can't be drawn within it.
+fn Frame.run_layout(f: Frame, book: bloodsheet.model.Workbook, anchor: Anchor, look: CellLook, label: Label, is_link: bool) -> RunLayout {
+    let size = label.look.size
+    let plain = RunLayout { line_size: size }
+    let .Text { id } = anchor.cell.value else { return plain }
+    if anchor.cell.formula is .Some(_) || look.turn != .Straight { return plain }
+    let .Some(rich) = book.rich_texts.get_view(id) else { return plain }
+    if label.text != book.texts[id.to_u64()] || runs_right_to_left(label.text) { return plain }
+    let units = units_before(label.text)
+    let runs = label_runs(units, rich, book.styles.palette, is_link)
+    if runs.len() == 0 { return plain }
+    let (smallest, largest) = sizes_in(runs, size, units[units.len() - 1])
+    if look.wraps && smallest < largest && size.is_finite() && size > 0.0 { return RunLayout { runs, line_size: size, is_uneven: true } }
+    let width = std.f32.max(anchor.room.w - f.text_gaps(look).both, 0.0)
+    if f.has_room_for_runs(label.text, width, anchor.room.whole_height, size, largest, look.wraps) { RunLayout { runs, line_size: largest } } else { plain }
+}
+
+fn Canvas.label_runs(mut c: Canvas, runs: Vec<LabelRun>) {
+    if runs.len() == 0 { return }
+    c.json.key("runs")
+    c.json.open('[')
+    for run in runs {
+        c.json.open('{')
+        c.json.key("start"); c.json.whole(run.start)
+        c.json.key("end"); c.json.whole(run.end)
+        c.word_if("fontFamily", run.family)
+        c.length_if("fontSize", run.size)
+        c.flag_if("bold", run.is_bold)
+        c.flag_if("italic", run.is_italic)
+        if run.underline is .Some(kind) {
+            c.flag_if("underline", .Some(kind != .None))
+            if kind != .None && kind != .Single { c.word("underlineStyle", kind.name()) }
+        }
+        c.flag_if("strike", run.is_struck)
+        if run.color is .Some(color) { c.color("color", color) }
+        if run.height == .Some(.Raised) { c.word("baseline", "superscript") }
+        if run.height == .Some(.Lowered) { c.word("baseline", "subscript") }
+        c.json.close('}')
+    }
+    c.json.close(']')
+}
+
+fn Canvas.flag_if(mut c: Canvas, name: str, flag: Option<bool>) { if flag is .Some(own) { c.json.key(name); c.json.flag(own) } }

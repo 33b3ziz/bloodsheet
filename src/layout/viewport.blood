@@ -96,19 +96,111 @@ pub fn Axis.shows(axis: Axis, first: u32, last: u32) -> bool {
     false
 }
 
+/// A stretch along one direction: whole, and the part of it that is in the window.
+@derive(Copy)
+pub struct Stretch {
+    pub raw_start: f32
+    pub raw_end: f32
+    pub start: f32
+    pub end: f32
+}
+
+/// Where in `tracks` the first one from `index` on is, or would go.
+pub fn Axis.track_from(axis: Axis, index: u32) -> u64 {
+    let low: u64 = 0
+    let high = axis.tracks.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if axis.tracks[middle].index < index { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// Where in `tracks` a row or column is, if it is in the window.
+pub fn Axis.track_of(axis: Axis, index: u32) -> Option<u64> {
+    let at = axis.track_from(index)
+    if at < axis.tracks.len() && axis.tracks[at].index == index { .Some(at) } else { .None }
+}
+
+/// How many of the tracks are frozen.
+pub fn Axis.frozen_tracks(axis: Axis) -> u64 {
+    let count: u64 = 0
+    while count < axis.tracks.len() && axis.tracks[count].is_frozen { count += 1 }
+    count
+}
+
+/// Where everything from `first` to `last` is, if the window shows its beginning. Hidden rows and
+/// columns before that don't count.
+pub fn Axis.stretch(axis: Axis, sizes: Sizes, first: u32, last: u32) -> Option<Stretch> {
+    if axis.printed is .Some(extent) { return axis.printed_stretch(sizes, first, last, extent) }
+    let at = axis.track_from(first)
+    if at == axis.tracks.len() { return .None }
+    let track = axis.tracks[at]
+    if track.index > last || sizes.start(first) != sizes.start(track.index) { return .None }
+    let raw_end = if track.is_frozen { sizes.start(std.num.min(last + 1, axis.frozen)) } else { sizes.start(last + 1) - axis.scroll }
+    let end = if axis.is_cut { std.f32.min(raw_end, axis.tracks[axis.tracks.len() - 1].end) } else { raw_end }
+    .Some(Stretch { raw_start: track.raw_start, raw_end, start: track.start, end })
+}
+
+fn Axis.printed_stretch(axis: Axis, sizes: Sizes, first: u32, last: u32, extent: f32) -> Option<Stretch> {
+    if !axis.shows(first, last) { return .None }
+    let raw_start = sizes.start(first) - axis.scroll
+    let raw_end = sizes.start(last + 1) - axis.scroll
+    let start = std.f32.max(raw_start, 0.0)
+    let end = std.f32.min(raw_end, extent)
+    if end > start { .Some(Stretch { raw_start, raw_end, start, end }) } else { .None }
+}
+
+/// The first row or column behind the frozen ones, if others are scrolled away before it.
+pub fn Axis.scrolled_line(axis: Axis) -> Option<u32> {
+    let at = axis.frozen_tracks()
+    if at == axis.tracks.len() { return .None }
+    let line = axis.tracks[at].index
+    if axis.scroll > 0.0 && axis.frozen < line { .Some(line) } else { .None }
+}
+
+/// Where everything from `first` to `last` is when its beginning can be scrolled away, and what
+/// of it comes first in the window.
+pub fn Axis.scrolled_stretch(axis: Axis, sizes: Sizes, first: u32, last: u32) -> Option<(u32, Stretch)> {
+    let at = axis.track_from(first)
+    if at == axis.tracks.len() { return .None }
+    let shown = axis.tracks[at].index
+    let stretch = axis.stretch(sizes, shown, last)?
+    if shown != first {
+        let raw = sizes.start(first)
+        if first < axis.frozen || raw >= sizes.start(shown) || raw - axis.scroll >= sizes.start(axis.frozen) { return .None }
+        stretch.raw_start = raw - axis.scroll
+    }
+    if stretch.end > stretch.start { .Some((shown, stretch)) } else { .None }
+}
+
 pub struct Window {
     pub rows: Axis
     pub cols: Axis
 }
 
 /// No window has this many rows.
-const ALL: u64 = 0xffff_ffff
+pub const ALL: u64 = 0xffff_ffff
 
-fn Axis.is_past_end(axis: Axis, sizes: Sizes) -> bool { axis.tracks.len() == 0 && sizes.start(sizes.limit) - axis.scroll <= sizes.start(axis.frozen) }
+/// Whether everything there is lies before the window.
+pub fn Axis.is_past_end(axis: Axis, sizes: Sizes) -> bool { axis.tracks.len() == 0 && sizes.start(sizes.limit) - axis.scroll <= sizes.start(axis.frozen) }
 
 /// Lays out what `viewport` shows of a sheet, but no more than `most_cells`.
 pub fn screen_window(sheet: bloodsheet.model.Sheet, grid: Grid, viewport: Viewport, most_cells: u64) -> Window {
-    let (frozen_rows, frozen_cols): (u32, u32) = if sheet.frozen is .Some(pane) { (pane.rows, pane.cols) } else { (0, 0) }
+    if sheet.frozen is .Some(pane) { return window_of(sheet, grid, viewport, most_cells, (pane.rows, pane.cols)) }
+    window_of(sheet, grid, viewport, most_cells, (0, 0))
+}
+
+/// Lays out a piece of paper that shows what is in `viewport`. Nothing is frozen on paper.
+pub fn paper_window(sheet: bloodsheet.model.Sheet, grid: Grid, viewport: Viewport) -> Window {
+    let window = window_of(sheet, grid, viewport, ALL, (0, 0))
+    window.rows.printed = .Some(viewport.height)
+    window.cols.printed = .Some(viewport.width)
+    window
+}
+
+fn window_of(sheet: bloodsheet.model.Sheet, grid: Grid, viewport: Viewport, most_cells: u64, frozen: (u32, u32)) -> Window {
+    let (frozen_rows, frozen_cols) = frozen
     let hidden = hidden_cols(sheet)
     let cols = Axis.of(grid.cols, hidden, AxisInput { frozen: frozen_cols, scroll: viewport.x, extent: viewport.width, most: ALL })
     let height = if cols.is_past_end(grid.cols) { 0.0 } else { viewport.height }

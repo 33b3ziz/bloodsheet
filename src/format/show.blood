@@ -271,3 +271,10 @@ fn show_scientific(pieces: [Piece], size: f64) -> Shown {
     shown.append(show_decimal(pieces[split + 1..], exponent.abs().to_f64(), false))
     shown
 }
+
+/// Whether the part of the code that `n` is shown by is nothing but `General`.
+pub fn Format.is_general_for(f: Format, n: f64) -> bool {
+    if f.is_general { return true }
+    let (which, _) = f.choose(n)
+    f.sections[which].pieces.len() == 1 && f.sections[which].pieces[0] is .General
+}

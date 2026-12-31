@@ -125,6 +125,8 @@ pub fn Reader.raw(r: Reader, name: str) -> Option<[u8]> {
     .Some(attribute.raw_value(buffer))
 }
 
+pub fn Reader.attribute_count(r: Reader) -> u64 { r.token.attr_count }
+
 pub fn Reader.attribute(r: Reader, name: str) -> Option<str> fails { BadWorkbook } {
     if r.raw(name) is .Some(value) { .Some(unescaped(value, .Attribute)?) } else { .None }
 }
