@@ -142,7 +142,7 @@ fn Session.write_header(mut s: Session, sheet: u32, at: bloodsheet.model.CellRef
     if std.text.char_count(name) > LONGEST_HEADER { fail BadEdit { reason: "table header edit is unsupported: table column name exceeds Excel's $LONGEST_HEADER-character limit" } }
     let old = s.book.tables[place].columns[column].clone()
     if old != name {
-        steps.push(.Structure { layout: layout_of(s.book) })
+        steps.push(.Structure { layout: Apart.of(layout_of(s.book)) })
         if old.lower() != name.lower() { s.follow(.ColumnRenamed { table: s.book.tables[place].name.clone(), from: old, to: name.clone(), is_local: true }) }
         s.book.tables[place].columns[column] = name.clone()
     }
@@ -173,7 +173,7 @@ fn Session.shift(mut s: Session, sheet: u32, shift: bloodsheet.model.Shift, mut 
     let place = sheet.to_u64()
     check_room(s.book.sheets[place], shift)?
     let tables = s.shifted_tables(sheet, shift)?
-    steps.push(.Structure { layout: layout_of(s.book) })
+    steps.push(.Structure { layout: Apart.of(layout_of(s.book)) })
     s.follow(.Shifted { sheet: s.book.sheets[place].name.clone(), origin: s.book.sheets[place].origin, shift })
     s.book.tables = tables
     shift_sheet(mut s.book.sheets[place], shift)
@@ -334,7 +334,7 @@ fn Session.rename_sheet(mut s: Session, sheet: u32, name: str, mut steps: Vec<Re
     let old = s.book.sheets[sheet.to_u64()].name.clone()
     if old == name { return }
     if old.lower() != name.lower() { s.check_sheet_name(name)? }
-    steps.push(.Structure { layout: layout_of(s.book) })
+    steps.push(.Structure { layout: Apart.of(layout_of(s.book)) })
     s.follow(.Renamed { from: old, to: name.clone() })
     s.book.sheets[sheet.to_u64()].name = name.clone()
     s.check_followed_names(name)?
@@ -379,7 +379,7 @@ fn Session.remove_sheet(mut s: Session, index: u32, mut steps: Vec<Restore>) fai
     if s.book.sheets.len() == 1 { fail BadEdit { reason: "workbook has no sheets" } }
     let layout = layout_of(s.book)
     layout.removal = .Some(Removal { index, was_active: s.book.active_sheet == index, active_before: s.book.active_sheet })
-    steps.push(.Structure { layout })
+    steps.push(.Structure { layout: Apart.of(layout) })
     let tables: Vec<str> = [table.name.clone() for table in s.book.tables if table.sheet == index]
     s.follow(.Removed { sheet: s.book.sheets[index.to_u64()].name.clone(), tables })
     s.book.tables = s.book.tables.filter { table => table.sheet != index }.map { table => table.clone() }

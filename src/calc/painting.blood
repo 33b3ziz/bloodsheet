@@ -74,7 +74,7 @@ fn Engine.get_ready(mut e: Engine, options: CalcOptions) {
     if e.painter.sheets.len() == 0 {
         // Cells may have changed since the last formulas were worked out.
         e.calc.memory = Memory {}
-        e.calc.used = [used_size(sheet) for sheet in e.calc.book.sheets]
+        e.calc.forget_used()
     }
     if e.calc.now is .None { e.calc.now = options.now }
     e.calc.is_apart = true

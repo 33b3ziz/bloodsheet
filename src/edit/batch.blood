@@ -97,8 +97,8 @@ fn Session.changes_of(s: Session, steps: Vec<Restore>) -> PartChanges {
         match step {
             .Cell { sheet, row, col, .. } => { if s.changes_something(step) { places.insert((sheet, row, col), true) } }
             .Structure { layout } => {
-                for at in s.changed_cells(layout) { places.insert(at, true) }
-                if layout.names != s.book.names { changes.has_layout = true }
+                for at in s.changed_cells(layout.view()) { places.insert(at, true) }
+                if layout.view().names != s.book.names { changes.has_layout = true }
             }
             // Proposals follow by themselves, and are beside the workbook.
             .Proposals { .. } => ()
@@ -161,7 +161,8 @@ pub fn Session.keep_batch(mut s: Session, move batch: Batch, recording: Recordin
 pub fn Session.sheets_with_other_formulas(s: Session, batch: Batch) -> Vec<u32> {
     let sheets: Vec<u32> = []
     for step in batch.steps {
-        let .Structure { layout } = step else { continue }
+        let .Structure { layout: kept } = step else { continue }
+        let layout = kept.view()
         for i in 0..std.num.min(layout.sheets.len(), s.book.sheets.len()) { if !s.has_same_formulas(layout.sheets[i], s.book.sheets[i]) { sheets.push(i.to_u32()) } }
     }
     sheets
@@ -178,7 +179,7 @@ pub fn Session.changes_structure(mut s: Session, mut batch: Batch, edit: Edit) -
 pub fn Session.followed_sheets(s: Session) -> Vec<u32> {
     let sheets: Vec<u32> = []
     if s.undo_steps.len() == 0 { return sheets }
-    for step in s.undo_steps[s.undo_steps.len() - 1] { if step is .Structure { layout } { sheets.append_move(s.sheets_unlike(layout)) } }
+    for step in s.undo_steps[s.undo_steps.len() - 1] { if step is .Structure { layout } { sheets.append_move(s.sheets_unlike(layout.view())) } }
     sheets
 }
 

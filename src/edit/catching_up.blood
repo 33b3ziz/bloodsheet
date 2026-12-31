@@ -29,7 +29,7 @@ fn Effect.weight(effect: Effect) -> u8 {
 fn Session.effect_of(s: Session, step: Restore) -> Effect {
     match step {
         .Cell { sheet, row, col, cell } => s.effect_of_cell(cell, s.book.sheets[sheet.to_u64()].cell(row, col))
-        .Frame { sheet, frame } => if has_same_sizes(frame, s.book.sheets[sheet.to_u64()]) && frame.auto_filter == s.book.sheets[sheet.to_u64()].auto_filter { .None } else { .Values }
+        .Frame { sheet, frame } => if has_same_sizes(frame.view(), s.book.sheets[sheet.to_u64()]) && frame.view().auto_filter == s.book.sheets[sheet.to_u64()].auto_filter { .None } else { .Values }
         .MoveSheet { from, to } => if from == to { .None } else { .References }
         .Proposals { .. } => .None
         .Names { .. } | .Tables { .. } | .TakeSheet { .. } | .GiveSheet { .. } | .Structure { .. } => .References
@@ -58,7 +58,7 @@ fn Session.used_ends(s: Session) -> Vec<Option<bloodsheet.model.CellRef>> {
 fn Session.changes_extent(s: Session, step: Restore) -> bool {
     match step {
         .Cell { sheet, row, col, cell } => (cell is .Some(_)) != (s.book.sheets[sheet.to_u64()].cell(row, col) is .Some(_))
-        .Frame { sheet, frame } => frame.hyperlinks != s.book.sheets[sheet.to_u64()].hyperlinks
+        .Frame { sheet, frame } => frame.view().hyperlinks != s.book.sheets[sheet.to_u64()].hyperlinks
         _ => false
     }
 }

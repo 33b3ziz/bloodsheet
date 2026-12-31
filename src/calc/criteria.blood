@@ -179,7 +179,7 @@ fn Area.is_full_width(area: Area) -> bool { area.cols >= bloodsheet.model.MAX_CO
 
 /// Cuts whole columns and rows down to the most any of them uses, so that they stay as large as
 /// each other.
-fn Calc.cut_together(c: Calc, areas: Vec<Option<Area>>) -> Vec<Option<Area>> {
+fn Calc.cut_together(mut c: Calc, areas: Vec<Option<Area>>) -> Vec<Option<Area>> {
     let rows: u64 = 0
     let cols: u64 = 0
     for area in areas {

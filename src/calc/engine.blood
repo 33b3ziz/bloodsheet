@@ -101,7 +101,7 @@ fn Engine.connect(mut e: Engine) {
     for i in 0..std.num.min(old.cells.len(), c.cells.len()) { c.cells[i].inherit(old.cells[i]) }
     for (from, to) in e.followed { if from.to_u64() < old.cells.len() { c.cells[to.to_u64()].inherit(old.cells[from.to_u64()]) } }
     e.followed.clear()
-    c.used = [used_size(sheet) for sheet in c.book.sheets]
+    c.forget_used()
     c.note_fills()
     e.network = c.network()
     e.calc = c
@@ -124,7 +124,7 @@ fn FormulaCell.inherit(mut cell: FormulaCell, old: FormulaCell) {
 /// Gets ready for another round of calculation.
 fn Calc.refresh(mut c: Calc) {
     c.money = money_signs(c.book)
-    c.used = [used_size(sheet) for sheet in c.book.sheets]
+    c.forget_used()
     c.memory = Memory {}
     c.all_moved.clear()
     c.early.clear()

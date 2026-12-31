@@ -261,7 +261,7 @@ fn data_way(key_rows: u64, key_cols: u64, rows: u64, cols: u64) -> Option<bool> 
 }
 
 /// Whether an area and a block may stand beside each other as keys and data.
-fn Calc.lines_up(c: Calc, area: Area, block: Block, is_keys: bool) -> bool {
+fn Calc.lines_up(mut c: Calc, area: Area, block: Block, is_keys: bool) -> bool {
     if block.cells.len() == 1 && area.count() != 1 { return false }
     let used = c.bounded(area)
     let stood = area

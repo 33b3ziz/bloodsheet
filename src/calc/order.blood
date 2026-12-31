@@ -66,6 +66,18 @@ fn Calc.place_formula(mut c: Calc, new: NewFormula) -> bool {
     true
 }
 
+/// How far the sheet is used. That is only found out when a formula asks, as it takes a look at
+/// every row.
+fn Calc.used_size(mut c: Calc, sheet: u32) -> (u32, u32) {
+    if c.used[sheet.to_u64()] is .Some(known) { return known }
+    let size = used_size(c.book.sheets[sheet.to_u64()])
+    c.used[sheet.to_u64()] = .Some(size)
+    size
+}
+
+fn Calc.forget_used(mut c: Calc) { c.used = std.Vec.filled(c.book.sheets.len(), .None) }
+
+
 /// How many rows and columns of a sheet anything is in.
 fn used_size(sheet: bloodsheet.model.Sheet) -> (u32, u32) {
     let rows: u32 = 0

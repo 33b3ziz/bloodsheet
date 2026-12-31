@@ -89,7 +89,7 @@ fn Calc.query(mut c: Calc, args: Args) -> Query fails { Wrong } {
     // The rows past the used part have no conditions, so any record will do.
     if c.bounded(given).rows < given.rows { rows.push([]) }
     let query = Query { records, blank: 0, field, rows, sheet: given.sheet }
-    let used_rows = c.used[records.sheet.to_u64()].0
+    let used_rows = c.used_size(records.sheet).0
     let used = left_after(used_rows, records.row)
     if !query.computes() && used_rows > 0 && used < records.rows {
         query.blank = records.rows - used

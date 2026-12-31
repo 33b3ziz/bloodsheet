@@ -178,8 +178,7 @@ fn Calc.put_value(mut c: Calc, sheet: u32, row: u32, col: u32, value: bloodsheet
     }
     if c.book.sheets[place].set_value(row, col, stored) || stored is .Empty { return true }
     c.book.sheets[place].set_cell(row, bloodsheet.model.Cell { col, value: stored })
-    let (rows, cols) = c.used[place]
-    c.used[place] = (std.num.max(rows, row + 1), std.num.max(cols, col + 1))
+    if c.used[place] is .Some((rows, cols)) { c.used[place] = .Some((std.num.max(rows, row + 1), std.num.max(cols, col + 1))) }
     true
 }
 

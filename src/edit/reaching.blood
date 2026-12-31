@@ -7,10 +7,10 @@ fn Session.reach_of(s: Session, steps: Vec<Restore>) -> bloodsheet.live.Reach {
     for step in steps {
         match step {
             .Cell { sheet, row, col, cell } => s.reach_cell(mut reach, sheet, cell, row, col)
-            .Frame { sheet, frame } => reach_frame(mut reach, sheet, frame, s.book.sheets[sheet.to_u64()])
+            .Frame { sheet, frame } => reach_frame(mut reach, sheet, frame.view(), s.book.sheets[sheet.to_u64()])
             .Names { .. } => { reach.has_names = true }
             .TakeSheet { .. } => { reach.added += 1 }
-            .Structure { layout } => s.reach_layout(mut reach, layout)
+            .Structure { layout } => s.reach_layout(mut reach, layout.view())
             // Tables and the order of sheets are never shared, and proposals are beside the workbook.
             .Tables { .. } | .GiveSheet { .. } | .MoveSheet { .. } | .Proposals { .. } => ()
         }

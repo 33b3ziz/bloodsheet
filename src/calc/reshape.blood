@@ -473,7 +473,7 @@ fn Calc.trimmed_area(mut c: Calc, function: Func, args: Args, area: Area) -> Are
     let down = c.trims(function, args, 1)?
     let across = c.trims(function, args, 2)?
     if !down.start && !down.end && !across.start && !across.end { return area }
-    let (used_rows, used_cols) = c.used[area.sheet.to_u64()]
+    let (used_rows, used_cols) = c.used_size(area.sheet)
     if used_rows <= area.row || used_cols <= area.col { fail Wrong { kind: .Ref } }
     let seen = area
     seen.rows = std.num.min(area.rows, (used_rows - area.row).to_u64())

@@ -1,0 +1,18 @@
+/// Room for what is large and rare.
+namespace bloodsheet.edit
+
+/// Something in a place of its own, so that lists of what may hold it stay small.
+struct Apart<T> {
+    thing: Box<T>
+}
+
+fn Apart.of<T>(move thing: T) -> Apart<T> { Apart { thing: Box.new(thing) } }
+
+fn Apart.view<T>(a: Apart<T>) -> view T from { a } { a.thing.view() }
+
+fn Apart.taken<T>(move a: Apart<T>) -> T { a.thing.into_inner() }
+
+impl<T: bind.Pack> bind.Pack for Apart<T> {
+    fn pack(a: Apart<T>, mut out: buf<u8>) { bind.Pack.pack<T>(a.view(), mut out) }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> Apart<T> fails { std.Malformed } { Apart.of(bind.Pack.unpack(bytes, mut r)?) }
+}

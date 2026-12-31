@@ -334,7 +334,7 @@ fn Session.move_cells(mut s: Session, sheet: u32, source: bloodsheet.model.CellR
     if to.start.row == source.start.row && to.start.col == source.start.col { return }
     s.check_loose(sheet, source, "range move")?
     s.check_loose(sheet, to, "range move")?
-    steps.push(.Structure { layout: layout_of(s.book) })
+    steps.push(.Structure { layout: Apart.of(layout_of(s.book)) })
     s.follow(.CellsMoved { sheet: s.book.sheets[sheet.to_u64()].name.clone(), source: plain_range(source), row: to.start.row, col: to.start.col })
     let place = sheet.to_u64()
     let taken: Vec<(u32, bloodsheet.model.Cell)> = []

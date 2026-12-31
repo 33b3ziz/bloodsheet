@@ -136,7 +136,7 @@ fn Session.frame(mut s: Session, sheet: u32, mut steps: Vec<Restore>) -> u64 fai
     s.check_sheet(sheet)?
     // Going back to how things were at first makes up for all that follows.
     if steps.len() > 0 && steps[steps.len() - 1] is .Frame { sheet: known, .. } && known == sheet { return sheet.to_u64() }
-    steps.push(.Frame { sheet, frame: frame_of(s.book.sheets[sheet.to_u64()]) })
+    steps.push(.Frame { sheet, frame: Apart.of(frame_of(s.book.sheets[sheet.to_u64()])) })
     sheet.to_u64()
 }
 

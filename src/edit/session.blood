@@ -62,13 +62,13 @@ pub enum Edit {
 enum Restore {
     Cell { sheet: u32, row: u32, col: u32, cell: Option<bloodsheet.model.Cell> }
     /// A sheet without its cells.
-    Frame { sheet: u32, frame: bloodsheet.model.Sheet }
+    Frame { sheet: u32, frame: Apart<bloodsheet.model.Sheet> }
     Names { names: Vec<bloodsheet.model.DefinedName> }
     Tables { tables: Vec<bloodsheet.model.Table> }
     TakeSheet { index: u32 }
-    GiveSheet { index: u32, sheet: bloodsheet.model.Sheet, names: Vec<bloodsheet.model.DefinedName>, tables: Vec<bloodsheet.model.Table> }
+    GiveSheet { index: u32, sheet: Apart<bloodsheet.model.Sheet>, names: Vec<bloodsheet.model.DefinedName>, tables: Vec<bloodsheet.model.Table> }
     MoveSheet { from: u32, to: u32 }
-    Structure { layout: Layout }
+    Structure { layout: Apart<Layout> }
     /// Proposals as they were before a change moved cells or sheets, and the way back for those
     /// that came later.
     Proposals { kept: Vec<Proposal>, turn: Turn }
@@ -213,7 +213,7 @@ fn Session.has_change(s: Session, steps: Vec<Restore>) -> bool {
     let seen: std.Set<(u32, u32, u32, u32)> = std.Set.new()
     for step in steps {
         // What came after this one was made to what it leads back to.
-        if step is .Structure { layout } { return !s.is_same_layout(layout) }
+        if step is .Structure { layout } { return !s.is_same_layout(layout.view()) }
         let subject = step.subject()
         if seen.contains(subject) { continue }
         seen.insert(subject)
@@ -296,10 +296,10 @@ fn Session.put_one_back(mut s: Session, move step: Restore) -> Restore {
             let rows = std.mem.take(mut s.book.sheets[sheet.to_u64()].rows)
             // What array formulas fill goes with the cells, not with how the sheet looks.
             let arrays = std.mem.take(mut s.book.sheets[sheet.to_u64()].arrays)
-            s.book.sheets[sheet.to_u64()] = frame
+            s.book.sheets[sheet.to_u64()] = frame.taken()
             s.book.sheets[sheet.to_u64()].rows = rows
             s.book.sheets[sheet.to_u64()].arrays = arrays
-            .Frame { sheet, frame: old }
+            .Frame { sheet, frame: Apart.of(old) }
         }
         .Names { names } => .Names { names: std.mem.replace(mut s.book.names, names) }
         .Tables { tables } => .Tables { tables: std.mem.replace(mut s.book.tables, tables) }
@@ -307,18 +307,18 @@ fn Session.put_one_back(mut s: Session, move step: Restore) -> Restore {
             let names = s.book.names.clone()
             let tables = s.book.tables.clone()
             let sheet = s.take_sheet(index)
-            .GiveSheet { index, sheet, names, tables }
+            .GiveSheet { index, sheet: Apart.of(sheet), names, tables }
         }
         .GiveSheet { index, sheet, names, tables } => {
-            s.give_sheet(index, sheet)
+            s.give_sheet(index, sheet.taken())
             s.book.names = names
             s.book.tables = tables
             .TakeSheet { index }
         }
         .Structure { layout } => {
-            let old = s.swap_layout(layout)
+            let old = s.swap_layout(layout.taken())
             s.carry_values(old)
-            .Structure { layout: old }
+            .Structure { layout: Apart.of(old) }
         }
         .MoveSheet { from, to } => {
             s.move_sheet(from, to)
@@ -353,7 +353,7 @@ fn Restore.moves_sheets(step: Restore) -> bool {
 
 /// Whether sheets aren't where they were before `steps`, so that those are about other places.
 fn Session.has_moved_sheets(s: Session, steps: Vec<Restore>) -> bool {
-    for step in steps { if step.moves_sheets() || (step is .Structure { layout } && layout.sheets.len() != s.book.sheets.len()) { return true } }
+    for step in steps { if step.moves_sheets() || (step is .Structure { layout } && layout.view().sheets.len() != s.book.sheets.len()) { return true } }
     false
 }
 
@@ -361,10 +361,10 @@ fn Session.has_moved_sheets(s: Session, steps: Vec<Restore>) -> bool {
 fn Session.changes_something(s: Session, step: Restore) -> bool {
     match step {
         .Cell { sheet, row, col, cell } => !s.is_same_cell(cell, s.book.sheets[sheet.to_u64()].cell(row, col))
-        .Frame { sheet, frame } => !is_same_frame(frame, s.book.sheets[sheet.to_u64()])
+        .Frame { sheet, frame } => !is_same_frame(frame.view(), s.book.sheets[sheet.to_u64()])
         .Names { names } => names != s.book.names
         .Tables { tables } => tables != s.book.tables
-        .Structure { layout } => !s.is_same_layout(layout)
+        .Structure { layout } => !s.is_same_layout(layout.view())
         .MoveSheet { .. } | .TakeSheet { .. } | .GiveSheet { .. } => step.moves_sheets()
         .Proposals { kept, .. } => kept != s.proposals
     }

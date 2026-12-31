@@ -114,8 +114,8 @@ pub struct Calc {
     money: Vec<str> = []
     now: Option<f64> = .None
     seed: Option<u32> = .None
-    /// How many rows and columns of each sheet are in use.
-    used: Vec<(u32, u32)> = []
+    /// How many rows and columns of each sheet are in use, where that is known.
+    used: Vec<Option<(u32, u32)>> = []
     /// The array formula that fills each cell of its range, by sheet and place.
     filled_by: std.Map<u64, u32> = std.Map.new()
     /// Whether to remember what cells held, in case a formula is to keep that after all.
@@ -353,8 +353,9 @@ fn Calc.read(mut c: Calc, sheet: u32, row: u32, col: u32) -> bloodsheet.model.Va
 }
 
 /// Whole columns and rows only reach as far as the sheet is used.
-fn Calc.bounded(c: Calc, area: Area) -> Area {
-    let (rows, cols) = c.used[area.sheet.to_u64()]
+fn Calc.bounded(mut c: Calc, area: Area) -> Area {
+    if area.rows < bloodsheet.model.MAX_ROWS.to_u64() && area.cols < bloodsheet.model.MAX_COLS.to_u64() { return area }
+    let (rows, cols) = c.used_size(area.sheet)
     if c.group != NO_GROUP { rows = std.num.max(rows, c.filled_rows(area.sheet)) }
     let own = area
     if own.rows >= bloodsheet.model.MAX_ROWS.to_u64() { own.rows = left_after(rows, own.row) }
