@@ -50,7 +50,7 @@ fn Trail.sheet_name(trail: Trail, name: str) -> Option<str> {
         match record.change {
             .Renamed { from, to } => { if own.lower() == from.lower() { own = to.clone() } }
             .Removed { sheet, .. } => { if own.lower() == sheet.lower() { return .None } }
-            .Shifted { .. } | .ColumnRenamed { .. } => ()
+            .Shifted { .. } | .ColumnRenamed { .. } | .CellsMoved { .. } => ()
         }
     }
     .Some(own)

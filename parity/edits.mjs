@@ -57,7 +57,17 @@ function structure(sheets, names) {
 }
 
 /** A change to a workbook with `sheets` sheets. */
+/** With ONLY=fillRange,moveRange and the like, no other changes are made. */
+const ONLY = process.env.ONLY?.split(',')
+
 function change(sheets, names) {
+  for (;;) {
+    const own = anyChange(sheets, names)
+    if (!ONLY || ONLY.includes(own.type)) return own
+  }
+}
+
+function anyChange(sheets, names) {
   if (whole(10) < STRUCTURE) return structure(sheets, names)
   const sheet = whole(sheets)
   return pick([
@@ -66,8 +76,8 @@ function change(sheets, names) {
     () => ({ type: 'setRowHeight', sheet, row: whole(GRID.rows), height: pick([0, 10, 33.3, null]) }),
     () => ({ type: 'setColVisibility', sheet, col: whole(GRID.cols), hidden: random() < 0.6 }),
     () => ({ type: 'setRowVisibility', sheet, row: whole(GRID.rows), hidden: random() < 0.6 }),
-    () => { const rows = whole(3), cols = whole(3); return { type: 'setFreezePane', sheet, pane: rows + cols ? { rows, cols, topLeft: { row: rows, col: cols } } : null } },
-    () => ({ type: 'setHyperlink', sheet, hyperlink: { range: range(2), ...pick([{ externalTarget: 'https://example.com/?a=1&b=2' }, { location: "'My Sheet'!A1" }]), ...maybe(0.3, { tooltip: 'a "tip"' }) || {} } }),
+    () => { const rows = whole(3), cols = whole(3); return { type: 'setFreezePane', sheet, pane: rows + cols ? { rows, cols, top_left: { row: rows, col: cols } } : null } },
+    () => ({ type: 'setHyperlink', sheet, hyperlink: { range: range(2), ...pick([{ external_target: 'https://example.com/?a=1&b=2' }, { location: "'My Sheet'!A1" }]), ...maybe(0.3, { tooltip: 'a "tip"' }) || {} } }),
     () => ({ type: 'mergeCells', sheet, range: (() => { const own = range(3); own.end.col++; return own })() }),
     () => ({ type: 'unmergeCells', sheet, range: range(2) }),
     () => ({ type: 'patchRangeStyle', sheet, range: range(), patch: patch() }),
@@ -75,6 +85,13 @@ function change(sheets, names) {
     () => ({ type: 'setRangeNumberFormat', sheet, range: range(3), format: format() }),
     () => ({ type: 'setDefinedName', name: pick(['alpha', 'beta', 'Gamma_1']), refers_to: pick(['Data!$A$1', '5', 'SUM(Data!$A$1:$B$2)', '"<x>"']), scope: maybe(0.3, 0) === 0 ? 0 : null, hidden: null }),
     () => ({ type: 'deleteDefinedName', name: pick(['alpha', 'beta']), scope: null }),
+    () => ({ type: 'setAutoFilter', sheet, range: random() < 0.8 ? a1(range(5)) : null }),
+    () => ({ type: 'addConditionalFormat', sheet, range: range(5), ...pick([{ kind: 'cellIs', operator: 'greaterThan', formulas: ['=5'] }, { kind: 'cellIs', operator: 'between', formulas: ['1', '$A$1'] }, { kind: 'expression', formulas: ['A1<"b"'] }]), format: { ...maybe(0.5, { fontColor: '#ff0000' }) || {}, ...maybe(0.5, { fill: '#00ff00' }) || {}, ...maybe(0.5, { bold: random() < 0.5 }) || {} } }),
+    () => ({ type: 'removeConditionalFormat', sheet, id: `cf${1 + whole(3)}` }),
+    () => ({ type: 'addTable', sheet, range: (() => { const own = range(5); own.end.row += 2; return own })(), name: `Table_${whole(99)}`, ...maybe(0.5, { style: 'TableStyleMedium2' }) || {}, header_row: random() < 0.8, totals_row: random() < 0.2 }),
+    () => ({ type: 'removeHyperlink', sheet, range: range(1) }),
+    () => { const source = range(2); return { type: 'fillRange', sheet, source, destination: { start: source.start, end: { row: source.end.row + whole(5), col: source.end.col + whole(3) } } } },
+    () => ({ type: 'moveRange', sheet, source: range(3), destination: at() }),
     () => ({ type: 'addSheet', index: whole(sheets + 1), name: `New ${whole(1e6)}` }),
     () => ({ type: 'moveSheet', from: whole(sheets), to: whole(sheets) }),
   ])()
@@ -85,6 +102,19 @@ const hasRemoved = (step) => step?.ops?.some((own) => /^(removeSheet|delete(Rows
 let wrong = 0
 const complain = (...parts) => { if (wrong++ < MOST_COMPLAINTS) console.log(...parts.map((part) => (typeof part === 'string' ? part : JSON.stringify(part)))) }
 
+const a1 = ({ start, end }) => `${letters(start.col)}${start.row + 1}:${letters(end.col)}${end.row + 1}`
+
+/** A list of changes that go together, or the one that can only be made alone. */
+const alone = (ops) => { const own = ops.find(({ type }) => type === 'fillRange' || type === 'moveRange'); return own ? [own] : ops }
+
+/** Filling and moving have calls of their own, which take addresses. */
+function applyAll(book, ops) {
+  const [{ type, sheet, source, destination }] = ops
+  if (type === 'fillRange') return book.fillRange(sheet, a1(source), a1(destination))
+  if (type === 'moveRange') return book.moveRange(sheet, a1(source), a1({ start: destination, end: destination }).split(':')[0])
+  return book.applyOps(ops)
+}
+
 /** A formula without spaces outside of texts. The reference writes changed formulas anew. */
 const compact = (formula) => formula && formula.replace(/("(?:[^"]|"")*"|'(?:[^']|'')*')|\s+|[^\s"']+/g, (part, quoted) => quoted ?? (part.trim() ? part.toUpperCase() : ''))
   .replace(/(\$?[A-Z]+\$?\d+):\1(?!\d)/g, '$1')
@@ -93,10 +123,15 @@ const compacted = (cell) => (cell.formula ? { ...cell, formula: compact(cell.for
 /** What the sheets of a saved file say about cells that the reference doesn't tell. */
 function rulesIn(bytes) {
   const facts = {}
-  for (const [name, part] of Object.entries(unzip(bytes))) {
+  const parts = unzip(bytes)
+  const tables = Object.entries(parts).filter(([name]) => name.startsWith('xl/tables/')).map(([, text]) => [/displayName="([^"]*)"/.exec(text)[1], /<table [^>]*ref="([^"]*)"/.exec(text)[1], [...text.matchAll(/<tableColumn [^>]*name="([^"]*)"/g)].map(([, name]) => name), /<tableStyleInfo [^>]*name="([^"]*)"/.exec(text)?.[1]])
+  if (tables.length) facts['tables made'] = tables.map((own) => JSON.stringify(own)).sort()
+  for (const [name, part] of Object.entries(parts)) {
     const text = part.toString()
     if (!/^xl\/worksheets\/[^/]*\.xml$/.test(name)) continue
     facts[`${name} validation`] = [...text.matchAll(/<dataValidation [^>]*sqref="([^"]*)"[^>]*>(?:<formula1>([^<]*)<\/formula1>)?/g)].map(([, place, formula]) => `${place.replace(/\b([A-Z]+\d+):\1\b/g, '$1')} ${compact((formula ?? '').replaceAll('&apos;', "'"))}`)
+    const targets = Object.fromEntries([...(parts[name.replace('sheets/', 'sheets/_rels/') + '.rels'] ?? '').matchAll(/<Relationship [^>]*>/g)].map(([tag]) => [/ Id="([^"]*)"/.exec(tag)[1], / Target="([^"]*)"/.exec(tag)[1]]))
+    facts[`${name} links`] = [...text.matchAll(/<hyperlink [^>]*>/g)].map(([tag]) => [/ref="([^"]*)"/, / location="([^"]*)"/, / tooltip="([^"]*)"/].map((part) => part.exec(tag)?.[1] ?? null).concat(targets[/:id="([^"]*)"/.exec(tag)?.[1]] ?? null).join(' | ').replaceAll('&apos;', "'"))
     facts[`${name} breaks`] = [...text.matchAll(/<brk [^>]*id="(\d+)"/g)].map(([, id]) => id)
   }
   return facts
@@ -112,7 +147,7 @@ function told(book) {
     const looks = book.captureFormat(index, `A1:${letters(GRID.cols)}${GRID.rows}`)
     looks.formats.forEach((look, i) => { const { xfId, ...own } = look; facts[`${index} look ${letters(i % looks.columns)}${1 + Math.floor(i / looks.columns)}`] = own })
     facts[`${index} merges`] = book.mergedRanges(index, 'A1:XFD1048576').map((own) => JSON.stringify(own)).sort()
-    facts[`${index} rules`] = book.conditionalFormats(index)
+    facts[`${index} rules`] = book.conditionalFormats(index).map(({ dxfId, ...rule }) => rule)
     const layout = book.sheetLayout(index, { columns: `A:${letters(GRID.cols)}`, rows: `1:${GRID.rows}` })
     facts[`${index} layout`] = layout
     const view = book.sheetInfoFor(index)
@@ -154,6 +189,14 @@ function opened(file) {
 
 const folder = mkdtempSync(join(tmpdir(), 'bloodsheet-'))
 let compared = 0
+/** With TALLY=1, how often each change was made, or why it wasn't. */
+const outcomes = {}
+function tally(step, outcome) {
+  if (!process.env.TALLY) return
+  const key = `${step.ops?.map(({ type }) => type).join('+') ?? (typeof step === 'string' ? step : 'typing')}: ${outcome.replace(/\d+/g, 'N').slice(0, 110)}`
+  outcomes[key] = (outcomes[key] ?? 0) + 1
+}
+
 const made = { structure: 0, other: 0, saved: 0 }
 const SHIFT = /^(insert|delete)(Rows|Cols)$|^renameSheet$/
 const STRUCTURAL = /^(insert|delete)(Rows|Cols)$|^(rename|remove)Sheet$/
@@ -164,20 +207,24 @@ for (const file of files) {
   for (let i = 0; i < Number(countText); i++) {
     const sheets = book.sheetInfo().sheetIds.length
     const kind = random()
-    const step = kind < 0.35 ? { sheet: whole(sheets), inputs: Array.from({ length: 1 + whole(4) }, () => ({ ...(random() < 0.05 ? { row: 19, col: whole(4) } : at()), input: pick(INPUTS) })) } : kind < 0.9 ? { ops: Array.from({ length: 1 + whole(2) }, () => change(sheets, book.sheetInfo().sheetNames)) } : kind < 0.96 ? 'undo' : 'redo'
+    const step = kind < 0.35 ? { sheet: whole(sheets), inputs: Array.from({ length: 1 + whole(4) }, () => ({ ...(random() < 0.05 ? { row: 19, col: whole(4) } : at()), input: pick(INPUTS) })) } : kind < 0.9 ? { ops: alone(Array.from({ length: 1 + whole(2) }, () => change(sheets, book.sheetInfo().sheetNames))) } : kind < 0.96 ? 'undo' : 'redo'
     // Taking back that cells were removed doesn't bring array formulas back in the reference.
     if (step === 'undo' && steps.some(hasRemoved)) continue
     try {
       if (step === 'undo') book.undo()
       else if (step === 'redo') book.redo()
       else {
-        const { applied } = step.ops ? book.applyOps(step.ops) : book.editCells(step.sheet, step.inputs)
+        const { applied } = step.ops ? applyAll(book, step.ops) : book.editCells(step.sheet, step.inputs)
         // Rows put in below everything are no change to the reference, but can be taken back here.
         if (!applied) continue
       }
       steps.push(step)
+      tally(step, 'made')
       made[step.ops?.some((own) => STRUCTURAL.test(own.type)) ? 'structure' : 'other']++
-    } catch { /* What the reference refuses is left out. */ }
+    } catch (error) {
+      // What the reference refuses is left out.
+      tally(step, String(error.message ?? error))
+    }
   }
   const [stepFile, output] = [join(folder, 'steps.json'), join(folder, 'out.xlsx')]
   writeFileSync(stepFile, JSON.stringify(steps))
@@ -210,4 +257,5 @@ for (const file of files) {
 }
 rmSync(folder, { recursive: true })
 console.log(`${compared - wrong} of ${compared} facts the same in ${files.length} files, after ${made.structure} changes of structure and ${made.other} others, ${made.saved} saved by both`)
+if (process.env.TALLY) console.log(Object.entries(outcomes).sort().map(([key, count]) => `  ${count} ${key}`).join('\n'))
 process.exitCode = wrong ? 1 : 0

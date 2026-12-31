@@ -355,9 +355,49 @@ fn sheet_part(move part: Vec<u8>, before: bloodsheet.model.Workbook, after: bloo
     if filter_replacement(outline, old, new, trail)? is .Some(own) { changes.push(own) }
     if links_replacement(outline, old, new, trail, taken, mut added)? is .Some(own) { changes.push(own) }
     let changed: Option<Vec<u8>> = if changes.len() == 0 { .None } else { .Some(outline.with(changes, SHEET_ORDER)) }
-    if trail.moves.len() == 0 { return changed }
     let own = changed ?? outline.part.clone()
-    if followed_children(own.clone(), trail)? is .Some(followed) { .Some(followed) } else if changes.len() == 0 { .None } else { .Some(own) }
+    let followed: Option<Vec<u8>> = if trail.moves.len() == 0 { .None } else { followed_children(own.clone(), trail)? }
+    let is_changed = changes.len() > 0 || followed is .Some(_)
+    let last = followed ?? own
+    if has_same_rules(old, new) { return if is_changed { .Some(last) } else { .None } }
+    let ruled = Outline.of(last)?
+    .Some(ruled.with([rules_replacement(ruled, old, new, after, pair, trail)?], SHEET_ORDER))
+}
+
+/// A new rule can have the number of one that was removed, but nothing to say how it was written.
+fn has_same_rules(before: bloodsheet.model.Sheet, after: bloodsheet.model.Sheet) -> bool {
+    for format in after.conditional_formats { for rule in format.rules { if rule.source == "" { return false } } }
+    rule_ids(before) == rule_ids(after)
+}
+
+fn rule_ids(sheet: bloodsheet.model.Sheet) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    for format in sheet.conditional_formats { for rule in format.rules { ids.push(rule.id) } }
+    ids
+}
+
+/// All rules about how cells look. Those from the file are written as they were there.
+fn rules_replacement(outline: Outline, before: bloodsheet.model.Sheet, after: bloodsheet.model.Sheet, book: bloodsheet.model.Workbook, pair: SheetPair, trail: Trail) -> Replacement fails { bloodsheet.read.BadWorkbook } {
+    let shadowed = bloodsheet.formula.ShadowedFunctions.of(book.names)
+    let m = Markup { prefix: outline.prefix.clone() }
+    for format in after.conditional_formats {
+        m.open("conditionalFormatting")
+        m.attribute("sqref", format.ranges)
+        m.inside()
+        for rule in format.rules {
+            if rule.source != "" { m.raw((followed_part(rule.source, trail)? ?? std.bytes.of_str(rule.source)).view_of()); continue }
+            m.open("cfRule")
+            m.attribute("type", rule.kind)
+            m.whole_if("dxfId", rule.change)
+            m.attribute("priority", "${rule.priority}")
+            m.attribute_if("operator", rule.operator)
+            m.inside()
+            for formula in rule.formulas { m.element("formula", bloodsheet.formula.stored_formula(formula, shadowed, .Some(pair.after.to_u32()))) }
+            m.close("cfRule")
+        }
+        m.close("conditionalFormatting")
+    }
+    Replacement { name: "conditionalFormatting", content: m.finish() }
 }
 
 const FOLLOWING: [str; 5] = ["protectedRanges", "conditionalFormatting", "dataValidations", "ignoredErrors", "extLst"]

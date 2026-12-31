@@ -94,6 +94,12 @@ fn read_edit(json: std.json.Value) -> bloodsheet.edit.Edit fails { bloodsheet.ed
         "deleteDefinedName" => .RemoveName { name: text_field(json, "name")?, sheet: whole_or_none(json, "scope") }
         "addSheet" => .AddSheet { index: whole_field(json, "index")?, name: text_field(json, "name")? }
         "moveSheet" => .MoveSheet { from: whole_field(json, "from")?, to: whole_field(json, "to")? }
+        "setAutoFilter" => .SetFilter { sheet: whole_field(json, "sheet")?, range: if text_if(json, "range") is .Some(text) { .Some(address_range(text)?) } else { .None } }
+        "addConditionalFormat" => .AddRule { sheet: whole_field(json, "sheet")?, rule: read_rule(json)? }
+        "removeConditionalFormat" => .RemoveRule { sheet: whole_field(json, "sheet")?, id: rule_number(text_field(json, "id")?)? }
+        "addTable" => .AddTable { sheet: whole_field(json, "sheet")?, table: bloodsheet.edit.NewTable { range: range_field(json, "range")?, name: text_field(json, "name")?, style: text_if(json, "style"), has_header: flag_if(json, "header_row") ?? true, has_totals: flag_if(json, "totals_row") ?? false } }
+        "fillRange" => .Fill { sheet: whole_field(json, "sheet")?, source: range_field(json, "source")?, target: range_field(json, "destination")? }
+        "moveRange" => .MoveCells { sheet: whole_field(json, "sheet")?, source: range_field(json, "source")?, target: cell_field(json, "destination")? }
         "removeSheet" => .RemoveSheet { index: whole_field(json, "index")? }
         "renameSheet" => .RenameSheet { sheet: whole_field(json, "sheet")?, name: text_field(json, "name")? }
         "insertRows" => read_shift(json, true, true)?
@@ -102,6 +108,18 @@ fn read_edit(json: std.json.Value) -> bloodsheet.edit.Edit fails { bloodsheet.ed
         "deleteCols" => read_shift(json, false, false)?
         kind => fail bad("nothing is known about $kind")
     }
+}
+
+fn address_range(text: str) -> bloodsheet.model.CellRange fails { bloodsheet.edit.BadEdit } { try { bloodsheet.model.CellRange.parse(text)? } catch { bloodsheet.model.BadAddress => { fail bad("$text is no range") } } }
+
+fn rule_number(id: str) -> u32 fails { bloodsheet.edit.BadEdit } { bloodsheet.read.whole_number(std.text.strip_prefix(id, "cf") ?? id) ?? fail bad("an unknown rule $id") }
+
+fn read_rule(json: std.json.Value) -> bloodsheet.edit.NewRule fails { bloodsheet.edit.BadEdit } {
+    let formulas: Vec<str> = []
+    if json.get_view("formulas") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(item) { formulas.push(item.as_str() ?? "") } } }
+    let look = bloodsheet.edit.RuleLook {}
+    if json.get_view("format") is .Some(own) { look = bloodsheet.edit.RuleLook { text_color: color_if(own, "fontColor")?, fill: color_if(own, "fill")?, is_bold: flag_if(own, "bold"), is_italic: flag_if(own, "italic") } }
+    bloodsheet.edit.NewRule { range: range_field(json, "range")?, kind: text_field(json, "kind")?, operator: text_if(json, "operator"), formulas, look }
 }
 
 priv fn read_shift(json: std.json.Value, is_row: bool, is_insert: bool) -> bloodsheet.edit.Edit fails { bloodsheet.edit.BadEdit } {
@@ -126,12 +144,12 @@ fn read_cell_edit(json: std.json.Value) -> bloodsheet.edit.Edit fails { bloodshe
 fn read_pane(json: std.json.Value) -> Option<bloodsheet.model.FrozenPane> fails { bloodsheet.edit.BadEdit } {
     let .Some(pane) = json.get_view("pane") else { return .None }
     if pane.is_null() { return .None }
-    .Some(bloodsheet.model.FrozenPane { rows: whole_field(pane, "rows")?, cols: whole_field(pane, "cols")?, top_left: cell_field(pane, "topLeft")? })
+    .Some(bloodsheet.model.FrozenPane { rows: whole_field(pane, "rows")?, cols: whole_field(pane, "cols")?, top_left: cell_field(pane, "top_left")? })
 }
 
 fn read_link(json: std.json.Value) -> bloodsheet.model.Hyperlink fails { bloodsheet.edit.BadEdit } {
     let .Some(link) = json.get_view("hyperlink") else { fail bad("no hyperlink") }
-    bloodsheet.model.Hyperlink { range: range_field(link, "range")?, target: text_if(link, "externalTarget"), location: text_if(link, "location"), tooltip: text_if(link, "tooltip"), display: text_if(link, "display") }
+    bloodsheet.model.Hyperlink { range: range_field(link, "range")?, target: text_if(link, "external_target"), location: text_if(link, "location"), tooltip: text_if(link, "tooltip"), display: text_if(link, "display") }
 }
 
 fn color_if(json: std.json.Value, key: str) -> Option<u32> fails { bloodsheet.edit.BadEdit } {

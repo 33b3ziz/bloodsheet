@@ -129,6 +129,35 @@ fn Markup.alignment(mut m: Markup, alignment: bloodsheet.model.Alignment) {
     m.end()
 }
 
+/// `<b/>`, or `<b val="0"/>` to switch something off.
+fn Markup.switch_if(mut m: Markup, name: str, value: Option<bool>) {
+    let .Some(is_on) = value else { return }
+    if is_on { m.mark_if(name, true) } else { m.valued(name, "0") }
+}
+
+fn Markup.style_change(mut m: Markup, change: bloodsheet.model.StyleChange) {
+    m.open("dxf")
+    m.inside()
+    if change.is_bold is .Some(_) || change.is_italic is .Some(_) || change.text_color is .Some(_) {
+        m.open("font")
+        m.inside()
+        m.switch_if("b", change.is_bold)
+        m.switch_if("i", change.is_italic)
+        if change.text_color is .Some(value) { m.color("color", .Some(.Rgb { value })) }
+        m.close("font")
+    }
+    if change.fill is .Some(value) {
+        m.open("fill")
+        m.inside()
+        m.open("patternFill")
+        m.inside()
+        m.color("bgColor", .Some(.Rgb { value }))
+        m.close("patternFill")
+        m.close("fill")
+    }
+    m.close("dxf")
+}
+
 fn Markup.number_format(mut m: Markup, format: bloodsheet.model.NumberFormat) {
     m.open("numFmt")
     m.attribute("numFmtId", "${format.id}")
@@ -186,6 +215,11 @@ fn style_part(move part: Vec<u8>, before: bloodsheet.model.Styles, after: bloods
         let m = Markup { prefix: outline.prefix.clone() }
         for i in before.cells.len()..after.cells.len() { m.cell_style(after.cells[i]) }
         changes.push(longer_list(outline, "cellXfs", m.finish(), after.cells.len()))
+    }
+    if after.changes.len() > before.changes.len() {
+        let m = Markup { prefix: outline.prefix.clone() }
+        for i in before.changes.len()..after.changes.len() { m.style_change(after.changes[i]) }
+        changes.push(longer_list(outline, "dxfs", m.finish(), after.changes.len()))
     }
     if changes.len() == 0 { .None } else { .Some(outline.with(changes, STYLE_ORDER)) }
 }

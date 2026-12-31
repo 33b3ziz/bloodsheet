@@ -89,6 +89,12 @@ fn Session.make(mut s: Session, edit: Edit, mut steps: Vec<Restore>) fails { Bad
         }
         .RemoveSheet { index } => s.remove_sheet(index, mut steps)?
         .RenameSheet { sheet, name } => s.rename_sheet(sheet, name, mut steps)?
+        .SetFilter { sheet, range } => s.set_filter(sheet, range, mut steps)?
+        .AddRule { sheet, rule } => s.add_rule(sheet, rule, mut steps)?
+        .RemoveRule { sheet, id } => s.remove_rule(sheet, id, mut steps)?
+        .AddTable { sheet, table } => s.add_table(sheet, table, mut steps)?
+        .Fill { sheet, source, target } => s.fill_cells(sheet, plain_range(source), plain_range(target), mut steps)?
+        .MoveCells { sheet, source, target } => s.move_cells(sheet, plain_range(source), target, mut steps)?
         .ShiftCells { sheet, shift } => s.shift(sheet, shift, mut steps)?
         .MoveSheet { from, to } => {
             s.check_sheet(from)?
@@ -268,13 +274,21 @@ fn Session.place_of_name(s: Session, name: str, sheet: Option<u32>) -> Option<u6
 
 fn Session.set_name(mut s: Session, name: str, formula: str, sheet: Option<u32>, is_hidden: Option<bool>, mut steps: Vec<Restore>) fails { BadEdit } {
     let place = s.place_of_name(name, sheet)?
-    if place is .None { s.check_new_name(name)? }
+    if place is .None && !(sheet is .Some(_) && is_reserved_name(name)) { s.check_new_name(name)? }
     if formula.len() == 0 || formula.starts_with("=") || !bloodsheet.calc.is_formula(formula) { fail BadEdit { reason: "invalid defined name formula" } }
     steps.push(.Names { names: s.book.names.clone() })
     if place is .Some(at) {
         s.book.names[at].formula = formula.clone()
         if is_hidden is .Some(own) { s.book.names[at].is_hidden = own }
     } else { s.book.names.push(bloodsheet.model.DefinedName { name: name.clone(), formula: formula.clone(), sheet, is_hidden: is_hidden ?? false }) }
+}
+
+const RESERVED_NAMES: [str; 3] = ["_xlnm.Print_Area", "_xlnm.Print_Titles", "_xlnm._FilterDatabase"]
+
+/// The names Excel uses itself, which only a single sheet can have.
+fn is_reserved_name(name: str) -> bool {
+    for own in RESERVED_NAMES { if std.text.ascii_lower_str(own) == std.text.ascii_lower_str(name) { return true } }
+    false
 }
 
 const LONGEST_NAME: u64 = 255

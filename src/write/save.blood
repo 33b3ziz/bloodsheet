@@ -5,6 +5,7 @@ namespace bloodsheet.write
 const TYPES_PART: str = "[Content_Types].xml"
 const SHEET_TYPE: str = "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"
 const STYLE_TYPE: str = "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"
+const TABLE_TYPE: str = "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"
 const EMPTY_SHEET: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData/></worksheet>"
 const EMPTY_RELATIONS: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>"
 
@@ -33,6 +34,7 @@ pub fn save_workbook(source: [u8], book: bloodsheet.model.Workbook) -> Vec<u8> f
             changes.write_sheet(package, paths[origin.to_u64()], before, book, SheetPair { before: origin.to_u64(), after: i })?
         } else { ids.push(.Some(changes.write_new_sheet(package, book, i, book_relations, mut added, mut used)?)) }
     }
+    changes.write_tables(package, paths, book)?
     changes.follow_sources(package, book.moves)?
     changes.write_headers(package, before, book)?
     changes.write_styles(package, before, book, book_relations, mut added)?
@@ -93,6 +95,110 @@ fn renamed_columns(part: Vec<u8>, names: Vec<str>) -> Vec<u8> fails { bloodsheet
         if r.attribute_or("name", "")? != with_x_escapes(names[column]) { c.replace(part.view_of(), start, end, patched_tag(part[start..end], [Patch { name: "name", value: .Some(with_x_escapes(names[column])) }]).view_of()) }
         column += 1
     }
+}
+
+/// The largest number any table in the package has.
+fn last_table_id(package: bloodsheet.read.Package) -> u32 fails { bloodsheet.read.BadWorkbook } {
+    let largest: u32 = 0
+    let entries = package.archive.entries()
+    for i in 0..entries.len() {
+        if !std.text.ascii_lower_str(entries[i].path).starts_with("xl/tables/") || !entries[i].path.ends_with(".xml") { continue }
+        let r = bloodsheet.read.Reader.over(package.bytes(i)?.view_of())
+        if r.next()? == .Open && r.is("table") { largest = std.num.max(largest, r.whole("id") ?? 0) }
+    }
+    largest
+}
+
+/// Adds a part for every table that was made here.
+fn Changes.write_tables(mut changes: Changes, package: bloodsheet.read.Package, paths: Vec<str>, book: bloodsheet.model.Workbook) fails { bloodsheet.read.BadWorkbook } {
+    let id: u32 = 0
+    let number: u64 = 0
+    for table in book.tables {
+        if table.part is .Some(_) { continue }
+        id = if id == 0 { last_table_id(package)? + 1 } else { id + 1 }
+        number += 1
+        while package.find("xl/tables/table$number.xml") is .Some(_) || changes.written.contains("xl/tables/table$number.xml") { number += 1 }
+        let path = "xl/tables/table$number.xml"
+        changes.written.insert(path.clone(), table_part(table, id))
+        changes.types.push((path.clone(), TABLE_TYPE))
+        let .Some(sheet) = changes.path_of_sheet(book, table.sheet.to_u64(), paths) else { continue }
+        changes.link_table(package, sheet, path)?
+    }
+}
+
+/// Where a sheet is saved, also one that is new.
+fn Changes.path_of_sheet(changes: Changes, book: bloodsheet.model.Workbook, sheet: u64, paths: Vec<str>) -> Option<str> {
+    if book.sheets[sheet].origin is .Some(origin) { return .Some(paths[origin.to_u64()].clone()) }
+    let place: u64 = 0
+    for i in 0..sheet { if book.sheets[i].origin is .None { place += 1 } }
+    let added: Vec<str> = [own.0.clone() for own in changes.types if own.1 == SHEET_TYPE]
+    if place < added.len() { .Some(added[place].clone()) } else { .None }
+}
+
+fn Changes.link_table(mut changes: Changes, package: bloodsheet.read.Package, sheet: str, path: str) fails { bloodsheet.read.BadWorkbook } {
+    let place = package.find(sheet)
+    let name = if place is .Some(at) { package.name(at) } else { sheet.clone() }
+    let part = if changes.written.get_cloned(name) is .Some(known) { known } else if place is .Some(at) { package.bytes(at)? } else { return }
+    let outline = Outline.of(part)?
+    let old: Vec<u8> = []
+    let count: u64 = 1
+    if outline.child("tableParts") is .Some(at) {
+        let list = Outline.of(outline.source(at).to_vec())?
+        for i in 0..list.children.len() { old.push_bytes(list.source(i)); count += 1 }
+    }
+    let id = "rIdTable$path".replace("/", "_").replace(".", "_")
+    let m = Markup { prefix: outline.prefix.clone() }
+    m.open("tableParts")
+    m.attribute("count", "$count")
+    m.inside()
+    m.raw(old.view_of())
+    m.open("tablePart")
+    m.attribute("xmlns:r", RELATION_NAMES)
+    m.attribute("r:id", id)
+    m.end()
+    m.close("tableParts")
+    changes.written.insert(name.clone(), outline.with([Replacement { name: "tableParts", content: m.finish() }], SHEET_ORDER))
+    changes.write_relations(package, name, [NewRelation { id, kind: "$RELATION_NAMES/table", target: "/$path", is_external: false }], [])?
+}
+
+fn table_part(table: bloodsheet.model.Table, id: u32) -> Vec<u8> {
+    let m = Markup {}
+    m.raw("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n")
+    m.open("table")
+    m.attribute("xmlns", MAIN_NAMES)
+    m.attribute("id", "$id")
+    m.attribute("name", table.name)
+    m.attribute("displayName", table.name)
+    m.attribute("ref", table.range.a1())
+    if table.header_rows == 0 { m.attribute("headerRowCount", "0") }
+    if table.total_rows == 0 { m.attribute("totalsRowShown", "0") } else { m.attribute("totalsRowCount", "1") }
+    m.inside()
+    if table.header_rows > 0 {
+        let range = table.range
+        range.end.row -= table.total_rows
+        m.open("autoFilter")
+        m.attribute("ref", range.a1())
+        m.end()
+    }
+    m.open("tableColumns")
+    m.attribute("count", "${table.columns.len()}")
+    m.inside()
+    for i in 0..table.columns.len() {
+        m.open("tableColumn")
+        m.attribute("id", "${i + 1}")
+        m.attribute("name", with_x_escapes(table.columns[i]))
+        m.end()
+    }
+    m.close("tableColumns")
+    m.open("tableStyleInfo")
+    m.attribute_if("name", table.style)
+    m.attribute("showFirstColumn", "0")
+    m.attribute("showLastColumn", "0")
+    m.attribute("showRowStripes", "1")
+    m.attribute("showColumnStripes", "0")
+    m.end()
+    m.close("table")
+    m.finish()
 }
 
 /// Charts and pivot tables name the sheets they take their data from.
@@ -212,7 +318,10 @@ fn formula_places(sheet: bloodsheet.model.Sheet) -> Vec<(u32, u32)> {
 fn Changes.write_relations(mut changes: Changes, package: bloodsheet.read.Package, path: str, added: Vec<NewRelation>, dropped: Vec<str>) fails { bloodsheet.read.BadWorkbook } {
     let own = bloodsheet.read.relations_path(path)
     let place = package.find(own)
-    let outline = Outline.of(if place is .Some(at) { package.bytes(at)? } else { std.bytes.of_str(EMPTY_RELATIONS) })?
+    let name = if place is .Some(at) { package.name(at) } else { own.clone() }
+    // Links and tables of a sheet both add to these.
+    let part = if changes.written.get_cloned(name) is .Some(known) { known } else if place is .Some(at) { package.bytes(at)? } else { std.bytes.of_str(EMPTY_RELATIONS) }
+    let outline = Outline.of(part)?
     let m = Markup { prefix: outline.prefix.clone() }
     let r = bloodsheet.read.Reader.over(outline.part.view_of())
     loop {
@@ -231,7 +340,7 @@ fn Changes.write_relations(mut changes: Changes, package: bloodsheet.read.Packag
         if relation.is_external { m.attribute("TargetMode", "External") }
         m.end()
     }
-    changes.written.insert(if place is .Some(at) { package.name(at) } else { own }, outline.filled(m.finish()))
+    changes.written.insert(name, outline.filled(m.finish()))
 }
 
 /// The part with nothing but `content` in its root.

@@ -168,3 +168,52 @@ test "taking back a deletion brings everything back" {
     assert number_at(session.book, 0, 1) == 10.0
     assert session.save()? == small_file()?
 }
+
+fn cells_from(start: (u32, u32), end: (u32, u32)) -> bloodsheet.model.CellRange {
+    bloodsheet.model.CellRange { start: bloodsheet.model.CellRef { row: start.0, col: start.1 }, end: bloodsheet.model.CellRef { row: end.0, col: end.1 } }
+}
+
+test "filling repeats cells and moves their formulas along" {
+    let session = small_session()?
+    session.apply([.Fill { sheet: 0, source: cells_from((0, 0), (0, 1)), target: cells_from((0, 0), (3, 1)) }])?
+    assert number_at(session.book, 3, 0) == 5.0
+    session.enter(0, [entry(3, 0, "8")])?
+    assert number_at(session.book, 3, 1) == 16.0
+}
+
+test "references follow cells that are moved" {
+    let session = small_session()?
+    session.apply([.MoveCells { sheet: 0, source: cells_from((0, 0), (0, 0)), target: bloodsheet.model.CellRef { row: 4, col: 4 } }])?
+    assert number_at(session.book, 4, 4) == 5.0
+    assert number_at(session.book, 0, 1) == 10.0
+    session.enter(0, [entry(4, 4, "6")])?
+    assert number_at(session.book, 0, 1) == 12.0
+}
+
+test "new tables, filters and rules are there after saving" {
+    let session = small_session()?
+    session.enter(0, [entry(2, 0, "Name"), entry(3, 0, "a"), entry(2, 1, "name"), entry(3, 1, "1")])?
+    let table = bloodsheet.edit.NewTable { range: cells_from((2, 0), (3, 1)), name: "People", style: .Some("TableStyleMedium2"), has_header: true, has_totals: false }
+    let rule = bloodsheet.edit.NewRule { range: cells_from((0, 0), (9, 0)), kind: "cellIs", operator: .Some("greaterThan"), formulas: ["=3"], look: bloodsheet.edit.RuleLook { fill: .Some(0xff0000) } }
+    session.apply([.AddTable { sheet: 0, table }, .AddRule { sheet: 0, rule }, .SetFilter { sheet: 0, range: .Some(cells_from((6, 0), (8, 1))) }])?
+    let again = bloodsheet.read.read_workbook(session.save()?.view_of())?
+    assert again.tables.len() == 1
+    assert again.tables[0].columns == ["Name", "name2"]
+    assert again.sheets[0].conditional_formats[0].rules[0].formulas == ["3"]
+    assert again.styles.changes[0].fill == .Some(0xff0000)
+    let .Some(filter) = again.sheets[0].auto_filter else { fail std.NotFound {} }
+    assert filter.range.a1() == "A7:B9"
+    assert again.names[0].formula == "'Data'!$$A$$7:$$B$$9"
+}
+
+test "a table's header names its column everywhere" {
+    let session = small_session()?
+    session.enter(0, [entry(2, 0, "Price"), entry(3, 0, "4")])?
+    let table = bloodsheet.edit.NewTable { range: cells_from((2, 0), (3, 0)), name: "Sales", style: .None, has_header: true, has_totals: false }
+    session.apply([.AddTable { sheet: 0, table }])?
+    session.enter(0, [entry(5, 0, "=SUM(Sales[Price])")])?
+    session.enter(0, [entry(2, 0, "Net")])?
+    assert number_at(session.book, 5, 0) == 4.0
+    let again = bloodsheet.read.read_workbook(session.save()?.view_of())?
+    assert again.tables[0].columns == ["Net"]
+}

@@ -41,6 +41,12 @@ pub enum Edit {
     RemoveSheet { index: u32 }
     RenameSheet { sheet: u32, name: str }
     ShiftCells { sheet: u32, shift: bloodsheet.model.Shift }
+    SetFilter { sheet: u32, range: Option<bloodsheet.model.CellRange> }
+    AddRule { sheet: u32, rule: NewRule }
+    RemoveRule { sheet: u32, id: u32 }
+    AddTable { sheet: u32, table: NewTable }
+    Fill { sheet: u32, source: bloodsheet.model.CellRange, target: bloodsheet.model.CellRange }
+    MoveCells { sheet: u32, source: bloodsheet.model.CellRange, target: bloodsheet.model.CellRef }
 }
 
 /// How to put things back the way they were. Doing so gives the way forward again.
@@ -49,6 +55,7 @@ enum Restore {
     /// A sheet without its cells.
     Frame { sheet: u32, frame: bloodsheet.model.Sheet }
     Names { names: Vec<bloodsheet.model.DefinedName> }
+    Tables { tables: Vec<bloodsheet.model.Table> }
     TakeSheet { index: u32 }
     GiveSheet { index: u32, sheet: bloodsheet.model.Sheet, names: Vec<bloodsheet.model.DefinedName>, tables: Vec<bloodsheet.model.Table> }
     MoveSheet { from: u32, to: u32 }
@@ -143,6 +150,7 @@ fn Session.put_one_back(mut s: Session, move step: Restore) -> Restore {
             .Frame { sheet, frame: old }
         }
         .Names { names } => .Names { names: std.mem.replace(mut s.book.names, names) }
+        .Tables { tables } => .Tables { tables: std.mem.replace(mut s.book.tables, tables) }
         .TakeSheet { index } => {
             let names = s.book.names.clone()
             let tables = s.book.tables.clone()
@@ -188,6 +196,7 @@ fn Session.changes_something(s: Session, step: Restore) -> bool {
         .Cell { sheet, row, col, cell } => !s.is_same_cell(cell, s.book.sheets[sheet.to_u64()].cell(row, col))
         .Frame { sheet, frame } => !is_same_frame(frame, s.book.sheets[sheet.to_u64()])
         .Names { names } => names != s.book.names
+        .Tables { tables } => tables != s.book.tables
         .MoveSheet { .. } | .TakeSheet { .. } | .GiveSheet { .. } | .Structure { .. } => step.moves_sheets()
     }
 }

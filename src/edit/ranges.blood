@@ -1,0 +1,267 @@
+/// Filters, rules about cells, new tables, and filling and moving ranges.
+namespace bloodsheet.edit
+
+const FILTER_NAME: str = "_xlnm._FilterDatabase"
+
+fn check_range(range: bloodsheet.model.CellRange) fails { BadEdit } {
+    check_cell(range.end)?
+    if range.start.row > range.end.row || range.start.col > range.end.col { fail BadEdit { reason: "range start must be above and left of range end" } }
+}
+
+/// Puts a filter on a range, moves the one there is, or takes it away. A hidden name says where it is.
+fn Session.set_filter(mut s: Session, sheet: u32, range: Option<bloodsheet.model.CellRange>, mut steps: Vec<Restore>) fails { BadEdit } {
+    s.check_sheet(sheet)?
+    let place = sheet.to_u64()
+    let previous: Option<bloodsheet.model.AutoFilter> = if s.book.sheets[place].auto_filter is .Some(own) { .Some(own.clone()) } else { .None }
+    if previous is .Some(own) && own.count > 1 { fail BadEdit { reason: "This sheet has several filters. Repair the file before setting one." } }
+    if previous is .None && range is .None { return }
+    if range is .Some(own) {
+        check_range(own)?
+        check_filter_range(own, previous)?
+        for table in s.book.tables { if table.sheet == sheet && table.range.overlaps(own) { fail BadEdit { reason: "The filter's range overlaps a table, which has a filter of its own." } } }
+        let formula = "'${s.book.sheets[place].name.replace("'", "''")}'!${fixed(own.start).a1()}:${fixed(own.end).a1()}"
+        s.set_name(FILTER_NAME, formula, .Some(sheet), .Some(true), mut steps)?
+    } else if s.place_of_name(FILTER_NAME, .Some(sheet))? is .Some(at) {
+        steps.push(.Names { names: s.book.names.clone() })
+        let _ = bloodsheet.model.take_out(mut s.book.names, at)
+    }
+    let own_place = s.frame(sheet, true, mut steps)?
+    let .Some(own) = range else { s.book.sheets[own_place].auto_filter = .None; return }
+    let filter = previous ?? bloodsheet.model.AutoFilter { range: own, source: "", count: 1, filtered: [], is_sorted: false }
+    filter.range = plain_range(own)
+    s.book.sheets[own_place].auto_filter = .Some(filter)
+}
+
+fn fixed(at: bloodsheet.model.CellRef) -> bloodsheet.model.CellRef { bloodsheet.model.CellRef { row: at.row, col: at.col, is_row_fixed: true, is_col_fixed: true } }
+
+fn check_filter_range(range: bloodsheet.model.CellRange, previous: Option<bloodsheet.model.AutoFilter>) fails { BadEdit } {
+    let .Some(filter) = previous else { return }
+    let is_kept = range.start.col == filter.range.start.col || (filter.filtered.len() == 0 && !filter.is_sorted)
+    for column in filter.filtered { if column is .Some(own) && own > range.end.col - range.start.col { is_kept = false } }
+    if !is_kept { fail BadEdit { reason: "Keep the filter's first column and all filtered ones, or remove the filter first." } }
+}
+
+/// What cells look like that a rule holds for.
+@derive(Copy)
+pub struct RuleLook {
+    pub text_color: Option<u32> = .None
+    pub fill: Option<u32> = .None
+    pub is_bold: Option<bool> = .None
+    pub is_italic: Option<bool> = .None
+}
+
+/// A new rule about how cells look.
+pub struct NewRule {
+    pub range: bloodsheet.model.CellRange
+    pub kind: str
+    pub operator: Option<str>
+    pub formulas: Vec<str>
+    pub look: RuleLook
+}
+
+const COMPARISONS: [str; 8] = ["equal", "notEqual", "greaterThan", "lessThan", "greaterThanOrEqual", "lessThanOrEqual", "between", "notBetween"]
+
+/// The formulas without anything around them.
+fn NewRule.checked_formulas(rule: NewRule) -> Vec<str> fails { BadEdit } {
+    let wanted: u64 = 1
+    if rule.kind == "cellIs" {
+        let .Some(operator) = rule.operator else { fail BadEdit { reason: "cellIs rules require an operator" } }
+        let is_known = false
+        for name in COMPARISONS { if name == operator { is_known = true } }
+        if !is_known { fail BadEdit { reason: "unsupported cellIs operator" } }
+        if operator == "between" || operator == "notBetween" { wanted = 2 }
+    } else if rule.kind != "expression" { fail BadEdit { reason: "only cellIs and expression rules can be made" } }
+    else if rule.operator is .Some(_) { fail BadEdit { reason: "expression rules take no operator" } }
+    if rule.formulas.len() != wanted { fail BadEdit { reason: "wrong number of formulas for this rule" } }
+    let formulas: Vec<str> = []
+    for formula in rule.formulas {
+        let own = (std.text.strip_prefix(formula, "=") ?? formula).trim().clone()
+        if own.len() == 0 || own.len() > LONGEST_FORMULA { fail BadEdit { reason: "formulas must be 1 to $LONGEST_FORMULA characters" } }
+        formulas.push(own)
+    }
+    formulas
+}
+
+fn Session.add_rule(mut s: Session, sheet: u32, rule: NewRule, mut steps: Vec<Restore>) fails { BadEdit } {
+    let formulas = rule.checked_formulas()?
+    check_range(rule.range)?
+    let place = s.frame(sheet, true, mut steps)?
+    let id: u32 = 0
+    let priority: u32 = 0
+    for format in s.book.sheets[place].conditional_formats { for known in format.rules { id = std.num.max(id, known.id); priority = std.num.max(priority, known.priority) } }
+    s.book.styles.changes.push(bloodsheet.model.StyleChange { text_color: rule.look.text_color, fill: rule.look.fill, is_bold: rule.look.is_bold, is_italic: rule.look.is_italic })
+    let change = s.book.styles.changes.len().to_u32() - 1
+    let own = bloodsheet.model.ConditionalRule { id: id + 1, kind: rule.kind.clone(), operator: rule.operator.clone(), formulas, priority: priority + 1, change: .Some(change), source: "" }
+    let ranges = plain_range(rule.range).a1()
+    for i in 0..s.book.sheets[place].conditional_formats.len() {
+        if s.book.sheets[place].conditional_formats[i].ranges == ranges { s.book.sheets[place].conditional_formats[i].rules.push(own); return }
+    }
+    s.book.sheets[place].conditional_formats.push(bloodsheet.model.ConditionalFormat { ranges, rules: [own] })
+}
+
+fn Session.remove_rule(mut s: Session, sheet: u32, id: u32, mut steps: Vec<Restore>) fails { BadEdit } {
+    let place = s.frame(sheet, true, mut steps)?
+    let is_found = false
+    let formats: Vec<bloodsheet.model.ConditionalFormat> = []
+    for format in s.book.sheets[place].conditional_formats {
+        let kept: Vec<bloodsheet.model.ConditionalRule> = []
+        for rule in format.rules {
+            if rule.id != id { kept.push(rule.clone()); continue }
+            is_found = true
+            if rule.kind != "cellIs" && rule.kind != "expression" { fail BadEdit { reason: "conditional format cf$id of type ${rule.kind} is not editable" } }
+        }
+        if kept.len() > 0 { formats.push(bloodsheet.model.ConditionalFormat { rules: kept, ..format.clone() }) }
+    }
+    if !is_found { fail BadEdit { reason: "conditional format cf$id not found" } }
+    s.book.sheets[place].conditional_formats = formats
+}
+
+/// A table to make out of cells that are there.
+pub struct NewTable {
+    pub range: bloodsheet.model.CellRange
+    pub name: str
+    pub style: Option<str>
+    pub has_header: bool
+    pub has_totals: bool
+}
+
+fn Session.check_table(s: Session, sheet: u32, table: NewTable) fails { BadEdit } {
+    check_range(table.range)?
+    let bands: u32 = (if table.has_header { 1 } else { 0 }) + (if table.has_totals { 1 } else { 0 })
+    if table.range.end.row - table.range.start.row < bands { fail BadEdit { reason: "a table needs at least one row besides its header and totals" } }
+    s.check_new_name(table.name)?
+    let lower = table.name.lower()
+    if lower == "true" || lower == "false" { fail BadEdit { reason: "${table.name} is not a valid table name" } }
+    for name in s.book.names { if name.name.lower() == lower { fail BadEdit { reason: "${table.name} is already a defined name" } } }
+    for other in s.book.tables { if other.sheet == sheet && other.range.overlaps(table.range) { fail BadEdit { reason: "the range overlaps table ${other.name}" } } }
+    let own = s.book.sheets[sheet.to_u64()]
+    for merged in own.merges { if merged.overlaps(table.range) { fail BadEdit { reason: "the range overlaps merged cells ${merged.a1()}" } } }
+    for (_, filled) in own.arrays.entries_cloned() { if filled.start != filled.end && filled.overlaps(table.range) { fail BadEdit { reason: "the range overlaps array formula ${filled.a1()}" } } }
+    if own.auto_filter is .Some(filter) && filter.range.overlaps(table.range) { fail BadEdit { reason: "the range overlaps the sheet's filter; remove that first" } }
+}
+
+fn Session.add_table(mut s: Session, sheet: u32, table: NewTable, mut steps: Vec<Restore>) fails { BadEdit } {
+    s.check_sheet(sheet)?
+    s.check_table(sheet, table)?
+    let columns = s.captions(sheet, table)?
+    let range = plain_range(table.range)
+    steps.push(.Tables { tables: s.book.tables.clone() })
+    if table.has_header {
+        for i in 0..columns.len() {
+            let at = bloodsheet.model.CellRef { row: range.start.row, col: range.start.col + i.to_u32() }
+            let own = s.book.sheets[sheet.to_u64()].cell(at.row, at.col)
+            if own is .Some(cell) && cell.value is .Text { id } && s.book.texts[id.to_u64()] == columns[i] { continue }
+            let style = s.kept_style(sheet, at, false)
+            let value = s.add_text(columns[i])
+            steps.push(s.swap_cell(sheet, at.row, at.col, .Some(bloodsheet.model.Cell { col: at.col, style, value })))
+        }
+    }
+    s.book.tables.push(bloodsheet.model.Table { name: table.name.clone(), sheet, range, header_rows: if table.has_header { 1 } else { 0 }, total_rows: if table.has_totals { 1 } else { 0 }, columns, style: table.style.clone() })
+}
+
+/// What the columns of a new table are called: what is in its first row, made different where
+/// two are the same.
+fn Session.captions(s: Session, sheet: u32, table: NewTable) -> Vec<str> fails { BadEdit } {
+    let written: Vec<str> = []
+    for col in table.range.start.col..=table.range.end.col {
+        let own = s.book.sheets[sheet.to_u64()].cell(table.range.start.row, col)
+        if !table.has_header { written.push(""); continue }
+        if own is .Some(cell) && cell.formula is .Some(_) { fail BadEdit { reason: "a header can't be a formula" } }
+        written.push(if own is .Some(cell) { s.shown_header(cell) } else { "" })
+    }
+    let names: Vec<str> = []
+    for i in 0..written.len() {
+        let base = if written[i] == "" { "Column" } else { written[i].clone() }
+        let name = if written[i] == "" { "Column1" } else { written[i].clone() }
+        let number: u64 = 1
+        let is_own = written[i] != ""
+        while has_caption(names, name) || (!is_own && has_caption(written, name)) {
+            number += 1
+            is_own = false
+            name = "$base$number"
+        }
+        if std.text.char_count(name) > LONGEST_HEADER { fail BadEdit { reason: "a header is longer than $LONGEST_HEADER characters" } }
+        names.push(name)
+    }
+    names
+}
+
+fn has_caption(names: Vec<str>, wanted: str) -> bool {
+    for name in names { if name.lower() == wanted.lower() { return true } }
+    false
+}
+
+/// Numbers in headers become the text they are shown as.
+fn Session.shown_header(s: Session, cell: bloodsheet.model.Cell) -> str {
+    if cell.value is .Number { value } {
+        let text = bloodsheet.format.Format.parse(code_of(s.book.styles, cell.style)).show_number(value, s.book.date_system).text
+        if text != "" { return text }
+    }
+    s.header_text(cell.value)
+}
+
+/// Nothing that takes several cells together may be in a range that is filled or moved.
+fn Session.check_loose(s: Session, sheet: u32, range: bloodsheet.model.CellRange) fails { BadEdit } {
+    let own = s.book.sheets[sheet.to_u64()]
+    for (_, filled) in own.arrays.entries_cloned() { if filled.overlaps(range) { fail BadEdit { reason: "array formulas can't be filled or moved in part" } } }
+    for merged in own.merges { if merged.overlaps(range) { fail BadEdit { reason: "merged cells can't be filled or moved in part" } } }
+    for table in s.book.tables { if table.sheet == sheet && table.range.overlaps(range) { fail BadEdit { reason: "cells of tables can't be filled or moved yet" } } }
+}
+
+/// Repeats `source` over all of `target`, which starts with it. Formulas move along.
+fn Session.fill_cells(mut s: Session, sheet: u32, source: bloodsheet.model.CellRange, target: bloodsheet.model.CellRange, mut steps: Vec<Restore>) fails { BadEdit } {
+    s.check_sheet(sheet)?
+    check_range(source)?
+    check_range(target)?
+    if source.start.row != target.start.row || source.start.col != target.start.col || !target.contains(source.end) { fail BadEdit { reason: "a fill has to start at the source's first cell and contain it" } }
+    s.check_loose(sheet, target)?
+    let rows = source.end.row - source.start.row + 1
+    let cols = source.end.col - source.start.col + 1
+    for row in target.start.row..=target.end.row {
+        for col in target.start.col..=target.end.col {
+            if source.contains(bloodsheet.model.CellRef { row, col }) { continue }
+            let from_row = source.start.row + (row - source.start.row) % rows
+            let from_col = source.start.col + (col - source.start.col) % cols
+            let own = s.book.sheets[sheet.to_u64()]
+            let style = own.inherited_style(from_row, from_col)
+            let inherited = own.inherited_style(row, col)
+            let found = own.cell(from_row, from_col) ?? bloodsheet.model.Cell { col, style }
+            let cell = bloodsheet.model.Cell { col, ..found }
+            if cell.formula is .Some(id) { cell.formula = .Some(s.add_formula(bloodsheet.read.moved_formula(s.book.formulas[id.to_u64()], row.to_i64() - from_row.to_i64(), col.to_i64() - from_col.to_i64()))) }
+            // A cell without a style of its own would take that of its row or column.
+            if cell.style is .None && (inherited ?? 0) != 0 { cell.style = .Some(0) }
+            steps.push(s.swap_cell(sheet, row, col, .Some(cell)))
+        }
+    }
+}
+
+/// Moves cells, with all references to them following.
+fn Session.move_cells(mut s: Session, sheet: u32, source: bloodsheet.model.CellRange, target: bloodsheet.model.CellRef, mut steps: Vec<Restore>) fails { BadEdit } {
+    s.check_sheet(sheet)?
+    check_range(source)?
+    let end = bloodsheet.model.CellRef { row: target.row + (source.end.row - source.start.row), col: target.col + (source.end.col - source.start.col) }
+    let to = bloodsheet.model.CellRange { start: plain_range(bloodsheet.model.CellRange { start: target, end: target }).start, end }
+    check_range(to)?
+    if to.start.row == source.start.row && to.start.col == source.start.col { return }
+    s.check_loose(sheet, source)?
+    s.check_loose(sheet, to)?
+    steps.push(.Structure { layout: layout_of(s.book) })
+    s.follow(.CellsMoved { sheet: s.book.sheets[sheet.to_u64()].name.clone(), source: plain_range(source), row: to.start.row, col: to.start.col })
+    let place = sheet.to_u64()
+    let taken: Vec<(u32, bloodsheet.model.Cell)> = []
+    for row in source.start.row..=source.end.row {
+        for col in source.start.col..=source.end.col {
+            let inherited = s.book.sheets[place].inherited_style(row, col)
+            let cell = s.book.sheets[place].cell(row, col) ?? bloodsheet.model.Cell { col, style: inherited }
+            taken.push((row, cell))
+            let _ = s.swap_cell(sheet, row, col, .Some(bloodsheet.model.Cell { col, style: if inherited is .Some(_) { .Some(0) } else { .None } }))
+        }
+    }
+    for (row, cell) in taken {
+        let new_row = to.start.row + (row - source.start.row)
+        let new_col = to.start.col + (cell.col - source.start.col)
+        let moved = bloodsheet.model.Cell { col: new_col, ..cell }
+        if moved.style is .None && s.book.sheets[place].inherited_style(new_row, new_col) is .Some(_) { moved.style = .Some(0) }
+        let _ = s.swap_cell(sheet, new_row, new_col, .Some(moved))
+    }
+}

@@ -17,7 +17,8 @@ their formulas, changes cells and how they look, and saves them.
 | Calculating formulas | done, checked against the original |
 | Typing into cells, styles, number formats, sizes, hiding, merges, links, names, frozen panes, new and moved sheets, undo | done, checked against the original |
 | Inserting and deleting rows and columns, deleting and renaming sheets, table headers | done, checked against the original |
-| Filters, conditional formats, new tables, filling and moving ranges | not started |
+| Filters, conditional formats, new tables, filling and moving ranges | done, checked against the original |
+| Changing charts, copying formats | not started |
 | Saving without losing anything the engine doesn't know | done for everything that can be changed |
 | Drawing sheets | not started |
 | Text and Markdown export | not started |

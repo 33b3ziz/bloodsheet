@@ -2,7 +2,8 @@
 // sheets, through names and tables, in circles, and to what array formulas fill.
 //   node random-calculations.mjs FOLDER SEED COUNT
 // With TABLES=0 there are no tables, `A1#`, references through several sheets and the like, but
-// rules about cells: the reference refuses to insert rows where formulas have any of those.
+// rules about cells. BARE=1 leaves out those rules and all names too: the reference refuses
+// to insert rows, or to move cells, where there is any of those.
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { escapeXml, workbook } from './sheet-writer.mjs'
@@ -11,7 +12,8 @@ import { letters, randomSource } from './random.mjs'
 const [folder, seedText = '1', countText = '20'] = process.argv.slice(2)
 const { random, whole, pick, some } = randomSource(Number(seedText))
 
-const HAS_TABLES = process.env.TABLES !== '0'
+const IS_BARE = process.env.BARE === '1'
+const HAS_TABLES = process.env.TABLES !== '0' && !IS_BARE
 const SIZE = { rows: 16, cols: 9 }
 const SHEETS = ['Data', 'My Sheet', "It's"]
 const CODES = ['0.00', '0', '0.0%', 'yyyy-mm-dd', '#,##0.000', '0.00E+0', 'General;-General;"zero"', '# ?/?']
@@ -34,7 +36,7 @@ const NAMES = [
   ['pair', 'Data!$A$1:$B$2,Data!$D$1:$D$3'], ['summed', HAS_TABLES ? 'SUM(Sales[Units])' : 'SUM(Data!$B$2:$B$9)'], ['here', 'ROW()'], ['named.dot', 'Data!$C$3'], ['_low', '1=1'], ['itself', 'SUM(Data!$A$1:$C$3)'],
 ]
 const LOCAL_NAMES = [['list', 1, "'My Sheet'!$B$1:$B$6"], ['rate', 2, '0.5'], ['own', 1, '7'], ['whole', 2, "SUM('It''s'!$A$1:$C$3)"]]
-const nameUse = () => pick([() => pick(NAMES)[0], () => pick(NAMES)[0].toUpperCase(), () => `${quotedSheet(pick(SHEETS))}!${pick(['list', 'rate', 'own', 'whole'])}`, () => 'own', () => (callsNames ? `${pick(['twice', 'fact', 'NOPE'])}(${value()})` : 'own'), () => 'missing_name'])()
+const nameUse = () => IS_BARE ? cell() : pick([() => pick(NAMES)[0], () => pick(NAMES)[0].toUpperCase(), () => `${quotedSheet(pick(SHEETS))}!${pick(['list', 'rate', 'own', 'whole'])}`, () => 'own', () => (callsNames ? `${pick(['twice', 'fact', 'NOPE'])}(${value()})` : 'own'), () => 'missing_name'])()
 const column = () => pick(['Units', 'Net Price', 'Region', "Odd'''[x'''']'#", 'units', 'Nope']).replace("Odd'''[x'''']'#", "Odd'''[x']'#")
 const tableUse = () => !HAS_TABLES ? range() : pick([() => `Sales[${column()}]`, () => 'Sales', () => `SALES[[#Totals],[${column()}]]`, () => 'Sales[#Headers]', () => 'Sales[#All]', () => `Sales[[${column()}]:[${column()}]]`, () => `Sales[[#Headers],[#Data],[${column()}]]`, () => `Sales[[#This Row],[${column()}]]`, () => 'Sales[#Totals]', () => 'Gone[x]'])()
 
@@ -53,9 +55,9 @@ function value(depth = 0) {
     () => `INDEX(${pick([range, tableUse, nameUse])()},${1 + whole(4)},${1 + whole(2)})`,
     () => `VLOOKUP(${value(depth + 1)},${range()},${1 + whole(3)},${pick(['TRUE', 'FALSE'])})`,
     () => `SUMIF(${range()},">${whole(9)}"${pick(['', () => `,${range()}`].map((x) => (typeof x === 'string' ? x : x())))})`,
-    () => `OFFSET(${cell()},${whole(3)},${whole(3)})`,
-    () => (callsNames ? 'rate' : `SUM(OFFSET(${cell()},${whole(3) - 1},${cell()},2,2))`),
-    () => (callsNames ? 'rate' : `INDIRECT("${pick([cell, range, nameUse, tableUse])().replaceAll('"', '""')}")`),
+    () => IS_BARE ? cell() : `OFFSET(${cell()},${whole(3)},${whole(3)})`,
+    () => (IS_BARE ? cell() : callsNames ? 'rate' : `SUM(OFFSET(${cell()},${whole(3) - 1},${cell()},2,2))`),
+    () => (IS_BARE ? cell() : callsNames ? 'rate' : `INDIRECT("${pick([cell, range, nameUse, tableUse])().replaceAll('"', '""')}")`),
     () => `SUBTOTAL(${pick([1, 2, 3, 4, 9, 101, 102, 103, 104, 109])},${range()})`,
     () => `AGGREGATE(${pick([1, 2, 4, 9, 14])},${whole(8)},${range()},1)`,
     () => (HAS_TABLES ? `${range()} ${range()}` : `SUM(${range()})`),
@@ -86,7 +88,7 @@ function cellXml(row, col, taken) {
   if (kind < 0.38) return `<c ${place} t="inlineStr"><is><t>${escapeXml(pick(['x', '12', 'apple', '3%', '', 'Data!A1']))}</t></is></c>`
   if (kind < 0.42) return pick([`<c ${place} t="b"><v>1</v></c>`, `<c ${place} t="e"><v>#N/A</v></c>`, `<c ${place}/>`])
   if (kind < 0.55) return ''
-  if (kind < 0.62) {
+  if (kind < 0.62 && !IS_BARE) {
     const [rows, cols] = pick([[1, 1], [1, 1], [1, 1], [3, 1], [2, 2]])
     for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) taken.add(`${row + r}:${col + c}`)
     return `<c ${place}><f t="array" ref="${letters(col)}${row + 1}:${letters(col + cols - 1)}${row + rows}">${escapeXml(array())}</f></c>`
@@ -129,12 +131,12 @@ function book() {
     const taken = new Set()
     const rows = some(SIZE.rows, (row) => `<row r="${row + 1}"${random() < 0.12 ? ' hidden="1"' : ''}>${some(SIZE.cols, (col) => cellXml(row, col, taken)).join('')}</row>`).join('')
     const filter = isFiltered && index === 1 ? `<autoFilter ref="A1:I16"><filterColumn colId="0"><filters><filter val="3"/></filters></filterColumn></autoFilter>` : ''
-    return { name, rows: index === 0 && HAS_TABLES ? rows + tableRows(hasTotals) : rows, tail: filter + (HAS_TABLES ? '' : rules()), tables: index === 0 && HAS_TABLES ? [table(hasTotals)] : [], state: random() < 0.1 && index ? 'hidden' : undefined }
+    return { name, rows: index === 0 && HAS_TABLES ? rows + tableRows(hasTotals) : rows, tail: filter + (HAS_TABLES || IS_BARE ? '' : rules()), tables: index === 0 && HAS_TABLES ? [table(hasTotals)] : [], state: random() < 0.1 && index ? 'hidden' : undefined }
   })
   const tag = ([name, text]) => `<definedName name="${name}">${escapeXml(text)}</definedName>`
   const names = NAMES.map(tag).join('') + LOCAL_NAMES.map(([name, sheet, text]) => tag([name, text]).replace('<definedName ', `<definedName localSheetId="${sheet}" `)).join('')
   const settings = pick(['', '', '', '', '<calcPr iterate="1"/>', '<calcPr fullPrecision="0"/>', '<calcPr calcId="1"/>'])
-  return workbook({ sheets, codes: CODES, names, date1904: random() < 0.25, settings: ['', settings] })
+  return workbook({ sheets, codes: CODES, names: IS_BARE ? '' : names, date1904: random() < 0.25, settings: ['', settings] })
 }
 
 mkdirSync(folder, { recursive: true })

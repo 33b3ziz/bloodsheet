@@ -16,6 +16,7 @@ pub enum Move {
     Renamed { from: str, to: str }
     Removed { sheet: str, tables: Vec<str> }
     /// `is_local` is for formulas inside the table, which can leave its name out.
+    CellsMoved { sheet: str, source: CellRange, row: u32, col: u32 }
     ColumnRenamed { table: str, from: str, to: str, is_local: bool }
 }
 
