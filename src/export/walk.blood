@@ -1,0 +1,251 @@
+/// Goes over a workbook and collects what an export says about it, up to the limits it was given.
+namespace bloodsheet.export
+
+/// Why nothing is exported.
+pub struct ExportFailure {
+    pub code: str
+    pub target: Option<Anchor> = .None
+    pub message: str
+}
+
+@derive(Copy)
+pub struct ExportLimits {
+    pub cells: u32
+    pub bytes: u64
+}
+
+/// A sheet to export, and what of it, or everything in use.
+@derive(Copy)
+pub struct Selection {
+    pub sheet: u32
+    pub range: Option<bloodsheet.model.CellRange>
+}
+
+const MOST_RECORDS: u64 = 100_000
+const MOST_NOTES: u64 = 10_000
+const MOST_VISITS: u64 = 20_000_000
+/// How large an export may get that is only an intermediate step to Markdown.
+const MOST_MARKDOWN_JSON: u64 = 67_108_864
+
+/// What an export can run into.
+@derive(Copy, Eq)
+enum Limit {
+    Cells
+    Bytes
+    Records
+    Notes
+    Visits
+    Parts
+}
+
+const LIMITS: [(Limit, str); 6] = [(.Cells, "maxCells"), (.Bytes, "maxBytes"), (.Records, "metadata record"), (.Notes, "diagnostic"), (.Visits, "visited-cell"), (.Parts, "source-inspection")]
+
+@derive(Copy)
+struct Stopped {
+    limit: Limit
+    /// The last cell that is in the export.
+    after: Option<bloodsheet.model.CellRef> = .None
+}
+
+/// What has been said about the cells of a sheet already.
+@derive(Copy, Default)
+struct Said {
+    formula: bool = false
+    missing: bool = false
+    failure: bool = false
+    rich: bool = false
+    approximate: bool = false
+    unavailable: bool = false
+}
+
+struct Walk {
+    content: Content
+    file: SourceFile
+    known: KnownHashes
+    /// The sheet that is being exported.
+    sheet: Option<SheetIdentity> = .None
+    used: u64 = 0
+    most: u64
+    cells: u32 = 0
+    most_cells: u32
+    records: u64 = 0
+    visits: u64 = 0
+    /// For measuring what records take.
+    scratch: bloodsheet.api.JsonWriter = bloodsheet.api.JsonWriter {}
+    shadowed: bloodsheet.formula.ShadowedFunctions
+    circles: std.Set<(u32, u32, u32)>
+    limited: std.Set<(u32, u32, u32)>
+    /// Whether results in the workbook may no longer be those of the file.
+    is_edited: bool
+    display: bloodsheet.format.Display = bloodsheet.format.Display {}
+}
+
+pub struct Exported {
+    pub content: Content
+    pub known: KnownHashes
+    windows: Vec<Window>
+}
+
+/// What is to be exported, and how.
+pub struct ExportRequest {
+    pub selections: Vec<Selection>
+    pub included: Included
+    pub limits: ExportLimits
+    pub is_session: bool
+    pub is_edited: bool
+    pub known: KnownHashes
+    pub markdown: Option<MarkdownLimits> = .None
+}
+
+pub fn identity_of(book: bloodsheet.model.Workbook, index: u64) -> SheetIdentity { SheetIdentity { id: "sheet:$index", index: index.to_u32(), name: book.sheets[index].name.clone() } }
+
+fn cell_set(places: Vec<bloodsheet.calc.CellPlace>) -> std.Set<(u32, u32, u32)> {
+    let all: std.Set<(u32, u32, u32)> = std.Set.new()
+    for own in places { let _ = all.insert((own.sheet, own.row, own.col)) }
+    all
+}
+
+/// Exports `book`, which was read from `file`.
+pub fn export_book(book: bloodsheet.model.Workbook, report: bloodsheet.calc.Report, file: [u8], move request: ExportRequest) -> Exported fails { ExportFailure } {
+    let walk = Walk {
+        content: Content { is_session: request.is_session, date_system: book.date_system, included: request.included }
+        file: SourceFile.open(file), known: request.known, most: request.limits.bytes, most_cells: request.limits.cells, is_edited: request.is_edited
+        shadowed: bloodsheet.formula.ShadowedFunctions.of(book.names), circles: cell_set(report.circles), limited: cell_set(report.limited)
+    }
+    write_content(mut walk.scratch, walk.content)
+    walk.used = walk.scratch.measured()
+    let reserve = walk.largest_last_note(book)
+    let floor = walk.used + reserve
+    if request.limits.bytes < floor { fail ExportFailure { code: "limit-exceeded", message: "maxBytes must be at least $floor for this workbook" } }
+    walk.most = (if request.markdown is .Some(_) { MOST_MARKDOWN_JSON } else { request.limits.bytes }) - reserve
+    let windows: Vec<Window> = []
+    try {
+        walk.list_names(book)?
+        if request.markdown is .Some(limits) { windows = walk.plan(book, request.selections, limits) }
+        walk.list_sheets(book, request.selections, windows)?
+    } catch { Stopped { limit, after } => {
+        walk.content.is_truncated = true
+        if walk.sheet is .Some(own) && walk.content.sheets.len() > 0 {
+            let last = walk.content.sheets.len() - 1
+            if walk.content.sheets[last].sheet.index == own.index { walk.content.sheets[last].is_truncated = true }
+        }
+        walk.content.notes.push(last_note(walk.sheet.clone(), limit, after))
+        if windows.len() > walk.content.sheets.len() { windows.truncate(walk.content.sheets.len()) }
+    } }
+    Exported { content: walk.content, known: walk.known, windows }
+}
+
+/// What the note takes at most that says where the export stopped.
+fn Walk.largest_last_note(mut walk: Walk, book: bloodsheet.model.Workbook) -> u64 {
+    let largest: u64 = 0
+    let last = bloodsheet.model.CellRef { row: bloodsheet.model.MAX_ROWS - 1, col: bloodsheet.model.MAX_COLS - 1 }
+    for i in 0..=book.sheets.len() {
+        let sheet: Option<SheetIdentity> = if i < book.sheets.len() { .Some(identity_of(book, i)) } else { .None }
+        for (limit, _) in LIMITS {
+            write_note(mut walk.scratch, last_note(sheet.clone(), limit, .Some(last)))
+            largest = std.num.max(largest, walk.scratch.measured() + 1)
+        }
+    }
+    largest
+}
+
+fn last_note(move sheet: Option<SheetIdentity>, limit: Limit, after: Option<bloodsheet.model.CellRef>) -> Note {
+    let place = if sheet is .None { "before the first sheet" } else if after is .Some(cell) { "after cell ${cell.a1()}" } else { "at this sheet" }
+    Note {
+        code: .Truncated, severity: .Warning, anchor: if sheet is .Some(own) { .Some(.Sheet { sheet: own }) } else { .None }
+        message: "Export stopped at the ${word_for(LIMITS, limit)} limit $place; nothing after that point, including later sheets, is covered."
+    }
+}
+
+/// Makes room for the record just written to `scratch`.
+fn Walk.charge(mut walk: Walk) fails { Stopped } {
+    let cost = walk.scratch.measured() + 1
+    if walk.used + cost > walk.most { fail Stopped { limit: .Bytes } }
+    walk.used += cost
+}
+
+/// The same for records that aren't cells.
+fn Walk.charge_record(mut walk: Walk) fails { Stopped } {
+    if walk.records == MOST_RECORDS { let _ = walk.scratch.measured(); fail Stopped { limit: .Records } }
+    walk.charge()?
+    walk.records += 1
+}
+
+fn Walk.visit(mut walk: Walk) fails { Stopped } {
+    walk.visits += 1
+    if walk.visits > MOST_VISITS { fail Stopped { limit: .Visits } }
+}
+
+fn Walk.note(mut walk: Walk, move note: Note) fails { Stopped } {
+    if walk.content.notes.len() == MOST_NOTES { fail Stopped { limit: .Notes } }
+    write_note(mut walk.scratch, note)
+    walk.charge()?
+    walk.content.notes.push(note)
+}
+
+fn Walk.own_anchor(walk: Walk) -> Option<Anchor> { if walk.sheet is .Some(own) { .Some(.Sheet { sheet: own.clone() }) } else { .None } }
+
+fn Walk.inform(mut walk: Walk, code: NoteCode, move message: str) fails { Stopped } { walk.note(Note { code, severity: .Info, anchor: walk.own_anchor(), message })? }
+
+fn Walk.warn(mut walk: Walk, code: NoteCode, move message: str) fails { Stopped } { walk.note(Note { code, severity: .Warning, anchor: walk.own_anchor(), message })? }
+
+fn Walk.shows_sheet(walk: Walk, sheet: bloodsheet.model.Sheet) -> bool { walk.content.included.hidden_sheets || sheet.facts.visibility == .Visible }
+
+fn Walk.list_names(mut walk: Walk, book: bloodsheet.model.Workbook) fails { Stopped } {
+    if book.names.len() == 0 { return }
+    if !walk.content.included.names {
+        walk.inform(.HiddenContentExcluded, "Defined names are excluded (${book.names.len()}); set includeDefinedNames to list them.")?
+        return
+    }
+    let hidden: u64 = 0
+    let on_hidden_sheets: u64 = 0
+    for i in 0..book.names.len() {
+        let own = book.names[i]
+        let scope: Option<u32> = if own.sheet is .Some(index) && index.to_u64() < book.sheets.len() { .Some(index) } else { .None }
+        if own.is_hidden && !walk.content.included.hidden_names { hidden += 1; continue }
+        if scope is .Some(index) && !walk.shows_sheet(book.sheets[index.to_u64()]) { on_hidden_sheets += 1; continue }
+        let local_sheet: Option<SheetIdentity> = if scope is .Some(index) { .Some(identity_of(book, index.to_u64())) } else { .None }
+        let name = ExportedName {
+            anchor: .Name { name: own.name.clone(), local_sheet: local_sheet.clone(), ordinal: i.to_u32() }, ordinal: i.to_u32(), name: own.name.clone(), is_hidden: own.is_hidden
+            formula: bloodsheet.formula.shown_formula(own.formula, walk.shadowed, own.sheet), local_sheet
+        }
+        write_name(mut walk.scratch, name)
+        walk.charge_record()?
+        walk.content.names.push(name)
+    }
+    if hidden > 0 { walk.inform(.HiddenContentExcluded, "Hidden defined names are excluded ($hidden); set includeHiddenNames to list them.")? }
+    if on_hidden_sheets > 0 { walk.inform(.HiddenContentExcluded, "Defined names scoped to excluded hidden sheets are excluded ($on_hidden_sheets).")? }
+}
+
+/// Which cells of the sheets Markdown is going to show, so that others needn't be collected.
+fn Walk.plan(walk: Walk, book: bloodsheet.model.Workbook, selections: Vec<Selection>, limits: MarkdownLimits) -> Vec<Window> {
+    let windows: Vec<Window> = []
+    for own in selections {
+        let sheet = book.sheets[own.sheet.to_u64()]
+        if !walk.shows_sheet(sheet) { continue }
+        let range = own.range ?? (sheet.used_range() ?? { windows.push(Window {}); continue })
+        windows.push(if sheet.facts.kind == .Worksheet { Window.of(range, bloodsheet.layout.hidden_rows(sheet), bloodsheet.layout.hidden_cols(sheet), walk.content.included, limits) } else { Window {} })
+    }
+    share_cells(mut windows, limits)
+    windows
+}
+
+/// `windows` are those of the sheets that are shown, or none if every cell is wanted.
+fn Walk.list_sheets(mut walk: Walk, book: bloodsheet.model.Workbook, selections: Vec<Selection>, windows: Vec<Window>) fails { Stopped } {
+    let next: u64 = 0
+    for own in selections {
+        let sheet = book.sheets[own.sheet.to_u64()]
+        walk.sheet = .Some(identity_of(book, own.sheet.to_u64()))
+        if !walk.shows_sheet(sheet) {
+            if sheet.facts.visibility == .Unknown { walk.warn(.VisibilityUnknown, "The sheet's visibility is unavailable or not a known state, so it is excluded as hidden; set includeHiddenSheets to export it.")? }
+            else { walk.inform(.HiddenContentExcluded, "The sheet is hidden and excluded; set includeHiddenSheets to export it.")? }
+            continue
+        }
+        walk.list_sheet(book, own)?
+        let is_worksheet = sheet.facts.kind == .Worksheet
+        if is_worksheet && walk.content.sheets[walk.content.sheets.len() - 1].selected is .Some(range) {
+            if windows.len() > 0 { walk.list_shown_cells(book, own.sheet, windows[next])? } else { walk.list_cells(book, own.sheet, range)? }
+        }
+        next += 1
+    }
+}

@@ -43,3 +43,10 @@ fn Display.format(mut display: Display, styles: bloodsheet.model.Styles, id: u32
     if display.formats.index_of_opt(id) is .Some(at) { return at }
     display.formats.put(id, Format.parse(code_of(styles, id)))
 }
+
+/// Whether a value looks different from what its format asks for.
+pub fn Display.is_approximate(mut display: Display, styles: bloodsheet.model.Styles, value: bloodsheet.model.Value, format: u32) -> bool {
+    let .Number { value: number } = value else { return false }
+    let at = display.format(styles, format)
+    display.formats.values_view()[at].is_approximate(number)
+}

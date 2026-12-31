@@ -1,0 +1,141 @@
+/// What an export says about a sheet besides its cells.
+namespace bloodsheet.export
+
+/// The part of a sheet that is exported, for telling what lies outside or is hidden there.
+struct Scope {
+    selected: Option<bloodsheet.model.CellRange>
+    /// Hidden rows and columns whose content is left out.
+    left_out_rows: Vec<bloodsheet.layout.Run> = []
+    left_out_cols: Vec<bloodsheet.layout.Run> = []
+}
+
+fn Scope.reaches(scope: Scope, range: bloodsheet.model.CellRange) -> bool { if scope.selected is .Some(own) { own.overlaps(range) } else { true } }
+
+fn Scope.clips(scope: Scope, range: bloodsheet.model.CellRange) -> bool { if scope.selected is .Some(own) { !own.contains(range.start) || !own.contains(range.end) } else { false } }
+
+/// Whether what can be seen of `range` is nothing.
+fn Scope.leaves_out(scope: Scope, range: bloodsheet.model.CellRange) -> bool {
+    let .Some(own) = scope.selected else { return false }
+    is_covered(scope.left_out_rows, std.num.max(range.start.row, own.start.row), std.num.min(range.end.row, own.end.row)) || is_covered(scope.left_out_cols, std.num.max(range.start.col, own.start.col), std.num.min(range.end.col, own.end.col))
+}
+
+/// Whether one of the runs, which are in order, holds everything from `first` to `last`.
+fn is_covered(runs: Vec<bloodsheet.layout.Run>, first: u32, last: u32) -> bool {
+    let low: u64 = 0
+    let high = runs.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if runs[middle].first <= first { low = middle + 1 } else { high = middle }
+    }
+    low > 0 && runs[low - 1].last >= last
+}
+
+/// The runs as far as they are between `first` and `last`.
+fn cut_to(runs: Vec<bloodsheet.layout.Run>, first: u32, last: u32) -> Vec<bloodsheet.layout.Run> {
+    [bloodsheet.layout.Run { first: std.num.max(run.first, first), last: std.num.min(run.last, last) } for run in runs if run.last >= first && run.first <= last]
+}
+
+fn Walk.identity(walk: Walk) -> SheetIdentity { walk.sheet.clone() ?? SheetIdentity { id: "", index: 0, name: "" } }
+
+/// Where the sheet being exported is among those of the export.
+fn Walk.place(walk: Walk) -> u64 { walk.content.sheets.len() - 1 }
+
+fn Walk.list_sheet(mut walk: Walk, book: bloodsheet.model.Workbook, selection: Selection) fails { Stopped } {
+    let sheet = book.sheets[selection.sheet.to_u64()]
+    let used = sheet.used_range()
+    let selected: Option<bloodsheet.model.CellRange> = if selection.range is .Some(_) { selection.range } else { used }
+    let path = walk.file.path_of(sheet)
+    let own = ExportedSheet {
+        sheet: walk.identity(), kind: sheet.facts.kind, visibility: sheet.facts.visibility, used, selected
+        source: if path is .Some(part) { walk.file.part(mut walk.known, part, []) } else { .None }
+    }
+    write_sheet(mut walk.scratch, own)
+    walk.charge()?
+    walk.content.sheets.push(own)
+    if sheet.facts.kind != .Worksheet { walk.warn(.UnsupportedSheet, "This is not a worksheet; only its drawing objects are exported.")? }
+    if path is .Some(part) { walk.tell_left_out(sheet, part)? }
+    let scope = Scope { selected }
+    if selected is .Some(range) {
+        let rows = walk.list_hidden(cut_to(bloodsheet.layout.hidden_rows(sheet), range.start.row, range.end.row), .Rows)?
+        let cols = walk.list_hidden(cut_to(bloodsheet.layout.hidden_cols(sheet), range.start.col, range.end.col), .Columns)?
+        if !walk.content.included.hidden_rows { scope.left_out_rows = rows }
+        if !walk.content.included.hidden_cols { scope.left_out_cols = cols }
+    }
+    walk.list_merges(sheet, scope)?
+    walk.list_tables(book, selection.sheet, scope)?
+    walk.list_links(sheet, scope)?
+    walk.list_objects(book, sheet, path, selection.range)?
+}
+
+/// Tells what the sheet has that isn't exported.
+fn Walk.tell_left_out(mut walk: Walk, sheet: bloodsheet.model.Sheet, path: str) fails { Stopped } {
+    let found = walk.file.inventory(path)
+    if found.comments > 0 { walk.inform(.CommentsOmitted, "Comments on this sheet are not exported (${found.comments}).")? }
+    let features: Vec<str> = []
+    if sheet.facts.kind == .Worksheet { for (element, name) in bloodsheet.model.LISTED_FEATURES { for own in sheet.facts.features { if own == element { features.push(name.clone()) } } } }
+    for own in found.features { features.push(own.clone()) }
+    if features.len() > 0 { walk.warn(.UnsupportedContent, "This sheet carries content the export does not represent: ${std.text.join(features, ", ")}.")? }
+    for part in found.unreadable { walk.tell_unreadable(part)? }
+}
+
+fn Walk.tell_unreadable(mut walk: Walk, part: str) fails { Stopped } { walk.warn(.UnreadableObject, "The part $part could not be read; what it holds is not exported.")? }
+
+@derive(Copy, Eq)
+enum Axis {
+    Rows
+    Columns
+}
+
+fn Walk.list_hidden(mut walk: Walk, runs: Vec<bloodsheet.layout.Run>, axis: Axis) -> Vec<bloodsheet.layout.Run> fails { Stopped } {
+    let is_included = if axis == .Rows { walk.content.included.hidden_rows } else { walk.content.included.hidden_cols }
+    if runs.len() > 0 && !is_included {
+        let (what, option) = if axis == .Rows { ("rows", "includeHiddenRows") } else { ("columns", "includeHiddenColumns") }
+        walk.inform(.HiddenContentExcluded, "Cells in hidden $what, and links and tables wholly inside them, are excluded; set $option to export them.")?
+    }
+    let at = walk.place()
+    for run in runs {
+        walk.scratch.text(if axis == .Rows { row_span(run) } else { col_span(run) })
+        walk.charge_record()?
+        if axis == .Rows { walk.content.sheets[at].hidden_rows.push(run) } else { walk.content.sheets[at].hidden_cols.push(run) }
+    }
+    runs.clone()
+}
+
+fn Walk.list_merges(mut walk: Walk, sheet: bloodsheet.model.Sheet, scope: Scope) fails { Stopped } {
+    let at = walk.place()
+    let identity = walk.identity()
+    for range in sheet.merges {
+        walk.visit()?
+        if !scope.reaches(range) { continue }
+        let own = ExportedMerge { range, is_clipped: scope.clips(range) }
+        write_merge(mut walk.scratch, identity, walk.content.sheets[at].merges.len(), own)
+        walk.charge_record()?
+        walk.content.sheets[at].merges.push(own)
+    }
+}
+
+fn Walk.list_tables(mut walk: Walk, book: bloodsheet.model.Workbook, sheet: u32, scope: Scope) fails { Stopped } {
+    let at = walk.place()
+    let identity = walk.identity()
+    for table in book.tables {
+        walk.visit()?
+        if table.sheet != sheet || !scope.reaches(table.range) || scope.leaves_out(table.range) { continue }
+        let own = ExportedTable { range: table.range, name: table.name.clone(), header_rows: table.header_rows, total_rows: table.total_rows, columns: table.columns.clone(), is_clipped: scope.clips(table.range) }
+        write_table(mut walk.scratch, identity, walk.content.sheets[at].tables.len(), own)
+        walk.charge_record()?
+        walk.content.sheets[at].tables.push(own)
+    }
+}
+
+fn Walk.list_links(mut walk: Walk, sheet: bloodsheet.model.Sheet, scope: Scope) fails { Stopped } {
+    let at = walk.place()
+    let identity = walk.identity()
+    for link in sheet.hyperlinks {
+        walk.visit()?
+        if !scope.reaches(link.range) || scope.leaves_out(link.range) { continue }
+        let own = ExportedLink { link: link.clone(), is_clipped: scope.clips(link.range) }
+        write_link(mut walk.scratch, identity, walk.content.sheets[at].links.len(), own)
+        walk.charge_record()?
+        walk.content.sheets[at].links.push(own)
+    }
+}

@@ -1,0 +1,221 @@
+/// An export as Markdown, for people and for models that read text.
+namespace bloodsheet.export
+
+/// Why an export can't be shown.
+pub struct BadContent {
+    pub reason: str
+}
+
+/// Shows what `export_book` collected for Markdown.
+pub fn render_exported(move exported: Exported, limits: MarkdownLimits) -> Markdown fails { BadContent } {
+    let Exported { content, known: _, windows } = exported
+    for i in 0..windows.len() { windows[i].end_with(content.sheets[i]) }
+    render(content, limits, windows)?
+}
+
+/// Shows any export.
+pub fn render_content(move content: Content, limits: MarkdownLimits) -> Markdown fails { BadContent } {
+    let windows: Vec<Window> = [Window.over(own, content.included, limits) for own in content.sheets]
+    for i in 0..windows.len() { windows[i].end_with(content.sheets[i]) }
+    share_cells(mut windows, limits)
+    render(content, limits, windows)?
+}
+
+/// Whether some of what the cells hold is more than text.
+fn has_more_than_text(content: Content) -> bool {
+    for own in content.sheets { for cell in own.cells { if cell.formula is .Some(_) || !(cell.value is .Text { .. }) { return true } } }
+    false
+}
+
+fn has_broken_text(content: Content) -> bool {
+    for own in content.sheets { for cell in own.cells { if has_line_break(cell.text) { return true } } }
+    false
+}
+
+/// A sheet written on its own, and what it takes.
+struct SheetPiece {
+    writer: Writer
+    /// What it takes without its grid.
+    least: u64
+    /// What it takes with everything beyond that.
+    extra: u64
+}
+
+fn render(move content: Content, limits: MarkdownLimits, windows: Vec<Window>) -> Markdown fails { BadContent } {
+    let notes = std.mem.replace(mut content.notes, [])
+    let w = Writer { most: limits.bytes, has_markers: limits.has_markers, notes, is_truncated: content.is_truncated }
+    if has_more_than_text(content) { w.tell(.None, "Markdown shows each cell's display text; formulas, typed values and number formats stay in the structured export.") }
+    if has_broken_text(content) { w.tell_line_breaks() }
+    let pieces: Vec<SheetPiece> = []
+    let least: u64 = 0
+    let total: u64 = 0
+    let next_marker: u64 = 0
+    for i in 0..content.sheets.len() {
+        let own = content.sheets[i]
+        let part = Writer { most: limits.bytes, has_markers: limits.has_markers, first_marker: next_marker }
+        part.sheet(own, windows[i])?
+        next_marker += part.anchors.len()
+        let need = if part.is_stopped { limits.bytes + 1 } else { part.out.len() }
+        let own_least = std.num.min(need, w.heading_size(part.first_marker, own) + GRID_LEFT_OUT.len())
+        least += own_least
+        total += need
+        if total > limits.bytes { part = Writer { has_markers: limits.has_markers, first_marker: part.first_marker } }
+        pieces.push(SheetPiece { writer: part, least: own_least, extra: need - own_least })
+    }
+    let names = Writer { most: if total > limits.bytes { 0 } else { limits.bytes - total }, has_markers: limits.has_markers, first_marker: next_marker }
+    if total <= limits.bytes { names.names(content) }
+    let is_cut = total > limits.bytes || names.is_stopped
+    if is_cut {
+        w.most -= STOPPED.len()
+        if least > w.most {
+            w.headings(content, windows)
+            w.is_stopped = true
+            return w.finish()
+        }
+        share_bytes(mut pieces, content, windows, w.most - least)?
+    }
+    for i in 0..pieces.len() { if pieces[i].writer.is_stopped || (windows[i].is_clipped && windows[i].row_count > 0) { w.tell_partial(content.sheets[i]) }; w.append(std.mem.replace(mut pieces[i].writer, Writer { has_markers: false })) }
+    if is_cut {
+        w.names(content)
+        w.is_stopped = true
+    } else { w.append(names) }
+    w.finish()
+}
+
+/// Shares the bytes that are left among the sheets, those first that need the fewest, and writes
+/// the sheets anew that have to do with less.
+fn share_bytes(mut pieces: Vec<SheetPiece>, content: Content, windows: Vec<Window>, spare: u64) fails { BadContent } {
+    let left = spare
+    let order: Vec<u64> = [i for i in 0..pieces.len()]
+    let sizes: Vec<u64> = [piece.extra for piece in pieces]
+    std.slice.sort_by(mut order, { a, b => if sizes[a] != sizes[b] { sizes[a].cmp(sizes[b]) } else { a.cmp(b) } })
+    for rank in 0..order.len() {
+        let i = order[rank]
+        let share = left / (order.len() - rank)
+        if pieces[i].writer.most == 0 || pieces[i].extra > share {
+            let part = Writer { most: pieces[i].least + share, has_markers: pieces[i].writer.has_markers, first_marker: pieces[i].writer.first_marker }
+            part.sheet(content.sheets[i], windows[i])?
+            pieces[i].writer = part
+        }
+        left = left + pieces[i].least - pieces[i].writer.out.len()
+    }
+}
+
+/// Only names the sheets, for when there is no room for more.
+fn Writer.headings(mut w: Writer, content: Content, windows: Vec<Window>) {
+    let spare = w.most
+    for i in 0..content.sheets.len() { spare -= std.num.min(spare, w.heading_size(i, content.sheets[i])) }
+    for i in 0..content.sheets.len() {
+        let own = content.sheets[i]
+        let has_grid = windows[i].is_omitted || windows[i].row_count > 0
+        if has_grid || own.has_items() { w.tell_partial(own) }
+        if w.is_stopped || !w.block(.Sheet { sheet: own.sheet.clone() }, heading(own)) { continue }
+        if has_grid && spare >= GRID_LEFT_OUT.len() {
+            let _ = w.push(GRID_LEFT_OUT)
+            spare -= GRID_LEFT_OUT.len()
+        }
+    }
+}
+
+fn Writer.names(mut w: Writer, content: Content) {
+    let start = w.out.len()
+    if content.names.len() == 0 || !w.push("## Defined names\n\n") { return }
+    for i in 0..content.names.len() {
+        let own = content.names[i]
+        let scope = if own.local_sheet is .Some(sheet) { " (${inline(sheet.name)})" } else { "" }
+        let hidden = if own.is_hidden { " (hidden)" } else { "" }
+        if !w.item(own.anchor, "${inline(own.name)}$scope$hidden: ${inline(own.formula)}\n") {
+            if i == 0 { w.out = w.out[0..start].clone() }
+            return
+        }
+    }
+}
+
+fn heading(own: ExportedSheet) -> str {
+    let kind = match own.kind {
+        .Worksheet => ""
+        .Chartsheet => " (chartsheet)"
+        .Dialogsheet => " (dialogsheet)"
+        .Macrosheet => " (macrosheet)"
+        .Other => " (unsupported sheet)"
+    }
+    let hidden = match own.visibility {
+        .Visible => ""
+        .Hidden => " (hidden)"
+        .VeryHidden => " (very hidden)"
+        .Unknown => " (visibility unknown)"
+    }
+    "## ${inline(own.sheet.name)}$kind$hidden\n\n"
+}
+
+fn ExportedSheet.has_items(own: ExportedSheet) -> bool { own.tables.len() + own.links.len() + own.objects.len() > 0 }
+
+/// Writes everything about a sheet.
+fn Writer.sheet(mut w: Writer, own: ExportedSheet, window: Window) fails { BadContent } {
+    if !w.block(.Sheet { sheet: own.sheet.clone() }, heading(own)) { return }
+    if own.kind == .Worksheet { if own.selected is .Some(_) { w.grid(own, window)? } else { let _ = w.push("_No cells._\n\n") } }
+    if w.is_stopped || !own.has_items() { return }
+    let start = w.out.len()
+    // Without markers a list needs room for the line that ends it.
+    let reserve: u64 = if w.has_markers { 0 } else { 1 }
+    let most = w.most
+    w.most -= std.num.min(reserve, most)
+    w.items(own)
+    w.most = most
+    if !w.is_stopped { let _ = w.push("\n") } else if reserve > 0 && w.out.len() > start { w.out.push("\n") }
+}
+
+/// Lists tables, links and objects.
+fn Writer.items(mut w: Writer, own: ExportedSheet) {
+    for table in own.tables { if !w.item(range_anchor(own.sheet, table.range), table_line(table)) { return } }
+    for link in own.links { if !w.item(range_anchor(own.sheet, link.link.range), link_line(link.link)) { return } }
+    for object in own.objects {
+        let anchor: Anchor = if object.anchor is .Some(place) { place.clone() } else if object.source is .Some(source) { .Part { source: source.clone() } } else { .Sheet { sheet: own.sheet.clone() } }
+        if !w.item(anchor, object_line(object)) { return }
+    }
+}
+
+fn range_anchor(sheet: SheetIdentity, range: bloodsheet.model.CellRange) -> Anchor { .Range { sheet: sheet.clone(), a1: plain_range(range) } }
+
+fn table_line(table: ExportedTable) -> str {
+    let cols = std.text.join([inline(name) for name in table.columns], ", ")
+    let clipped = if table.is_clipped { ", clipped" } else { "" }
+    "Table ${inline(table.name)} at ${plain_range(table.range)}$clipped: ${table.header_rows} header rows, ${table.total_rows} totals rows; columns $cols\n"
+}
+
+fn link_line(link: bloodsheet.model.Hyperlink) -> str {
+    let targets: Vec<str> = []
+    if link.target is .Some(target) {
+        let label = inline(link.display ?? target)
+        targets.push(if link_destination(target) is .Some(destination) { "[$label]($destination)" } else if label == inline(target) { "$label (not linked)" } else { "$label: ${inline(target)} (not linked)" })
+    }
+    if link.location is .Some(location) { targets.push("in-workbook location ${inline(location)}") }
+    "Link at ${plain_range(link.range)}: ${std.text.join(targets, "; ")}\n"
+}
+
+fn object_line(object: ExportedObject) -> str {
+    let kind = match object.kind {
+        .Chart => "Chart"
+        .Picture => "Picture"
+        .Shape => "Shape"
+        .Group => "Group"
+        .Connector => "Connector"
+        .Diagram => "Diagram"
+        .Frame => "Graphic frame"
+        .Ink => "Ink"
+        .Unknown => "Drawing object"
+    }
+    let name = if object.name is .Some(own) { " ${inline(own)}" } else { "" }
+    let position = if object.anchor is .Some(anchor) { " at ${a1_in(anchor)}" } else { " (position unknown)" }
+    let hidden = if object.is_hidden { " (hidden)" } else { "" }
+    let description = if object.description is .Some(own) { "; alt text: ${inline(own)}" } else { "" }
+    "$kind$name$position$hidden$description\n"
+}
+
+fn a1_in(anchor: Anchor) -> str {
+    match anchor {
+        .Cell { a1, .. } => a1.clone()
+        .Range { a1, .. } => a1.clone()
+        _ => ""
+    }
+}

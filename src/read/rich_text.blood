@@ -91,6 +91,13 @@ fn RunReader.take(mut runs: RunReader) -> Option<Vec<bloodsheet.model.RichRun>> 
     .Some(std.mem.replace(mut runs.runs, []))
 }
 
+/// Has the book keep the runs of its last text, which was just read.
+fn RunReader.keep(mut runs: RunReader, mut book: bloodsheet.model.Workbook) {
+    let id = book.texts.len().to_u32() - 1
+    let has_runs = runs.count > 0
+    if runs.take() is .Some(own) { let _ = book.rich_texts.put(id, own) } else if has_runs { let _ = book.odd_texts.insert(id) }
+}
+
 const RUN_PROPERTIES: [str; 8] = ["rFont", "sz", "b", "i", "strike", "u", "vertAlign", "color"]
 const COLOR_SOURCES: [str; 4] = ["rgb", "theme", "indexed", "auto"]
 

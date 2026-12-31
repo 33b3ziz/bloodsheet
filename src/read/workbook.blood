@@ -192,7 +192,7 @@ fn read_shared_texts(part: Vec<u8>, mut book: bloodsheet.model.Workbook) fails {
         if event != .Open || !r.is("si") { continue }
         if book.texts.len() >= MOST_TEXTS { fail BadWorkbook { reason: "The workbook has too many texts" } }
         book.texts.push(runs.read(mut r)?)
-        if runs.take() is .Some(own) { let _ = book.rich_texts.put(book.texts.len().to_u32() - 1, own) }
+        runs.keep(mut book)
     }
 }
 

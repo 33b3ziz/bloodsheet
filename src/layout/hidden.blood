@@ -37,7 +37,7 @@ pub fn hidden_rows(sheet: bloodsheet.model.Sheet) -> Vec<Run> {
 }
 
 /// Those from `from` to before `to` that can be seen.
-fn shown_between(runs: Vec<Run>, from: u32, to: u32) -> Vec<Run> {
+pub fn shown_between(runs: Vec<Run>, from: u32, to: u32) -> Vec<Run> {
     let shown: Vec<Run> = []
     let next = from
     for run in runs {

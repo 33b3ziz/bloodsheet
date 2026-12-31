@@ -1,0 +1,239 @@
+/// Cells as a table: in Markdown, or in HTML where cells are merged.
+namespace bloodsheet.export
+
+const PLAIN_END: str = "\n"
+const HTML_END: str = "</tbody>\n</table>\n\n"
+
+/// A merged range as far as it is shown, by places among the rows and columns shown.
+@derive(Copy)
+struct ShownMerge {
+    range: bloodsheet.model.CellRange
+    row: u64
+    past_row: u64
+    col: u64
+    past_col: u64
+}
+
+/// The cells of a sheet that are shown.
+struct GridView {
+    anchor: Anchor
+    rows: Vec<u32>
+    cols: Vec<u32>
+    /// Where among the sheet's cells each shown one is, row by row.
+    cells: Vec<Option<u32>>
+    merges: Vec<ShownMerge> = []
+    /// Which merged range each shown cell is in.
+    covers: Vec<Option<u32>> = []
+}
+
+fn GridView.spot(view: GridView, row: u64, col: u64) -> u64 { row * view.cols.len() + col }
+
+/// The first place in an ordered list with something of at least `value`.
+fn first_from(list: Vec<u32>, value: u32) -> u64 {
+    let low: u64 = 0
+    let high = list.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if list[middle] < value { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+fn GridView.of(own: ExportedSheet, rows: Vec<u32>, cols: Vec<u32>) -> GridView fails { BadContent } {
+    let range = bloodsheet.model.CellRange { start: bloodsheet.model.CellRef { row: rows[0], col: cols[0] }, end: bloodsheet.model.CellRef { row: rows[rows.len() - 1], col: cols[cols.len() - 1] } }
+    let view = GridView { anchor: range_anchor(own.sheet, range), rows: rows.clone(), cols: cols.clone(), cells: std.Vec.filled(rows.len() * cols.len(), .None) }
+    for i in 0..own.cells.len() {
+        let at = own.cells[i].at
+        if at.row > range.end.row { break }
+        let row = first_from(rows, at.row)
+        let col = first_from(cols, at.col)
+        if row < rows.len() && col < cols.len() && rows[row] == at.row && cols[col] == at.col { view.cells[view.spot(row, col)] = .Some(i.to_u32()) }
+    }
+    for merge in own.merges { view.add_merge(merge.range, own.sheet)? }
+    view
+}
+
+fn GridView.add_merge(mut view: GridView, range: bloodsheet.model.CellRange, sheet: SheetIdentity) fails { BadContent } {
+    let own = ShownMerge { range, row: first_from(view.rows, range.start.row), past_row: first_from(view.rows, range.end.row + 1), col: first_from(view.cols, range.start.col), past_col: first_from(view.cols, range.end.col + 1) }
+    if own.row == own.past_row || own.col == own.past_col { return }
+    if view.covers.len() == 0 { view.covers = std.Vec.filled(view.cells.len(), .None) }
+    for row in own.row..own.past_row {
+        for col in own.col..own.past_col {
+            let at = view.spot(row, col)
+            if view.covers[at] is .Some(_) { fail BadContent { reason: "merges on sheet ${sheet.index} overlap" } }
+            view.covers[at] = .Some(view.merges.len().to_u32())
+        }
+    }
+    view.merges.push(own)
+}
+
+/// The formula of a cell that has no result to show.
+fn ExportedCell.formula_instead(cell: ExportedCell) -> Option<str> {
+    let formula = cell.formula.clone()?
+    let is_missing = cell.result == .Some(.Missing)
+    let has_no_result = match cell.value {
+        .Empty => true
+        .Text { text } => is_missing && text == ""
+        .Bool { value } => is_missing && !value
+        _ => false
+    }
+    if has_no_result && formula.trim() != "" { .Some(formula) } else { .None }
+}
+
+fn cell_text(cell: ExportedCell, is_html: bool, mut special: GridNotes) -> str {
+    let .Some(formula) = cell.formula_instead() else { return if is_html { html(cell.text) } else { inline(cell.text) } }
+    special.formula = true
+    special.line_breaks = special.line_breaks || has_line_break(formula)
+    if is_html { "<code>=${html(formula)}</code>" } else { table_formula(formula) }
+}
+
+fn Writer.grid(mut w: Writer, own: ExportedSheet, window: Window) fails { BadContent } {
+    if own.is_truncated && own.cells.len() == 0 { let _ = w.push("_Export stopped before this sheet's cells._\n\n"); return }
+    let cols = window.col_list()
+    if cols.len() == 0 { let _ = w.push("_Every column of the selected range is hidden and excluded._\n\n"); return }
+    if window.is_omitted {
+        w.is_truncated = true
+        w.tell(sheet_anchor(own), "The Markdown cell limit was reached before this sheet; its grid is omitted.")
+        w.leave_out_grid("_Grid omitted: the Markdown cell limit was reached._\n\n")
+        return
+    }
+    let rows = window.row_list()
+    if rows.len() == 0 { let _ = w.push("_No rows of this sheet are covered._\n\n"); return }
+    let view = GridView.of(own, rows, cols)?
+    let start = w.out.len()
+    let first = w.anchors.len()
+    let is_plain = view.merges.len() == 0
+    let end = if is_plain { PLAIN_END } else { HTML_END }
+    let most = w.most
+    w.most = if most > end.len() { most - end.len() } else { 0 }
+    let shown = if is_plain { w.plain_grid(own, view) } else { w.html_grid(own, view) }
+    w.most = most
+    if shown == 0 {
+        w.out = w.out[0..start].clone()
+        w.anchors.truncate(first)
+        w.is_stopped = false
+        w.leave_out_grid("_Grid omitted: the Markdown byte limit was reached._\n\n")
+        w.is_stopped = true
+        return
+    }
+    w.out.push(end)
+    if shown < rows.len() && first < w.anchors.len() {
+        w.anchors[first] = range_anchor(own.sheet, bloodsheet.model.CellRange { start: bloodsheet.model.CellRef { row: rows[0], col: cols[0] }, end: bloodsheet.model.CellRef { row: rows[shown - 1], col: cols[cols.len() - 1] } })
+    }
+}
+
+/// Writes a Markdown table and tells how many rows fit.
+fn Writer.plain_grid(mut w: Writer, own: ExportedSheet, view: GridView) -> u64 {
+    let header = "|  |"
+    let rule = "| ---: |"
+    for col in view.cols {
+        if w.out.len() + header.len() + rule.len() > w.most { return 0 }
+        header.push(" ${bloodsheet.model.column_letters(col)} |")
+        rule.push(" --- |")
+    }
+    if !w.block(view.anchor, "$header\n$rule\n") { return 0 }
+    for row in 0..view.rows.len() {
+        let line = "| ${view.rows[row].to_u64() + 1} |"
+        let special = GridNotes {}
+        for col in 0..view.cols.len() {
+            if w.out.len() + line.len() > w.most { break }
+            line.push(" ")
+            if view.cells[view.spot(row, col)] is .Some(at) { line.push(cell_text(own.cells[at.to_u64()], false, mut special)) }
+            line.push(" |")
+        }
+        line.push("\n")
+        if !w.push_row(line, special) { return row }
+    }
+    view.rows.len()
+}
+
+fn ShownMerge.is_clipped(own: ShownMerge, view: GridView) -> bool {
+    let range = own.range
+    view.rows[own.row] != range.start.row || view.cols[own.col] != range.start.col || own.past_row - own.row != (range.end.row - range.start.row + 1).to_u64() || own.past_col - own.col != (range.end.col - range.start.col + 1).to_u64()
+}
+
+/// How many rows a cell is high, and where in the text that stands.
+@derive(Copy)
+struct RowSpan {
+    at: u64
+    merge: ShownMerge
+}
+
+/// A row of an HTML table, and what there is to tell about it.
+struct HtmlRow {
+    line: str
+    special: GridNotes = GridNotes {}
+    /// Whether it leaves out something in a cell that a merged range covers.
+    hides_value: bool = false
+    clips_merge: bool = false
+    spans: Vec<RowSpan> = []
+}
+
+/// Writes an HTML table and tells how many rows fit.
+fn Writer.html_grid(mut w: Writer, own: ExportedSheet, view: GridView) -> u64 {
+    let header = "<table>\n<thead><tr><th></th>"
+    for col in view.cols {
+        if w.out.len() + header.len() > w.most { return 0 }
+        header.push("<th>${bloodsheet.model.column_letters(col)}</th>")
+    }
+    header.push("</tr></thead>\n<tbody>\n")
+    if !w.block(view.anchor, header) { return 0 }
+    let shown: u64 = 0
+    let hides_value = false
+    let clips_merge = false
+    let spans: Vec<RowSpan> = []
+    for row in 0..view.rows.len() {
+        let own_row = w.html_row(own, view, row)
+        if !w.push_row(own_row.line, own_row.special) { break }
+        hides_value = hides_value || own_row.hides_value
+        clips_merge = clips_merge || own_row.clips_merge
+        spans.append_copy(own_row.spans)
+        shown += 1
+    }
+    if w.cut_spans([span for span in spans if span.merge.row < shown && shown < span.merge.past_row], shown) { clips_merge = true }
+    if hides_value { w.tell(sheet_anchor(own), "Values stored in cells a merge covers are not shown in Markdown; the structured export keeps them.") }
+    if clips_merge { w.tell(sheet_anchor(own), "Some merged ranges extend past the rendered grid; each shows only its rendered part, and data-merge names the full range.") }
+    shown
+}
+
+fn Writer.html_row(w: Writer, own: ExportedSheet, view: GridView, row: u64) -> HtmlRow {
+    let made = HtmlRow { line: "<tr><th>${view.rows[row].to_u64() + 1}</th>" }
+    for col in 0..view.cols.len() {
+        if w.out.len() + made.line.len() > w.most { break }
+        let at = view.spot(row, col)
+        let cell: Option<u64> = if view.cells[at] is .Some(place) { .Some(place.to_u64()) } else { .None }
+        let .Some(which) = view.covers[at] else {
+            made.line.push("<td>")
+            if cell is .Some(place) { made.line.push(cell_text(own.cells[place], true, mut made.special)) }
+            made.line.push("</td>")
+            continue
+        }
+        let merge = view.merges[which.to_u64()]
+        let origin = bloodsheet.model.CellRef { row: merge.range.start.row, col: merge.range.start.col }
+        let is_origin = view.rows[row] == origin.row && view.cols[col] == origin.col
+        if !is_origin && cell is .Some(place) && (own.cells[place].text != "" || own.cells[place].formula_instead() is .Some(_)) { made.hides_value = true }
+        if row != merge.row || col != merge.col { continue }
+        let text = ""
+        if !is_origin { text = "[merged from ${origin.a1()}]" } else if cell is .Some(place) { text = cell_text(own.cells[place], true, mut made.special) }
+        if merge.is_clipped(view) { made.clips_merge = true }
+        made.line.push("<td rowspan=\"")
+        if merge.past_row - merge.row > 1 { made.spans.push(RowSpan { at: w.out.len() + made.line.len(), merge }) }
+        made.line.push("${merge.past_row - merge.row}\" colspan=\"${merge.past_col - merge.col}\" data-merge=\"${html(plain_range(merge.range))}\">$text</td>")
+    }
+    made.line.push("</tr>\n")
+    made
+}
+
+/// Has cells end at the last row that fit.
+fn Writer.cut_spans(mut w: Writer, spans: Vec<RowSpan>, shown: u64) -> bool {
+    if spans.len() == 0 { return false }
+    let cut = w.out[0..spans[0].at].clone()
+    for i in 0..spans.len() {
+        let own = spans[i]
+        cut.push("${shown - own.merge.row}")
+        let from = own.at + "${own.merge.past_row - own.merge.row}".len()
+        cut.push(w.out[from..(if i + 1 < spans.len() { spans[i + 1].at } else { w.out.len() })])
+    }
+    w.out = cut
+    true
+}

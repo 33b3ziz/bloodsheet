@@ -27,5 +27,5 @@ Copyright (c) 1991-2011 Unicode, Inc. All Rights reserved.
 creation of products supporting the Unicode Standard, and to make copies of this file in any form
 for internal or external distribution as long as this notice remains attached."
 
-Those for Wingdings and Webdings come from section 7 of ISO/IEC JTC1/SC2/WG2 N4384
+Those for Wingdings and Webdings, there and in src/export/symbols.blood, come from section 7 of ISO/IEC JTC1/SC2/WG2 N4384
 (https://www.unicode.org/wg2/docs/n4384.pdf).

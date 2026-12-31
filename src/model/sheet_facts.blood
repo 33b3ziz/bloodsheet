@@ -47,7 +47,20 @@ pub struct SheetFacts {
     pub header_footer: Option<HeaderFooter> = .None
     /// The cell in the corner when the file was saved, unless that is the first one.
     pub scrolled_to: Option<CellRef> = .None
+    /// Which of the elements in `LISTED_FEATURES` the sheet has.
+    pub features: Vec<str> = []
 }
+
+/// Elements for what isn't in the cells, each with what people call it.
+pub const LISTED_FEATURES: [(str, str); 7] = [
+    ("conditionalFormatting", "conditional formatting")
+    ("dataValidations", "data validation")
+    ("autoFilter", "autofilter")
+    ("scenarios", "scenarios")
+    ("oleObjects", "embedded objects")
+    ("controls", "form controls")
+    ("picture", "background picture")
+]
 
 /// Whether people can't see a sheet.
 pub fn SheetFacts.is_hidden(facts: SheetFacts) -> bool { facts.visibility == .Hidden || facts.visibility == .VeryHidden }

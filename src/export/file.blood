@@ -1,0 +1,48 @@
+/// What the export takes straight from the file the workbook was read from.
+namespace bloodsheet.export
+
+/// Hashes of parts by their name, since working them out takes a while.
+pub struct KnownHashes {
+    hashes: std.Map<str, str> = std.Map.new()
+}
+
+struct SourceFile {
+    package: Option<bloodsheet.read.Package> = .None
+    /// The part of each sheet of the file.
+    paths: Vec<str> = []
+}
+
+/// Without a readable file the export does with what is in memory.
+fn SourceFile.open(file: [u8]) -> SourceFile {
+    try {
+        let package = bloodsheet.read.Package.open(file)?
+        SourceFile { paths: package.sheet_paths()?, package: .Some(package) }
+    } catch { bloodsheet.read.BadWorkbook { reason: _ } => SourceFile {} }
+}
+
+fn SourceFile.path_of(file: SourceFile, sheet: bloodsheet.model.Sheet) -> Option<str> {
+    let origin = sheet.origin?
+    if origin.to_u64() < file.paths.len() { .Some(file.paths[origin.to_u64()].clone()) } else { .None }
+}
+
+fn SourceFile.part(file: SourceFile, mut known: KnownHashes, part: str, path: Vec<u32>) -> Option<SourcePart> {
+    let hash = known.hashes.get_cloned(part) ?? {
+        let .Some(package) = file.package else { return .None }
+        let place = package.find(part)?
+        let bytes = try { package.bytes(place)? } catch { bloodsheet.read.BadWorkbook { reason: _ } => return .None }
+        let own = std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+        let _ = known.hashes.put(part.clone(), own.clone())
+        own
+    }
+    .Some(SourcePart { part: part.clone(), hash, path: path.clone() })
+}
+
+fn SourceFile.inventory(file: SourceFile, path: str) -> bloodsheet.read.SheetInventory {
+    let .Some(package) = file.package else { return bloodsheet.read.SheetInventory {} }
+    package.inventory(path)
+}
+
+fn SourceFile.drawn(file: SourceFile, path: str) -> Vec<bloodsheet.read.Drawn> {
+    let .Some(package) = file.package else { return [] }
+    try { package.drawn_objects(path)? } catch { bloodsheet.read.BadWorkbook { reason: _ } => [] }
+}

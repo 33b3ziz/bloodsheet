@@ -3,21 +3,32 @@
 namespace bloodsheet.write
 
 /// What happened since the file was read, as seen from one of its sheets, or from none.
-struct Trail {
+pub struct Trail {
     moves: Vec<bloodsheet.model.MoveRecord>
     origin: Option<u32>
     shifts: Vec<bloodsheet.model.Shift>
 }
 
-fn trail_of(moves: Vec<bloodsheet.model.MoveRecord>, sheet: Option<u32>) -> Trail {
+pub fn trail_of(moves: Vec<bloodsheet.model.MoveRecord>, sheet: Option<u32>) -> Trail {
     let shifts: Vec<bloodsheet.model.Shift> = []
     for own in moves { if own.change is .Shifted { origin, shift, .. } && sheet is .Some(_) && origin == sheet { shifts.push(shift) } }
     Trail { moves: moves.clone(), origin: sheet, shifts }
 }
 
-fn Trail.index(trail: Trail, index: u32, is_row: bool) -> Option<u32> {
+/// Where a row or column of the file is now.
+pub fn Trail.index(trail: Trail, index: u32, is_row: bool) -> Option<u32> {
     let own = index
     for shift in trail.shifts { if shift.is_row == is_row { own = shift.index(own)? } }
+    .Some(own)
+}
+
+/// Which row or column of the file one is. None if it is new.
+pub fn Trail.index_in_file(trail: Trail, index: u32, is_row: bool) -> Option<u32> {
+    let own = index
+    for i in 0..trail.shifts.len() {
+        let shift = trail.shifts[trail.shifts.len() - 1 - i]
+        if shift.is_row == is_row { own = shift.index_before(own)? }
+    }
     .Some(own)
 }
 

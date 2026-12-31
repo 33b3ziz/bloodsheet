@@ -33,6 +33,7 @@ struct OpenCell {
     value: bloodsheet.model.Value = .Empty
     has_type: bool = false
     has_value: bool = false
+    has_inline: bool = false
     /// Whether the file says what the cell holds, even if that is a blank text.
     has_result: bool = false
 }
@@ -57,6 +58,8 @@ struct SheetReader {
     group: Option<bloodsheet.model.ConditionalFormat> = .None
     /// Cells with a type but no result that nevertheless hold something, by row and column.
     unfilled: std.Map<(u32, u32), bool> = std.Map.new()
+    /// Formulas without a result.
+    uncached: Vec<(u32, u32)> = []
 }
 
 /// Reads a sheet into `book`, whose shared strings and styles are already there.
@@ -80,6 +83,7 @@ fn read_worksheet(part: [u8], move name: str, relations: std.BTreeMap<str, Relat
     s.sheet.merges = without_overlaps(s.sheet.merges)
     if s.has_unfilled_array() { book.needs_calculation = true }
     s.sheet.facts = s.facts.done()
+    if s.uncached.len() > 0 { let _ = book.uncached.put(book.sheets.len().to_u32(), s.uncached) }
     s.sheet
 }
 
@@ -240,6 +244,7 @@ fn SheetReader.read_cell(mut s: SheetReader, mut r: Reader, mut book: bloodsheet
         }
     }
     if !cell.has_value && cell.kind != .InlineText { cell.value = value_of(cell.kind, "", mut book, shared_texts)? }
+    if cell.formula is .Some(_) && !cell.has_value && !cell.has_inline { s.uncached.push((cell.row, cell.col)) }
     if !cell.has_result {
         if cell.formula is .Some(_) { book.needs_calculation = true }
         else if cell.has_type && cell.value != .Empty { let _ = s.unfilled.put((cell.row, cell.col), true) }
@@ -283,11 +288,12 @@ fn SheetReader.read_cell_part(mut s: SheetReader, mut r: Reader, mut cell: OpenC
             if s.wrap_depth > 0 { book.needs_calculation = true }
         }
     } else if r.is("is") {
+        cell.has_inline = true
         let text = s.runs.read(mut r)?
         if cell.kind == .InlineText {
             if text != "" { cell.has_result = true }
             cell.value = pooled(text, mut book)
-            if s.runs.take() is .Some(runs) { let _ = book.rich_texts.put(book.texts.len().to_u32() - 1, runs) }
+            s.runs.keep(mut book)
         }
     }
 }

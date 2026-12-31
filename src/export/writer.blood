@@ -1,0 +1,152 @@
+/// Writes Markdown up to a number of bytes and remembers where each piece of it comes from.
+namespace bloodsheet.export
+
+const STOPPED: str = "\n_Markdown stopped at its maxBytes limit._\n"
+const GRID_LEFT_OUT: str = "_Grid omitted._\n\n"
+
+pub struct Markdown {
+    pub text: str
+    /// What each marker in the text stands in front of. They are numbered in this order.
+    pub anchors: Vec<Anchor>
+    pub notes: Vec<Note>
+    pub is_truncated: bool
+}
+
+/// What was said already about how cells are shown.
+@derive(Copy)
+struct GridNotes {
+    formula: bool = false
+    line_breaks: bool = false
+    symbols: bool = false
+}
+
+struct Writer {
+    out: str = ""
+    most: u64 = 0
+    has_markers: bool
+    /// The number of its first marker in the whole text.
+    first_marker: u64 = 0
+    anchors: Vec<Anchor> = []
+    notes: Vec<Note> = []
+    told: GridNotes = GridNotes {}
+    is_stopped: bool = false
+    is_truncated: bool = false
+}
+
+fn marker(index: u64) -> str { "<!-- xlsx-export:$index -->" }
+
+/// Adds a piece that was written on its own, whose markers may have to be numbered anew.
+fn Writer.append(mut w: Writer, move part: Writer) {
+    w.is_truncated = w.is_truncated || part.is_truncated
+    if w.anchors.len() == part.first_marker { w.out.push(part.out) } else {
+        let from: u64 = 0
+        for i in 0..part.anchors.len() {
+            let own = marker(part.first_marker + i)
+            let at = std.text.find_from(part.out, own, from) ?? part.out.len()
+            w.out.push(part.out[from..at])
+            w.out.push(marker(w.first_marker + w.anchors.len() + i))
+            from = at + own.len()
+        }
+        w.out.push(part.out[from..])
+    }
+    w.anchors.append_move(part.anchors)
+    let new: Vec<Note> = []
+    for note in part.notes { if note.anchor is .Some(_) || !w.has_said(note) { new.push(Note { code: note.code, severity: note.severity, anchor: if note.anchor is .Some(own) { .Some(own.clone()) } else { .None }, message: note.message.clone() }) } }
+    w.notes.append_move(new)
+}
+
+fn Writer.has_said(w: Writer, note: Note) -> bool {
+    for own in w.notes { if own.anchor is .None && own.code == note.code && own.message == note.message { return true } }
+    false
+}
+
+/// Writes all of `text`, or nothing any more if that is too much.
+fn Writer.push(mut w: Writer, text: str) -> bool {
+    if w.is_stopped || w.out.len() + text.len() > w.most {
+        w.is_stopped = true
+        return false
+    }
+    w.out.push(text)
+    true
+}
+
+fn Writer.leave_out_grid(mut w: Writer, reason: str) {
+    let _ = w.push(if w.out.len() + reason.len() <= w.most { reason.clone() } else { GRID_LEFT_OUT })
+}
+
+fn Writer.tell(mut w: Writer, move anchor: Option<Anchor>, message: str) { w.notes.push(Note { code: .MarkdownLossy, severity: .Info, anchor, message: message.clone() }) }
+
+fn sheet_anchor(own: ExportedSheet) -> Option<Anchor> { .Some(.Sheet { sheet: own.sheet.clone() }) }
+
+fn Writer.tell_partial(mut w: Writer, own: ExportedSheet) {
+    w.is_truncated = true
+    w.tell(sheet_anchor(own), "Markdown shows only part of this sheet's selected range; the rest stays in the structured export.")
+}
+
+fn Writer.tell_line_breaks(mut w: Writer) {
+    w.told.line_breaks = true
+    w.tell(.None, "Line breaks and control characters inside cell text are shown as spaces.")
+}
+
+/// Writes a row of a grid and tells what is special about it.
+fn Writer.push_row(mut w: Writer, line: str, special: GridNotes) -> bool {
+    if !w.push(line) { return false }
+    if special.formula && !w.told.formula {
+        w.told.formula = true
+        w.tell(.None, "Formulas without a stored result are shown as the formula.")
+    }
+    if special.line_breaks && !w.told.line_breaks { w.tell_line_breaks() }
+    if !w.told.symbols && has_private_letters(line) {
+        w.told.symbols = true
+        w.tell(.None, "Symbol characters without a known Unicode character are written as stored.")
+    }
+    true
+}
+
+fn has_private_letters(text: str) -> bool {
+    if std.text.is_ascii(text) { return false }
+    for letter in std.text.chars(text) { if letter >= PRIVATE_LETTERS && letter <= PRIVATE_LETTERS + LAST_PICTURE { return true } }
+    false
+}
+
+/// How long a sheet's heading is as piece number `index`.
+fn Writer.heading_size(w: Writer, index: u64, own: ExportedSheet) -> u64 { heading(own).len() + (if w.has_markers { marker(index).len() + 1 } else { 0 }) }
+
+/// Writes a piece of text that comes from one place of the export.
+fn Writer.block(mut w: Writer, anchor: Anchor, body: str) -> bool { w.marked(anchor, "", "\n", body) }
+
+fn Writer.item(mut w: Writer, anchor: Anchor, body: str) -> bool { w.marked(anchor, "- ", " ", body) }
+
+fn Writer.marked(mut w: Writer, anchor: Anchor, before: str, between: str, body: str) -> bool {
+    if !w.has_markers { return w.push("$before$body") }
+    if !w.push("$before${marker(w.first_marker + w.anchors.len())}$between$body") { return false }
+    w.anchors.push(anchor.clone())
+    true
+}
+
+fn Writer.finish(move w: Writer) -> Markdown {
+    if w.is_stopped {
+        w.is_truncated = true
+        if !w.has_markers && w.out.ends_with("\n\n") { w.out = w.out[0..w.out.len() - 1].clone() }
+        w.out.push(STOPPED)
+        w.notes.push(Note { code: .Truncated, severity: .Warning, anchor: .None, message: "Markdown reached its maxBytes limit; some content is not rendered." })
+    }
+    Markdown { text: w.out, anchors: w.anchors, notes: w.notes, is_truncated: w.is_truncated }
+}
+
+pub fn write_markdown(mut json: bloodsheet.api.JsonWriter, markdown: Markdown) {
+    json.open('{')
+    json.key("markdown"); json.text(markdown.text)
+    json.key("anchors")
+    json.open('[')
+    for i in 0..markdown.anchors.len() {
+        json.open('{')
+        json.key("marker"); json.text(marker(i))
+        json.key("anchor"); write_anchor(mut json, markdown.anchors[i])
+        json.close('}')
+    }
+    json.close(']')
+    write_notes(mut json, markdown.notes)
+    json.key("truncated"); json.flag(markdown.is_truncated)
+    json.close('}')
+}

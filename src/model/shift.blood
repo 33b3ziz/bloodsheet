@@ -38,6 +38,13 @@ pub fn Shift.index(shift: Shift, index: u32) -> Option<u32> {
     if index - shift.at < shift.count { .None } else { .Some(index - shift.count) }
 }
 
+/// Where row or column `index` was before. None if it is new.
+pub fn Shift.index_before(shift: Shift, index: u32) -> Option<u32> {
+    if index < shift.at { return .Some(index) }
+    if !shift.is_insert { return .Some(index + shift.count) }
+    if index - shift.at < shift.count { .None } else { .Some(index - shift.count) }
+}
+
 pub fn Shift.cell(shift: Shift, cell: CellRef) -> Option<CellRef> {
     if shift.is_row { .Some(CellRef { row: shift.index(cell.row)?, ..cell }) } else { .Some(CellRef { col: shift.index(cell.col)?, ..cell }) }
 }

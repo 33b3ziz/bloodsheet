@@ -14,7 +14,9 @@ const TITLES = [null, '', 'Sales', 'A & <b>', 'zwei\nZeilen', ' _x0041_ ']
 const ODD_REFERENCES = ['A1:A5', '=Nowhere!$A$1:$A$4', '', '#REF!', 'SUM(A1:A3)', '[0]!nope', "'", '1:3', '$B:$B']
 const EDGES = ['left', 'top', 'right', 'bottom']
 
-class CallMaker {
+const EXPORT_FLAGS = ['includeHiddenSheets', 'includeHiddenRows', 'includeHiddenColumns', 'includeDefinedNames', 'includeHiddenNames']
+
+export class CallMaker {
   constructor(random, book) {
     this.random = random
     this.book = book
@@ -159,6 +161,26 @@ class CallMaker {
     return options
   }
 
+  /** What of a workbook is exported. */
+  exportOptions() {
+    const options = {}
+    for (const flag of EXPORT_FLAGS) if (this.happens(0.3)) options[flag] = this.happens(0.7)
+    if (this.happens(0.3)) options.maxCells = this.random.pick([0, 1, 5, 30, 200, 2_000_000])
+    if (this.happens(0.3)) options.maxBytes = this.random.pick([1_000, 1_024, 3_000, 5_000, 9_000, 20_000, 60_000, 20_000_000])
+    if (this.happens(0.4)) options.scope = this.some(3, () => ({ sheet: this.sheet(), ...(this.happens(0.7) ? { range: this.happens(0.03) ? 'A:B' : this.range() } : {}) }))
+    return options
+  }
+
+  markdownOptions() {
+    const options = {}
+    if (this.happens(0.3)) options.maxRows = this.random.pick([0, 1, 3, 12, 40, 200_000])
+    if (this.happens(0.3)) options.maxColumns = this.random.pick([0, 1, 2, 5, 9, 20_000])
+    if (this.happens(0.3)) options.maxCells = this.random.pick([0, 1, 7, 40, 150, 2_000_000])
+    if (this.happens(0.4)) options.maxBytes = this.random.pick([1_000, 4_096, 5_000, 8_000, 15_000, 40_000, 20_000_000])
+    if (this.happens(0.2)) options.blockMarkers = this.happens(0.2)
+    return options
+  }
+
   /** What a printer and the usual font are like. */
   printer() {
     const dpi = this.random.pick([72, 96, 150, 300, 600])
@@ -269,6 +291,8 @@ class CallMaker {
       calculationStatusJson: () => [],
       readCellsJson: () => [json({ ranges: [this.target(), ...(this.happens(0.3) ? [this.target()] : [])], ...(this.happens(0.4) ? { include: ['input'] } : {}) })],
       findTextJson: () => [json(this.found())],
+      exportStructuredJson: () => [json(this.exportOptions())],
+      exportMarkdownJson: () => [json(this.exportOptions()), json(this.markdownOptions())],
       chartsJson: () => [this.sheet()],
       chartAtPointJson: () => [json({ viewport: this.viewport(), x: this.random.whole(900), y: this.random.whole(700) })],
       displayListForJson: () => [this.sheet(), json(this.viewport())],

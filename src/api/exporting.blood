@@ -1,0 +1,145 @@
+/// Calls that export a workbook as structured data or Markdown.
+namespace bloodsheet.api
+
+const MOST_REQUEST_BYTES: u64 = 16_777_216
+const MOST_ANSWER_BYTES: u64 = 67_108_864
+/// Exports that are shown as Markdown later may be larger than other requests.
+const MOST_CONTENT_BYTES: u64 = 33_554_432
+
+/// What is exported, and what for.
+@derive(Copy)
+struct ExportSource {
+    is_session: bool
+    /// Whether results may no longer be those of the file.
+    is_edited: bool
+}
+
+fn collect(book: bloodsheet.model.Workbook, report: bloodsheet.calc.Report, file: [u8], options: ExportOptions, move markdown: Option<bloodsheet.export.MarkdownLimits>, source: ExportSource, move known: bloodsheet.export.KnownHashes) -> bloodsheet.export.Exported fails { bloodsheet.export.ExportFailure } {
+    let limits = options.limits()?
+    let selections = options.selections(book)?
+    bloodsheet.export.export_book(book, report, file, bloodsheet.export.ExportRequest { selections, included: options.included, limits, is_session: source.is_session, is_edited: source.is_edited, known, markdown })?
+}
+
+/// Reads an argument that isn't too large.
+fn bounded_json(text: str, most: u64) -> std.json.Value fails { BadRequest } {
+    if text.len() > most { fail bad("a request carries at most $most bytes") }
+    try { std.json.Value.parse(text)? } catch { std.json.Bad => { fail bad("an argument isn't JSON") } }
+}
+
+fn Document.export_structured(mut d: Document, options: str) -> str fails { BadRequest } {
+    if options.len() > MOST_REQUEST_BYTES { return d.refused_request() }
+    let wanted = read_export_options(bounded_json(options, MOST_REQUEST_BYTES)?)?
+    let json = d.answer_start()
+    try {
+        let exported = d.collect_own(wanted, .None)?
+        bloodsheet.export.write_content(mut json, exported.content)
+        d.hashes = exported.known
+    } catch { problem => { return d.refused_export(problem) } }
+    d.finished_export(json)
+}
+
+fn Document.export_markdown(mut d: Document, options: str, markdown_options: str) -> str fails { BadRequest } {
+    if options.len() + markdown_options.len() > MOST_REQUEST_BYTES { return d.refused_request() }
+    let wanted = read_export_options(bounded_json(options, MOST_REQUEST_BYTES)?)?
+    let shown = read_markdown_options(bounded_json(markdown_options, MOST_REQUEST_BYTES)?)?
+    let json = d.answer_start()
+    try {
+        let limits = shown.limits(wanted.bytes)?
+        let exported = d.collect_own(wanted, .Some(limits))?
+        d.hashes = exported.known.clone()
+        bloodsheet.export.write_markdown(mut json, bloodsheet.export.render_exported(exported, limits)?)
+    } catch {
+        bloodsheet.export.BadContent { reason } => { fail bad(reason) }
+        bloodsheet.export.ExportFailure { code, target, message } => { return d.refused_export(bloodsheet.export.ExportFailure { code, target, message }) }
+    }
+    d.finished_export(json)
+}
+
+fn Document.collect_own(d: Document, options: ExportOptions, move markdown: Option<bloodsheet.export.MarkdownLimits>) -> bloodsheet.export.Exported fails { bloodsheet.export.ExportFailure } {
+    collect(d.session.book, d.session.report, d.session.source.view_of(), options, markdown, ExportSource { is_session: true, is_edited: d.was_calculated || d.session.changes > 0 }, d.hashes.clone())?
+}
+
+/// The start of an answer, up to where the export itself goes.
+fn Document.answer_start(d: Document) -> JsonWriter {
+    let json = JsonWriter {}
+    json.open('{')
+    json.key("ok"); json.flag(true)
+    json.key("version"); json.text(d.version())
+    json.key("content")
+    json
+}
+
+fn Document.finished_export(d: Document, move json: JsonWriter) -> str {
+    json.close('}')
+    let text = json.text_of()
+    if text.len() > MOST_ANSWER_BYTES { d.refused_export(too_much("the result exceeds $MOST_ANSWER_BYTES bytes")) } else { text }
+}
+
+fn Document.refused_request(d: Document) -> str { d.refused_export(too_much("a request carries at most $MOST_REQUEST_BYTES bytes")) }
+
+fn Document.refused_export(d: Document, problem: bloodsheet.export.ExportFailure) -> str {
+    let json = JsonWriter {}
+    json.open('{')
+    json.key("ok"); json.flag(false)
+    json.key("version"); json.text(d.version())
+    json.key("failure")
+    json.open('{')
+    json.key("code"); json.text(problem.code)
+    json.key("target"); bloodsheet.export.write_anchor_if(mut json, problem.target)
+    json.key("message"); json.text(problem.message)
+    json.close('}')
+    json.close('}')
+    json.text_of()
+}
+
+/// The export of a file as it is, with the results it holds.
+pub fn export_file(file: [u8], options: str) -> str fails { BadRequest } {
+    let wanted = read_export_options(bounded_json(options, MOST_REQUEST_BYTES)?)?
+    let json = JsonWriter {}
+    bloodsheet.export.write_content(mut json, collect_file(file, wanted, .None)?.content)
+    bounded_answer(json)?
+}
+
+pub fn export_file_markdown(file: [u8], options: str, markdown_options: str) -> str fails { BadRequest } {
+    let wanted = read_export_options(bounded_json(options, MOST_REQUEST_BYTES)?)?
+    let shown = read_markdown_options(bounded_json(markdown_options, MOST_REQUEST_BYTES)?)?
+    let limits = try { shown.limits(wanted.bytes)? } catch { problem => { fail bad(problem.message) } }
+    shown_markdown(collect_file(file, wanted, .Some(limits))?, limits)?
+}
+
+fn collect_file(file: [u8], options: ExportOptions, move markdown: Option<bloodsheet.export.MarkdownLimits>) -> bloodsheet.export.Exported fails { BadRequest } {
+    try {
+        collect(bloodsheet.read.read_workbook(file)?, bloodsheet.calc.Report {}, file, options, markdown, ExportSource { is_session: false, is_edited: false }, bloodsheet.export.KnownHashes {})?
+    } catch {
+        bloodsheet.read.BadWorkbook { reason } => { fail BadRequest { reason } }
+        bloodsheet.export.ExportFailure { message, .. } => { fail bad(message) }
+    }
+}
+
+fn shown_markdown(move exported: bloodsheet.export.Exported, limits: bloodsheet.export.MarkdownLimits) -> str fails { BadRequest } {
+    let json = JsonWriter {}
+    let shown = try { bloodsheet.export.render_exported(exported, limits)? } catch { problem => { fail bad(problem.reason) } }
+    bloodsheet.export.write_markdown(mut json, shown)
+    bounded_answer(json)?
+}
+
+/// Shows an export that was made before as Markdown.
+pub fn show_export(content: str, options: str) -> str fails { BadRequest } {
+    let source = read_content(bounded_json(content, MOST_CONTENT_BYTES)?)?
+    let shown = read_markdown_options(bounded_json(options, MOST_REQUEST_BYTES)?)?
+    let json = JsonWriter {}
+    try {
+        let limits = shown.limits(.None)?
+        bloodsheet.export.write_markdown(mut json, bloodsheet.export.render_content(source, limits)?)
+    } catch {
+        bloodsheet.export.BadContent { reason } => { fail bad(reason) }
+        bloodsheet.export.ExportFailure { message, .. } => { fail bad(message) }
+    }
+    bounded_answer(json)?
+}
+
+fn bounded_answer(move json: JsonWriter) -> str fails { BadRequest } {
+    let text = json.text_of()
+    if text.len() > MOST_ANSWER_BYTES { fail BadRequest { reason: "the result exceeds $MOST_ANSWER_BYTES bytes" } }
+    text
+}

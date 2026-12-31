@@ -62,6 +62,9 @@ fn shape_in(shapes: [(u32, u32)], slot: u32) -> u32 {
     UNKNOWN
 }
 
+/// The letter the font Symbol shows at a place, or 0.
+pub fn symbol_letter(slot: u32) -> u32 { shape_in(SYMBOL, slot) }
+
 /// The character that looks like a letter of the font `name`.
 fn shape_of(name: str, slot: u32) -> u32 {
     match name {
@@ -73,7 +76,7 @@ fn shape_of(name: str, slot: u32) -> u32 {
     }
 }
 
-const SYMBOL_FONTS: [str; 5] = ["symbol", "wingdings", "wingdings 2", "wingdings 3", "webdings"]
+pub const SYMBOL_FONTS: [str; 5] = ["symbol", "wingdings", "wingdings 2", "wingdings 3", "webdings"]
 
 /// Text as it is drawn in the font `family`.
 fn drawn_text(move text: str, family: str) -> str {

@@ -1,0 +1,35 @@
+/// Exporting workbooks. `parity/exports.mjs` compares this with another engine.
+namespace bloodsheet
+
+test "an export tells about cells and what lies over them" {
+    let document = chart_document()?
+    let export = answer(mut document, "[\"exportStructuredJson\",\"{}\"]")?
+    assert export.starts_with("{\"ok\":true,\"version\":\"test-0\",\"content\":{\"schemaVersion\":1")
+    assert export.contains("\"displayText\":\"5\"")
+    assert export.contains("\"kind\":\"chart\"")
+}
+
+test "a scope limits an export, and a wrong one is refused" {
+    let document = chart_document()?
+    let export = answer(mut document, "[\"exportStructuredJson\",\"{\\\"scope\\\":[{\\\"sheet\\\":0,\\\"range\\\":\\\"A2\\\"}]}\"]")?
+    assert !export.contains("\"s0!A1\"")
+    assert export.contains("\"s0!A2\"")
+    assert answer(mut document, "[\"exportStructuredJson\",\"{\\\"scope\\\":[]}\"]")?.contains("\"code\":\"invalid-scope\"")
+    assert answer(mut document, "[\"exportStructuredJson\",\"{\\\"maxCells\\\":0}\"]")?.contains("\"code\":\"invalid-options\"")
+}
+
+test "an export can be shown as Markdown later" {
+    let file = file_with(tied_drawing(), "rect")?
+    let content = bloodsheet.api.export_file(file.view_of(), "{}")?
+    let shown = bloodsheet.api.show_export(content, "{}")?
+    assert shown == bloodsheet.api.export_file_markdown(file.view_of(), "{}", "{}")?
+    assert shown.contains("| 5 |")
+}
+
+test "an export with unknown fields isn't shown" {
+    let is_refused = try {
+        bloodsheet.api.show_export("{\"schemaVersion\":1,\"extra\":0}", "{}")?
+        false
+    } catch { bloodsheet.api.BadRequest { reason } => reason.contains("extra") }
+    assert is_refused
+}

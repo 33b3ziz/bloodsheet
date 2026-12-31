@@ -38,6 +38,7 @@ struct FactsReader {
 /// Notes what the tag just opened says. True if that took it to the tag's end.
 fn FactsReader.open(mut f: FactsReader, mut r: Reader) -> bool fails { BadWorkbook } {
     if r.depth == TOP_LEVEL {
+        f.note_feature(r)
         f.is_in_views = r.is("sheetViews")
         if r.is("sheetProtection") && !f.has_seen_lock {
             f.has_seen_lock = true
@@ -56,6 +57,14 @@ fn FactsReader.open(mut f: FactsReader, mut r: Reader) -> bool fails { BadWorkbo
         if r.attribute("topLeftCell")? is .Some(text) && known_cell(text) is .Some(at) && (at.row > 0 || at.col > 0) { f.facts.scrolled_to = .Some(bloodsheet.model.CellRef { row: at.row, col: at.col }) }
     }
     false
+}
+
+fn FactsReader.note_feature(mut f: FactsReader, r: Reader) {
+    for (name, _) in bloodsheet.model.LISTED_FEATURES {
+        if !r.is(name) { continue }
+        for own in f.facts.features { if own == name { return } }
+        f.facts.features.push(name.clone())
+    }
 }
 
 fn FactsReader.done(move f: FactsReader) -> bloodsheet.model.SheetFacts {

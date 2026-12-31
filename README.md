@@ -25,7 +25,7 @@ their formulas, changes cells and how they look, and saves them.
 | Drawing conditional formats | done, checked against the original (no data bars and icons, as there) |
 | Drawing charts of all kinds with their shapes, and pictures | done, checked against the original |
 | Drawing ranges for printing and for pictures, with the limits of the original | done, checked against the original |
-| Text and Markdown export | not started |
+| Exports as structured data and as Markdown | done, checked against the original |
 | Working together on one sheet | not started |
 | WebAssembly build and the JavaScript package | not started |
 
@@ -39,6 +39,7 @@ blood test src/calc_tests.blood
 blood test src/edit_tests.blood
 blood test src/drawing_tests.blood
 blood test src/chart_tests.blood
+blood test src/export_tests.blood
 blood build src/main.blood -o build/bloodsheet --release
 
 build/bloodsheet calculate book.xlsx  # works out all formulas, and prints the cells as JSON
@@ -75,6 +76,9 @@ STRUCTURE=6 node parity/edits.mjs build/bloodsheet 1 6 /tmp/plain/*.xlsx
 # The calls of the API
 node parity/calls.mjs build/bloodsheet 1 100 /tmp/books/*.xlsx
 EDITS=0.5 node parity/calls.mjs build/bloodsheet 1 40 /tmp/books/*.xlsx  # half of them change something
+
+# Exports made straight from files, and Markdown made from exports
+node parity/exports.mjs build/bloodsheet 1 30 /tmp/books/*.xlsx
 
 # What sheets look like
 node parity/drawings.mjs build/bloodsheet 1 6 /tmp/looks/*.xlsx

@@ -152,7 +152,11 @@ pub struct Workbook {
     pub texts: Vec<str> = []
     /// The runs of the texts that have some, by their place in `texts`.
     pub rich_texts: std.Map<u32, Vec<RichRun>> = std.Map.new()
+    /// Texts with runs that don't make sense, by their place in `texts`.
+    pub odd_texts: std.Set<u32> = std.Set.new()
     pub formulas: Vec<str> = []
+    /// Formulas the file has no result for, by the sheet of the file, each with its row and column.
+    pub uncached: std.Map<u32, Vec<(u32, u32)>> = std.Map.new()
     /// What the file has about its charts, by the name of their part.
     pub chart_sources: std.Map<str, ChartSource> = std.Map.new()
     /// What happened to sheets, rows and columns since the file was read.

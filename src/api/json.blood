@@ -42,7 +42,12 @@ pub fn JsonWriter.raw(mut json: JsonWriter, value: str) {
     json.out.push_bytes(value)
 }
 
-pub fn JsonWriter.number(mut json: JsonWriter, value: f64) { json.raw("$value") }
+/// From here on numbers are written with an exponent, which has a sign.
+const FIRST_WITH_EXPONENT: f64 = 1e16
+
+pub fn JsonWriter.number(mut json: JsonWriter, value: f64) {
+    json.raw(if std.f64.abs(value) >= FIRST_WITH_EXPONENT { std.text.replace("$value", "e", "e+") } else { "$value" })
+}
 pub fn JsonWriter.whole(mut json: JsonWriter, value: u32) { json.raw("$value") }
 pub fn JsonWriter.long(mut json: JsonWriter, value: u64) { json.raw("$value") }
 pub fn JsonWriter.flag(mut json: JsonWriter, value: bool) { json.raw("$value") }
@@ -74,4 +79,12 @@ pub fn JsonWriter.mark(json: JsonWriter) -> JsonMark { JsonMark { length: json.o
 pub fn JsonWriter.go_back(mut json: JsonWriter, mark: JsonMark) {
     json.out.truncate(mark.length)
     json.needs_comma = mark.needs_comma
+}
+
+/// How long what was written is. It is dropped, so that the next can be measured.
+pub fn JsonWriter.measured(mut json: JsonWriter) -> u64 {
+    let length = json.out.len()
+    json.out.truncate(0)
+    json.needs_comma = false
+    length
 }

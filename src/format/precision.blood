@@ -53,3 +53,14 @@ pub fn Format.shows_number(f: Format, n: f64) -> bool {
     if has_piece(pieces, { piece => piece is .General || piece is .Text }) { return false }
     section.is_date() || section.fraction is .Some(_) || has_piece(pieces, { piece => piece is .Digit(_) })
 }
+
+/// Whether a number is shown plainly because its format is one nobody understands or its fraction
+/// can't be worked out.
+pub fn Format.is_approximate(f: Format, n: f64) -> bool {
+    if f.is_general { return false }
+    let section = f.sections[f.choose(n).0]
+    let pieces = section.pieces.view_of()
+    if section.is_date() || has_piece(pieces, { piece => piece is .General }) { return false }
+    let .Some(fraction) = section.fraction else { return has_piece(pieces, { piece => piece is .Slash }) }
+    !has_piece(pieces, { piece => piece is .Exponent(_) }) && ratio_of(n.abs(), fraction) is .None
+}

@@ -1,0 +1,285 @@
+/// Reads an export back from JSON, to show it as Markdown. It has to be just as it was written.
+namespace bloodsheet.api
+
+const CONTENT_SCHEMA: u32 = 1
+
+/// Picks a value by its word.
+fn known_word<T: Copy>(json: std.json.Value, key: str, words: [(T, str)]) -> T fails { BadRequest } {
+    let word = text_field(json, key)?
+    bloodsheet.export.meaning_of(words, word) ?? fail bad("unknown variant `$word`")
+}
+
+fn flag_field(json: std.json.Value, key: str) -> bool fails { BadRequest } { strict_flag_if(json, key)? ?? fail bad("no $key") }
+
+/// The items of a list.
+fn list_field(json: std.json.Value, key: str) -> Vec<std.json.Value> fails { BadRequest } {
+    let .Some(value) = json.get_view(key) else { fail bad("no $key") }
+    let .List { items } = value else { fail bad("$key isn't a list") }
+    [items[i].clone() for i in 0..items.len()]
+}
+
+fn texts_field(json: std.json.Value, key: str) -> Vec<str> fails { BadRequest } {
+    let all: Vec<str> = []
+    for own in list_field(json, key)? { all.push(own.as_str() ?? fail bad("$key holds something else than texts")) }
+    all
+}
+
+fn read_content(json: std.json.Value) -> bloodsheet.export.Content fails { BadRequest } {
+    expect_object(json, ["schemaVersion", "anchorScope", "dateSystem", "calculation", "included", "sheets", "definedNames", "diagnostics", "truncated"])?
+    let version = whole_field(json, "schemaVersion")?
+    if version != CONTENT_SCHEMA { fail bad("unsupported schemaVersion $version; expected $CONTENT_SCHEMA") }
+    let .Some(calculation) = json.get_view("calculation") else { fail bad("no calculation") }
+    expect_object(calculation, ["policy", "freshness"])?
+    if text_field(calculation, "policy")? != "asStored" || text_field(calculation, "freshness")? != "unverified" { fail bad("unknown calculation") }
+    let content = bloodsheet.export.Content {
+        is_session: known_word(json, "anchorScope", [(true, "session"), (false, "snapshot")])?
+        date_system: known_word(json, "dateSystem", [(bloodsheet.model.DateSystem.From1900, "1900"), (bloodsheet.model.DateSystem.From1904, "1904")])?
+        included: read_included(json)?, is_truncated: flag_field(json, "truncated")?
+    }
+    for own in list_field(json, "sheets")? {
+        let sheet = read_exported_sheet(own)?
+        let index = sheet.sheet.index
+        if content.sheets.len() > 0 && content.sheets[content.sheets.len() - 1].sheet.index >= index { fail bad("sheets must be in increasing index order") }
+        if sheet.is_truncated && !content.is_truncated { fail bad("sheet $index is truncated but the content is not") }
+        content.sheets.push(sheet)
+    }
+    for own in list_field(json, "definedNames")? { content.names.push(read_exported_name(own)?) }
+    for own in list_field(json, "diagnostics")? { content.notes.push(read_note(own)?) }
+    content
+}
+
+fn read_included(json: std.json.Value) -> bloodsheet.export.Included fails { BadRequest } {
+    let .Some(own) = json.get_view("included") else { fail bad("no included") }
+    expect_object(own, ["hiddenSheets", "hiddenRows", "hiddenColumns", "definedNames", "hiddenNames"])?
+    bloodsheet.export.Included {
+        hidden_sheets: flag_field(own, "hiddenSheets")?, hidden_rows: flag_field(own, "hiddenRows")?, hidden_cols: flag_field(own, "hiddenColumns")?
+        names: flag_field(own, "definedNames")?, hidden_names: flag_field(own, "hiddenNames")?
+    }
+}
+
+fn read_identity(json: std.json.Value) -> bloodsheet.export.SheetIdentity fails { BadRequest } {
+    expect_object(json, ["sheetId", "index", "name"])?
+    bloodsheet.export.SheetIdentity { id: text_field(json, "sheetId")?, index: whole_field(json, "index")?, name: text_field(json, "name")? }
+}
+
+fn read_identity_if(json: std.json.Value, key: str) -> Option<bloodsheet.export.SheetIdentity> fails { BadRequest } {
+    let .Some(own) = field_if(json, key) else { return .None }
+    .Some(read_identity(own)?)
+}
+
+fn read_source_fields(json: std.json.Value) -> bloodsheet.export.SourcePart fails { BadRequest } {
+    let path: Vec<u32> = []
+    for step in list_field(json, "path")? {
+        let number = step.as_u64() ?? fail bad("path holds something else than whole numbers")
+        if number > LARGEST_WHOLE { fail bad("path holds a number that is too large") }
+        path.push(number.to_u32())
+    }
+    bloodsheet.export.SourcePart { part: text_field(json, "part")?, hash: text_field(json, "partSha256")?, path }
+}
+
+fn read_source_if(json: std.json.Value) -> Option<bloodsheet.export.SourcePart> fails { BadRequest } {
+    let .Some(own) = field_if(json, "source") else { return .None }
+    expect_object(own, ["part", "partSha256", "path"])?
+    .Some(read_source_fields(own)?)
+}
+
+fn read_anchor(json: std.json.Value) -> bloodsheet.export.Anchor fails { BadRequest } {
+    match text_field(json, "kind")? {
+        "sheet" => {
+            expect_object(json, ["kind", "sheet"])?
+            .Sheet { sheet: anchor_sheet(json)? }
+        }
+        "cell" => {
+            expect_object(json, ["kind", "sheet", "a1"])?
+            .Cell { sheet: anchor_sheet(json)?, a1: text_field(json, "a1")? }
+        }
+        "range" => {
+            expect_object(json, ["kind", "sheet", "a1"])?
+            .Range { sheet: anchor_sheet(json)?, a1: text_field(json, "a1")? }
+        }
+        "definedName" => {
+            expect_object(json, ["kind", "name", "localSheet", "ordinal"])?
+            .Name { name: text_field(json, "name")?, local_sheet: read_identity_if(json, "localSheet")?, ordinal: whole_field(json, "ordinal")? }
+        }
+        "sourcePart" => {
+            expect_object(json, ["kind", "part", "partSha256", "path"])?
+            .Part { source: read_source_fields(json)? }
+        }
+        kind => fail bad("unknown variant `$kind`")
+    }
+}
+
+fn anchor_sheet(json: std.json.Value) -> bloodsheet.export.SheetIdentity fails { BadRequest } { read_identity_if(json, "sheet")? ?? fail bad("no sheet") }
+
+fn read_anchor_if(json: std.json.Value) -> Option<bloodsheet.export.Anchor> fails { BadRequest } {
+    let .Some(own) = field_if(json, "anchor") else { return .None }
+    .Some(read_anchor(own)?)
+}
+
+fn anchor_field(json: std.json.Value) -> bloodsheet.export.Anchor fails { BadRequest } { read_anchor_if(json)? ?? fail bad("no anchor") }
+
+/// A range if it is written the way exports write it.
+fn plain_range_of(text: str) -> Option<bloodsheet.model.CellRange> {
+    let range = try { bloodsheet.model.CellRange.parse(text)? } catch { bloodsheet.model.BadAddress => return .None }
+    if bloodsheet.export.plain_range(range) == text { .Some(range) } else { .None }
+}
+
+fn plain_cell_of(text: str) -> Option<bloodsheet.model.CellRef> {
+    let range = plain_range_of(text)?
+    if text.contains(":") { .None } else { .Some(range.start) }
+}
+
+fn is_same_sheet(a: bloodsheet.export.SheetIdentity, b: bloodsheet.export.SheetIdentity) -> bool { a.id == b.id && a.index == b.index && a.name == b.name }
+
+/// The cell an anchor is about, if that is on `sheet`.
+fn cell_on(anchor: bloodsheet.export.Anchor, sheet: bloodsheet.export.SheetIdentity) -> Option<bloodsheet.model.CellRef> {
+    if anchor is .Cell { sheet: own, a1 } && is_same_sheet(own, sheet) { plain_cell_of(a1) } else { .None }
+}
+
+fn range_on(anchor: bloodsheet.export.Anchor, sheet: bloodsheet.export.SheetIdentity) -> Option<bloodsheet.model.CellRange> {
+    if anchor is .Range { sheet: own, a1 } && is_same_sheet(own, sheet) { plain_range_of(a1) } else { .None }
+}
+
+/// Rows like `2:5`.
+fn row_run_of(text: str) -> Option<bloodsheet.layout.Run> {
+    let mark = text.find(":") ?? return .None
+    let first = std.num.parse_u64(text[0..mark]) ?? return .None
+    let last = std.num.parse_u64(text[mark + 1..]) ?? return .None
+    if first == 0 || first > last || last > bloodsheet.model.MAX_ROWS.to_u64() { return .None }
+    let run = bloodsheet.layout.Run { first: first.to_u32() - 1, last: last.to_u32() - 1 }
+    if bloodsheet.export.row_span(run) == text { .Some(run) } else { .None }
+}
+
+/// Columns like `B:E`.
+fn col_run_of(text: str) -> Option<bloodsheet.layout.Run> {
+    let mark = text.find(":") ?? return .None
+    let first = plain_cell_of("${text[0..mark]}1")?
+    let last = plain_cell_of("${text[mark + 1..]}1")?
+    if first.col > last.col { return .None }
+    let run = bloodsheet.layout.Run { first: first.col, last: last.col }
+    if bloodsheet.export.col_span(run) == text { .Some(run) } else { .None }
+}
+
+fn range_field_if(json: std.json.Value, key: str, sheet: u32) -> Option<bloodsheet.model.CellRange> fails { BadRequest } {
+    let .Some(text) = strict_text_if(json, key)? else { return .None }
+    .Some(plain_range_of(text) ?? fail bad("sheet $sheet has an invalid $key"))
+}
+
+fn read_exported_sheet(json: std.json.Value) -> bloodsheet.export.ExportedSheet fails { BadRequest } {
+    expect_object(json, ["id", "anchor", "kind", "visibility", "usedRange", "selectedRange", "hiddenRows", "hiddenColumns", "merges", "tables", "hyperlinks", "objects", "cells", "source", "truncated"])?
+    let id = text_field(json, "id")?
+    let .Sheet { sheet } = anchor_field(json)? else { fail bad("sheet $id has no sheet anchor") }
+    let index = sheet.index
+    if sheet.name == "" { fail bad("sheet $index has no name") }
+    let own = bloodsheet.export.ExportedSheet {
+        kind: known_word(json, "kind", [(kind, kind.name()) for kind in SHEET_KINDS])?, visibility: known_word(json, "visibility", [(own, own.name()) for own in VISIBILITIES])?
+        selected: range_field_if(json, "selectedRange", index)?, used: range_field_if(json, "usedRange", index)?, source: read_source_if(json)?, is_truncated: flag_field(json, "truncated")?, sheet
+    }
+    for text in texts_field(json, "hiddenRows")? { own.hidden_rows.push(row_run_of(text) ?? fail bad("sheet $index has an invalid hidden span")) }
+    for text in texts_field(json, "hiddenColumns")? { own.hidden_cols.push(col_run_of(text) ?? fail bad("sheet $index has an invalid hidden span")) }
+    for item in list_field(json, "merges")? {
+        expect_object(item, ["id", "anchor", "clipped"])?
+        own.merges.push(bloodsheet.export.ExportedMerge { range: record_range(item, own.sheet)?, is_clipped: flag_field(item, "clipped")? })
+    }
+    for item in list_field(json, "tables")? { own.tables.push(read_exported_table(item, own.sheet)?) }
+    for item in list_field(json, "hyperlinks")? { own.links.push(read_exported_link(item, own.sheet)?) }
+    for item in list_field(json, "objects")? { own.objects.push(read_exported_object(item, own.sheet)?) }
+    for item in list_field(json, "cells")? {
+        let cell = read_exported_cell(item, own.sheet)?
+        if own.cells.len() > 0 {
+            let last = own.cells[own.cells.len() - 1].at
+            if last.row > cell.at.row || (last.row == cell.at.row && last.col >= cell.at.col) { fail bad("cells of sheet $index are not in row-major order") }
+        }
+        let is_selected = if own.selected is .Some(range) { range.contains(cell.at) } else { false }
+        if !is_selected { fail bad("cell ${text_field(item, "id")?} lies outside the selected range") }
+        own.cells.push(cell)
+    }
+    own
+}
+
+const SHEET_KINDS: [bloodsheet.model.SheetKind; 5] = [bloodsheet.model.SheetKind.Worksheet, bloodsheet.model.SheetKind.Chartsheet, bloodsheet.model.SheetKind.Dialogsheet, bloodsheet.model.SheetKind.Macrosheet, bloodsheet.model.SheetKind.Other]
+const VISIBILITIES: [bloodsheet.model.Visibility; 4] = [bloodsheet.model.Visibility.Visible, bloodsheet.model.Visibility.Hidden, bloodsheet.model.Visibility.VeryHidden, bloodsheet.model.Visibility.Unknown]
+
+/// Where a merge, a table or a link is.
+fn record_range(json: std.json.Value, sheet: bloodsheet.export.SheetIdentity) -> bloodsheet.model.CellRange fails { BadRequest } {
+    let _ = text_field(json, "id")?
+    range_on(anchor_field(json)?, sheet) ?? fail bad("sheet ${sheet.index} has a range record anchored elsewhere")
+}
+
+fn read_exported_table(json: std.json.Value, sheet: bloodsheet.export.SheetIdentity) -> bloodsheet.export.ExportedTable fails { BadRequest } {
+    expect_object(json, ["id", "anchor", "name", "headerRows", "totalsRows", "columns", "clipped"])?
+    bloodsheet.export.ExportedTable {
+        range: record_range(json, sheet)?, name: text_field(json, "name")?, header_rows: whole_field(json, "headerRows")?
+        total_rows: whole_field(json, "totalsRows")?, columns: texts_field(json, "columns")?, is_clipped: flag_field(json, "clipped")?
+    }
+}
+
+fn read_exported_link(json: std.json.Value, sheet: bloodsheet.export.SheetIdentity) -> bloodsheet.export.ExportedLink fails { BadRequest } {
+    expect_object(json, ["id", "anchor", "externalTarget", "location", "tooltip", "display", "clipped"])?
+    let link = bloodsheet.model.Hyperlink {
+        range: record_range(json, sheet)?, target: strict_text_if(json, "externalTarget")?, location: strict_text_if(json, "location")?
+        tooltip: strict_text_if(json, "tooltip")?, display: strict_text_if(json, "display")?
+    }
+    bloodsheet.export.ExportedLink { link, is_clipped: flag_field(json, "clipped")? }
+}
+
+fn read_exported_object(json: std.json.Value, sheet: bloodsheet.export.SheetIdentity) -> bloodsheet.export.ExportedObject fails { BadRequest } {
+    expect_object(json, ["id", "kind", "anchor", "name", "altText", "title", "hidden", "part", "source"])?
+    let id = text_field(json, "id")?
+    let anchor = read_anchor_if(json)?
+    if anchor is .Some(own) && cell_on(own, sheet) is .None && range_on(own, sheet) is .None { fail bad("object $id is not anchored on its sheet") }
+    bloodsheet.export.ExportedObject {
+        kind: known_word(json, "kind", bloodsheet.export.OBJECT_KINDS)?, anchor, name: strict_text_if(json, "name")?, description: strict_text_if(json, "altText")?
+        title: strict_text_if(json, "title")?, is_hidden: flag_field(json, "hidden")?, part: strict_text_if(json, "part")?, source: read_source_if(json)?
+    }
+}
+
+fn read_exported_cell(json: std.json.Value, sheet: bloodsheet.export.SheetIdentity) -> bloodsheet.export.ExportedCell fails { BadRequest } {
+    expect_object(json, ["id", "anchor", "value", "formula", "displayText", "numberFormat", "formulaResult", "merge"])?
+    let id = text_field(json, "id")?
+    let at = cell_on(anchor_field(json)?, sheet) ?? fail bad("cell $id has no cell anchor on its sheet")
+    let .Some(value) = json.get_view("value") else { fail bad("no value") }
+    let result: Option<bloodsheet.export.FormulaResult> = .None
+    if field_if(json, "formulaResult") is .Some(_) { result = .Some(known_word(json, "formulaResult", bloodsheet.export.FORMULA_RESULTS)?) }
+    let merge: Option<bloodsheet.model.CellRange> = .None
+    if field_if(json, "merge") is .Some(own) {
+        expect_object(own, ["range", "origin"])?
+        let _ = flag_field(own, "origin")?
+        merge = .Some(plain_range_of(text_field(own, "range")?) ?? fail bad("cell $id has an invalid merge range"))
+    }
+    bloodsheet.export.ExportedCell { at, value: read_exported_value(value)?, formula: strict_text_if(json, "formula")?, text: text_field(json, "displayText")?, format: text_field(json, "numberFormat")?, result, merge }
+}
+
+fn read_exported_value(json: std.json.Value) -> bloodsheet.export.ExportedValue fails { BadRequest } {
+    let kind = text_field(json, "kind")?
+    match kind {
+        "empty" => expect_object(json, ["kind"])?
+        "unavailable" => expect_object(json, ["kind", "reason"])?
+        _ => expect_object(json, ["kind", "value"])?
+    }
+    match kind {
+        "empty" => .Empty
+        "number" => .Number { value: number_if(json, "value") ?? fail bad("no value") }
+        "text" => .Text { text: text_field(json, "value")? }
+        "bool" => .Bool { value: flag_field(json, "value")? }
+        "error" => .Error { kind: bloodsheet.model.ErrorKind.parse(text_field(json, "value")?) ?? fail bad("unknown error value") }
+        "unavailable" => .Unavailable { reason: text_field(json, "reason")? }
+        _ => fail bad("unknown variant `$kind`")
+    }
+}
+
+fn read_exported_name(json: std.json.Value) -> bloodsheet.export.ExportedName fails { BadRequest } {
+    expect_object(json, ["id", "anchor", "name", "formula", "hidden", "localSheet"])?
+    let id = text_field(json, "id")?
+    let anchor = anchor_field(json)?
+    let ordinal = if anchor is .Name { ordinal: own, .. } { own } else { fail bad("defined name $id has no defined-name anchor") }
+    bloodsheet.export.ExportedName { anchor, name: text_field(json, "name")?, formula: text_field(json, "formula")?, is_hidden: flag_field(json, "hidden")?, local_sheet: read_identity_if(json, "localSheet")?, ordinal }
+}
+
+fn read_note(json: std.json.Value) -> bloodsheet.export.Note fails { BadRequest } {
+    expect_object(json, ["code", "severity", "anchor", "message"])?
+    bloodsheet.export.Note {
+        code: known_word(json, "code", bloodsheet.export.NOTE_CODES)?, severity: known_word(json, "severity", bloodsheet.export.SEVERITIES)?
+        anchor: read_anchor_if(json)?, message: text_field(json, "message")?
+    }
+}
