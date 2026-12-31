@@ -3,8 +3,8 @@ namespace bloodsheet.api
 
 fn Document.propose(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
     let agent = text_field(args, "agentId")?
-    let note = text_if(args, "note")
-    let .Some(list) = args.get_view("edits") else { fail bad("no edits") }
+    let note = text_if(args, "note")?
+    let .Some(list) = args.get_view("edits") else { fail bad("missing field `edits`") }
     let wanted: Vec<bloodsheet.edit.Suggestion> = []
     for i in 0..list.len() { if list.at_view(i) is .Some(item) { wanted.push(read_suggestion(item)?) } }
     let proposal = try { d.session.propose(agent, note, wanted)? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_edit(reason) } }
@@ -64,8 +64,9 @@ fn Document.list_proposals(d: Document) -> str {
 
 fn Document.accept_proposal(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
     let id = text_field(args, "id")?
+    let is_forced = flag_if(args, "force")? ?? false
     let before = d.session.changes
-    let written = try { d.session.accept(id, flag_if(args, "force") ?? false)? } catch {
+    let written = try { d.session.accept(id, is_forced)? } catch {
         bloodsheet.edit.BadEdit { reason } => { fail refused_edit(reason) }
         bloodsheet.edit.StaleProposal { places } => { fail BadRequest { reason: stale_proposal(places) } }
     }

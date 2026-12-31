@@ -113,7 +113,7 @@ fn expect_step(json: std.json.Value, own: [str]) fails { BadRequest } {
     expect_object(json, known.view_of())?
 }
 
-fn target_field(json: std.json.Value, key: str) -> Target fails { BadRequest } { read_target(json.get_view(key) ?? fail bad("no $key"))? }
+fn target_field(json: std.json.Value, key: str) -> Target fails { BadRequest } { read_target(json.get_view(key) ?? fail bad("missing field `$key`"))? }
 
 /// The first cell of a sheet, for steps that are about something of the sheet's.
 fn sheet_anchor(id: str) -> Target { Target { sheet_id: id.clone(), place: .A1 { text: "A1" } } }
@@ -136,9 +136,9 @@ fn read_guards(row: std.json.Value) -> Vec<CellGuard> fails { BadRequest } {
     for i in 0..row.len() {
         let .Some(own) = row.at_view(i) else { break }
         expect_object(own, ["value", "formula", "displayText"])?
-        let guard = CellGuard { text: strict_text_if(own, "displayText")? }
+        let guard = CellGuard { text: text_if(own, "displayText")? }
         if field_if(own, "value") is .Some(value) { guard.value = .Some(read_value(value)?) }
-        if own.get_view("formula") is .Some(_) { guard.formula = .Some(strict_text_if(own, "formula")?) }
+        if own.get_view("formula") is .Some(_) { guard.formula = .Some(text_if(own, "formula")?) }
         guards.push(guard)
     }
     guards
@@ -153,18 +153,18 @@ fn read_operation(json: std.json.Value) -> (Operation, Target) fails { BadReques
         }
         "setDefinedName" => {
             expect_step(json, ["name", "refersTo", "scope", "hidden"])?
-            let scope = strict_text_if(json, "scope")?
-            (.SetName { name: text_field(json, "name")?, formula: text_field(json, "refersTo")?, is_local: scope is .Some(_), is_hidden: strict_flag_if(json, "hidden")? }, sheet_anchor(scope ?? ""))
+            let scope = text_if(json, "scope")?
+            (.SetName { name: text_field(json, "name")?, formula: text_field(json, "refersTo")?, is_local: scope is .Some(_), is_hidden: flag_if(json, "hidden")? }, sheet_anchor(scope ?? ""))
         }
         "deleteDefinedName" => {
             expect_step(json, ["name", "scope"])?
-            let scope = strict_text_if(json, "scope")?
+            let scope = text_if(json, "scope")?
             (.RemoveName { name: text_field(json, "name")?, is_local: scope is .Some(_) }, sheet_anchor(scope ?? ""))
         }
         "addSheet" => {
             expect_step(json, ["name", "index"])?
             let index: Option<u64> = if json.get_view("index") is .Some(_) { .Some(large_field(json, "index")?) } else { .None }
-            (.AddSheet { name: strict_text_if(json, "name")?, index }, Target { sheet_id: "", place: .A1 { text: "" } })
+            (.AddSheet { name: text_if(json, "name")?, index }, Target { sheet_id: "", place: .A1 { text: "" } })
         }
         "removeSheet" => { expect_step(json, ["sheetId"])?; (.RemoveSheet, whole_sheet(json)?) }
         "moveSheet" => { expect_step(json, ["sheetId", "index"])?; (.MoveSheet { index: large_field(json, "index")? }, whole_sheet(json)?) }
@@ -176,15 +176,15 @@ fn read_operation(json: std.json.Value) -> (Operation, Target) fails { BadReques
 fn whole_sheet(json: std.json.Value) -> Target fails { BadRequest } { Target { sheet_id: text_field(json, "sheetId")?, place: .A1 { text: WHOLE_SHEET.a1() } } }
 
 fn large_field(json: std.json.Value, key: str) -> u64 fails { BadRequest } {
-    let .Some(value) = json.get_view(key) else { fail bad("no $key") }
+    let .Some(value) = json.get_view(key) else { fail bad("missing field `$key`") }
     value.as_u64() ?? fail bad("$key isn't a whole number")
 }
 
-fn number_field(json: std.json.Value, key: str) -> f64 fails { BadRequest } { number_if(json, key) ?? fail bad("no $key") }
+fn number_field(json: std.json.Value, key: str) -> f64 fails { BadRequest } { number_if(json, key)? ?? fail bad("missing field `$key`") }
 
 /// A number that may be null but has to be there.
 fn size_field(json: std.json.Value, key: str) -> Option<f64> fails { BadRequest } {
-    let .Some(value) = json.get_view(key) else { fail bad("no $key") }
+    let .Some(value) = json.get_view(key) else { fail bad("missing field `$key`") }
     if value.is_null() { return .None }
     .Some(value.as_f64() ?? fail bad("$key isn't a number"))
 }
@@ -208,7 +208,7 @@ fn read_range_operation(json: std.json.Value) -> Operation fails { BadRequest } 
         "unmergeCells" => { expect_step(json, ["target"])?; .Unmerge }
         "setAutoFilter" => { expect_step(json, ["target", "enabled"])?; .Filter { is_on: flag_field(json, "enabled")? } }
         "addTable" => read_new_table(json)?
-        "addConditionalFormat" => { expect_step(json, ["target", "rule"])?; .AddRule { rule: read_wanted_rule(json.get_view("rule") ?? fail bad("no rule"))? } }
+        "addConditionalFormat" => { expect_step(json, ["target", "rule"])?; .AddRule { rule: read_wanted_rule(json.get_view("rule") ?? fail bad("missing field `rule`"))? } }
         "replaceText" => read_replacement(json)?
         "insertRows" => { expect_step(json, ["target", "position"])?; .InsertRows { position: text_field(json, "position")? } }
         "insertColumns" => { expect_step(json, ["target", "position"])?; .InsertColumns { position: text_field(json, "position")? } }
@@ -250,13 +250,13 @@ fn read_origin(json: std.json.Value) -> Option<CopyOrigin> fails { BadRequest } 
 }
 
 fn signed_field(json: std.json.Value, key: str) -> i64 fails { BadRequest } {
-    let .Some(value) = json.get_view(key) else { fail bad("no $key") }
+    let .Some(value) = json.get_view(key) else { fail bad("missing field `$key`") }
     value.as_i64() ?? fail bad("$key isn't a whole number")
 }
 
 /// A format may be told by its name alone.
 fn read_step_format(json: std.json.Value) -> bloodsheet.edit.FormatChoice fails { BadRequest } {
-    if text_if(json, "format") is .Some(name) { return format_named(name)? }
+    if json.get_view("format") is .Some(format) && format.as_str() is .Some(name) { return format_named(name)? }
     read_choice(json)?
 }
 
@@ -265,10 +265,10 @@ const PATCH_TEXTS: [str; 3] = ["fontFamily", "textColor", "fillColor"]
 
 /// Makes sure that a patch says things of the right kind.
 fn checked_patch(json: std.json.Value) -> std.json.Value fails { BadRequest } {
-    let .Some(patch) = json.get_view("patch") else { fail bad("no patch") }
+    let .Some(patch) = json.get_view("patch") else { fail bad("missing field `patch`") }
     expect_object(patch, ["bold", "italic", "underline", "strikethrough", "fontFamily", "fontSize", "textColor", "fillColor", "border", "horizontalAlignment", "verticalAlignment", "textWrapping", "clear"])?
-    for name in PATCH_FLAGS { let _ = strict_flag_if(patch, name)? }
-    for name in PATCH_TEXTS { let _ = strict_text_if(patch, name)? }
+    for name in PATCH_FLAGS { let _ = flag_if(patch, name)? }
+    for name in PATCH_TEXTS { let _ = text_if(patch, name)? }
     if field_if(patch, "fontSize") is .Some(size) && size.as_f64() is .None { fail bad("fontSize isn't a number") }
     check_word_if(patch, "horizontalAlignment", ["left", "center", "right"])?
     check_word_if(patch, "verticalAlignment", ["top", "middle", "bottom"])?
@@ -278,12 +278,12 @@ fn checked_patch(json: std.json.Value) -> std.json.Value fails { BadRequest } {
         expect_object(border, ["preset", "style", "color"])?
         check_word_if(border, "preset", ["all", "inner", "horizontal", "vertical", "outer", "left", "top", "right", "bottom", "none"])?
         check_word_if(border, "style", ["solid", "dashed", "dotted", "double"])?
-        let _ = strict_text_if(border, "color")?
+        let _ = text_if(border, "color")?
     }
     patch.to_owned()
 }
 
-fn check_word_if(json: std.json.Value, key: str, words: [str]) fails { BadRequest } { if strict_text_if(json, key)? is .Some(word) && !is_known_field(words, word) { fail bad("unknown variant `$word`") } }
+fn check_word_if(json: std.json.Value, key: str, words: [str]) fails { BadRequest } { if text_if(json, key)? is .Some(word) && !is_known_field(words, word) { fail bad("unknown variant `$word`") } }
 
 /// The parts of a look that a patch changes.
 fn patched_properties(patch: std.json.Value) -> Vec<bloodsheet.edit.Property> fails { BadRequest } {
@@ -297,19 +297,19 @@ fn patched_properties(patch: std.json.Value) -> Vec<bloodsheet.edit.Property> fa
 fn read_new_table(json: std.json.Value) -> Operation fails { BadRequest } {
     expect_step(json, ["target", "name", "headerRow", "totalsRow", "style"])?
     let has_header = json.get_view("headerRow") is .None || flag_field(json, "headerRow")?
-    let style: Option<str> = if json.get_view("style") is .Some(_) { strict_text_if(json, "style")? } else { .Some(USUAL_TABLE_STYLE) }
+    let style: Option<str> = if json.get_view("style") is .Some(_) { text_if(json, "style")? } else { .Some(USUAL_TABLE_STYLE) }
     .AddTable { name: text_field(json, "name")?, style, has_header, has_totals: flag_or_off(json, "totalsRow")? }
 }
 
 fn read_wanted_rule(json: std.json.Value) -> WantedRule fails { BadRequest } {
     expect_object(json, ["type", "operator", "formulas", "format"])?
-    let .Some(format) = json.get_view("format") else { fail bad("no format") }
+    let .Some(format) = json.get_view("format") else { fail bad("missing field `format`") }
     if !format.is_object() { fail bad("format isn't an object") }
-    let color = strict_text_if(format, "fontColor")?
-    let fill = strict_text_if(format, "fill")?
-    let look = bloodsheet.edit.RuleLook { text_color: rule_color(color), fill: rule_color(fill), is_bold: strict_flag_if(format, "bold")?, is_italic: strict_flag_if(format, "italic")? }
+    let color = text_if(format, "fontColor")?
+    let fill = text_if(format, "fill")?
+    let look = bloodsheet.edit.RuleLook { text_color: rule_color(color), fill: rule_color(fill), is_bold: flag_if(format, "bold")?, is_italic: flag_if(format, "italic")? }
     WantedRule {
-        kind: text_field(json, "type")?, operator: strict_text_if(json, "operator")?, formulas: texts_field(json, "formulas")?, look
+        kind: text_field(json, "type")?, operator: text_if(json, "operator")?, formulas: texts_field(json, "formulas")?, look
         has_bad_color: (color is .Some(_) && look.text_color is .None) || (fill is .Some(_) && look.fill is .None)
     }
 }

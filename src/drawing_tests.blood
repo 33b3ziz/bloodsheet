@@ -42,7 +42,7 @@ fn document_of(preset: str) -> bloodsheet.api.Document fails { zip.Error, bloods
 fn drawing_of(preset: str) -> str fails { zip.Error, bloodsheet.read.BadWorkbook, bloodsheet.api.BadRequest, std.json.Bad } {
     let document = document_of(preset)?
     let call = std.json.Value.parse("[\"displayListForJson\",0,\"{\\\"x\\\":0,\\\"y\\\":0,\\\"width\\\":400,\\\"height\\\":200}\"]")?
-    document.call(bloodsheet.api.Call.of(call), 45_292.0)?
+    document.call(bloodsheet.api.Call.of(call), bloodsheet.api.Moment { now: 45_292.0 })?
 }
 
 test "color scales paint the cells they are for" {
@@ -67,12 +67,12 @@ test "shapes nobody knows are left out" {
 
 test "pictures and pages are drawn from ranges, but not from too much" {
     let document = document_of("rect")?
-    let small = document.call(bloodsheet.api.Call.of(std.json.Value.parse("[\"rangePngDisplayListJson\",\"{\\\"range\\\":\\\"a1:b2\\\",\\\"scale\\\":2}\"]")?), 45_292.0)?
+    let small = document.call(bloodsheet.api.Call.of(std.json.Value.parse("[\"rangePngDisplayListJson\",\"{\\\"range\\\":\\\"a1:b2\\\",\\\"scale\\\":2}\"]")?), bloodsheet.api.Moment { now: 45_292.0 })?
     assert small.starts_with("{\"width\":256.0,\"height\":80.0,")
     let metrics = "{\\\"dpi\\\":96,\\\"maxDigitWidth\\\":7,\\\"defaultRowHeightPt\\\":15,\\\"defaultColumnWidth\\\":null,\\\"fontSizePt\\\":11,\\\"fontFamily\\\":\\\"Calibri\\\",\\\"fontAscent\\\":11,\\\"fontDescent\\\":3}"
-    let page = document.call(bloodsheet.api.Call.of(std.json.Value.parse("[\"printDisplayListJson\",\"{\\\"sheet\\\":0,\\\"range\\\":\\\"A1:B2\\\",\\\"metrics\\\":$metrics,\\\"gridlines\\\":true}\"]")?), 45_292.0)?
+    let page = document.call(bloodsheet.api.Call.of(std.json.Value.parse("[\"printDisplayListJson\",\"{\\\"sheet\\\":0,\\\"range\\\":\\\"A1:B2\\\",\\\"metrics\\\":$metrics,\\\"gridlines\\\":true}\"]")?), bloodsheet.api.Moment { now: 45_292.0 })?
     assert page.contains("\"op\":\"line\"")
-    let refusal = try { document.call(bloodsheet.api.Call.of(std.json.Value.parse("[\"printDisplayListJson\",\"{\\\"sheet\\\":0,\\\"range\\\":\\\"A1:ZZ9999\\\",\\\"metrics\\\":$metrics,\\\"gridlines\\\":true}\"]")?), 45_292.0)? } catch {
+    let refusal = try { document.call(bloodsheet.api.Call.of(std.json.Value.parse("[\"printDisplayListJson\",\"{\\\"sheet\\\":0,\\\"range\\\":\\\"A1:ZZ9999\\\",\\\"metrics\\\":$metrics,\\\"gridlines\\\":true}\"]")?), bloodsheet.api.Moment { now: 45_292.0 })? } catch {
         bloodsheet.api.BadRequest { reason } => reason
         _ => ?
     }

@@ -34,11 +34,14 @@ struct Splitter {
     source: str
     at: u64 = 0
     parts: Vec<Part> = []
+    /// Whether things in other workbooks, like `[1]Sheet1!A1`, are fine.
+    takes_other_books: bool = false
 }
 
-fn read_tokens(mut script: Script, formula: str) -> Vec<Part> fails { BadFormula } {
-    if formula.len() > LONGEST_FORMULA { fail BadFormula {} }
-    let s = Splitter { source: formula.clone() }
+fn read_tokens(mut script: Script, formula: str) -> Vec<Part> fails { BadFormula } { split(mut script, Splitter { source: formula.clone() })? }
+
+fn split(mut script: Script, move s: Splitter) -> Vec<Part> fails { BadFormula } {
+    if s.source.len() > LONGEST_FORMULA { fail BadFormula {} }
     loop {
         let has_space = s.skip_space()
         if s.at >= s.source.len() { return s.parts }
@@ -121,6 +124,7 @@ fn Splitter.next(mut s: Splitter, mut script: Script) -> Part fails { BadFormula
         return .Sign { operator: .More }
     }
     if is_word_byte(byte) { return s.word_or_place(mut script)? }
+    if byte == '[' && s.takes_other_books { return s.other_book(mut script)? }
     s.at += 1
     match byte {
         '(' => .Open
@@ -241,6 +245,28 @@ fn Splitter.place_on(mut s: Splitter, mut script: Script, sheet: str) -> Part fa
     let place: Option<u32> = .Some(script.word(sheet))
     if s.address(word)? is .Some((range, is_cell)) { return leaf(.Range { sheet: place, range, is_cell }) }
     leaf(.Name { sheet: place, name: script.word(word) })
+}
+
+/// Something in the workbook that is told by its number in brackets.
+fn Splitter.other_book(mut s: Splitter, mut script: Script) -> Part fails { BadFormula } {
+    let start = s.at
+    s.at += 1
+    if s.peek() == '0' || s.skip_digits() == 0 || s.peek() != ']' { fail BadFormula {} }
+    s.at += 1
+    if s.peek() != '!' {
+        let sheet = s.word()
+        if sheet == "" || s.peek() != '!' { fail BadFormula {} }
+        let place = s.source[start..s.at].clone()
+        s.at += 1
+        return s.place_on(mut script, place)?
+    }
+    s.at += 1
+    if s.starts("#REF!") { return s.error()? }
+    let name = s.word()
+    if name == "" { fail BadFormula {} }
+    if s.peek() == '[' { return s.table(mut script, name)? }
+    let called = s.source[start..s.at].clone()
+    .Word { word: script.word(called) }
 }
 
 fn Splitter.word_or_place(mut s: Splitter, mut script: Script) -> Part fails { BadFormula } {

@@ -288,3 +288,33 @@ test "copied looks cover a range, and cells keep what the copy doesn't say" {
     let found: Vec<bool> = [session.book.styles.look(session.book.sheets[0].effective_style(4, col)).font.is_bold for col in columns]
     assert found == expected
 }
+
+fn part_of(file: Vec<u8>, name: str) -> str fails { bloodsheet.read.BadWorkbook } {
+    let package = bloodsheet.read.Package.open(file.view_of())?
+    std.text.from_utf8_lossy(package.bytes(package.find(name) ?? return "")?.view_of())
+}
+
+test "the sheet that is open is the only one selected after saving" {
+    let session = small_session()?
+    session.apply([.AddSheet { index: 1, name: "Second" }])?
+    session.book.active_sheet = 1
+    let file = session.save()?
+    assert part_of(file, "xl/workbook.xml")?.contains("activeTab=\"1\"")
+    assert part_of(file, "xl/worksheets/sheet2.xml")?.contains("tabSelected=\"1\"")
+    assert !part_of(file, "xl/worksheets/sheet1.xml")?.contains("tabSelected=\"1\"")
+}
+
+test "the first tab that shows stays the first when sheets move" {
+    let session = small_session()?
+    session.apply([.AddSheet { index: 0, name: "Before" }])?
+    assert part_of(session.save()?, "xl/workbook.xml")?.contains("firstSheet=\"1\"")
+}
+
+test "a new name for a sheet can't make what uses it too long" {
+    let session = small_session()?
+    let long = "x".repeat(32_750)
+    session.apply([.SetName { name: "Near", formula: "Data!A1&\"$long\"", sheet: .None, is_hidden: .None }])?
+    let is_refused = try { session.apply([.RenameSheet { sheet: 0, name: "A name for data that is longer" }])?; false } catch { bloodsheet.edit.BadEdit { .. } => true }
+    assert is_refused
+    assert session.book.sheets[0].name == "Data"
+}

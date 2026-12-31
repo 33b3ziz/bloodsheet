@@ -130,20 +130,20 @@ fn JsonWriter.rule(mut json: JsonWriter, ranges: str, rule: bloodsheet.model.Con
     json.key("priority"); json.whole(rule.priority)
     // Rules made here have looks of their own, which aren't in the file yet.
     if rule.change is .Some(id) && rule.source != "" { json.key("dxfId"); json.whole(id) }
-    json.key("format"); json.change(styles, rule.change)
+    json.key("format"); json.change(styles, rule)
     json.key("editable"); json.flag(rule.kind == "cellIs" || rule.kind == "expression")
     json.close('}')
 }
 
-fn JsonWriter.change(mut json: JsonWriter, styles: bloodsheet.model.Styles, id: Option<u32>) {
+fn JsonWriter.change(mut json: JsonWriter, styles: bloodsheet.model.Styles, rule: bloodsheet.model.ConditionalRule) {
     json.open('{')
-    let at = if id is .Some(own) { own.to_u64() } else { styles.changes.len() }
+    let at = if rule.change is .Some(own) { own.to_u64() } else { styles.changes.len() }
     if at < styles.changes.len() {
         let change = styles.changes[at]
-        if change.text_color is .Some(color) { json.key("fontColor"); json.text(bloodsheet.model.color_text(color)) }
+        if change.text_color is .Some(color) { json.key("fontColor"); json.text(if rule.given_text_color == "" { bloodsheet.model.color_text(color) } else { rule.given_text_color }) }
         if change.is_bold is .Some(is_bold) { json.key("bold"); json.flag(is_bold) }
         if change.is_italic is .Some(is_italic) { json.key("italic"); json.flag(is_italic) }
-        if change.fill is .Some(color) { json.key("fill"); json.text(bloodsheet.model.color_text(color)) }
+        if change.fill is .Some(color) { json.key("fill"); json.text(if rule.given_fill == "" { bloodsheet.model.color_text(color) } else { rule.given_fill }) }
     }
     json.close('}')
 }

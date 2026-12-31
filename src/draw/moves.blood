@@ -15,6 +15,9 @@ pub struct EdgeMoves {
 /// The size of the whole sheet.
 fn sheet_extent(grid: bloodsheet.layout.Grid) -> (f64, f64) { (grid.cols.start(bloodsheet.model.MAX_COLS).to_f64(), grid.rows.start(bloodsheet.model.MAX_ROWS).to_f64()) }
 
+/// Whether all of a chart would be on the sheet.
+pub fn is_on_sheet(placement: bloodsheet.model.Placement, grid: bloodsheet.layout.Grid) -> bool { placed(placement, grid, NO_FREEZE) is .Some(_) }
+
 /// The chart moved by some pixels, but not off the sheet. None if it can't be moved.
 pub fn moved_placement(placement: bloodsheet.model.Placement, grid: bloodsheet.layout.Grid, by_x: f64, by_y: f64) -> Option<bloodsheet.model.Placement> {
     if placement is .Absolute { .. } || !std.f64.is_finite(by_x) || !std.f64.is_finite(by_y) { return .None }

@@ -1,0 +1,84 @@
+/// Putting a chart at cells that are told, for replaying a move someone else made.
+namespace bloodsheet.edit
+
+/// Larger offsets and sizes are no places on a sheet.
+const MOST_EMU: i64 = 1_099_511_627_776
+
+/// A move of a chart as it was recorded: the chart it was made to, where that was, and where it went.
+pub struct Repinning {
+    pub frame: str
+    pub part: str
+    pub from: bloodsheet.model.Placement
+    pub to: bloodsheet.model.Placement
+}
+
+/// Puts a chart where a recorded move put it, if it still is where the move found it. Sheets that
+/// share the drawing it is in all follow.
+fn Session.repin_chart(mut s: Session, sheet: u32, move_made: Repinning, mut steps: Vec<Restore>) fails { BadEdit } {
+    s.check_sheet(sheet)?
+    let frame = move_made.frame
+    let .Some(chart) = s.chart_in_frame(sheet, frame) else { fail BadEdit { reason: "no chart frame on this sheet is named $frame" } }
+    if chart.part != move_made.part || chart.placement != move_made.from { fail BadEdit { reason: "chart frame $frame does not hold the chart part and anchor this op was recorded against; its drawing has changed" } }
+    check_repinning(frame, move_made.from, move_made.to)?
+    move_made.to.check_measures()?
+    check_on_sheet(move_made.to, bloodsheet.layout.screen_grid(s.book, sheet))?
+    for i in 0..s.book.sheets.len() {
+        if s.chart_in_frame(i.to_u32(), frame) is .Some(_) { s.place_chart(i.to_u32(), frame, move_made.to, mut steps)? }
+    }
+}
+
+fn Session.chart_in_frame(s: Session, sheet: u32, frame: str) -> Option<bloodsheet.model.Chart> {
+    for chart in s.book.sheets[sheet.to_u64()].charts { if chart.id() == frame { return .Some(chart.clone()) } }
+    .None
+}
+
+/// A move changes where a chart is, and nothing about how it is held there.
+fn check_repinning(frame: str, from: bloodsheet.model.Placement, to: bloodsheet.model.Placement) fails { BadEdit } {
+    let reason = match (from, to) {
+        (.Absolute { .. }, _) | (_, .Absolute { .. }) => "is pinned to the sheet and cannot be moved"
+        (.Between { anchoring: before, .. }, .Between { anchoring: after, .. }) => {
+            if before == after { return }
+            "cannot change how it follows a grid edit"
+        }
+        (.At { width, height, .. }, .At { width: new_width, height: new_height, .. }) => {
+            if width == new_width && height == new_height { return }
+            "cannot be resized: a one-cell extent is not written back"
+        }
+        _ => "cannot change its anchor kind"
+    }
+    fail BadEdit { reason: "chart $frame $reason" }
+}
+
+/// What has to be right about a place whatever sheet it is on.
+fn bloodsheet.model.Placement.check_measures(place: bloodsheet.model.Placement) fails { BadEdit } {
+    match place {
+        .Between { from, to, .. } => {
+            check_offsets([from.col_offset, from.row_offset, to.col_offset, to.row_offset])?
+            let is_wide = to.col > from.col || (to.col == from.col && to.col_offset > from.col_offset)
+            let is_tall = to.row > from.row || (to.row == from.row && to.row_offset > from.row_offset)
+            if !is_wide || !is_tall { fail BadEdit { reason: "anchor corners are inverted or coincident" } }
+        }
+        .At { from, width, height } => {
+            check_offsets([from.col_offset, from.row_offset])?
+            check_extents([width, height])?
+        }
+        .Absolute { x, y, width, height } => {
+            check_offsets([x, y])?
+            check_extents([width, height])?
+        }
+    }
+}
+
+fn check_offsets(offsets: [i64]) fails { BadEdit } { for offset in offsets { if offset < 0 || offset > MOST_EMU { fail BadEdit { reason: "anchor offset is out of range" } } } }
+
+fn check_extents(extents: [i64]) fails { BadEdit } { for extent in extents { if extent < 1 || extent > MOST_EMU { fail BadEdit { reason: "anchor extent is not positive" } } } }
+
+fn check_on_sheet(place: bloodsheet.model.Placement, grid: bloodsheet.layout.Grid) fails { BadEdit } {
+    let corners: Vec<bloodsheet.model.CornerCell> = match place {
+        .Between { from, to, .. } => [from, to]
+        .At { from, .. } => [from]
+        .Absolute { .. } => []
+    }
+    for corner in corners { if corner.row >= bloodsheet.model.MAX_ROWS || corner.col >= bloodsheet.model.MAX_COLS { fail BadEdit { reason: "anchor cell is outside the worksheet grid" } } }
+    if !bloodsheet.draw.is_on_sheet(place, grid) { fail BadEdit { reason: "anchor extends beyond the worksheet grid" } }
+}

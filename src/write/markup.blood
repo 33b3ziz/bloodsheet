@@ -59,7 +59,8 @@ fn Markup.element(mut m: Markup, name: str, text: str) {
     m.close(name)
 }
 
-/// White space other than spaces would be read back as spaces from an attribute.
+/// White space other than spaces would be read back as spaces from an attribute, and other control
+/// characters can't stand in XML by themselves.
 fn push_escaped(mut out: std.bytes.Bytes, text: str) {
     for i in 0..text.len() {
         let byte = text.byte(i)
@@ -68,10 +69,7 @@ fn push_escaped(mut out: std.bytes.Bytes, text: str) {
             '<' => out.push_bytes("&lt;")
             '>' => out.push_bytes("&gt;")
             '"' => out.push_bytes("&quot;")
-            '\n' => out.push_bytes("&#10;")
-            '\t' => out.push_bytes("&#9;")
-            '\r' => out.push_bytes("&#13;")
-            _ => out.push_byte(byte)
+            _ => if byte < ' ' { out.push_bytes("&#$byte;") } else { out.push_byte(byte) }
         }
     }
 }

@@ -55,17 +55,17 @@ fn field_if(json: std.json.Value, key: str) -> Option<view std.json.Value> {
     .Some(value)
 }
 
-fn strict_whole_if(json: std.json.Value, key: str) -> Option<u32> fails { BadRequest } {
+fn whole_if(json: std.json.Value, key: str) -> Option<u32> fails { BadRequest } {
     if field_if(json, key) is .None { return .None }
     .Some(whole_field(json, key)?)
 }
 
-fn strict_flag_if(json: std.json.Value, key: str) -> Option<bool> fails { BadRequest } {
+fn flag_if(json: std.json.Value, key: str) -> Option<bool> fails { BadRequest } {
     let .Some(value) = field_if(json, key) else { return .None }
     .Some(value.as_bool() ?? fail bad("$key isn't true or false"))
 }
 
-fn strict_text_if(json: std.json.Value, key: str) -> Option<str> fails { BadRequest } {
+fn text_if(json: std.json.Value, key: str) -> Option<str> fails { BadRequest } {
     let .Some(value) = field_if(json, key) else { return .None }
     .Some(value.as_str() ?? fail bad("$key isn't a text"))
 }
@@ -79,23 +79,23 @@ fn read_export_options(json: std.json.Value) -> ExportOptions fails { BadRequest
         for i in 0..list.len() {
             let .Some(own) = list.at_view(i) else { break }
             expect_object(own, ["sheet", "range"])?
-            wanted.push(WantedSheet { sheet: whole_field(own, "sheet")?, range: strict_text_if(own, "range")? })
+            wanted.push(WantedSheet { sheet: whole_field(own, "sheet")?, range: text_if(own, "range")? })
         }
         scope = .Some(wanted)
     }
     let included = bloodsheet.export.Included {
-        hidden_sheets: strict_flag_if(json, "includeHiddenSheets")? ?? false, hidden_rows: strict_flag_if(json, "includeHiddenRows")? ?? false
-        hidden_cols: strict_flag_if(json, "includeHiddenColumns")? ?? false, names: strict_flag_if(json, "includeDefinedNames")? ?? true
-        hidden_names: strict_flag_if(json, "includeHiddenNames")? ?? false
+        hidden_sheets: flag_if(json, "includeHiddenSheets")? ?? false, hidden_rows: flag_if(json, "includeHiddenRows")? ?? false
+        hidden_cols: flag_if(json, "includeHiddenColumns")? ?? false, names: flag_if(json, "includeDefinedNames")? ?? true
+        hidden_names: flag_if(json, "includeHiddenNames")? ?? false
     }
-    ExportOptions { scope, included, cells: strict_whole_if(json, "maxCells")? ?? USUAL_EXPORT_CELLS, bytes: strict_whole_if(json, "maxBytes")? }
+    ExportOptions { scope, included, cells: whole_if(json, "maxCells")? ?? USUAL_EXPORT_CELLS, bytes: whole_if(json, "maxBytes")? }
 }
 
 fn read_markdown_options(json: std.json.Value) -> MarkdownOptions fails { BadRequest } {
     expect_object(json, ["maxRows", "maxColumns", "maxCells", "maxBytes", "blockMarkers"])?
     MarkdownOptions {
-        rows: strict_whole_if(json, "maxRows")? ?? USUAL_MARKDOWN_ROWS, cols: strict_whole_if(json, "maxColumns")? ?? USUAL_MARKDOWN_COLS
-        cells: strict_whole_if(json, "maxCells")? ?? USUAL_MARKDOWN_CELLS, bytes: strict_whole_if(json, "maxBytes")?, has_markers: strict_flag_if(json, "blockMarkers")? ?? true
+        rows: whole_if(json, "maxRows")? ?? USUAL_MARKDOWN_ROWS, cols: whole_if(json, "maxColumns")? ?? USUAL_MARKDOWN_COLS
+        cells: whole_if(json, "maxCells")? ?? USUAL_MARKDOWN_CELLS, bytes: whole_if(json, "maxBytes")?, has_markers: flag_if(json, "blockMarkers")? ?? true
     }
 }
 

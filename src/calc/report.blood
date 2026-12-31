@@ -9,6 +9,7 @@ pub struct CellPlace {
 }
 
 /// A formula that kept its value because of functions nobody can work out here.
+@derive(Eq)
 pub struct KeptCell {
     pub place: CellPlace
     pub functions: Vec<str>
@@ -57,5 +58,8 @@ fn Calc.finished_report(mut c: Calc) -> Report {
     }
     std.slice.sort_by(mut kept, { a, b => compare_places(a.place, b.place) })
     let report = std.mem.replace(mut c.report, Report {})
-    Report { changed: in_order(report.changed), circles: in_order(report.circles), limited: in_order(report.limited), kept, is_exhausted: c.all_reads_left == 0 }
+    Report { changed: in_order(report.changed), circles: in_order(report.circles), limited: in_order(report.limited), kept, is_exhausted: c.is_exhausted }
 }
+
+/// The cells that have no proper result: those in circles, those given up and those left as they were.
+pub fn Report.troubles(report: Report) -> (Vec<CellPlace>, Vec<CellPlace>, Vec<KeptCell>) { (report.circles.clone(), report.limited.clone(), report.kept.clone()) }

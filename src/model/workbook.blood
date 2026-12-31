@@ -45,6 +45,9 @@ pub struct ConditionalRule {
     pub change: Option<u32>
     /// The rule as the file has it.
     pub source: str
+    /// The colors as they were written by whoever made the rule here.
+    pub given_text_color: str = ""
+    pub given_fill: str = ""
 }
 
 @derive(Eq)

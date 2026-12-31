@@ -9,11 +9,11 @@ fn known_word<T: Copy>(json: std.json.Value, key: str, words: [(T, str)]) -> T f
     bloodsheet.export.meaning_of(words, word) ?? fail bad("unknown variant `$word`")
 }
 
-fn flag_field(json: std.json.Value, key: str) -> bool fails { BadRequest } { strict_flag_if(json, key)? ?? fail bad("no $key") }
+fn flag_field(json: std.json.Value, key: str) -> bool fails { BadRequest } { flag_if(json, key)? ?? fail bad("missing field `$key`") }
 
 /// The items of a list.
 fn list_field(json: std.json.Value, key: str) -> Vec<std.json.Value> fails { BadRequest } {
-    let .Some(value) = json.get_view(key) else { fail bad("no $key") }
+    let .Some(value) = json.get_view(key) else { fail bad("missing field `$key`") }
     let .List { items } = value else { fail bad("$key isn't a list") }
     [items[i].clone() for i in 0..items.len()]
 }
@@ -28,7 +28,7 @@ fn read_content(json: std.json.Value) -> bloodsheet.export.Content fails { BadRe
     expect_object(json, ["schemaVersion", "anchorScope", "dateSystem", "calculation", "included", "sheets", "definedNames", "diagnostics", "truncated"])?
     let version = whole_field(json, "schemaVersion")?
     if version != CONTENT_SCHEMA { fail bad("unsupported schemaVersion $version; expected $CONTENT_SCHEMA") }
-    let .Some(calculation) = json.get_view("calculation") else { fail bad("no calculation") }
+    let .Some(calculation) = json.get_view("calculation") else { fail bad("missing field `calculation`") }
     expect_object(calculation, ["policy", "freshness"])?
     if text_field(calculation, "policy")? != "asStored" || text_field(calculation, "freshness")? != "unverified" { fail bad("unknown calculation") }
     let content = bloodsheet.export.Content {
@@ -49,7 +49,7 @@ fn read_content(json: std.json.Value) -> bloodsheet.export.Content fails { BadRe
 }
 
 fn read_included(json: std.json.Value) -> bloodsheet.export.Included fails { BadRequest } {
-    let .Some(own) = json.get_view("included") else { fail bad("no included") }
+    let .Some(own) = json.get_view("included") else { fail bad("missing field `included`") }
     expect_object(own, ["hiddenSheets", "hiddenRows", "hiddenColumns", "definedNames", "hiddenNames"])?
     bloodsheet.export.Included {
         hidden_sheets: flag_field(own, "hiddenSheets")?, hidden_rows: flag_field(own, "hiddenRows")?, hidden_cols: flag_field(own, "hiddenColumns")?
@@ -109,14 +109,14 @@ fn read_anchor(json: std.json.Value) -> bloodsheet.export.Anchor fails { BadRequ
     }
 }
 
-fn anchor_sheet(json: std.json.Value) -> bloodsheet.export.SheetIdentity fails { BadRequest } { read_identity_if(json, "sheet")? ?? fail bad("no sheet") }
+fn anchor_sheet(json: std.json.Value) -> bloodsheet.export.SheetIdentity fails { BadRequest } { read_identity_if(json, "sheet")? ?? fail bad("missing field `sheet`") }
 
 fn read_anchor_if(json: std.json.Value) -> Option<bloodsheet.export.Anchor> fails { BadRequest } {
     let .Some(own) = field_if(json, "anchor") else { return .None }
     .Some(read_anchor(own)?)
 }
 
-fn anchor_field(json: std.json.Value) -> bloodsheet.export.Anchor fails { BadRequest } { read_anchor_if(json)? ?? fail bad("no anchor") }
+fn anchor_field(json: std.json.Value) -> bloodsheet.export.Anchor fails { BadRequest } { read_anchor_if(json)? ?? fail bad("missing field `anchor`") }
 
 /// A range if it is written the way exports write it.
 fn plain_range_of(text: str) -> Option<bloodsheet.model.CellRange> {
@@ -161,7 +161,7 @@ fn col_run_of(text: str) -> Option<bloodsheet.layout.Run> {
 }
 
 fn range_field_if(json: std.json.Value, key: str, sheet: u32) -> Option<bloodsheet.model.CellRange> fails { BadRequest } {
-    let .Some(text) = strict_text_if(json, key)? else { return .None }
+    let .Some(text) = text_if(json, key)? else { return .None }
     .Some(plain_range_of(text) ?? fail bad("sheet $sheet has an invalid $key"))
 }
 
@@ -217,8 +217,8 @@ fn read_exported_table(json: std.json.Value, sheet: bloodsheet.export.SheetIdent
 fn read_exported_link(json: std.json.Value, sheet: bloodsheet.export.SheetIdentity) -> bloodsheet.export.ExportedLink fails { BadRequest } {
     expect_object(json, ["id", "anchor", "externalTarget", "location", "tooltip", "display", "clipped"])?
     let link = bloodsheet.model.Hyperlink {
-        range: record_range(json, sheet)?, target: strict_text_if(json, "externalTarget")?, location: strict_text_if(json, "location")?
-        tooltip: strict_text_if(json, "tooltip")?, display: strict_text_if(json, "display")?
+        range: record_range(json, sheet)?, target: text_if(json, "externalTarget")?, location: text_if(json, "location")?
+        tooltip: text_if(json, "tooltip")?, display: text_if(json, "display")?
     }
     bloodsheet.export.ExportedLink { link, is_clipped: flag_field(json, "clipped")? }
 }
@@ -229,8 +229,8 @@ fn read_exported_object(json: std.json.Value, sheet: bloodsheet.export.SheetIden
     let anchor = read_anchor_if(json)?
     if anchor is .Some(own) && cell_on(own, sheet) is .None && range_on(own, sheet) is .None { fail bad("object $id is not anchored on its sheet") }
     bloodsheet.export.ExportedObject {
-        kind: known_word(json, "kind", bloodsheet.export.OBJECT_KINDS)?, anchor, name: strict_text_if(json, "name")?, description: strict_text_if(json, "altText")?
-        title: strict_text_if(json, "title")?, is_hidden: flag_field(json, "hidden")?, part: strict_text_if(json, "part")?, source: read_source_if(json)?
+        kind: known_word(json, "kind", bloodsheet.export.OBJECT_KINDS)?, anchor, name: text_if(json, "name")?, description: text_if(json, "altText")?
+        title: text_if(json, "title")?, is_hidden: flag_field(json, "hidden")?, part: text_if(json, "part")?, source: read_source_if(json)?
     }
 }
 
@@ -238,7 +238,7 @@ fn read_exported_cell(json: std.json.Value, sheet: bloodsheet.export.SheetIdenti
     expect_object(json, ["id", "anchor", "value", "formula", "displayText", "numberFormat", "formulaResult", "merge"])?
     let id = text_field(json, "id")?
     let at = cell_on(anchor_field(json)?, sheet) ?? fail bad("cell $id has no cell anchor on its sheet")
-    let .Some(value) = json.get_view("value") else { fail bad("no value") }
+    let .Some(value) = json.get_view("value") else { fail bad("missing field `value`") }
     let result: Option<bloodsheet.export.FormulaResult> = .None
     if field_if(json, "formulaResult") is .Some(_) { result = .Some(known_word(json, "formulaResult", bloodsheet.export.FORMULA_RESULTS)?) }
     let merge: Option<bloodsheet.model.CellRange> = .None
@@ -247,7 +247,7 @@ fn read_exported_cell(json: std.json.Value, sheet: bloodsheet.export.SheetIdenti
         let _ = flag_field(own, "origin")?
         merge = .Some(plain_range_of(text_field(own, "range")?) ?? fail bad("cell $id has an invalid merge range"))
     }
-    bloodsheet.export.ExportedCell { at, value: read_exported_value(value)?, formula: strict_text_if(json, "formula")?, text: text_field(json, "displayText")?, format: text_field(json, "numberFormat")?, result, merge }
+    bloodsheet.export.ExportedCell { at, value: read_exported_value(value)?, formula: text_if(json, "formula")?, text: text_field(json, "displayText")?, format: text_field(json, "numberFormat")?, result, merge }
 }
 
 fn read_exported_value(json: std.json.Value) -> bloodsheet.export.ExportedValue fails { BadRequest } {
@@ -259,7 +259,7 @@ fn read_exported_value(json: std.json.Value) -> bloodsheet.export.ExportedValue 
     }
     match kind {
         "empty" => .Empty
-        "number" => .Number { value: number_if(json, "value") ?? fail bad("no value") }
+        "number" => .Number { value: number_if(json, "value")? ?? fail bad("missing field `value`") }
         "text" => .Text { text: text_field(json, "value")? }
         "bool" => .Bool { value: flag_field(json, "value")? }
         "error" => .Error { kind: bloodsheet.model.ErrorKind.parse(text_field(json, "value")?) ?? fail bad("unknown error value") }

@@ -85,35 +85,16 @@ fn sheets_replacement(outline: Outline, before: bloodsheet.model.Workbook, after
 }
 
 fn has_same_sheets(before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook) -> bool {
-    if before.sheets.len() != after.sheets.len() { return false }
-    for i in 0..after.sheets.len() { if after.sheets[i].origin != .Some(i.to_u32()) || after.sheets[i].name != before.sheets[i].name { return false } }
+    if !has_same_order(before, after) { return false }
+    for i in 0..after.sheets.len() { if after.sheets[i].name != before.sheets[i].name { return false } }
     true
 }
 
-/// Which sheet is open, if that changed.
-fn views_of_workbook(outline: Outline, before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook) -> Option<Replacement> fails { bloodsheet.read.BadWorkbook } {
-    if before.active_sheet == after.active_sheet { return .None }
-    let patch = Patch { name: "activeTab", value: .Some("${after.active_sheet}") }
-    let .Some(at) = outline.child("bookViews") else {
-        let p = outline.prefix
-        let view = patched_tag("<${p}workbookView/>", [patch])
-        return .Some(Replacement { name: "bookViews", content: std.bytes.of_str("<${p}bookViews>${std.text.from_utf8_lossy(view.view_of())}</${p}bookViews>") })
-    }
-    let views = Outline.of(outline.source(at).to_vec())?
-    if views.children.len() == 0 { return .None }
-    let content = std.bytes.Bytes.with_capacity(views.part.len() + 32)
-    content.push_bytes(views.part[0..views.children[0].start])
-    // The first sheet shown among the tabs may be gone too.
-    content.push_bytes(patched_element(views.source(0), [patch, Patch { name: "firstSheet", value: .None }]).view_of())
-    content.push_bytes(views.part[views.children[0].end..])
-    .Some(Replacement { name: "bookViews", content: std.bytes.Bytes.into_vec(content) })
-}
-
-fn workbook_part(move part: Vec<u8>, before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook, ids: Vec<Option<str>>) -> Option<Vec<u8>> fails { bloodsheet.read.BadWorkbook } {
+fn workbook_part(move part: Vec<u8>, before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook, ids: Vec<Option<str>>, plan: Option<ViewPlan>) -> Option<Vec<u8>> fails { bloodsheet.read.BadWorkbook } {
     let outline = Outline.of(part)?
     let changes: Vec<Replacement> = []
     if sheets_replacement(outline, before, after, ids)? is .Some(own) { changes.push(own) }
     if names_replacement(outline, before, after)? is .Some(own) { changes.push(own) }
-    if views_of_workbook(outline, before, after)? is .Some(own) { changes.push(own) }
+    if plan is .Some(own) { changes.push(Replacement { name: "bookViews", content: own.book_views.clone() }) }
     if changes.len() == 0 { .None } else { .Some(outline.with(changes, WORKBOOK_ORDER)) }
 }

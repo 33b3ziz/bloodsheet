@@ -106,6 +106,17 @@ fn tokens_of(source: [u8]) -> Vec<Token> {
     tokens
 }
 
+/// The names in a formula that brackets follow.
+pub fn called_functions(formula: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let last: Option<Token> = .None
+    for token in tokens_of(formula) {
+        if token.kind == .Open && last is .Some(name) { names.push(formula[name.start..name.end].clone()) }
+        if token.kind != .Space { last = if token.kind == .Name { .Some(token) } else { .None } }
+    }
+    names
+}
+
 fn mark_kind(byte: u8) -> Kind {
     match byte {
         '(' => .Open

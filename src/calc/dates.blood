@@ -306,7 +306,11 @@ pub fn entered_date(text: str, puts_day_first: bool, system: bloodsheet.model.Da
 /// Whether a text after `=` is a formula at all.
 pub fn is_formula(text: str) -> bool {
     let script = Script {}
-    !(script.read(text) is .None)
+    try {
+        let tokens = split(mut script, Splitter { source: text.clone(), takes_other_books: true })?
+        let _ = read_tree(mut script, tokens)?
+        true
+    } catch { BadFormula => false }
 }
 
 /// Whether a formula names a table.

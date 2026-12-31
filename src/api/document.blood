@@ -26,39 +26,76 @@ pub fn Document.start(move session: bloodsheet.edit.Session, move id: str) -> Do
 
 /// Reads what to calculate with, or nothing if that is up to the clock.
 pub fn read_context(source: str) -> Option<bloodsheet.calc.CalcOptions> fails { BadRequest } {
-    let json = try { std.json.Value.parse(source)? } catch { std.json.Bad => { fail bad("the calculation context isn't JSON") } }
-    if json.is_null() { return .None }
-    let now = number_if(json, "nowSerial") ?? fail bad("no nowSerial")
-    if !now.is_finite() { fail BadRequest { reason: "nowSerial must be finite" } }
-    .Some(bloodsheet.calc.CalcOptions { now: .Some(now), seed: .Some(whole_field(json, "randSeed")?), waits: false })
+    try {
+        let json = parsed(source)?
+        if json.is_null() { return .None }
+        expect_object(json, ["nowSerial", "randSeed"])?
+        let now = number_field(json, "nowSerial")?
+        if !now.is_finite() { fail BadRequest { reason: "nowSerial must be finite" } }
+        .Some(bloodsheet.calc.CalcOptions { now: .Some(now), seed: .Some(whole_field(json, "randSeed")?), waits: false })
+    } catch { BadRequest { reason, is_malformed } => { fail BadRequest { reason: if is_malformed { "bad calculation context: $reason" } else { reason.clone() } } } }
+}
+
+/// Reads JSON.
+fn parsed(source: str) -> std.json.Value fails { BadRequest } {
+    if has_lone_surrogate(source) { fail bad("lone surrogate in a text") }
+    try { std.json.Value.parse(source)? } catch { std.json.Bad => { fail bad("this isn't JSON") } }
+}
+
+const ESCAPE_LENGTH: u64 = 6
+
+/// The number of an escape such as `\\ud83d` at `at`, if there is one.
+fn escaped_unit(source: str, at: u64) -> Option<u32> {
+    if at + ESCAPE_LENGTH > source.len() || source.byte(at) != '\\' || source.byte(at + 1) != 'u' { return .None }
+    .Some((std.num.parse_u64_radix(source[at + 2..at + ESCAPE_LENGTH], 16) ?? return .None).to_u32())
+}
+
+/// Whether an escape stands for half a letter without its other half.
+fn has_lone_surrogate(source: str) -> bool {
+    let at: u64 = 0
+    while at < source.len() {
+        if source.byte(at) != '\\' { at += 1; continue }
+        let .Some(unit) = escaped_unit(source, at) else { at += 2; continue }
+        at += ESCAPE_LENGTH
+        if unit < 0xd800 || unit > 0xdfff { continue }
+        let .Some(low) = escaped_unit(source, at) else { return true }
+        if unit >= 0xdc00 || low < 0xdc00 || low > 0xdfff { return true }
+        at += ESCAPE_LENGTH
+    }
+    false
 }
 
 pub fn Document.set_context(mut d: Document, context: Option<bloodsheet.calc.CalcOptions>) { d.context = context }
 
-/// One call: its name, followed by its arguments.
+/// One call: its name and its arguments, which are all written as texts.
 pub struct Call {
-    items: std.json.Value
+    pub name: str
+    pub args: Vec<str> = []
 }
 
-pub fn Call.of(move items: std.json.Value) -> Call { Call { items } }
-
-pub fn Call.name(call: Call) -> str {
-    let .Some(name) = call.items.at_view(0) else { return "" }
-    name.as_str() ?? ""
+/// Reads a call from a list of its name and its arguments.
+pub fn Call.of(items: std.json.Value) -> Call {
+    let call = Call { name: "" }
+    for i in 0..items.len() {
+        let .Some(own) = items.at_view(i) else { break }
+        let text = own.as_str() ?? std.json.encode(own)
+        if i == 0 { call.name = text } else { call.args.push(text) }
+    }
+    call
 }
 
 fn Call.whole(call: Call, place: u64) -> u32 fails { BadRequest } {
-    let .Some(value) = call.items.at_view(place) else { fail bad("an argument is missing") }
-    let number = value.as_u64() ?? fail bad("an argument isn't a whole number")
+    let number = std.text.parse_u64(call.text(place)?) ?? fail bad("an argument isn't a whole number")
     if number > LARGEST_WHOLE { fail bad("an argument is too large") }
     number.to_u32()
 }
 
 const LARGEST_WHOLE: u64 = 0xffff_ffff
 
+/// The argument at `place`, counted from 1.
 fn Call.text(call: Call, place: u64) -> str fails { BadRequest } {
-    let .Some(value) = call.items.at_view(place) else { fail bad("an argument is missing") }
-    value.as_str() ?? fail bad("an argument isn't a text")
+    if place > call.args.len() { fail bad("an argument is missing") }
+    call.args[place - 1].clone()
 }
 
 /// An argument that is a file.
@@ -66,18 +103,57 @@ fn Call.bytes(call: Call, place: u64) -> Vec<u8> fails { BadRequest } { std.enc.
 
 /// An argument that is JSON itself.
 fn Call.json(call: Call, place: u64) -> std.json.Value fails { BadRequest } {
-    let source = call.text(place)?
-    try { std.json.Value.parse(source)? } catch { std.json.Bad => { fail bad("an argument isn't JSON") } }
+    parsed(call.text(place)?)?
 }
 
-/// Answers a call that is made at `now`, in days counted from 1900.
-pub fn Document.call(mut d: Document, call: Call, now: f64) -> str fails { BadRequest } {
-    d.session.calculation = d.context ?? bloodsheet.calc.CalcOptions { now: .Some(now), waits: false }
-    match call.name() {
+/// Gets ready to work something out.
+fn Document.ready(mut d: Document, moment: Moment) { d.session.calculation = d.context ?? moment.calculation() }
+
+/// How the arguments of a call are named when something is wrong with them.
+fn subject_of(call: str) -> str {
+    match call {
+        "readCellsJson" | "findTextJson" | "validateEditsJson" | "applyEditsJson" | "readSheetLayoutJson" | "listDefinedNamesJson" => "malformed request"
+        "exportStructuredJson" | "exportMarkdownJson" | "exportXlsxStructuredJson" | "exportXlsxMarkdownJson" | "renderXlsxMarkdownJson" => "malformed request"
+        "displayListJson" | "displayListForJson" | "displayListProfiledJson" | "pngDisplayListJson" | "visibleMergedRangesJson" => "bad viewport"
+        "applyOpsJson" | "applyOpsProfiledJson" => "bad ops"
+        "editCellJson" | "editCellProfiledJson" | "editCellsJson" => "bad edit args"
+        "cellJson" | "cellPositionJson" | "cellRectJson" => "bad cell args"
+        "rangeCellsJson" | "selectionFormattingJson" | "captureFormatJson" | "mergedRangesJson" => "bad range args"
+        "patchRangeStyleJson" => "bad style args"
+        "setRangeNumberFormatJson" => "bad number format args"
+        "applyFormatJson" => "bad format args"
+        "fillRangeJson" => "bad fill args"
+        "moveRangeJson" => "bad move range args"
+        "editChartsJson" => "bad chart edits"
+        "moveChartJson" => "bad chart move args"
+        "resizeChartJson" => "bad chart resize args"
+        "chartAtPointJson" => "bad chart hit args"
+        "searchTextJson" => "bad search text args"
+        "selectionDataJson" => "bad selection args"
+        "translateFormulasJson" => "bad translate args"
+        "printDisplayListJson" => "bad print args"
+        "proposeJson" => "bad propose args"
+        "acceptProposalJson" => "bad accept args"
+        "rejectProposalJson" => "bad reject args"
+        _ => "bad args"
+    }
+}
+
+/// Answers a call.
+pub fn Document.call(mut d: Document, call: Call, moment: Moment) -> str fails { BadRequest } {
+    d.ready(moment)
+    try { d.answer(call)? } catch { BadRequest { reason, is_malformed } => { fail explained(call.name, reason, is_malformed) } }
+}
+
+/// Says what a call was about that nobody can understand.
+fn explained(call: str, reason: str, is_malformed: bool) -> BadRequest { BadRequest { reason: if is_malformed { "${subject_of(call)}: $reason" } else { reason.clone() } } }
+
+fn Document.answer(mut d: Document, call: Call) -> str fails { BadRequest } {
+    match call.name {
         "sheetInfoJson" => d.sheet_info(d.session.book.active_sheet)?
         "sheetInfoForJson" => d.sheet_info(call.whole(1)?)?
         "sheetCount" => "${d.session.book.sheets.len()}"
-        "readSheetLayoutJson" => d.sheet_layout(call.whole(1)?, call.json(2)?)
+        "readSheetLayoutJson" => d.sheet_layout(call.whole(1)?, call.json(2)?)?
         "selectionDataJson" => d.selection_data(call.json(1)?)?
         "cellRectJson" => d.cell_rect(call.json(1)?)?
         "cellPositionJson" => d.cell_position(call.json(1)?)?
@@ -103,6 +179,9 @@ pub fn Document.call(mut d: Document, call: Call, now: f64) -> str fails { BadRe
         "resizeChartJson" => d.resize_chart(call.json(1)?)?
         "chartAtPointJson" => d.chart_at_point(call.json(1)?)?
         "mediaBytes" => as_text(d.media(call.text(1)?)?)
+        // Whatever a file couldn't hold is refused when it is about to be put into the workbook.
+        "saveWarningsJson" => "[]"
+        "adoptPeerVersion" => d.adopt_version(call.text(1)?)?
         "saveBytes" => as_text(d.saved()?)
         "displayListCellLimit" => "$MOST_SHOWN_CELLS"
         "historyStateJson" => d.history_state()
@@ -133,7 +212,7 @@ pub fn Document.call(mut d: Document, call: Call, now: f64) -> str fails { BadRe
         }
         "translateFormulasJson" => translate_formulas(call.json(1)?)?
         "documentVersion" => "\"${d.version()}\""
-        name => fail bad("there is no call $name")
+        name => fail bad("there is no call ${name.clone()}")
     }
 }
 
@@ -141,7 +220,7 @@ pub fn Document.call(mut d: Document, call: Call, now: f64) -> str fails { BadRe
 fn Document.answer_program(mut d: Document, call: Call) -> str fails { BadRequest } {
     if call.text(1)?.len() > MOST_REQUEST_BYTES { return d.refused(refuse("limit-exceeded", "a request carries at most $MOST_REQUEST_BYTES bytes")) }
     let request = call.json(1)?
-    match call.name() {
+    match call.name {
         "readCellsJson" => d.read_cells(request)?
         "findTextJson" => d.find_text(request)?
         "validateEditsJson" => d.validate_edits(request)?
@@ -158,6 +237,17 @@ pub fn Document.saved(d: Document) -> Vec<u8> fails { BadRequest } {
         bloodsheet.read.BadWorkbook { reason } => { fail BadRequest { reason } }
         bloodsheet.write.CantSave { reason } => { fail BadRequest { reason } }
     }
+}
+
+/// Goes by the version of another copy of this workbook from now on.
+fn Document.adopt_version(mut d: Document, version: str) -> str fails { BadRequest } {
+    if d.session.is_touched { fail BadRequest { reason: "Peer version adoption requires an unedited workbook" } }
+    let split = version.rfind("-") ?? fail BadRequest { reason: "Invalid peer version" }
+    let changes = std.text.parse_u64(version[split + 1..]) ?? fail BadRequest { reason: "Invalid peer version" }
+    if split == 0 { fail BadRequest { reason: "Invalid peer nonce" } }
+    d.id = version[0..split].clone()
+    d.session.changes = changes
+    "null"
 }
 
 pub fn Document.version(d: Document) -> str { "${d.id}-${d.session.changes}" }

@@ -17,13 +17,13 @@ namespace bloodsheet
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
-        if args.len() < 2 || (args.len() != 2 && !(args[0] == "edit" && args.len() == 4) && !(args[0] == "api" && (args.len() == 3 || args.len() == 4))) {
-            std.sys.Stdio.eprintln("usage: bloodsheet formats|read|cells|calculate|recalculate|time|looks FILE\n       bloodsheet api FILE CALLS [CONTEXT]\n       bloodsheet edit FILE STEPS OUTPUT")
+        if args.len() < 2 || (args.len() != 2 && !(args[0] == "edit" && args.len() == 4) && !(args[0] == "api" && args.len() >= 3 && args.len() <= 5)) {
+            std.sys.Stdio.eprintln("usage: bloodsheet formats|read|cells|calculate|recalculate|time|looks FILE\n       bloodsheet api FILE CALLS [CONTEXT [stale]]\n       bloodsheet edit FILE STEPS OUTPUT")
             return 2
         }
         try {
             let file = std.sys.Fs.read(args[1])?
-            if args[0] == "edit" { std.sys.Fs.write(args[3], edited(file, std.text.from_utf8_lossy(std.sys.Fs.read(args[2])?.view_of()))?)? } else if args[0] == "api" { std.sys.Stdio.write_out(answers(file, std.text.from_utf8_lossy(std.sys.Fs.read(args[2])?.view_of()), if args.len() == 4 { args[3].clone() } else { "null" })?)? } else { std.sys.Stdio.write_out(run(args[0], file)?)? }
+            if args[0] == "edit" { std.sys.Fs.write(args[3], edited(file, std.text.from_utf8_lossy(std.sys.Fs.read(args[2])?.view_of()))?)? } else if args[0] == "api" { std.sys.Stdio.write_out(answers(file, std.text.from_utf8_lossy(std.sys.Fs.read(args[2])?.view_of()), if args.len() > 3 { args[3].clone() } else { "null" }, if args.len() == 5 && args[4] == "stale" { .Stale } else { .All })?)? } else { std.sys.Stdio.write_out(run(args[0], file)?)? }
             0
         } catch {
             std.sys.IoError { path, .. } => complain("Couldn't read or write $path")
@@ -56,19 +56,27 @@ fn edited(file: Vec<u8>, steps: str) -> Vec<u8> needs { std.sys.Clock } fails { 
     session.save()?
 }
 
+/// Tells the time for calls that are timed.
+layer Watch: bloodsheet.api.Stopwatch needs { std.sys.Clock } {
+    fn milliseconds() -> f64 { std.sys.Clock.now().to_f64() / 1e6 }
+}
+
+/// Random numbers are drawn from a whole number below this.
+const LARGEST_CHANCE: u64 = 0x1_0000_0000
+
+fn this_moment() -> bloodsheet.api.Moment needs { std.sys.Clock } fails { std.sys.IoError } { bloodsheet.api.Moment { now: bloodsheet.api.local_now()?, chance: .Some((std.sys.Clock.now() % LARGEST_CHANCE).to_u32()) } }
+
 /// The answer to each of `calls` on a line of its own. `context` may set the time.
-fn answers(file: Vec<u8>, calls: str, context: str) -> str needs { std.sys.Clock } fails { bloodsheet.read.BadWorkbook, bloodsheet.api.BadRequest, std.sys.IoError } {
-    let given = bloodsheet.api.read_context(context)?
-    let calculation = given ?? bloodsheet.calc.CalcOptions { now: .Some(bloodsheet.api.local_now()?), waits: false }
-    let opened = bloodsheet.api.open_workbook(file.view_of(), bloodsheet.api.OpenOptions { recalculation: .All, calculation })?
-    let document = bloodsheet.api.Document.start(bloodsheet.edit.Session.start(opened, file.clone(), calculation), "0")
-    document.set_context(given)
+fn answers(file: Vec<u8>, calls: str, context: str, recalculation: bloodsheet.api.Recalculation) -> str needs { std.sys.Clock } fails { bloodsheet.read.BadWorkbook, bloodsheet.api.BadRequest, std.sys.IoError } {
+    let opening = bloodsheet.api.Opening { recalculation, context: bloodsheet.api.read_context(context)?, id: "0" }
+    let document = bloodsheet.api.Document.open(file.clone(), opening, this_moment()?)?
     let list = try { std.json.Value.parse(calls)? } catch { std.json.Bad => { fail bloodsheet.api.BadRequest { reason: "The calls aren't JSON" } } }
     let lines = ""
     for i in 0..list.len() {
         let .Some(items) = list.at_view(i) else { break }
-        let now = bloodsheet.api.local_now()?
-        let answer = try { document.call(bloodsheet.api.Call.of(for_version(items.to_owned(), document.version())), now)? } catch { bloodsheet.api.BadRequest { reason } => std.json.encode(Failure { error: reason }) }
+        let moment = this_moment()?
+        let call = bloodsheet.api.Call.of(for_version(items.to_owned(), document.version()))
+        let answer = try { provide { Watch } { document.timed_call(call, moment)? } } catch { bloodsheet.api.BadRequest { reason } => std.json.encode(Failure { error: reason }) }
         lines.push(answer)
         lines.push("\n")
     }

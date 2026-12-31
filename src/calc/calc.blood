@@ -146,6 +146,8 @@ pub struct Calc {
     random: Option<u64> = .None
     reads_left: u64 = MOST_READS
     all_reads_left: u64 = MOST_READS_IN_ALL
+    /// Whether a formula was turned away because all of them together read too much.
+    is_exhausted: bool = false
     text_left: u64 = MOST_TEXT
     is_spent: bool = false
     spent_errors: u64 = 0
@@ -200,6 +202,7 @@ fn Calc.note_spent(mut c: Calc) {
 /// Counts `cells` more reads. False when there have been too many.
 fn Calc.spend(mut c: Calc, cells: u64) -> bool {
     if cells > c.reads_left || cells > c.all_reads_left {
+        if cells > c.all_reads_left { c.is_exhausted = true }
         c.note_spent()
         return false
     }

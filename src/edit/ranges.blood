@@ -57,6 +57,9 @@ pub struct NewRule {
     pub operator: Option<str>
     pub formulas: Vec<str>
     pub look: RuleLook
+    /// The colors of the look as they were written.
+    pub given_text_color: str = ""
+    pub given_fill: str = ""
 }
 
 const COMPARISONS: [str; 8] = ["equal", "notEqual", "greaterThan", "lessThan", "greaterThanOrEqual", "lessThanOrEqual", "between", "notBetween"]
@@ -91,7 +94,7 @@ fn Session.add_rule(mut s: Session, sheet: u32, rule: NewRule, mut steps: Vec<Re
     for format in s.book.sheets[place].conditional_formats { for known in format.rules { id = std.num.max(id, known.id); priority = std.num.max(priority, known.priority) } }
     s.book.styles.changes.push(bloodsheet.model.StyleChange { text_color: rule.look.text_color, fill: rule.look.fill, is_bold: rule.look.is_bold, is_italic: rule.look.is_italic })
     let change = s.book.styles.changes.len().to_u32() - 1
-    let own = bloodsheet.model.ConditionalRule { id: id + 1, kind: rule.kind.clone(), operator: rule.operator.clone(), formulas, priority: priority + 1, change: .Some(change), source: "" }
+    let own = bloodsheet.model.ConditionalRule { id: id + 1, kind: rule.kind.clone(), operator: rule.operator.clone(), formulas, priority: priority + 1, change: .Some(change), source: "", given_text_color: rule.given_text_color.clone(), given_fill: rule.given_fill.clone() }
     let ranges = plain_range(rule.range).a1()
     for i in 0..s.book.sheets[place].conditional_formats.len() {
         if s.book.sheets[place].conditional_formats[i].ranges == ranges { s.book.sheets[place].conditional_formats[i].rules.push(own); return }
@@ -262,6 +265,8 @@ pub struct PlacedCell {
     pub cell: bloodsheet.model.Cell
 }
 
+pub const TOO_LONG_TO_FILL: str = "fill cannot copy a formula above the length limit"
+
 /// Repeats `source` over all of `target`, which starts with it. Formulas move along.
 fn Session.fill_cells(mut s: Session, sheet: u32, source: bloodsheet.model.CellRange, target: bloodsheet.model.CellRange, mut steps: Vec<Restore>) fails { BadEdit } {
     s.check_sheet(sheet)?
@@ -289,7 +294,11 @@ pub fn Session.filled_cells(mut s: Session, sheet: u32, source: bloodsheet.model
             let inherited = own.inherited_style(row, col)
             let found = own.cell(from.row, from.col) ?? bloodsheet.model.Cell { col, style }
             let cell = bloodsheet.model.Cell { col, ..found }
-            if cell.formula is .Some(id) { cell.formula = .Some(s.add_formula(bloodsheet.read.moved_formula(s.book.formulas[id.to_u64()], row.to_i64() - from.row.to_i64(), col.to_i64() - from.col.to_i64()))) }
+            if cell.formula is .Some(id) {
+                let formula = bloodsheet.read.moved_formula(s.book.formulas[id.to_u64()], row.to_i64() - from.row.to_i64(), col.to_i64() - from.col.to_i64())
+                if formula.len() > LONGEST_STORED_FORMULA { fail BadEdit { reason: TOO_LONG_TO_FILL } }
+                cell.formula = .Some(s.add_formula(formula))
+            }
             // A cell without a style of its own would take that of its row or column.
             if cell.is_blank() && inherited is .Some(id) && !is_plain(s.book.styles, id) { cell.style = plain_style(mut s.book.styles, inherited) }
             filled.push(PlacedCell { row, cell })

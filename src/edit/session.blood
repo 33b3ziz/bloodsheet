@@ -52,6 +52,7 @@ pub enum Edit {
     Fill { sheet: u32, source: bloodsheet.model.CellRange, target: bloodsheet.model.CellRange }
     MoveCells { sheet: u32, source: bloodsheet.model.CellRange, target: bloodsheet.model.CellRef }
     PlaceChart { sheet: u32, id: str, placement: bloodsheet.model.Placement }
+    RepinChart { sheet: u32, repinning: Repinning }
 }
 
 /// How to put things back the way they were. Doing so gives the way forward again.
@@ -80,6 +81,10 @@ pub struct Session {
     engine: bloodsheet.calc.Engine = bloodsheet.calc.Engine {}
     /// How often the workbook was changed.
     pub changes: u64 = 0
+    /// Whether the workbook has been changed or worked out anew since it was opened.
+    pub is_touched: bool = false
+    /// The sheet the file shows first.
+    first_sheet: u32 = 0
     undo_steps: Vec<Vec<Restore>> = []
     redo_steps: Vec<Vec<Restore>> = []
     /// Changes that wait to be accepted.
@@ -91,15 +96,35 @@ pub struct Session {
 pub fn Session.start(move opened: bloodsheet.calc.Calculated, move source: Vec<u8>, calculation: bloodsheet.calc.CalcOptions) -> Session {
     let engine = opened.engine
     engine.note_money(opened.book)
-    Session { book: opened.book, report: opened.report, engine, source, calculation }
+    Session { first_sheet: opened.book.active_sheet, book: opened.book, report: opened.report, engine, source, calculation }
 }
 
-pub fn Session.save(s: Session) -> Vec<u8> fails { bloodsheet.read.BadWorkbook, bloodsheet.write.CantSave } { bloodsheet.write.save_workbook(s.source.view_of(), s.book)? }
+/// The workbook as a file: the very one it was read from if nothing was done to it. New results
+/// alone are no reason to write another.
+pub fn Session.save(s: Session) -> Vec<u8> fails { bloodsheet.read.BadWorkbook, bloodsheet.write.CantSave } {
+    if !s.is_touched && s.book.active_sheet == s.first_sheet { return s.source.clone() }
+    bloodsheet.write.save_workbook(s.source.view_of(), s.book)?
+}
 
-/// Works everything out again, for when a change may have reached any formula.
+fn Session.count_change(mut s: Session) {
+    s.changes += 1
+    s.is_touched = true
+}
+
 /// What conditional formats change about the cells in a window.
 pub fn Session.painted(mut s: Session, sheet: u32, window: bloodsheet.layout.Window) -> std.BTreeMap<(u32, u32), bloodsheet.model.StyleChange> { s.engine.painted(mut s.book, sheet, window.rows.runs, window.cols.runs, s.calculation) }
 
+/// Works everything out anew because someone asked for it. That counts as a change if anything
+/// came out differently.
+pub fn Session.recalculate(mut s: Session) {
+    let fills_gaps = !s.is_touched && s.book.uncached.len() > 0
+    let before = s.report.troubles()
+    s.is_touched = true
+    s.calculate()
+    if s.report.changed.len() > 0 || fills_gaps || s.report.troubles() != before { s.changes += 1 }
+}
+
+/// Works everything out again, for when a change may have reached any formula.
 pub fn Session.calculate(mut s: Session) { s.report = s.engine.calculate(mut s.book, s.calculation) }
 
 pub fn Session.undo_depth(s: Session) -> u64 { s.undo_steps.len() }
@@ -149,7 +174,7 @@ fn Session.record(mut s: Session, move steps: Vec<Restore>) -> bool {
     }
     s.undo_steps.push(steps)
     s.redo_steps.clear()
-    s.changes += 1
+    s.count_change()
     true
 }
 
@@ -195,7 +220,7 @@ pub fn Session.undo(mut s: Session) -> bool {
     let steps = s.undo_steps.pop() ?? return false
     let ends = s.used_ends()
     s.redo_steps.push(s.put_back(steps))
-    s.changes += 1
+    s.count_change()
     s.catch_up_with(true, ends)
     true
 }
@@ -205,7 +230,7 @@ pub fn Session.redo(mut s: Session) -> bool {
     let steps = s.redo_steps.pop() ?? return false
     let ends = s.used_ends()
     s.undo_steps.push(s.put_back(steps))
-    s.changes += 1
+    s.count_change()
     s.catch_up_with(false, ends)
     true
 }

@@ -29,7 +29,8 @@ their formulas, changes cells and how they look, and saves them.
 | Drawing ranges for printing and for pictures, with the limits of the original | done, checked against the original |
 | Exports as structured data and as Markdown | done, checked against the original |
 | Working together on one sheet | not started |
-| WebAssembly build and the JavaScript package | not started |
+| WebAssembly build with the original's JavaScript calls | works, checked with the original's own tests; recovery, working together and font packs are missing |
+| The JavaScript package around it | not started |
 
 ## Building
 
@@ -43,7 +44,12 @@ blood test src/drawing_tests.blood
 blood test src/chart_tests.blood
 blood test src/export_tests.blood
 blood test src/batch_tests.blood
+blood test src/proposal_tests.blood
+blood test src/request_tests.blood
 blood build src/main.blood -o build/bloodsheet --release
+
+# For browsers and Node, next to web/engine.js. This takes a clang that knows wasm32, and wasm-ld.
+blood build bloodsheet_web --target wasm32-unknown-unknown --emit cdylib --release -o build/bloodsheet.wasm
 
 build/bloodsheet calculate book.xlsx  # works out all formulas, and prints the cells as JSON
 build/bloodsheet cells book.xlsx      # keeps the results in the file, unless some are missing

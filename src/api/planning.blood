@@ -348,7 +348,7 @@ fn Document.plan_formulas(mut d: Document, formulas: Vec<Vec<str>>, origin: Opti
 fn Document.plan_fill(mut d: Document, protection: bloodsheet.edit.Protection, found: Found, claims: Claims, target: Target) -> bloodsheet.edit.Work fails { Refusal } {
     let .Some(source) = claims.source else { return .Nothing }
     if protection == .Respected { try { d.session.check_fill(found.sheet, source, found.range)? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_step(target, "locked-target", reason) } } }
-    let cells = try { d.session.filled_cells(found.sheet, source, found.range)? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_step(target, "unsupported", reason) } }
+    let cells = try { d.session.filled_cells(found.sheet, source, found.range)? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_step(target, if reason == bloodsheet.edit.TOO_LONG_TO_FILL { "invalid-step" } else { "unsupported" }, reason) } }
     .Place { sheet: found.sheet, cells }
 }
 

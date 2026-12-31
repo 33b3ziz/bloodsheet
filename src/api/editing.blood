@@ -38,12 +38,12 @@ fn is_among(places: Vec<bloodsheet.calc.CellPlace>, wanted: bloodsheet.calc.Cell
 }
 
 fn Document.edit_cell(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
-    let entry = bloodsheet.edit.Entry { at: place_field(args)?, text: text_field(args, "input")? }
-    d.type_in(whole_field(args, "sheet")?, [entry], protection_field(args)?)?
+    let .Typing { sheet, entry, protection } = read_typed_work(args)? else { fail bad("missing field `input`") }
+    d.type_in(sheet, [entry], protection)?
 }
 
 fn Document.edit_cells(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
-    let .Some(list) = args.get_view("edits") else { fail bad("no edits") }
+    let .Some(list) = args.get_view("edits") else { fail bad("missing field `edits`") }
     let protection = protection_field(args)?
     let entries: Vec<bloodsheet.edit.Entry> = []
     for i in 0..list.len() { if list.at_view(i) is .Some(item) { entries.push(read_entry(item)?) } }
@@ -82,7 +82,7 @@ fn Document.make(mut d: Document, edits: Vec<bloodsheet.edit.Edit>) -> str fails
 }
 
 fn Document.apply_edits(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
-    let .Some(list) = args.get_view("ops") else { fail bad("no ops") }
+    let .Some(list) = args.get_view("ops") else { fail bad("missing field `ops`") }
     d.make(read_edits(list)?)?
 }
 
@@ -156,7 +156,7 @@ fn Document.set_active_sheet(mut d: Document, sheet: u32) -> str fails { BadRequ
 }
 
 fn Document.recalculate(mut d: Document) -> str {
-    d.session.calculate()
+    d.session.recalculate()
     d.note_changes()
     d.calculation_status()
 }

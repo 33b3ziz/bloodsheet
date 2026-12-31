@@ -4,6 +4,10 @@ namespace bloodsheet.edit
 const WIDEST_COLUMN: f64 = 255.0
 const TALLEST_ROW: f64 = 409.5
 const LONGEST_TEXT: u64 = 32_767
+/// What a formula in a file may have, which is more than people may type.
+const LONGEST_STORED_FORMULA: u64 = 32_768
+const LONGEST_CHART_REFERENCE: u64 = 32_767
+/// What a formula of a rule about looks may have.
 const LONGEST_FORMULA: u64 = 8_192
 const LONGEST_SHEET_NAME: u64 = 31
 const USUAL_HEIGHT: f64 = 15.0
@@ -114,6 +118,7 @@ fn Session.make_only(mut s: Session, edit: Edit, mut steps: Vec<Restore>) fails 
         .Fill { sheet, source, target } => s.fill_cells(sheet, plain_range(source), plain_range(target), mut steps)?
         .MoveCells { sheet, source, target } => s.move_cells(sheet, plain_range(source), target, mut steps)?
         .PlaceChart { sheet, id, placement } => s.place_chart(sheet, id, placement, mut steps)?
+        .RepinChart { sheet, repinning } => s.repin_chart(sheet, repinning, mut steps)?
         .ShiftCells { sheet, shift } => s.shift(sheet, shift, mut steps)?
         .MoveSheet { from, to } => {
             s.check_sheet(from)?
@@ -311,7 +316,7 @@ fn is_stored_alike(formula: str, known: str, names: Vec<bloodsheet.model.Defined
     stored == known || known == "=$stored"
 }
 
-fn check_formula(formula: str) fails { BadEdit } { if formula.len() > LONGEST_FORMULA { fail BadEdit { reason: "formula exceeds the length limit" } } }
+fn check_formula(formula: str) fails { BadEdit } { if formula.len() > LONGEST_STORED_FORMULA { fail BadEdit { reason: "formula exceeds the length limit" } } }
 
 /// What becomes of a cell, once that is clear.
 pub enum NewCell {

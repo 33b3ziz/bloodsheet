@@ -18,7 +18,7 @@ fn chart_document() -> bloodsheet.api.Document fails { zip.Error, bloodsheet.rea
 }
 
 fn answer(mut document: bloodsheet.api.Document, call: str) -> str fails { bloodsheet.api.BadRequest, std.json.Bad } {
-    document.call(bloodsheet.api.Call.of(std.json.Value.parse(call)?), 45_292.0)?
+    document.call(bloodsheet.api.Call.of(std.json.Value.parse(call)?), bloodsheet.api.Moment { now: 45_292.0 })?
 }
 
 fn saved_part(document: bloodsheet.api.Document, name: str) -> str fails { zip.Error, bloodsheet.api.BadRequest } {

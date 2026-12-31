@@ -13,47 +13,33 @@ pub enum Step {
 /// Why a call can't be answered.
 pub struct BadRequest {
     pub reason: str
+    /// Whether the request itself can't be understood.
+    is_malformed: bool = false
 }
 
-fn bad(what: str) -> BadRequest { BadRequest { reason: "The request is wrong: $what" } }
+fn bad(what: str) -> BadRequest { BadRequest { reason: what.clone(), is_malformed: true } }
 
 fn whole_field(json: std.json.Value, key: str) -> u32 fails { BadRequest } {
-    let .Some(value) = json.get_view(key) else { fail bad("no $key") }
+    let .Some(value) = json.get_view(key) else { fail bad("missing field `$key`") }
     let number = value.as_u64() ?? fail bad("$key isn't a whole number")
     if number > 4_294_967_295 { fail bad("$key is too large") }
     number.to_u32()
 }
 
-fn text_field(json: std.json.Value, key: str) -> str fails { BadRequest } { text_if(json, key) ?? fail bad("no $key") }
+fn text_field(json: std.json.Value, key: str) -> str fails { BadRequest } { text_if(json, key)? ?? fail bad("missing field `$key`") }
 
-fn text_if(json: std.json.Value, key: str) -> Option<str> {
-    let value = json.get_view(key)?
-    value.as_str()
-}
-
-fn number_if(json: std.json.Value, key: str) -> Option<f64> {
-    let value = json.get_view(key)?
-    value.as_f64()
-}
-
-fn flag_if(json: std.json.Value, key: str) -> Option<bool> {
-    let value = json.get_view(key)?
-    value.as_bool()
-}
-
-fn whole_or_none(json: std.json.Value, key: str) -> Option<u32> {
-    let value = json.get_view(key)?
-    let number = value.as_u64()?
-    .Some(number.to_u32())
+fn number_if(json: std.json.Value, key: str) -> Option<f64> fails { BadRequest } {
+    let .Some(value) = field_if(json, key) else { return .None }
+    .Some(value.as_f64() ?? fail bad("$key isn't a number"))
 }
 
 fn cell_field(json: std.json.Value, key: str) -> bloodsheet.model.CellRef fails { BadRequest } {
-    let .Some(value) = json.get_view(key) else { fail bad("no $key") }
+    let .Some(value) = json.get_view(key) else { fail bad("missing field `$key`") }
     bloodsheet.model.CellRef { row: whole_field(value, "row")?, col: whole_field(value, "col")? }
 }
 
 fn range_field(json: std.json.Value, key: str) -> bloodsheet.model.CellRange fails { BadRequest } {
-    let .Some(value) = json.get_view(key) else { fail bad("no $key") }
+    let .Some(value) = json.get_view(key) else { fail bad("missing field `$key`") }
     bloodsheet.model.CellRange.between(cell_field(value, "start")?, cell_field(value, "end")?)
 }
 
@@ -88,10 +74,10 @@ fn read_edits(list: std.json.Value) -> Vec<bloodsheet.edit.Edit> fails { BadRequ
 fn read_edit(json: std.json.Value) -> bloodsheet.edit.Edit fails { BadRequest } {
     match text_field(json, "type")? {
         "setCell" => read_cell_edit(json)?
-        "setColWidth" => .SetColumnWidth { sheet: whole_field(json, "sheet")?, col: whole_field(json, "col")?, width: number_if(json, "width") }
-        "setRowHeight" => .SetRowHeight { sheet: whole_field(json, "sheet")?, row: whole_field(json, "row")?, height: number_if(json, "height") }
-        "setColVisibility" => .HideColumn { sheet: whole_field(json, "sheet")?, col: whole_field(json, "col")?, is_hidden: flag_if(json, "hidden") ?? false }
-        "setRowVisibility" => .HideRow { sheet: whole_field(json, "sheet")?, row: whole_field(json, "row")?, is_hidden: flag_if(json, "hidden") ?? false }
+        "setColWidth" => .SetColumnWidth { sheet: whole_field(json, "sheet")?, col: whole_field(json, "col")?, width: number_if(json, "width")? }
+        "setRowHeight" => .SetRowHeight { sheet: whole_field(json, "sheet")?, row: whole_field(json, "row")?, height: number_if(json, "height")? }
+        "setColVisibility" => .HideColumn { sheet: whole_field(json, "sheet")?, col: whole_field(json, "col")?, is_hidden: flag_field(json, "hidden")? }
+        "setRowVisibility" => .HideRow { sheet: whole_field(json, "sheet")?, row: whole_field(json, "row")?, is_hidden: flag_field(json, "hidden")? }
         "setFreezePane" => .Freeze { sheet: whole_field(json, "sheet")?, pane: read_pane(json)? }
         "setHyperlink" => .SetLink { sheet: whole_field(json, "sheet")?, link: read_link(json)? }
         "removeHyperlink" => .RemoveLink { sheet: whole_field(json, "sheet")?, range: range_field(json, "range")? }
@@ -100,14 +86,14 @@ fn read_edit(json: std.json.Value) -> bloodsheet.edit.Edit fails { BadRequest } 
         "patchRangeStyle" => .ChangeLook { sheet: whole_field(json, "sheet")?, range: range_field(json, "range")?, patch: read_patch(json)? }
         "applyRangeFormat" => .CopyLooks { sheet: whole_field(json, "sheet")?, range: range_field(json, "range")?, looks: read_copied_looks(json)? }
         "setRangeNumberFormat" => .ChangeFormat { sheet: whole_field(json, "sheet")?, range: range_field(json, "range")?, choice: read_choice(json)? }
-        "setDefinedName" => .SetName { name: text_field(json, "name")?, formula: text_field(json, "refers_to")?, sheet: whole_or_none(json, "scope"), is_hidden: flag_if(json, "hidden") }
-        "deleteDefinedName" => .RemoveName { name: text_field(json, "name")?, sheet: whole_or_none(json, "scope") }
+        "setDefinedName" => .SetName { name: text_field(json, "name")?, formula: text_field(json, "refers_to")?, sheet: whole_if(json, "scope")?, is_hidden: flag_if(json, "hidden")? }
+        "deleteDefinedName" => .RemoveName { name: text_field(json, "name")?, sheet: whole_if(json, "scope")? }
         "addSheet" => .AddSheet { index: whole_field(json, "index")?, name: text_field(json, "name")? }
         "moveSheet" => .MoveSheet { from: whole_field(json, "from")?, to: whole_field(json, "to")? }
-        "setAutoFilter" => .SetFilter { sheet: whole_field(json, "sheet")?, range: if text_if(json, "range") is .Some(text) { .Some(address_range(text)?) } else { .None } }
+        "setAutoFilter" => .SetFilter { sheet: whole_field(json, "sheet")?, range: if text_if(json, "range")? is .Some(text) { .Some(address_range(text)?) } else { .None } }
         "addConditionalFormat" => .AddRule { sheet: whole_field(json, "sheet")?, rule: read_rule(json)? }
         "removeConditionalFormat" => .RemoveRule { sheet: whole_field(json, "sheet")?, id: rule_number(text_field(json, "id")?)? }
-        "addTable" => .AddTable { sheet: whole_field(json, "sheet")?, table: bloodsheet.edit.NewTable { range: range_field(json, "range")?, name: text_field(json, "name")?, style: text_if(json, "style"), has_header: flag_if(json, "header_row") ?? true, has_totals: flag_if(json, "totals_row") ?? false } }
+        "addTable" => .AddTable { sheet: whole_field(json, "sheet")?, table: bloodsheet.edit.NewTable { range: range_field(json, "range")?, name: text_field(json, "name")?, style: text_if(json, "style")?, has_header: flag_field(json, "header_row")?, has_totals: flag_field(json, "totals_row")? } }
         "fillRange" => .Fill { sheet: whole_field(json, "sheet")?, source: range_field(json, "source")?, target: range_field(json, "destination")? }
         "moveRange" => .MoveCells { sheet: whole_field(json, "sheet")?, source: range_field(json, "source")?, target: cell_field(json, "destination")? }
         "removeSheet" => .RemoveSheet { index: whole_field(json, "index")? }
@@ -116,13 +102,14 @@ fn read_edit(json: std.json.Value) -> bloodsheet.edit.Edit fails { BadRequest } 
         "deleteRows" => read_shift(json, true, false)?
         "insertCols" => read_shift(json, false, true)?
         "deleteCols" => read_shift(json, false, false)?
+        "setChartAnchor" => read_repinning(json)?
         "moveRows" | "moveCols" => fail BadRequest { reason: "cannot move sheet ${whole_field(json, "sheet")?} tracks: moving rows or columns is not supported yet" }
         "setRowsVisibility" | "setColsVisibility" => fail BadRequest { reason: "cannot hide or unhide sheet ${whole_field(json, "sheet")?} tracks: hiding or unhiding rows or columns is not supported yet" }
-        kind => fail bad("nothing is known about $kind")
+        kind => fail bad("unknown variant `$kind`")
     }
 }
 
-fn address_range(text: str) -> bloodsheet.model.CellRange fails { BadRequest } { try { bloodsheet.model.CellRange.parse(text)? } catch { bloodsheet.model.BadAddress => { fail bad("$text is no range") } } }
+fn address_range(text: str) -> bloodsheet.model.CellRange fails { BadRequest } { try { bloodsheet.model.CellRange.parse(text)? } catch { bloodsheet.model.BadAddress => { fail BadRequest { reason: "bad range: invalid A1 reference ${bloodsheet.model.quoted(text)}" } } } }
 
 fn rule_number(id: str) -> u32 fails { BadRequest } { bloodsheet.read.whole_number(std.text.strip_prefix(id, "cf") ?? id) ?? fail bad("an unknown rule $id") }
 
@@ -130,8 +117,13 @@ fn read_rule(json: std.json.Value) -> bloodsheet.edit.NewRule fails { BadRequest
     let formulas: Vec<str> = []
     if json.get_view("formulas") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(item) { formulas.push(item.as_str() ?? "") } } }
     let look = bloodsheet.edit.RuleLook {}
-    if json.get_view("format") is .Some(own) { look = bloodsheet.edit.RuleLook { text_color: color_if(own, "fontColor")?, fill: color_if(own, "fill")?, is_bold: flag_if(own, "bold"), is_italic: flag_if(own, "italic") } }
-    bloodsheet.edit.NewRule { range: range_field(json, "range")?, kind: text_field(json, "kind")?, operator: text_if(json, "operator"), formulas, look }
+    let (text_color, fill) = ("", "")
+    if json.get_view("format") is .Some(own) {
+        text_color = text_if(own, "fontColor")? ?? ""
+        fill = text_if(own, "fill")? ?? ""
+        look = bloodsheet.edit.RuleLook { text_color: color_if(own, "fontColor")?, fill: color_if(own, "fill")?, is_bold: flag_if(own, "bold")?, is_italic: flag_if(own, "italic")? }
+    }
+    bloodsheet.edit.NewRule { range: range_field(json, "range")?, kind: text_field(json, "kind")?, operator: text_if(json, "operator")?, formulas, look, given_text_color: text_color, given_fill: fill }
 }
 
 priv fn read_shift(json: std.json.Value, is_row: bool, is_insert: bool) -> bloodsheet.edit.Edit fails { BadRequest } {
@@ -139,17 +131,17 @@ priv fn read_shift(json: std.json.Value, is_row: bool, is_insert: bool) -> blood
 }
 
 fn read_cell_edit(json: std.json.Value) -> bloodsheet.edit.Edit fails { BadRequest } {
-    let .Some(cell) = json.get_view("cell") else { fail bad("no cell") }
+    let .Some(cell) = json.get_view("cell") else { fail bad("missing field `cell`") }
     let content: bloodsheet.edit.Content = if cell.get_view("value") is .Some(value) { read_value(value)? } else { .Empty }
-    .SetCell { sheet: whole_field(json, "sheet")?, at: cell_field(json, "at")?, content, formula: text_if(cell, "formula"), style: whole_or_none(cell, "style") }
+    .SetCell { sheet: whole_field(json, "sheet")?, at: cell_field(json, "at")?, content, formula: text_if(cell, "formula")?, style: whole_if(cell, "style")? }
 }
 
 /// What a cell holds.
 fn read_value(json: std.json.Value) -> bloodsheet.edit.Content fails { BadRequest } {
     match text_field(json, "kind")? {
-        "number" => .Number { value: number_if(json, "value") ?? fail bad("no value") }
+        "number" => .Number { value: number_if(json, "value")? ?? fail bad("missing field `value`") }
         "text" => .Text { text: text_field(json, "value")? }
-        "bool" => .Bool { value: flag_if(json, "value") ?? fail bad("no value") }
+        "bool" => .Bool { value: flag_if(json, "value")? ?? fail bad("missing field `value`") }
         "error" => .Error { kind: bloodsheet.model.ErrorKind.parse(text_field(json, "value")?) ?? fail bad("an unknown error") }
         "empty" => .Empty
         kind => fail bad("an unknown kind of value $kind")
@@ -163,12 +155,12 @@ fn read_pane(json: std.json.Value) -> Option<bloodsheet.model.FrozenPane> fails 
 }
 
 fn read_link(json: std.json.Value) -> bloodsheet.model.Hyperlink fails { BadRequest } {
-    let .Some(link) = json.get_view("hyperlink") else { fail bad("no hyperlink") }
-    bloodsheet.model.Hyperlink { range: range_field(link, "range")?, target: text_if(link, "external_target"), location: text_if(link, "location"), tooltip: text_if(link, "tooltip"), display: text_if(link, "display") }
+    let .Some(link) = json.get_view("hyperlink") else { fail bad("missing field `hyperlink`") }
+    bloodsheet.model.Hyperlink { range: range_field(link, "range")?, target: text_if(link, "external_target")?, location: text_if(link, "location")?, tooltip: text_if(link, "tooltip")?, display: text_if(link, "display")? }
 }
 
 fn color_if(json: std.json.Value, key: str) -> Option<u32> fails { BadRequest } {
-    let .Some(text) = text_if(json, key) else { return .None }
+    let .Some(text) = text_if(json, key)? else { return .None }
     .Some(hex_color(text) ?? fail BadRequest { reason: "invalid color ${bloodsheet.model.quoted(text)}; expected #rrggbb" })
 }
 
@@ -178,26 +170,25 @@ fn hex_color(text: str) -> Option<u32> {
 }
 
 fn read_patch(json: std.json.Value) -> bloodsheet.edit.LookPatch fails { BadRequest } {
-    let .Some(own) = json.get_view("patch") else { fail bad("no patch") }
-    read_looks(own)?
+    read_looks(checked_patch(json)?)?
 }
 
 fn read_looks(own: std.json.Value) -> bloodsheet.edit.LookPatch fails { BadRequest } {
     let patch = bloodsheet.edit.LookPatch {
-        is_bold: flag_if(own, "bold"), is_italic: flag_if(own, "italic"), is_underlined: flag_if(own, "underline")
-        is_struck: flag_if(own, "strikethrough"), font: text_if(own, "fontFamily"), points: number_if(own, "fontSize")
+        is_bold: flag_if(own, "bold")?, is_italic: flag_if(own, "italic")?, is_underlined: flag_if(own, "underline")?
+        is_struck: flag_if(own, "strikethrough")?, font: text_if(own, "fontFamily")?, points: number_if(own, "fontSize")?
         text_color: color_if(own, "textColor")?, fill: color_if(own, "fillColor")?
     }
-    if text_if(own, "horizontalAlignment") is .Some(name) { patch.across = bloodsheet.model.Across.named(name) }
-    if text_if(own, "verticalAlignment") is .Some(name) { patch.down = bloodsheet.model.Down.named(if name == "middle" { "center" } else { name }) }
-    if text_if(own, "textWrapping") is .Some(name) { patch.wrapping = .Some(if name == "wrap" { .Wrap } else if name == "clip" { .Clip } else { .Overflow }) }
+    if text_if(own, "horizontalAlignment")? is .Some(name) { patch.across = bloodsheet.model.Across.named(name) }
+    if text_if(own, "verticalAlignment")? is .Some(name) { patch.down = bloodsheet.model.Down.named(if name == "middle" { "center" } else { name }) }
+    if text_if(own, "textWrapping")? is .Some(name) { patch.wrapping = .Some(if name == "wrap" { .Wrap } else if name == "clip" { .Clip } else { .Overflow }) }
     if own.get_view("border") is .Some(border) { patch.border = .Some(read_border(border)?) }
     if own.get_view("clear") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(item) { patch.clear.push(property_named(item.as_str() ?? "")?) } } }
     patch
 }
 
 fn read_border(json: std.json.Value) -> bloodsheet.edit.BorderPatch fails { BadRequest } {
-    let choice: Option<bloodsheet.edit.BorderChoice> = if text_if(json, "preset") is .Some(name) { .Some(match name {
+    let choice: Option<bloodsheet.edit.BorderChoice> = if text_if(json, "preset")? is .Some(name) { .Some(match name {
         "all" => .All
         "inner" => .Inner
         "horizontal" => .Horizontal
@@ -210,7 +201,7 @@ fn read_border(json: std.json.Value) -> bloodsheet.edit.BorderPatch fails { BadR
         "none" => .None
         _ => fail bad("an unknown border $name")
     }) } else { .None }
-    let style: Option<bloodsheet.model.LineStyle> = if text_if(json, "style") is .Some(name) { bloodsheet.model.LineStyle.named(if name == "solid" { "thin" } else { name }) } else { .None }
+    let style: Option<bloodsheet.model.LineStyle> = if text_if(json, "style")? is .Some(name) { bloodsheet.model.LineStyle.named(if name == "solid" { "thin" } else { name }) } else { .None }
     bloodsheet.edit.BorderPatch { choice, style, color: color_if(json, "color")? }
 }
 
@@ -233,7 +224,7 @@ fn property_named(name: str) -> bloodsheet.edit.Property fails { BadRequest } {
 }
 
 fn read_choice(json: std.json.Value) -> bloodsheet.edit.FormatChoice fails { BadRequest } {
-    let .Some(format) = json.get_view("format") else { fail bad("no format") }
+    let .Some(format) = json.get_view("format") else { fail bad("missing field `format`") }
     read_format(format)?
 }
 
@@ -257,3 +248,32 @@ fn format_named(name: str) -> bloodsheet.edit.FormatChoice fails { BadRequest } 
         _ => fail bad("an unknown format $name")
     }
 }
+
+fn read_repinning(json: std.json.Value) -> bloodsheet.edit.Edit fails { BadRequest } {
+    .RepinChart { sheet: whole_field(json, "sheet")?, repinning: bloodsheet.edit.Repinning { frame: text_field(json, "frame")?, part: text_field(json, "part")?, from: placement_field(json, "from")?, to: placement_field(json, "to")? } }
+}
+
+const ANCHORINGS: [(bloodsheet.model.Anchoring, str); 3] = [(.BothCells, "twoCell"), (.FirstCell, "oneCell"), (.Nothing, "absolute")]
+
+fn placement_field(json: std.json.Value, key: str) -> bloodsheet.model.Placement fails { BadRequest } {
+    let own = part_field(json, key)?
+    match text_field(own, "kind")? {
+        "twoCell" => .Between { from: corner_cell_field(own, "from")?, to: corner_cell_field(own, "to")?, anchoring: known_word(own, "edit_as", ANCHORINGS)? }
+        "oneCell" => {
+            let extent = part_field(own, "extent")?
+            .At { from: corner_cell_field(own, "from")?, width: signed_field(extent, "cx")?, height: signed_field(extent, "cy")? }
+        }
+        "absolute" => {
+            let (place, extent) = (part_field(own, "pos")?, part_field(own, "extent")?)
+            .Absolute { x: signed_field(place, "x")?, y: signed_field(place, "y")?, width: signed_field(extent, "cx")?, height: signed_field(extent, "cy")? }
+        }
+        kind => fail bad("unknown variant `$kind`")
+    }
+}
+
+fn corner_cell_field(json: std.json.Value, key: str) -> bloodsheet.model.CornerCell fails { BadRequest } {
+    let own = part_field(json, key)?
+    bloodsheet.model.CornerCell { col: whole_field(own, "col")?, col_offset: signed_field(own, "colOff")?, row: whole_field(own, "row")?, row_offset: signed_field(own, "rowOff")? }
+}
+
+fn part_field(json: std.json.Value, key: str) -> std.json.Value fails { BadRequest } { (json.get_view(key) ?? fail bad("missing field `$key`")).to_owned() }

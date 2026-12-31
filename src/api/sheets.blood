@@ -111,8 +111,8 @@ const LONGEST_SPAN: u64 = 32
 const MOST_LAID_OUT: u64 = 100_000
 
 /// Rows `2:7` or columns `B:D`, or a single one, to before the second number.
-fn span_of(json: std.json.Value, key: str) -> Option<(u32, u32)> {
-    let .Some(text) = text_if(json, key) else { return .Some((0, 0)) }
+fn span_of(json: std.json.Value, key: str) -> Option<(u32, u32)> fails { BadRequest } {
+    let .Some(text) = text_if(json, key)? else { return .Some((0, 0)) }
     if text.len() > LONGEST_SPAN { return .None }
     let is_column = key == "columns"
     let mark = text.find(":") ?? text.len()
@@ -122,6 +122,7 @@ fn span_of(json: std.json.Value, key: str) -> Option<(u32, u32)> {
 }
 
 priv fn index_in(text: str, is_column: bool) -> Option<u32> {
+    for i in 0..text.len() { if std.text.is_ascii_digit(text.byte(i)) == is_column { return .None } }
     let address = if is_column { "${text}1" } else { "A$text" }
     try {
         let at = bloodsheet.model.CellRef.parse(address)?
@@ -135,11 +136,12 @@ fn some_size(size: Option<f64>) -> Option<f64> {
 }
 
 /// The sizes of rows and columns in the file's own units, hidden ones with the size they had.
-fn Document.sheet_layout(d: Document, sheet: u32, request: std.json.Value) -> str {
+fn Document.sheet_layout(d: Document, sheet: u32, request: std.json.Value) -> str fails { BadRequest } {
+    expect_object(request, ["columns", "rows"])?
     let refused = "{\"ok\":false,\"columns\":[],\"rows\":[]}"
     if sheet.to_u64() >= d.session.book.sheets.len() { return refused }
-    let .Some((first_col, end_col)) = span_of(request, "columns") else { return refused }
-    let .Some((first_row, end_row)) = span_of(request, "rows") else { return refused }
+    let .Some((first_col, end_col)) = span_of(request, "columns")? else { return refused }
+    let .Some((first_row, end_row)) = span_of(request, "rows")? else { return refused }
     if (end_col - first_col).to_u64() + (end_row - first_row).to_u64() > MOST_LAID_OUT { return refused }
     let own = d.session.book.sheets[sheet.to_u64()]
     let usual_width = bloodsheet.layout.usual_width(own, d.session.book.styles)
@@ -217,7 +219,7 @@ fn read_viewport(json: std.json.Value) -> bloodsheet.layout.Viewport fails { Bad
     viewport
 }
 
-fn small_field(json: std.json.Value, key: str) -> f32 fails { BadRequest } { (number_if(json, key) ?? fail bad("no $key")).to_f32() }
+fn small_field(json: std.json.Value, key: str) -> f32 fails { BadRequest } { (number_if(json, key)? ?? fail bad("missing field `$key`")).to_f32() }
 
 fn Document.visible_merged_ranges(mut d: Document, sheet: u32, request: std.json.Value) -> str fails { BadRequest } {
     let place = d.sheet_at(sheet)?
@@ -235,7 +237,7 @@ fn Document.selection_data(d: Document, args: std.json.Value) -> str fails { Bad
     let edge: Option<bloodsheet.model.CellRef> = .None
     let around: Option<bloodsheet.model.CellRange> = .None
     let used: Option<bloodsheet.model.CellRange> = .None
-    let direction = text_if(args, "direction") ?? ""
+    let direction = text_if(args, "direction")? ?? ""
     match direction {
         "" => { around = bloodsheet.layout.data_around(own, at) }
         "merge" => ()

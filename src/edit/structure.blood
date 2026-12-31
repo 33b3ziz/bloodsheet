@@ -335,6 +335,41 @@ fn Session.rename_sheet(mut s: Session, sheet: u32, name: str, mut steps: Vec<Re
     steps.push(.Structure { layout: layout_of(s.book) })
     s.follow(.Renamed { from: old, to: name.clone() })
     s.book.sheets[sheet.to_u64()].name = name.clone()
+    s.check_followed_names(name)?
+}
+
+/// A longer name can make what names the sheet too long to be written.
+fn Session.check_followed_names(s: Session, name: str) fails { BadEdit } {
+    for own in s.book.names { if own.formula.len() > LONGEST_STORED_FORMULA { fail BadEdit { reason: "defined name ${own.name} has a formula above the length limit" } } }
+    let is_unwritable = has_control_character(name)
+    let unwritable = BadEdit { reason: "sheet name contains a character xml cannot carry, and the workbook references the sheet" }
+    if is_unwritable { for own in s.book.names { if own.formula.contains(name) { fail unwritable } } }
+    for sheet in s.book.sheets {
+        for chart in sheet.charts {
+            for reference in chart.references {
+                if reference.formula.len() > LONGEST_CHART_REFERENCE { fail BadEdit { reason: "chart reference exceeds the supported length" } }
+                if is_unwritable && reference.formula.contains(name) { fail unwritable }
+            }
+        }
+        for row in sheet.rows {
+            for cell in row.cells {
+                let .Some(id) = cell.formula else { continue }
+                let formula = s.book.formulas[id.to_u64()]
+                if formula.len() > LONGEST_STORED_FORMULA { fail BadEdit { reason: "workbook contains a formula above the length limit" } }
+                if is_unwritable && formula.contains(name) { fail unwritable }
+            }
+        }
+        if is_unwritable { for link in sheet.hyperlinks { if link.location is .Some(place) && place.contains(name) { fail unwritable } } }
+    }
+}
+
+/// Whether a text has a character that no XML file can have.
+fn has_control_character(text: str) -> bool {
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte < 32 && byte != 9 && byte != 10 && byte != 13 { return true }
+    }
+    false
 }
 
 fn Session.remove_sheet(mut s: Session, index: u32, mut steps: Vec<Restore>) fails { BadEdit } {

@@ -39,12 +39,29 @@ pub fn save_workbook(source: [u8], book: bloodsheet.model.Workbook) -> Vec<u8> f
     changes.follow_sources(package, book.moves, charts)?
     changes.write_headers(package, before, book)?
     changes.write_styles(package, before, book, book_relations, mut added)?
-    if package.find(bloodsheet.read.WORKBOOK_PART) is .Some(at) && workbook_part(package.bytes(at)?, before, book, ids)? is .Some(part) { changes.written.insert(package.name(at), part) }
+    let plan = changes.select_tabs(package, paths, used, before, book)?
+    if package.find(bloodsheet.read.WORKBOOK_PART) is .Some(at) && workbook_part(package.bytes(at)?, before, book, ids, plan)? is .Some(part) { changes.written.insert(package.name(at), part) }
     let dropped = changes.drop_unused(package, paths, before, book, book_relations)?
     if added.len() > 0 || dropped.len() > 0 { changes.write_relations(package, bloodsheet.read.WORKBOOK_PART, added, dropped)? }
     if changes.written.len() == 0 && changes.removed.len() == 0 { return source.to_vec() }
     changes.write_types(package)?
     changes.applied(package)?
+}
+
+/// Has the sheets say whether their tabs are selected, if another one is open now. `used` are
+/// `paths` with those of the new sheets behind them.
+fn Changes.select_tabs(mut changes: Changes, package: bloodsheet.read.Package, paths: Vec<str>, used: Vec<str>, before: bloodsheet.model.Workbook, book: bloodsheet.model.Workbook) -> Option<ViewPlan> fails { bloodsheet.read.BadWorkbook } {
+    let .Some(place) = package.find(bloodsheet.read.WORKBOOK_PART) else { return .None }
+    let .Some(plan) = view_plan(Outline.of(package.bytes(place)?)?, before, book)? else { return .None }
+    let next_new = paths.len()
+    for i in 0..book.sheets.len() {
+        let path = if book.sheets[i].origin is .Some(origin) { paths[origin.to_u64()].clone() } else { used[next_new].clone() }
+        if book.sheets[i].origin is .None { next_new += 1 }
+        let name = if package.find(path) is .Some(at) { package.name(at) } else { path }
+        let part = changes.written.get_cloned(name) ?? if package.find(path) is .Some(at) { package.bytes(at)? } else { continue }
+        if plan.select(part, i)? is .Some(new) { changes.written.insert(name, new) }
+    }
+    .Some(plan)
 }
 
 fn Changes.write_sheet(mut changes: Changes, package: bloodsheet.read.Package, path: str, before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook, pair: SheetPair) fails { bloodsheet.read.BadWorkbook } {

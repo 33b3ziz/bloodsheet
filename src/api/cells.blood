@@ -52,8 +52,8 @@ const USUAL_SEARCH_LIMIT: u32 = 1_000
 
 fn Document.search_text(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
     let query = text_field(args, "query")?
-    let is_exact = flag_if(args, "caseSensitive") ?? false
-    let limit = whole_or_none(args, "limit") ?? USUAL_SEARCH_LIMIT
+    let is_exact = flag_if(args, "caseSensitive")? ?? false
+    let limit = whole_if(args, "limit")? ?? USUAL_SEARCH_LIMIT
     let wanted = if is_exact { query } else { query.lower() }
     let json = JsonWriter {}
     json.open('[')
@@ -95,17 +95,17 @@ fn Document.history_state(d: Document) -> str {
 const MOST_NAMES_AT_ONCE: u32 = 100
 
 /// Whether a name counts for a call about `scope`: a sheet, the whole workbook, or everything.
-fn has_scope(name: bloodsheet.model.DefinedName, request: std.json.Value) -> bool {
+fn has_scope(name: bloodsheet.model.DefinedName, request: std.json.Value) -> bool fails { BadRequest } {
     let .Some(scope) = request.get_view("scope") else { return true }
     if scope.is_null() { return name.sheet is .None }
-    name.sheet == whole_or_none(request, "scope")
+    name.sheet == whole_if(request, "scope")?
 }
 
 fn Document.defined_names(d: Document, request: std.json.Value) -> str fails { BadRequest } {
-    let offset = whole_or_none(request, "offset") ?? 0
-    let limit = whole_or_none(request, "limit") ?? MOST_NAMES_AT_ONCE
+    let offset = whole_if(request, "offset")? ?? 0
+    let limit = whole_if(request, "limit")? ?? MOST_NAMES_AT_ONCE
     if limit < 1 || limit > MOST_NAMES_AT_ONCE { fail BadRequest { reason: "limit must be between 1 and $MOST_NAMES_AT_ONCE" } }
-    if whole_or_none(request, "scope") is .Some(scope) && scope.to_u64() >= d.session.book.sheets.len() { fail BadRequest { reason: "scope sheet is out of range" } }
+    if whole_if(request, "scope")? is .Some(scope) && scope.to_u64() >= d.session.book.sheets.len() { fail BadRequest { reason: "scope sheet is out of range" } }
     let shadowed = d.shadowed()
     let json = JsonWriter {}
     let total: u32 = 0
@@ -113,7 +113,7 @@ fn Document.defined_names(d: Document, request: std.json.Value) -> str fails { B
     json.key("items")
     json.open('[')
     for name in d.session.book.names {
-        if !has_scope(name, request) { continue }
+        if !has_scope(name, request)? { continue }
         total += 1
         if total <= offset || total > offset + limit { continue }
         json.open('{')

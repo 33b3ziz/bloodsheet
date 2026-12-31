@@ -76,10 +76,10 @@ fn Document.edit_charts(mut d: Document, list: std.json.Value) -> str fails { Ba
 fn read_chart_change(json: std.json.Value) -> bloodsheet.edit.ChartChange fails { BadRequest } {
     let edit: bloodsheet.chart.ChartEdit = match text_field(json, "action")? {
         "set_chart_title" => {
-            if json.get_view("title") is .None { fail bad("no title") }
-            .SetTitle { title: text_if(json, "title") }
+            if json.get_view("title") is .None { fail bad("missing field `title`") }
+            .SetTitle { title: text_if(json, "title")? }
         }
-        "set_series" => .SetSeries { series: whole_field(json, "series")?.to_u64(), name: read_series_name(json)?, categories: text_if(json, "categories"), values: text_if(json, "values") }
+        "set_series" => .SetSeries { series: whole_field(json, "series")?.to_u64(), name: read_series_name(json)?, categories: text_if(json, "categories")?, values: text_if(json, "values")? }
         name => fail bad("there is no change to charts called $name")
     }
     bloodsheet.edit.ChartChange { sheet: whole_field(json, "sheet")?, chart: whole_field(json, "chart")?.to_u64(), edit }
@@ -88,7 +88,7 @@ fn read_chart_change(json: std.json.Value) -> bloodsheet.edit.ChartChange fails 
 fn read_series_name(json: std.json.Value) -> Option<bloodsheet.chart.NewName> fails { BadRequest } {
     let .Some(name) = json.get_view("name") else { return .None }
     if name.is_null() { return .None }
-    if text_if(name, "text") is .Some(text) { return .Some(.Text { text }) }
+    if name.get_view("text") is .Some(_) && text_if(name, "text")? is .Some(text) { return .Some(.Text { text }) }
     .Some(.Reference { formula: text_field(name, "ref")? })
 }
 
@@ -101,7 +101,7 @@ fn Document.move_chart(mut d: Document, args: std.json.Value) -> str fails { Bad
 
 fn Document.resize_chart(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
     let (sheet, chart) = d.dragged_chart(args)?
-    let edges = bloodsheet.draw.EdgeMoves { left: small_or_zero(args, "left"), top: small_or_zero(args, "top"), right: small_or_zero(args, "right"), bottom: small_or_zero(args, "bottom") }
+    let edges = bloodsheet.draw.EdgeMoves { left: small_or_zero(args, "left")?, top: small_or_zero(args, "top")?, right: small_or_zero(args, "right")?, bottom: small_or_zero(args, "bottom")? }
     let at = d.lay_out(sheet)
     let new = bloodsheet.draw.resized_placement(chart.placement, d.laid_out[at].grid, edges) ?? fail refused_edit(match chart.placement {
         .Absolute { .. } => "chart ${chart.id()} is pinned to the sheet and cannot be resized"
@@ -111,7 +111,7 @@ fn Document.resize_chart(mut d: Document, args: std.json.Value) -> str fails { B
     d.place_chart(chart.id(), new, args)?
 }
 
-fn small_or_zero(json: std.json.Value, key: str) -> f32 { (number_if(json, key) ?? 0.0).to_f32() }
+fn small_or_zero(json: std.json.Value, key: str) -> f32 fails { BadRequest } { (number_if(json, key)? ?? 0.0).to_f32() }
 
 fn Document.dragged_chart(d: Document, args: std.json.Value) -> (u32, bloodsheet.model.Chart) fails { BadRequest } {
     let sheet = whole_field(args, "sheet")?
@@ -130,7 +130,7 @@ fn Document.place_chart(mut d: Document, id: str, placement: bloodsheet.model.Pl
 
 /// The chart at a point in the window.
 fn Document.chart_at_point(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
-    let .Some(window) = args.get_view("viewport") else { fail bad("no viewport") }
+    let .Some(window) = args.get_view("viewport") else { fail bad("missing field `viewport`") }
     let viewport = read_viewport(window)?
     let sheet = d.session.book.active_sheet
     let at = d.lay_out(sheet)

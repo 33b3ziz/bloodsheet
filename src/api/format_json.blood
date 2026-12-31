@@ -43,13 +43,13 @@ fn JsonWriter.look_source(mut json: JsonWriter, source: bloodsheet.edit.LookSour
 }
 
 fn read_copied_looks(args: std.json.Value) -> bloodsheet.edit.CopiedLooks fails { BadRequest } {
-    let .Some(json) = args.get_view("format") else { fail bad("no format") }
-    let .Some(formats) = json.get_view("formats") else { fail bad("no formats") }
+    let .Some(json) = args.get_view("format") else { fail bad("missing field `format`") }
+    let .Some(formats) = json.get_view("formats") else { fail bad("missing field `formats`") }
     let copied = bloodsheet.edit.CopiedLooks { rows: whole_field(json, "rows")?, cols: whole_field(json, "columns")?, cells: [] }
     for i in 0..formats.len() { if formats.at_view(i) is .Some(own) { copied.cells.push(bloodsheet.edit.CopiedLook { look: read_look(own)?, kept: kept_parts(own) }) } }
     let .Some(sources) = json.get_view("sourceFormats") else { return copied }
     for i in 0..std.num.min(sources.len(), copied.cells.len()) { if sources.at_view(i) is .Some(own) {
-        let source = bloodsheet.edit.LookSource { look: read_look(own)?, in_file: whole_or_none(own, "source_xf"), derived_from: whole_or_none(own, "derived_from"), is_known: false }
+        let source = bloodsheet.edit.LookSource { look: read_look(own)?, in_file: whole_if(own, "source_xf")?, derived_from: whole_if(own, "derived_from")?, is_known: false }
         if json.get_view("sourceStyles") is .Some(styles) && styles.at_view(i) is .Some(style) {
             source.is_known = true
             source.style = whole_of(style)
@@ -81,10 +81,10 @@ fn lacks(json: std.json.Value, key: str) -> bool { json.get_view(key) is .None }
 fn read_look(json: std.json.Value) -> bloodsheet.model.Look fails { BadRequest } {
     let look = bloodsheet.model.Look {
         font: read_font(part_of(json, "font")?)?, fill: read_fill(part_of(json, "fill")?)?, border: read_sides(part_of(json, "border")?)?
-        number: read_number(part_of(json, "numberFormat")?)?, alignment: read_alignment(part_of(json, "alignment")?)?, parent: whole_or_none(json, "xfId")
-        has_quote_prefix: flag_if(json, "quotePrefix") ?? false, has_pivot_button: flag_if(json, "pivotButton") ?? false
+        number: read_number(part_of(json, "numberFormat")?)?, alignment: read_alignment(part_of(json, "alignment")?)?, parent: whole_if(json, "xfId")?
+        has_quote_prefix: flag_if(json, "quotePrefix")? ?? false, has_pivot_button: flag_if(json, "pivotButton")? ?? false
     }
-    if json.get_view("protection") is .Some(own) && !own.is_null() { look.protection = .Some(bloodsheet.model.Protection { is_locked: flag_if(own, "locked") ?? true, is_hidden: flag_if(own, "hidden") ?? false }) }
+    if json.get_view("protection") is .Some(own) && !own.is_null() { look.protection = .Some(bloodsheet.model.Protection { is_locked: flag_if(own, "locked")? ?? true, is_hidden: flag_if(own, "hidden")? ?? false }) }
     look
 }
 
@@ -94,11 +94,11 @@ fn part_of(json: std.json.Value, key: str) -> std.json.Value fails { BadRequest 
 }
 
 fn read_font(json: std.json.Value) -> bloodsheet.model.Font fails { BadRequest } {
-    let underline: bloodsheet.model.Underline = if flag_if(json, "underline") ?? false { .Single } else { .None }
-    if text_if(json, "underline_style") is .Some(name) { underline = bloodsheet.model.Underline.named(name) ?? fail bad("an unknown underline $name") }
+    let underline: bloodsheet.model.Underline = if flag_if(json, "underline")? ?? false { .Single } else { .None }
+    if text_if(json, "underline_style")? is .Some(name) { underline = bloodsheet.model.Underline.named(name) ?? fail bad("an unknown underline $name") }
     bloodsheet.model.Font {
-        name: text_if(json, "name"), points: number_if(json, "size_pt"), is_bold: flag_if(json, "bold") ?? false, is_italic: flag_if(json, "italic") ?? false
-        underline, is_struck: flag_if(json, "strike") ?? false, color: read_color(json, "color")?
+        name: text_if(json, "name")?, points: number_if(json, "size_pt")?, is_bold: flag_if(json, "bold")? ?? false, is_italic: flag_if(json, "italic")? ?? false
+        underline, is_struck: flag_if(json, "strike")? ?? false, color: read_color(json, "color")?
     }
 }
 
@@ -107,9 +107,9 @@ fn read_color(json: std.json.Value, key: str) -> Option<bloodsheet.model.Color> 
     if own.is_null() { return .None }
     if own.as_str() is .Some(word) && word == "Auto" { return .Some(.Automatic) }
     if color_if(own, "Rgb")? is .Some(value) { return .Some(.Rgb { value }) }
-    if whole_or_none(own, "Indexed") is .Some(index) { return .Some(.Indexed { index }) }
+    if whole_if(own, "Indexed")? is .Some(index) { return .Some(.Indexed { index }) }
     let .Some(theme) = own.get_view("Theme") else { fail bad("an unknown color") }
-    .Some(.Theme { slot: whole_field(theme, "idx")?, tint: number_if(theme, "tint") ?? 0.0 })
+    .Some(.Theme { slot: whole_field(theme, "idx")?, tint: number_if(theme, "tint")? ?? 0.0 })
 }
 
 fn read_fill(json: std.json.Value) -> bloodsheet.model.Fill fails { BadRequest } {
@@ -135,11 +135,11 @@ fn read_number(json: std.json.Value) -> bloodsheet.model.NumberLook fails { BadR
 
 fn read_alignment(json: std.json.Value) -> bloodsheet.model.Alignment fails { BadRequest } {
     let own = bloodsheet.model.Alignment {
-        is_wrapped: flag_if(json, "wrap_text") ?? false, is_shrunk: flag_if(json, "shrink_to_fit") ?? false, rotation: whole_or_none(json, "text_rotation")
-        indent: whole_or_none(json, "indent"), justifies_last_line: flag_if(json, "justify_last_line"), reading_order: whole_or_none(json, "reading_order")
+        is_wrapped: flag_if(json, "wrap_text")? ?? false, is_shrunk: flag_if(json, "shrink_to_fit")? ?? false, rotation: whole_if(json, "text_rotation")?
+        indent: whole_if(json, "indent")?, justifies_last_line: flag_if(json, "justify_last_line")?, reading_order: whole_if(json, "reading_order")?
     }
-    if text_if(json, "h") is .Some(name) { own.across = .Some(bloodsheet.model.Across.named(uncapitalized(name)) ?? fail bad("an unknown alignment $name")) }
-    if text_if(json, "v") is .Some(name) { own.down = .Some(bloodsheet.model.Down.named(uncapitalized(name)) ?? fail bad("an unknown alignment $name")) }
-    if number_if(json, "relative_indent") is .Some(value) { own.relative_indent = .Some(value.to_i64()) }
+    if text_if(json, "h")? is .Some(name) { own.across = .Some(bloodsheet.model.Across.named(uncapitalized(name)) ?? fail bad("an unknown alignment $name")) }
+    if text_if(json, "v")? is .Some(name) { own.down = .Some(bloodsheet.model.Down.named(uncapitalized(name)) ?? fail bad("an unknown alignment $name")) }
+    if number_if(json, "relative_indent")? is .Some(value) { own.relative_indent = .Some(value.to_i64()) }
     own
 }

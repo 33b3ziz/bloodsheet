@@ -26,19 +26,19 @@ fn Document.range_picture_list(mut d: Document, args: std.json.Value) -> str fai
 }
 
 fn read_picture_options(args: std.json.Value) -> bloodsheet.draw.PictureOptions fails { BadRequest } {
-    let range: Option<bloodsheet.model.CellRange> = if text_if(args, "range") is .Some(text) { .Some(address_range(text.upper())?) } else { .None }
-    let scale = (number_if(args, "scale") ?? 1.0).to_f32()
+    let range: Option<bloodsheet.model.CellRange> = if text_if(args, "range")? is .Some(text) { .Some(address_range(text.upper())?) } else { .None }
+    let scale = (number_if(args, "scale")? ?? 1.0).to_f32()
     if !scale.is_finite() || scale <= 0.0 { fail BadRequest { reason: "scale must be a positive number, got $scale" } }
-    bloodsheet.draw.PictureOptions { range, scale, most_width: whole_or_none(args, "maxWidth"), most_height: whole_or_none(args, "maxHeight") }
+    bloodsheet.draw.PictureOptions { range, scale, most_width: whole_if(args, "maxWidth")?, most_height: whole_if(args, "maxHeight")? }
 }
 
 /// Draws a range as it is printed.
 fn Document.print_list(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
     let sheet = whole_field(args, "sheet")?
     let range = address_range(text_field(args, "range")?)?
-    let .Some(printer) = args.get_view("metrics") else { fail bad("no metrics") }
+    let .Some(printer) = args.get_view("metrics") else { fail bad("missing field `metrics`") }
     let metrics = read_metrics(printer)?
-    let has_gridlines = flag_if(args, "gridlines") ?? fail bad("no gridlines")
+    let has_gridlines = flag_if(args, "gridlines")? ?? fail bad("missing field `gridlines`")
     let place = d.sheet_at(sheet)?
     let rules = d.row_rules(place)
     let has_rules = rules is .Some(_)
@@ -69,7 +69,7 @@ fn refused_drawing(problem: bloodsheet.draw.CantShow) -> BadRequest {
 fn read_metrics(json: std.json.Value) -> bloodsheet.layout.PrintMetrics fails { BadRequest } {
     let metrics = bloodsheet.layout.PrintMetrics {
         dpi: small_field(json, "dpi")?, digit_width: small_field(json, "maxDigitWidth")?, row_height: small_field(json, "defaultRowHeightPt")?
-        col_width: number_if(json, "defaultColumnWidth"), points: small_field(json, "fontSizePt")?, family: text_field(json, "fontFamily")?
+        col_width: number_if(json, "defaultColumnWidth")?, points: small_field(json, "fontSizePt")?, family: text_field(json, "fontFamily")?
         ascent: small_field(json, "fontAscent")?, descent: small_field(json, "fontDescent")?
     }
     if !metrics.is_fine() { fail BadRequest { reason: bloodsheet.draw.CantShow.BadWindow.reason() } }

@@ -1,0 +1,2 @@
+/// The engine, and the WebAssembly module made of it.
+Workspace { members: [".", "web"] }

@@ -32,3 +32,35 @@ pub fn local_now() -> f64 needs { std.sys.Clock } fails { std.sys.IoError } {
     let local = now.ns + std.sys.Clock.zone_offset(now)? * NANOSECONDS_PER_SECOND
     local.to_f64() / NANOSECONDS_PER_DAY + DAYS_FROM_1900_TO_1970
 }
+
+/// When something is worked out, for a workbook without a context of its own.
+@derive(Copy)
+pub struct Moment {
+    /// In days counted from 1900.
+    pub now: f64
+    /// What to draw random numbers from.
+    pub chance: Option<u32> = .None
+}
+
+/// What to calculate with at a moment.
+fn Moment.calculation(m: Moment) -> bloodsheet.calc.CalcOptions { bloodsheet.calc.CalcOptions { now: .Some(m.now), seed: m.chance, waits: false } }
+
+/// How a workbook is opened for the calls of the API.
+pub struct Opening {
+    pub recalculation: Recalculation = .All
+    /// What to calculate with from now on, instead of the clock.
+    pub context: Option<bloodsheet.calc.CalcOptions> = .None
+    /// Tells the workbook from every other one.
+    pub id: str
+}
+
+pub fn Document.open(move file: Vec<u8>, opening: Opening, moment: Moment) -> Document fails { bloodsheet.read.BadWorkbook } {
+    let calculation = opening.context ?? moment.calculation()
+    let opened = open_workbook(file.view_of(), OpenOptions { recalculation: opening.recalculation, calculation })?
+    let was_calculated = opening.recalculation == .All || opened.book.needs_calculation
+    if !was_calculated { opened.report.kept = bloodsheet.calc.find_gaps(opened.book, calculation) }
+    let document = Document.start(bloodsheet.edit.Session.start(opened, file, calculation), opening.id.clone())
+    document.was_calculated = was_calculated
+    document.set_context(opening.context)
+    document
+}

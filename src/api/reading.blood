@@ -29,7 +29,7 @@ fn refuse(code: str, move reason: str) -> Refusal { Refusal { code: code.clone()
 fn read_target(json: std.json.Value) -> Target fails { BadRequest } {
     expect_object(json, ["sheetId", "range"])?
     let sheet_id = text_field(json, "sheetId")?
-    let .Some(range) = json.get_view("range") else { fail bad("no range") }
+    let .Some(range) = json.get_view("range") else { fail bad("missing field `range`") }
     let place: TargetPlace = match text_field(range, "kind")? {
         "a1" => { expect_object(range, ["kind", "a1"])?; .A1 { text: text_field(range, "a1")? } }
         "rowCol" => { expect_object(range, ["kind", "start", "end"])?; .Corners { start: corner_field(range, "start")?, end: corner_field(range, "end")? } }
@@ -39,7 +39,7 @@ fn read_target(json: std.json.Value) -> Target fails { BadRequest } {
 }
 
 fn corner_field(json: std.json.Value, key: str) -> (u32, u32) fails { BadRequest } {
-    let .Some(own) = json.get_view(key) else { fail bad("no $key") }
+    let .Some(own) = json.get_view(key) else { fail bad("missing field `$key`") }
     expect_object(own, ["row", "col"])?
     (whole_field(own, "row")?, whole_field(own, "col")?)
 }
@@ -148,13 +148,13 @@ const MOST_READ_CELLS: u64 = 100_000
 const MOST_READ_TEXT: u64 = 33_554_432
 
 fn Document.read_cells(mut d: Document, request: std.json.Value) -> str fails { BadRequest } {
+    expect_object(request, ["ranges", "include"])?
     let targets: Vec<Target> = []
-    if request.get_view("ranges") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(own) { targets.push(read_target(own)?) } } }
+    if request.get_view("ranges") is .Some(_) { for own in list_field(request, "ranges")? { targets.push(read_target(own)?) } }
     let includes_input = false
-    if request.get_view("include") is .Some(list) {
-        for i in 0..list.len() {
-            let .Some(own) = list.at_view(i) else { break }
-            if (own.as_str() ?? "") != "input" { return d.refused(refuse("invalid-step", "include accepts only `input`")) }
+    if request.get_view("include") is .Some(_) {
+        for own in texts_field(request, "include")? {
+            if own != "input" { return d.refused(refuse("invalid-step", "include accepts only `input`")) }
             includes_input = true
         }
     }
@@ -288,17 +288,15 @@ struct FindRequest {
 }
 
 fn Document.find_text(mut d: Document, request: std.json.Value) -> str fails { BadRequest } {
+    expect_object(request, ["text", "sheetIds", "range", "lookIn", "entireCell", "matchCase", "limit"])?
+    check_word_if(request, "lookIn", ["values", "formulas"])?
     let own = FindRequest {
-        text: text_field(request, "text")?, limit: whole_or_none(request, "limit") ?? USUAL_FIND_LIMIT, looks_in_formulas: (text_if(request, "lookIn") ?? "values") == "formulas"
-        is_whole: flag_if(request, "entireCell") ?? false, is_exact: flag_if(request, "matchCase") ?? false
+        text: text_field(request, "text")?, limit: whole_if(request, "limit")? ?? USUAL_FIND_LIMIT, looks_in_formulas: (text_if(request, "lookIn")? ?? "values") == "formulas"
+        is_whole: flag_if(request, "entireCell")? ?? false, is_exact: flag_if(request, "matchCase")? ?? false
     }
     let target: Option<Target> = if request.get_view("range") is .Some(json) && !json.is_null() { .Some(read_target(json)?) } else { .None }
     let ids: Option<Vec<str>> = .None
-    if request.get_view("sheetIds") is .Some(list) && !list.is_null() {
-        let named: Vec<str> = []
-        for i in 0..list.len() { if list.at_view(i) is .Some(item) { named.push(item.as_str() ?? fail bad("a sheet id isn't a text")) } }
-        ids = .Some(named)
-    }
+    if field_if(request, "sheetIds") is .Some(_) { ids = .Some(texts_field(request, "sheetIds")?) }
     try {
         if own.text == "" { fail refuse("invalid-step", "search text is empty") }
         if own.limit == 0 { fail refuse("invalid-step", "limit must be positive") }

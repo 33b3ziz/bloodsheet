@@ -115,6 +115,7 @@ fn Calc.refresh(mut c: Calc) {
     c.report = Report {}
     c.remembers = true
     c.all_reads_left = MOST_READS_IN_ALL
+    c.is_exhausted = false
     for formula in c.placed {
         let i = formula.to_u64()
         c.cells[i].progress = .Done
