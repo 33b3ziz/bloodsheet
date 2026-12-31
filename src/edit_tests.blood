@@ -217,3 +217,17 @@ test "a table's header names its column everywhere" {
     let again = bloodsheet.read.read_workbook(session.save()?.view_of())?
     assert again.tables[0].columns == ["Net"]
 }
+
+test "array formulas keep what they fill when a look is taken back" {
+    let session = small_session()?
+    session.enter(0, [entry(7, 2, "1")])?
+    session.book.sheets[0].arrays.insert((0, 1), cells_from((0, 1), (0, 1)))
+    session.book.formulas[0] = "1:1"
+    session.apply([.SetColumnWidth { sheet: 0, col: 5, width: .Some(9.0) }])?
+    session.apply([.SetColumnWidth { sheet: 0, col: 5, width: .Some(8.0) }])?
+    let filled = session.book.sheets[0].arrays.get_cloned((0, 1))
+    assert session.undo()
+    assert filled is .Some(_)
+    let .Some(cell) = session.book.sheets[0].cell(0, 1) else { fail std.NotFound {} }
+    assert cell.value != .Error { kind: .Spill }
+}

@@ -145,8 +145,11 @@ fn Session.put_one_back(mut s: Session, move step: Restore) -> Restore {
         .Frame { sheet, frame } => {
             let old = frame_of(s.book.sheets[sheet.to_u64()])
             let rows = std.mem.take(mut s.book.sheets[sheet.to_u64()].rows)
+            // What array formulas fill goes with the cells, not with how the sheet looks.
+            let arrays = std.mem.take(mut s.book.sheets[sheet.to_u64()].arrays)
             s.book.sheets[sheet.to_u64()] = frame
             s.book.sheets[sheet.to_u64()].rows = rows
+            s.book.sheets[sheet.to_u64()].arrays = arrays
             .Frame { sheet, frame: old }
         }
         .Names { names } => .Names { names: std.mem.replace(mut s.book.names, names) }
