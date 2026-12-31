@@ -35,6 +35,7 @@ pub enum Edit {
     Merge { sheet: u32, range: bloodsheet.model.CellRange }
     Unmerge { sheet: u32, range: bloodsheet.model.CellRange }
     ChangeLook { sheet: u32, range: bloodsheet.model.CellRange, patch: LookPatch }
+    CopyLooks { sheet: u32, range: bloodsheet.model.CellRange, looks: CopiedLooks }
     ChangeFormat { sheet: u32, range: bloodsheet.model.CellRange, choice: FormatChoice }
     SetName { name: str, formula: str, sheet: Option<u32>, is_hidden: Option<bool> }
     RemoveName { name: str, sheet: Option<u32> }

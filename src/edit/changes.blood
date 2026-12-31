@@ -82,6 +82,7 @@ fn Session.make(mut s: Session, edit: Edit, mut steps: Vec<Restore>) fails { Bad
             s.book.sheets[own].merges = kept
         }
         .ChangeLook { sheet, range, patch } => { patch.check()?; s.change_looks(sheet, plain_range(range), .Look { patch: patch.clone() }, mut steps)? }
+        .CopyLooks { sheet, range, looks } => { looks.check()?; s.change_looks(sheet, plain_range(range), .Copied { looks: looks.clone() }, mut steps)? }
         .ChangeFormat { sheet, range, choice } => s.change_looks(sheet, plain_range(range), .Format { choice: choice.clone() }, mut steps)?
         .SetName { name, formula, sheet, is_hidden } => s.set_name(name, formula, sheet, is_hidden, mut steps)?
         .RemoveName { name, sheet } => {
@@ -189,30 +190,71 @@ fn set_link(mut links: Vec<bloodsheet.model.Hyperlink>, link: bloodsheet.model.H
 enum LookChange {
     Look { patch: LookPatch }
     Format { choice: FormatChoice }
+    Copied { looks: CopiedLooks }
+}
+
+/// Whether cells that look the same still do after the change.
+fn LookChange.is_even(change: LookChange) -> bool {
+    match change {
+        .Look { patch } => patch.border is .None
+        .Format { .. } => true
+        .Copied { .. } => false
+    }
 }
 
 fn Session.change_looks(mut s: Session, sheet: u32, range: bloodsheet.model.CellRange, change: LookChange, mut steps: Vec<Restore>) fails { BadEdit } {
     s.check_sheet(sheet)?
     check_cell(range.end)?
+    let place = sheet.to_u64()
+    // What became of each style, if that is the same everywhere.
+    let known: std.Map<u32, Option<u32>> = std.Map.new()
     for row in range.start.row..=range.end.row {
         for col in range.start.col..=range.end.col {
-            let at = bloodsheet.model.CellRef { row, col }
-            let own = s.book.sheets[sheet.to_u64()].cell(row, col)
-            let old = s.book.sheets[sheet.to_u64()].effective_style(row, col)
-            let new = match change {
-                .Look { patch } => {
-                    let look = look_of(s.book.styles, .Some(old ?? 0))
-                    look.change(patch, range, at)
-                    style_with_look(mut s.book.styles, old, look)
+            let own = s.book.sheets[place].cell(row, col)
+            let inherited = s.book.sheets[place].inherited_style(row, col)
+            let kept: Option<u32> = if own is .Some(cell) { cell.style } else { .None }
+            let old = if own is .Some(_) { kept } else { inherited }
+            let new: Option<u32> = if known.get_cloned(old ?? 0) is .Some(found) { if found is .Some(_) { found } else { kept } } else {
+                let restyled = s.restyled(range, bloodsheet.model.CellRef { row, col }, old, inherited, change)
+                if change.is_even() && !(restyled is .Changed { style: .None }) { let _ = known.put(old ?? 0, restyled.style()) }
+                match restyled {
+                    .Same => kept
+                    .Changed { style } => style
                 }
-                .Format { choice } => style_with_format(mut s.book.styles, old, choice)
             }
-            if new == (old ?? 0) { continue }
+            if new == kept { continue }
             let cell = own ?? bloodsheet.model.Cell { col }
-            cell.style = .Some(new)
+            cell.style = new
             steps.push(s.swap_cell(sheet, row, col, .Some(cell)))
         }
     }
+}
+
+@derive(Copy)
+enum Restyled {
+    Same
+    Changed { style: Option<u32> }
+}
+
+fn Restyled.style(restyled: Restyled) -> Option<u32> { if restyled is .Changed { style } { style } else { .None } }
+
+/// What the style of the cell at `at` becomes, which is shown in the style `old` now.
+fn Session.restyled(mut s: Session, range: bloodsheet.model.CellRange, at: bloodsheet.model.CellRef, old: Option<u32>, inherited: Option<u32>, change: LookChange) -> Restyled {
+    let before = s.book.styles.look(.Some(old ?? 0))
+    let look = before.clone()
+    match change {
+        .Look { patch } => change_look(mut look, patch, range, at)
+        .Format { choice } => { look.number = chosen(before.number, choice) }
+        .Copied { looks } => {
+            let copied = looks.at(range, at)
+            look = copied.look_over(before)
+            if copied.source is .Some(source) { return .Changed { style: sourced_style(mut s.book.styles, look, source, inherited) } }
+            if look != before && look != (bloodsheet.model.Look {}) { return .Changed { style: .Some(style_like(mut s.book.styles, look)) } }
+        }
+    }
+    if look == before { return .Same }
+    if look == (bloodsheet.model.Look {}) { return .Changed { style: plain_style(mut s.book.styles, inherited) } }
+    .Changed { style: .Some(derived_style(mut s.book.styles, old ?? 0, look)) }
 }
 
 /// The style a cell keeps when something is written into it. Emptied cells stay as they look.
@@ -313,7 +355,11 @@ fn Session.enter_one(mut s: Session, sheet: u32, entry: Entry, mut steps: Vec<Re
             if bloodsheet.calc.is_formula(text) { cell.formula = .Some(if entry.is_copied { s.add_formula(text) } else { s.introduced_formula(sheet, at, text)? }) } else { check_text(entry.text)?; cell.value = s.add_text(entry.text) }
         }
     }
-    if format is .Some(id) { cell.style = .Some(style_with_format(mut s.book.styles, looks, .Builtin { id })) }
+    if format is .Some(id) {
+        let inherited = s.book.sheets[sheet.to_u64()].inherited_style(at.row, at.col)
+        let only = bloodsheet.model.CellRange { start: at, end: at }
+        if s.restyled(only, at, looks, inherited, .Format { choice: .Builtin { id } }) is .Changed { style } { cell.style = style }
+    }
     if own is .None && cell.is_blank() { return }
     steps.push(s.swap_cell(sheet, at.row, at.col, .Some(cell)))
 }

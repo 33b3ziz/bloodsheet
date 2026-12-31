@@ -90,7 +90,7 @@ pub fn Session.check_move(s: Session, sheet: u32, source: bloodsheet.model.CellR
 fn Edit.worksheet(edit: Edit) -> Option<u32> {
     match edit {
         .SetCell { sheet, .. } | .SetColumnWidth { sheet, .. } | .SetRowHeight { sheet, .. } | .HideColumn { sheet, .. } | .HideRow { sheet, .. } | .Freeze { sheet, .. } => .Some(sheet)
-        .SetLink { sheet, .. } | .RemoveLink { sheet, .. } | .Merge { sheet, .. } | .Unmerge { sheet, .. } | .ChangeLook { sheet, .. } | .ChangeFormat { sheet, .. } => .Some(sheet)
+        .SetLink { sheet, .. } | .RemoveLink { sheet, .. } | .Merge { sheet, .. } | .Unmerge { sheet, .. } | .ChangeLook { sheet, .. } | .CopyLooks { sheet, .. } | .ChangeFormat { sheet, .. } => .Some(sheet)
         .ShiftCells { sheet, .. } | .SetFilter { sheet, .. } | .AddRule { sheet, .. } | .RemoveRule { sheet, .. } | .AddTable { sheet, .. } | .Fill { sheet, .. } | .MoveCells { sheet, .. } => .Some(sheet)
         .SetName { .. } | .RemoveName { .. } | .AddSheet { .. } | .MoveSheet { .. } | .RemoveSheet { .. } | .RenameSheet { .. } => .None
     }

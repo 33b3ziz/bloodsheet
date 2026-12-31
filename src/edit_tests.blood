@@ -275,3 +275,16 @@ test "a removed sheet is looked at again once it is back" {
 test "characters no file can hold are written as calls" {
     assert bloodsheet.formula.storable_formula("\"a\u{1}b\"")? == "(\"a\"&CHAR(1)&\"b\")"
 }
+
+test "copied looks cover a range, and cells keep what the copy doesn't say" {
+    let session = small_session()?
+    session.apply([.ChangeLook { sheet: 0, range: bloodsheet.model.CellRange.parse("B1")?, patch: bloodsheet.edit.LookPatch { is_bold: .Some(true) } }])?
+    let bold = session.book.styles.look(session.book.sheets[0].effective_style(0, 1))
+    let plain = bloodsheet.edit.CopiedLook { look: bloodsheet.model.Look {} }
+    let looks = bloodsheet.edit.CopiedLooks { rows: 1, cols: 2, cells: [bloodsheet.edit.CopiedLook { look: bold }, plain] }
+    session.apply([.CopyLooks { sheet: 0, range: bloodsheet.model.CellRange.parse("D4:G5")?, looks }])?
+    let columns: Vec<u32> = [3, 4, 5, 6]
+    let expected: Vec<bool> = [true, false, true, false]
+    let found: Vec<bool> = [session.book.styles.look(session.book.sheets[0].effective_style(4, col)).font.is_bold for col in columns]
+    assert found == expected
+}

@@ -1,0 +1,53 @@
+/// Everything a style says, apart from where the workbook keeps it.
+namespace bloodsheet.model
+
+@derive(Eq)
+pub enum NumberLook {
+    Builtin { id: u32 }
+    Own { code: str }
+}
+
+@derive(Eq)
+pub struct Look {
+    pub font: Font = Font {}
+    pub fill: Fill = .None
+    pub border: Border = Border {}
+    pub number: NumberLook = .Builtin { id: GENERAL }
+    pub alignment: Alignment = Alignment {}
+    pub protection: Option<Protection> = .None
+    pub parent: Option<u32> = .None
+    pub has_quote_prefix: bool = false
+    pub has_pivot_button: bool = false
+}
+
+/// How cells of a style look, with defaults where it says nothing.
+pub fn Styles.look(styles: Styles, style: Option<u32>) -> Look {
+    let own = styles.own_style(style)
+    let format = own.format ?? GENERAL
+    let number: NumberLook = if styles.own_code(format) is .Some(code) { .Own { code } } else { .Builtin { id: format } }
+    Look {
+        font: styles.font(own), fill: styles.fill(own), border: styles.border(own), number
+        alignment: own.alignment ?? Alignment {}, protection: own.protection, parent: own.parent
+        has_quote_prefix: own.has_quote_prefix, has_pivot_button: own.has_pivot_button
+    }
+}
+
+/// Where a style comes from.
+@derive(Copy, Eq, Show)
+pub enum StyleSource {
+    File
+    /// Made for cells that got a look from elsewhere.
+    Made
+    /// Made by changing cells that had another style.
+    Derived { from: u32 }
+}
+
+pub fn Styles.source(styles: Styles, style: u32) -> StyleSource { if style.to_u64() < styles.sources.len() { styles.sources[style.to_u64()] } else { .File } }
+
+/// Adds a style that wasn't in the file, and tells its number.
+pub fn Styles.add(mut styles: Styles, move style: CellStyle, source: StyleSource) -> u32 {
+    while styles.sources.len() < styles.cells.len() { styles.sources.push(.File) }
+    styles.cells.push(style)
+    styles.sources.push(source)
+    styles.cells.len().to_u32() - 1
+}

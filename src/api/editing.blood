@@ -124,6 +124,14 @@ fn Document.set_number_format(mut d: Document, args: std.json.Value) -> str fail
     d.make([.ChangeFormat { sheet, range, choice }])?
 }
 
+fn Document.apply_format(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
+    let sheet = whole_field(args, "sheet")?
+    let range = typed_range(args)?
+    let looks = read_copied_looks(args)?
+    d.check_looks(args, sheet, range)?
+    d.make([.CopyLooks { sheet, range, looks }])?
+}
+
 fn Document.undo(mut d: Document) -> str {
     let before = d.session.changes
     let _ = d.session.undo()

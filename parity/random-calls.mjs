@@ -13,6 +13,7 @@ const a1 = ({ row, col }) => `${letters(col)}${row + 1}`
 class CallMaker {
   constructor(random, book) {
     this.random = random
+    this.book = book
     this.sheets = book.sheetCount()
     this.names = JSON.parse(book.sheetInfoJson()).sheetNames
     this.changes = changeMaker(random, { only: process.env.CHANGES?.split(',') })
@@ -111,6 +112,35 @@ class CallMaker {
     return Array.from({ length: 1 + this.random.whole(most) }, make)
   }
 
+  /** The looks of some cells as they are in the file, or a variation. */
+  copiedLooks() {
+    const start = { row: this.random.whole(ROWS), col: this.random.whole(COLUMNS) }
+    const end = { row: start.row + this.random.whole(3), col: start.col + this.random.whole(3) }
+    const copied = JSON.parse(this.book.captureFormatJson(JSON.stringify({ sheet: this.random.whole(this.sheets), range: rangeName({ start, end }) })))
+    if (this.happens(0.3)) delete copied.sourceStyles
+    if (this.happens(0.3)) delete copied.sourceFormats
+    if (this.happens(0.05)) copied.rows++
+    for (const format of copied.formats) if (this.happens(0.3)) this.vary(format)
+    for (const source of copied.sourceFormats ?? []) {
+      if (this.happens(0.1)) delete source.source_xf
+      if (this.happens(0.1)) source.derived_from = this.random.whole(4)
+    }
+    return copied
+  }
+
+  vary(format) {
+    const makers = [
+      () => delete format[this.random.pick(['protection', 'xfId', 'quotePrefix', 'pivotButton'])],
+      () => delete format.alignment[this.random.pick(['text_rotation', 'indent', 'relative_indent', 'justify_last_line', 'reading_order'])],
+      () => (format.font.bold = !format.font.bold),
+      () => (format.fill = this.random.pick(['None', { Solid: { Rgb: '#ff8800' } }, { Pattern: { pattern: 'darkGrid', fg: { Indexed: 3 }, bg: null } }])),
+      () => (format.numberFormat = this.random.pick([{ kind: 'builtin', id: 0 }, { kind: 'builtin', id: 9 }, { kind: 'custom', pattern: '0.0"x"' }])),
+      () => (format.border.top = this.random.pick([null, { style: 'Thick', color: { Theme: { idx: 4, tint: -0.25 } } }])),
+      () => (format.protection = { locked: this.happens(0.5), hidden: this.happens(0.5) }),
+    ]
+    this.random.pick(makers)()
+  }
+
   edit() {
     const json = JSON.stringify
     const makers = {
@@ -124,6 +154,7 @@ class CallMaker {
       moveRangeJson: () => [json({ sheet: this.sheet(), source: this.range(), destination: a1(this.changes.at()) })],
       patchRangeStyleJson: () => [json({ sheet: this.sheet(), range: this.range(), patch: this.changes.patch(), ...this.protection() })],
       setRangeNumberFormatJson: () => [json({ sheet: this.sheet(), range: this.range(), format: this.changes.format(), ...this.protection() })],
+      applyFormatJson: () => [json({ sheet: this.sheet(), range: this.range(), format: this.copiedLooks(), ...this.protection() })],
       undoJson: () => [],
       redoJson: () => [],
       setActiveSheet: () => [this.random.whole(this.sheets)],
@@ -149,6 +180,7 @@ class CallMaker {
       rangeCellsJson: () => [json(this.ranged())],
       searchTextJson: () => [json(this.search())],
       selectionFormattingJson: () => [json(this.ranged())],
+      captureFormatJson: () => [json(this.ranged())],
       mergedRangesJson: () => [json(this.ranged())],
       historyStateJson: () => [],
       listDefinedNamesJson: () => ['{}'],

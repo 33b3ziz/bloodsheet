@@ -1,0 +1,102 @@
+/// Gives cells looks that were copied elsewhere, which may be in another workbook.
+namespace bloodsheet.edit
+
+/// What copies don't say, so that cells keep their own.
+@derive(Copy)
+pub struct KeptParts {
+    pub protection: bool = false
+    pub parent: bool = false
+    pub quote_prefix: bool = false
+    pub pivot_button: bool = false
+    pub rotation: bool = false
+    pub indent: bool = false
+    pub relative_indent: bool = false
+    pub last_line: bool = false
+    pub reading_order: bool = false
+}
+
+/// The style that a copied cell had.
+pub struct LookSource {
+    pub look: bloodsheet.model.Look
+    /// Its number in the file, or that of the style it was derived from. Neither for a style
+    /// that was made for a look.
+    pub in_file: Option<u32> = .None
+    pub derived_from: Option<u32> = .None
+    /// The number of the style, or that there was none. Unknown if `is_known` is off.
+    pub style: Option<u32> = .None
+    pub is_known: bool = true
+}
+
+pub struct CopiedLook {
+    pub look: bloodsheet.model.Look
+    pub kept: KeptParts = KeptParts {}
+    pub source: Option<LookSource> = .None
+}
+
+/// The looks of a block of cells, row by row.
+pub struct CopiedLooks {
+    pub rows: u32
+    pub cols: u32
+    pub cells: Vec<CopiedLook>
+}
+
+fn CopiedLooks.check(copied: CopiedLooks) fails { BadEdit } {
+    if copied.rows == 0 || copied.cols == 0 || copied.cells.len() != copied.rows.to_u64() * copied.cols.to_u64() { fail BadEdit { reason: "captured format dimensions do not match its cells" } }
+}
+
+/// The look for a cell of `range`, which is covered with copies of the block.
+fn CopiedLooks.at(copied: CopiedLooks, range: bloodsheet.model.CellRange, at: bloodsheet.model.CellRef) -> CopiedLook {
+    let row = (at.row - range.start.row) % copied.rows
+    let col = (at.col - range.start.col) % copied.cols
+    copied.cells[row.to_u64() * copied.cols.to_u64() + col.to_u64()].clone()
+}
+
+/// The copied look on a cell that looks like `before`.
+fn CopiedLook.look_over(copied: CopiedLook, before: bloodsheet.model.Look) -> bloodsheet.model.Look {
+    let look = copied.look.clone()
+    let kept = copied.kept
+    if kept.protection { look.protection = before.protection }
+    if kept.parent { look.parent = before.parent }
+    if kept.quote_prefix { look.has_quote_prefix = before.has_quote_prefix }
+    if kept.pivot_button { look.has_pivot_button = before.has_pivot_button }
+    if kept.rotation { look.alignment.rotation = before.alignment.rotation }
+    if kept.indent { look.alignment.indent = before.alignment.indent }
+    if kept.relative_indent { look.alignment.relative_indent = before.alignment.relative_indent }
+    if kept.last_line { look.alignment.justifies_last_line = before.alignment.justifies_last_line }
+    if kept.reading_order { look.alignment.reading_order = before.alignment.reading_order }
+    look
+}
+
+/// The style that a copied cell has here.
+pub fn source_of(styles: bloodsheet.model.Styles, style: Option<u32>) -> LookSource {
+    let source = LookSource { look: styles.look(style), style }
+    let .Some(id) = style else { return source }
+    match styles.source(id) {
+        .File => { source.in_file = style }
+        .Made => ()
+        .Derived { from } => { source.derived_from = .Some(from) }
+    }
+    source
+}
+
+fn LookSource.is_of(source: LookSource, styles: bloodsheet.model.Styles, style: Option<u32>) -> bool {
+    let own = source_of(styles, style)
+    own.in_file == source.in_file && own.derived_from == source.derived_from && own.look == source.look
+}
+
+fn LookSource.is_made(source: LookSource) -> bool { source.in_file is .None && source.derived_from is .None }
+
+/// The style of a cell that looks like `look`, which was copied from a cell with `source`: the
+/// very same style if this workbook has it.
+fn sourced_style(mut styles: bloodsheet.model.Styles, look: bloodsheet.model.Look, source: LookSource, inherited: Option<u32>) -> Option<u32> {
+    if source.is_made() && look == styles.look(.Some(0)) { return pinned(inherited) }
+    if source.look == look {
+        if source.is_known && has_style(styles, source.style) && source.is_of(styles, source.style) { return if source.style is .Some(_) { source.style } else { plain_style(mut styles, inherited) } }
+        for i in 0..styles.cells.len() { if source.is_of(styles, .Some(i.to_u32())) { return .Some(i.to_u32()) } }
+    }
+    if look == (bloodsheet.model.Look {}) { return plain_style(mut styles, inherited) }
+    if source.derived_from is .Some(from) && has_style(styles, .Some(from)) { return .Some(derived_style(mut styles, from, look)) }
+    .Some(style_like(mut styles, look))
+}
+
+fn has_style(styles: bloodsheet.model.Styles, style: Option<u32>) -> bool { style is .None || styles.style(style) is .Some(_) }

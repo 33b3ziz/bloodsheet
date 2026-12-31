@@ -319,6 +319,8 @@ pub struct Styles {
     pub fills: Vec<Fill> = []
     pub borders: Vec<Border> = []
     pub cells: Vec<CellStyle> = []
+    /// Where each of `cells` comes from. The file, for those it doesn't reach to.
+    pub sources: Vec<StyleSource> = []
     /// The workbook's own number formats.
     pub formats: Vec<NumberFormat> = []
     pub palette: Palette = Palette {}

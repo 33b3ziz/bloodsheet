@@ -80,48 +80,61 @@ fn JsonWriter.border(mut json: JsonWriter, border: bloodsheet.model.Border) {
     json.close('}')
 }
 
-fn JsonWriter.alignment(mut json: JsonWriter, alignment: bloodsheet.model.Alignment) {
+/// Whether parts of a look that say nothing are written.
+@derive(Copy, Eq)
+enum Unsaid {
+    Written
+    LeftOut
+}
+
+fn JsonWriter.alignment(mut json: JsonWriter, alignment: bloodsheet.model.Alignment, unsaid: Unsaid) {
     json.open('{')
     json.key("h"); if alignment.across is .Some(across) { json.text(capitalized(across.name())) } else { json.nothing() }
     json.key("v"); if alignment.down is .Some(down) { json.text(capitalized(down.name())) } else { json.nothing() }
     json.key("wrap_text"); json.flag(alignment.is_wrapped)
     json.key("shrink_to_fit"); json.flag(alignment.is_shrunk)
-    json.key("text_rotation"); json.whole_or_nothing(alignment.rotation)
-    json.key("indent"); json.whole_or_nothing(alignment.indent)
-    json.key("relative_indent"); if alignment.relative_indent is .Some(indent) { json.raw("$indent") } else { json.nothing() }
-    json.key("justify_last_line"); json.flag_or_nothing(alignment.justifies_last_line)
-    json.key("reading_order"); json.whole_or_nothing(alignment.reading_order)
+    json.facet("text_rotation", unsaid, if alignment.rotation is .Some(value) { .Some("$value") } else { .None })
+    json.facet("indent", unsaid, if alignment.indent is .Some(value) { .Some("$value") } else { .None })
+    json.facet("relative_indent", unsaid, if alignment.relative_indent is .Some(value) { .Some("$value") } else { .None })
+    json.facet("justify_last_line", unsaid, if alignment.justifies_last_line is .Some(value) { .Some("$value") } else { .None })
+    json.facet("reading_order", unsaid, if alignment.reading_order is .Some(value) { .Some("$value") } else { .None })
     json.close('}')
+}
+
+/// A part of a look that most don't have.
+fn JsonWriter.facet(mut json: JsonWriter, key: str, unsaid: Unsaid, value: Option<str>) {
+    if value is .None && unsaid == .LeftOut { return }
+    json.key(key)
+    json.raw(value ?? "null")
 }
 
 /// Everything about how cells with `style` look, with defaults where the style says nothing.
 pub fn JsonWriter.style(mut json: JsonWriter, styles: bloodsheet.model.Styles, style: Option<u32>) {
-    let own = styles.own_style(style)
     json.open('{')
-    json.key("font"); json.font(styles.font(own))
-    json.key("fill"); json.fill(styles.fill(own))
-    json.key("border"); json.border(styles.border(own))
+    json.look(styles.look(style), .Written)
+    json.close('}')
+}
+
+fn JsonWriter.look(mut json: JsonWriter, look: bloodsheet.model.Look, unsaid: Unsaid) {
+    json.key("font"); json.font(look.font)
+    json.key("fill"); json.fill(look.fill)
+    json.key("border"); json.border(look.border)
     json.key("numberFormat")
     json.open('{')
-    let format = styles.format_id(style)
-    if styles.own_code(format) is .Some(code) {
-        json.key("kind"); json.text("custom")
-        json.key("pattern"); json.text(code)
-    } else {
-        json.key("kind"); json.text("builtin")
-        json.key("id"); json.whole(format)
+    match look.number {
+        .Own { code } => {
+            json.key("kind"); json.text("custom")
+            json.key("pattern"); json.text(code)
+        }
+        .Builtin { id } => {
+            json.key("kind"); json.text("builtin")
+            json.key("id"); json.whole(id)
+        }
     }
     json.close('}')
-    json.key("alignment"); json.alignment(own.alignment ?? bloodsheet.model.Alignment {})
-    json.key("protection")
-    if own.protection is .Some(protection) {
-        json.open('{')
-        json.key("locked"); json.flag(protection.is_locked)
-        json.key("hidden"); json.flag(protection.is_hidden)
-        json.close('}')
-    } else { json.nothing() }
-    json.key("xfId"); json.whole_or_nothing(own.parent)
-    json.key("quotePrefix"); json.flag(own.has_quote_prefix)
-    json.key("pivotButton"); json.flag(own.has_pivot_button)
-    json.close('}')
+    json.key("alignment"); json.alignment(look.alignment, unsaid)
+    json.facet("protection", unsaid, if look.protection is .Some(own) { .Some("{\"locked\":${own.is_locked},\"hidden\":${own.is_hidden}}") } else { .None })
+    json.facet("xfId", unsaid, if look.parent is .Some(id) { .Some("$id") } else { .None })
+    json.facet("quotePrefix", unsaid, if look.has_quote_prefix { .Some("true") } else if unsaid == .Written { .Some("false") } else { .None })
+    json.facet("pivotButton", unsaid, if look.has_pivot_button { .Some("true") } else if unsaid == .Written { .Some("false") } else { .None })
 }

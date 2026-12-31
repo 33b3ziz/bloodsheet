@@ -14,7 +14,7 @@ their formulas, changes cells and how they look, and saves them.
 | Styles, themes, palettes, merges, names, conditional formats, frozen panes, filters | read, checked against the original |
 | Links, tables, column and row sizes | read, checked against the original |
 | The API's reading calls: cells, selections, searches, layout, status | done, checked against the original |
-| The API's editing calls: typing, changes in batches, filling, moving, formats, undo | done, checked against the original |
+| The API's editing calls: typing, changes in batches, filling, moving, formats and copies of them, undo | done, checked against the original |
 | Charts, pictures, page setup | not started |
 | Calculating formulas | done, checked against the original |
 | Typing into cells, styles, number formats, sizes, hiding, merges, links, names, frozen panes, new and moved sheets, undo | done, checked against the original |

@@ -98,6 +98,7 @@ fn read_edit(json: std.json.Value) -> bloodsheet.edit.Edit fails { BadRequest } 
         "mergeCells" => .Merge { sheet: whole_field(json, "sheet")?, range: range_field(json, "range")? }
         "unmergeCells" => .Unmerge { sheet: whole_field(json, "sheet")?, range: range_field(json, "range")? }
         "patchRangeStyle" => .ChangeLook { sheet: whole_field(json, "sheet")?, range: range_field(json, "range")?, patch: read_patch(json)? }
+        "applyRangeFormat" => .CopyLooks { sheet: whole_field(json, "sheet")?, range: range_field(json, "range")?, looks: read_copied_looks(json)? }
         "setRangeNumberFormat" => .ChangeFormat { sheet: whole_field(json, "sheet")?, range: range_field(json, "range")?, choice: read_choice(json)? }
         "setDefinedName" => .SetName { name: text_field(json, "name")?, formula: text_field(json, "refers_to")?, sheet: whole_or_none(json, "scope"), is_hidden: flag_if(json, "hidden") }
         "deleteDefinedName" => .RemoveName { name: text_field(json, "name")?, sheet: whole_or_none(json, "scope") }
