@@ -1,0 +1,71 @@
+/// The scripts of texts, and the fonts of parts of them.
+namespace bloodsheet.preflight
+
+const MOST_SCANNED_BYTES: u64 = 4_194_304
+const MOST_RUNS: u64 = 100_000
+const MOST_RUNS_OF_ONE: u64 = 4096
+
+/// What a stretch of a text changes about its cell's font.
+struct RunFont {
+    family: Option<str>
+    is_bold: Option<bool>
+    is_italic: Option<bool>
+    scripts: Vec<str>
+}
+
+struct ReadText {
+    is_empty: bool
+    scripts: Vec<str>
+    runs: Vec<RunFont>
+}
+
+/// How much may still be looked at.
+@derive(Copy)
+struct TextRoom {
+    bytes: u64 = MOST_SCANNED_BYTES
+    runs: u64 = MOST_RUNS
+}
+
+fn are_empty(pieces: Vec<str>) -> bool { !pieces.any({ piece => piece != "" }) }
+
+fn Survey.scripts(mut s: Survey, pieces: Vec<str>, mut room: TextRoom) -> Vec<str> {
+    let bytes: u64 = 0
+    for piece in pieces { bytes += piece.len() }
+    if bytes > room.bytes {
+        s.doubt()
+        return []
+    }
+    room.bytes -= bytes
+    scripts_of(pieces.map { piece => bloodsheet.read.without_x_escapes(piece) })
+}
+
+fn Survey.text(mut s: Survey, part: Part, at: u64, mut room: TextRoom) -> ReadText {
+    let pieces = part.texts(at)
+    let scripts = s.scripts(pieces, mut room)
+    ReadText { is_empty: are_empty(pieces), scripts, runs: s.run_fonts(part, at, mut room) }
+}
+
+/// The fonts of the runs that don't just look like their cell.
+fn Survey.run_fonts(mut s: Survey, part: Part, at: u64, mut room: TextRoom) -> Vec<RunFont> {
+    let runs = part.nodes[at].children.filter { child => part.name(child) == "r" }
+    if runs.len() > MOST_RUNS_OF_ONE || runs.len() > room.runs {
+        s.doubt()
+        return []
+    }
+    room.runs -= runs.len()
+    let fonts: Vec<RunFont> = []
+    for run in runs {
+        let .Some(look) = part.child(run, "rPr") else { continue }
+        let family = part.run_family(look)
+        let is_bold = part.is_set(part.child(look, "b"))
+        let is_italic = part.is_set(part.child(look, "i"))
+        if family is .None && is_bold is .None && is_italic is .None { continue }
+        fonts.push(RunFont { family, is_bold, is_italic, scripts: s.scripts(part.texts(run), mut room) })
+    }
+    fonts
+}
+
+fn Part.run_family(part: Part, look: u64) -> Option<str> {
+    let family = bloodsheet.read.without_x_escapes(part.attribute(part.child(look, "rFont")?, "val")?)
+    if std.text.trim(family) == "" { .None } else { .Some(family) }
+}

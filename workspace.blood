@@ -1,2 +1,2 @@
-/// The engine, and the WebAssembly module made of it.
-Workspace { members: [".", "web"] }
+/// The engine, and the WebAssembly modules made of it.
+Workspace { members: [".", "web", "preflight"] }

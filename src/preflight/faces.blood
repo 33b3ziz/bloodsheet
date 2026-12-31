@@ -1,0 +1,62 @@
+/// The fonts that are needed, as they are told.
+namespace bloodsheet.preflight
+
+const MOST_FACES: u64 = 512
+
+@derive(Copy)
+struct Cut { is_bold: bool, is_italic: bool }
+
+struct Face {
+    family: str
+    cut: Cut
+    scripts: Vec<str> = []
+}
+
+struct Faces {
+    /// By family in small letters and cut.
+    by_name: std.BTreeMap<str, Face> = std.BTreeMap.new()
+    is_cut_short: bool = false
+}
+
+/// Sorts by family first, then plain before bold and upright before italic.
+fn face_key(family: str, cut: Cut) -> str { "${std.text.lower(family)}\0${if cut.is_bold { "1" } else { "0" }}${if cut.is_italic { "1" } else { "0" }}" }
+
+fn Faces.need(mut faces: Faces, family: str, cut: Cut, scripts: Vec<str>) {
+    let name = std.text.trim(family)
+    if name == "" { return }
+    let key = face_key(name, cut)
+    if name.len() > LARGEST_VALUE || (faces.by_name.len() == MOST_FACES && !faces.by_name.contains(key)) {
+        faces.is_cut_short = true
+        return
+    }
+    let face = faces.by_name.remove(key) ?? Face { family: name, cut }
+    for script in scripts { if !face.scripts.contains(script) { face.scripts.push(script.clone()) } }
+    let _ = faces.by_name.insert(key, face)
+}
+
+fn Faces.told(faces: Faces, is_complete: bool) -> str {
+    let told: Vec<str> = []
+    for (_, face) in faces.by_name.entries_cloned() {
+        let scripts: Vec<str> = [json_text(script) for script in face.scripts]
+        told.push("{\"family\":${json_text(face.family)},\"bold\":${face.cut.is_bold},\"italic\":${face.cut.is_italic},\"scripts\":[${std.text.join(scripts, ",")}]}")
+    }
+    "{\"faces\":[${std.text.join(told, ",")}],\"complete\":${is_complete && !faces.is_cut_short}}"
+}
+
+const HEX_DIGITS: str = "0123456789abcdef"
+
+fn json_text(text: str) -> str {
+    let out = "\""
+    let bytes: [u8] = text
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        let byte = bytes[i]
+        if byte != '"' && byte != '\\' && byte >= ' ' { continue }
+        out.push(text[from..i])
+        if byte < ' ' { out.push("\\u00${HEX_DIGITS[(byte >> 4).to_u64()..(byte >> 4).to_u64() + 1]}${HEX_DIGITS[(byte & 15).to_u64()..(byte & 15).to_u64() + 1]}") } else { out.push("\\${text[i..i + 1]}") }
+        from = i + 1
+    }
+    out.push(text[from..])
+    out.push("\"")
+    out
+}

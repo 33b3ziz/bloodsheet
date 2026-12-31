@@ -1,0 +1,97 @@
+/// The fonts and number formats of cells.
+namespace bloodsheet.preflight
+
+const MOST_LOOKS: u64 = 4096
+const USUAL_FAMILY: str = "Calibri"
+/// Number formats from here on are the workbook's own.
+const FIRST_OWN_FORMAT: u64 = 164
+const HIDING_FORMAT: str = ";;;"
+
+struct Lettering {
+    family: Option<str>
+    cut: Cut
+    /// Whether the theme has a say in the family.
+    has_scheme: bool = false
+}
+
+@derive(Copy)
+struct CellLook {
+    font: Option<u64>
+    format: u64
+}
+
+struct Looks {
+    fonts: Vec<Lettering> = []
+    cells: Vec<CellLook> = []
+    formats: std.Map<u64, str> = std.Map.new()
+}
+
+/// A whole number in an attribute. One that can't be read casts doubt.
+fn Survey.whole(mut s: Survey, part: Part, at: u64, name: str) -> Option<u64> {
+    let .Some(value) = part.attribute(at, name) else { return .None }
+    let .Some(number) = bloodsheet.read.whole_number(value) else {
+        s.doubt()
+        return .None
+    }
+    .Some(number.to_u64())
+}
+
+/// The first `MOST_LOOKS` of them.
+fn Survey.limited(mut s: Survey, all: Vec<u64>) -> Vec<u64> {
+    if all.len() <= MOST_LOOKS { return all.clone() }
+    s.doubt()
+    all[0..MOST_LOOKS].to_vec()
+}
+
+fn Survey.looks(mut s: Survey, part: Part) -> Looks {
+    let looks = Looks {}
+    for font in s.limited(part.listed("fonts", "font")) { looks.fonts.push(part.lettering(font)) }
+    for format in s.limited(part.listed("numFmts", "numFmt")) {
+        if s.whole(part, format, "numFmtId") is .Some(id) && !looks.formats.contains(id) { let _ = looks.formats.put(id, part.attribute(format, "formatCode") ?? "") }
+    }
+    for own in s.limited(part.listed("cellXfs", "xf")) {
+        let font: Option<u64> = if part.flag_unless_off(own, "applyFont") { s.whole(part, own, "fontId") } else { .None }
+        let format: u64 = if part.flag_unless_off(own, "applyNumberFormat") { s.whole(part, own, "numFmtId") ?? 0 } else { 0 }
+        looks.cells.push(CellLook { font, format })
+    }
+    looks
+}
+
+/// Of properties that are there twice, the last one counts.
+fn Part.lettering(part: Part, font: u64) -> Lettering {
+    Lettering {
+        family: if part.last_child(font, "name") is .Some(name) && part.attribute(name, "val") is .Some(value) { .Some(bloodsheet.read.without_x_escapes(value)) } else { .None }
+        cut: Cut { is_bold: part.is_set(part.last_child(font, "b")) ?? false, is_italic: part.is_set(part.last_child(font, "i")) ?? false }
+        has_scheme: part.last_child(font, "scheme") is .Some(_)
+    }
+}
+
+/// Whether a property like `<b/>` is switched on, if it is there.
+fn Part.is_set(part: Part, property: Option<u64>) -> Option<bool> {
+    if property is .Some(at) { .Some(part.flag_unless_off(at, "val")) } else { .None }
+}
+
+/// The font of cells with a look, whose family is always known.
+fn Survey.font_of(mut s: Survey, looks: Looks, look: u64) -> (str, Cut) {
+    if look >= looks.cells.len() && look != 0 { s.doubt() }
+    let own: Option<Lettering> = .None
+    if look < looks.cells.len() && looks.cells[look].font is .Some(font) {
+        if font < looks.fonts.len() { own = .Some(looks.fonts[font].clone()) } else { s.doubt() }
+    }
+    let .Some(lettering) = own else { return (looks.usual_family(), Cut { is_bold: false, is_italic: false }) }
+    if lettering.has_scheme && lettering.family is .None { s.doubt() }
+    (lettering.family ?? looks.usual_family(), lettering.cut)
+}
+
+fn Looks.usual_family(looks: Looks) -> str {
+    if looks.fonts.len() == 0 { return USUAL_FAMILY }
+    let usual: u64 = if looks.cells.len() > 0 { looks.cells[0].font ?? 0 } else { 0 }
+    let family = looks.fonts[if usual < looks.fonts.len() { usual } else { 0 }].family.clone() ?? ""
+    if std.text.trim(family) == "" { USUAL_FAMILY } else { family }
+}
+
+/// The workbook's own number format of a look.
+fn Looks.own_format(looks: Looks, look: u64) -> Option<str> {
+    if look >= looks.cells.len() || looks.cells[look].format < FIRST_OWN_FORMAT { return .None }
+    looks.formats.get_cloned(looks.cells[look].format)
+}

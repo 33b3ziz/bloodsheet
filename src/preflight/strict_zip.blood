@@ -1,0 +1,146 @@
+/// Tells which fonts the first cells of a workbook need, before the workbook is opened. It only
+/// reads the few parts that takes, refuses files it isn't sure about, and says whether it may have
+/// missed something.
+namespace bloodsheet.preflight
+
+/// Why there is no answer.
+pub struct BadPreflight {
+    pub reason: str
+}
+
+const BAD_ZIP: str = "Invalid or unsupported OOXML ZIP"
+const BAD_XML: str = "Invalid or unsupported OOXML XML"
+const NO_PART: str = "Missing required OOXML part"
+const OVER_LIMIT: str = "OOXML preflight limit exceeded"
+
+fn check(holds: bool, reason: str) fails { BadPreflight } { if !holds { fail BadPreflight { reason: reason.clone() } } }
+
+const LARGEST_PART: u64 = 33_554_432
+const LARGEST_TOTAL: u64 = 67_108_864
+const MOST_READS: u64 = 512
+
+const ENTRY_SIZE: u64 = 46
+const LOCAL_SIZE: u64 = 30
+const END_SIZE: u64 = 22
+const LARGEST_COMMENT: u64 = 65_535
+const ZIP64_COUNT: u64 = 65_535
+
+const END_MARK: u64 = 0x0605_4b50
+const ENTRY_MARK: u64 = 0x0201_4b50
+const LOCAL_MARK: u64 = 0x0403_4b50
+
+/// Flags of a part that is encrypted.
+const ENCRYPTED: u64 = 0x41
+const STORED: u64 = 0
+const DEFLATED: u64 = 8
+
+@derive(Copy)
+struct ZipEntry { name_start: u64, name_end: u64, offset: u64, packed: u64, size: u64, method: u64, flags: u64 }
+
+/// A zip file whose parts each stand in one place only: nothing comes before or after them that
+/// another reader could take for them.
+struct StrictZip {
+    bytes: Vec<u8>
+    entries: Vec<ZipEntry> = []
+    directory: u64 = 0
+    /// How much may still be unpacked, and how often something may still be looked up.
+    room: u64 = LARGEST_TOTAL
+    reads: u64 = MOST_READS
+}
+
+/// The number of `size` bytes at `at`, the least important one first.
+fn number_at(bytes: [u8], at: u64, size: u64) -> u64 fails { BadPreflight } {
+    check(at + size <= bytes.len(), BAD_ZIP)?
+    let value: u64 = 0
+    for i in 0..size { value = (value << 8) | bytes[at + size - 1 - i].to_u64() }
+    value
+}
+
+fn end_record(bytes: [u8]) -> u64 fails { BadPreflight } {
+    check(bytes.len() >= END_SIZE, BAD_ZIP)?
+    let last = bytes.len() - END_SIZE
+    for back in 0..std.num.min(last, LARGEST_COMMENT) + 1 {
+        let at = last - back
+        if number_at(bytes, at, 4)? == END_MARK && number_at(bytes, at + 20, 2)? == back { return at }
+    }
+    fail BadPreflight { reason: BAD_ZIP }
+}
+
+fn StrictZip.open(bytes: [u8]) -> StrictZip fails { BadPreflight } {
+    let end = end_record(bytes)?
+    let count = number_at(bytes, end + 10, 2)?
+    check(number_at(bytes, end + 4, 4)? == 0 && number_at(bytes, end + 8, 2)? == count && count != ZIP64_COUNT, BAD_ZIP)?
+    let directory = number_at(bytes, end + 16, 4)?
+    check(directory + number_at(bytes, end + 12, 4)? == end, BAD_ZIP)?
+    let zip = StrictZip { bytes: bytes.to_vec(), directory }
+    let at = directory
+    let central = bytes[0..end]
+    for _ in 0..count {
+        check(at + ENTRY_SIZE <= end && number_at(central, at, 4)? == ENTRY_MARK && number_at(central, at + 34, 2)? == 0, BAD_ZIP)?
+        let name_start = at + ENTRY_SIZE
+        let name_end = name_start + number_at(central, at + 28, 2)?
+        zip.entries.push(ZipEntry {
+            name_start, name_end, offset: number_at(central, at + 42, 4)?, packed: number_at(central, at + 20, 4)?, size: number_at(central, at + 24, 4)?
+            method: number_at(central, at + 10, 2)?, flags: number_at(central, at + 8, 2)?
+        })
+        at = name_end + number_at(central, at + 30, 2)? + number_at(central, at + 32, 2)?
+        check(at <= end, BAD_ZIP)?
+    }
+    check(at == end, BAD_ZIP)?
+    zip.check_names()?
+    zip
+}
+
+fn StrictZip.name(zip: StrictZip, entry: ZipEntry) -> [u8] { zip.bytes.view_range(entry.name_start, entry.name_end) }
+
+fn StrictZip.check_names(zip: StrictZip) fails { BadPreflight } {
+    let seen: std.Set<Vec<u8>> = std.Set.new()
+    for entry in zip.entries { check(seen.insert(zip.name(entry).to_vec()), BAD_ZIP)? }
+}
+
+/// The part called `name`, or the only one called so if small and capital letters are the same.
+fn StrictZip.find(zip: StrictZip, name: str) -> Option<ZipEntry> {
+    let similar: Vec<ZipEntry> = []
+    for entry in zip.entries {
+        if std.bytes.eq(zip.name(entry), name) { return .Some(entry) }
+        if (entry.name_end - entry.name_start == name.len() && std.bytes.eq_ignore_ascii_case(zip.bytes.view_of(), entry.name_start, entry.name_end, name)) { similar.push(entry) }
+    }
+    if similar.len() == 1 { .Some(similar[0]) } else { .None }
+}
+
+/// Unpacks the part called `name`, if there is one.
+fn StrictZip.read(mut zip: StrictZip, name: str) -> Option<Vec<u8>> fails { BadPreflight } {
+    check(zip.reads > 0, OVER_LIMIT)?
+    zip.reads -= 1
+    let .Some(entry) = zip.find(name) else { return .None }
+    check(entry.flags & ENCRYPTED == 0, BAD_ZIP)?
+    check(entry.size <= LARGEST_PART && entry.size <= zip.room, OVER_LIMIT)?
+    let part = unpacked(entry, zip.packed_part(entry)?)?
+    zip.room -= entry.size
+    .Some(part)
+}
+
+/// The packed bytes of a part, whose own header must say the same as the directory.
+fn StrictZip.packed_part(zip: StrictZip, entry: ZipEntry) -> [u8] fails { BadPreflight } {
+    let local = zip.bytes.view_range(0, zip.directory)
+    let at = entry.offset
+    check(at + LOCAL_SIZE <= local.len() && number_at(local, at, 4)? == LOCAL_MARK, BAD_ZIP)?
+    check(number_at(local, at + 6, 2)? == entry.flags && number_at(local, at + 8, 2)? == entry.method, BAD_ZIP)?
+    let name_end = at + LOCAL_SIZE + number_at(local, at + 26, 2)?
+    check(name_end <= local.len() && std.bytes.eq(local[at + LOCAL_SIZE..name_end], zip.name(entry)), BAD_ZIP)?
+    let start = name_end + number_at(local, at + 28, 2)?
+    check(start + entry.packed <= local.len(), BAD_ZIP)?
+    zip.bytes.view_range(start, start + entry.packed)
+}
+
+fn unpacked(entry: ZipEntry, packed: [u8]) -> Vec<u8> fails { BadPreflight } {
+    let part = match entry.method {
+        STORED => packed.to_vec()
+        DEFLATED => try {
+            std.compress.deflate.inflate_consumed(packed, std.compress.deflate.Options { max_out: entry.size, size_hint: entry.size }, std.compress.deflate.WINDOW)?.bytes
+        } catch { _ => { fail BadPreflight { reason: BAD_ZIP } } }
+        _ => fail BadPreflight { reason: BAD_ZIP }
+    }
+    check(part.len() == entry.size, BAD_ZIP)?
+    part
+}

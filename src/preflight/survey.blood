@@ -1,0 +1,152 @@
+/// Following a workbook's parts, and choosing between alternatives in them.
+namespace bloodsheet.preflight
+
+const MOST_RELATIONS: u64 = 4096
+
+/// A look into a workbook that may turn out to have missed something.
+struct Survey {
+    zip: StrictZip
+    room: u64 = MOST_NODES
+    is_complete: bool = true
+}
+
+struct PartRelation { id: str, kind: str, target: str }
+
+fn Survey.doubt(mut s: Survey) { s.is_complete = false }
+
+fn Survey.part(mut s: Survey, name: str) -> Option<Part> fails { BadPreflight } {
+    let .Some(bytes) = s.zip.read(name)? else { return .None }
+    let part = try { Part.of(bytes.view_of(), mut s.room)? } catch {
+        bloodsheet.read.BadWorkbook { reason: _ } => { fail BadPreflight { reason: BAD_XML } }
+        problem => { fail problem }
+    }
+    if part.is_cut { s.doubt() }
+    .Some(part)
+}
+
+/// The same for a part that has to be there and has to start with `root`.
+fn Survey.main_part(mut s: Survey, name: str, root: str, choice: Choosing) -> Part fails { BadPreflight } {
+    s.part_with(name, root, choice)? ?? fail BadPreflight { reason: NO_PART }
+}
+
+fn Survey.part_with(mut s: Survey, name: str, root: str, choice: Choosing) -> Option<Part> fails { BadPreflight } {
+    let .Some(part) = s.part(name)? else { return .None }
+    let top = part.root
+    s.choose(mut part, top, choice)
+    check(part.name(top) == root, BAD_XML)?
+    .Some(part)
+}
+
+/// How alternatives for newer programs are dealt with.
+@derive(Copy, Eq)
+enum Choosing {
+    /// The first is taken, as it is for looks.
+    First
+    /// All are taken, and among the cells the last one counts.
+    Cells
+    /// All are taken, but it's not certain what they mean.
+    Doubtful
+}
+
+/// Puts alternatives in place of what offers them, everywhere in `at`.
+fn Survey.choose(mut s: Survey, mut part: Part, at: u64, choice: Choosing) {
+    let before = std.mem.replace(mut part.nodes[at].children, [])
+    let children: Vec<u64> = []
+    let has_choice = false
+    for child in before {
+        if part.name(child) != "AlternateContent" {
+            s.choose(mut part, child, choice)
+            children.push(child)
+            continue
+        }
+        has_choice = true
+        let around: str = part.nodes[at].name.clone()
+        if choice == .Doubtful || (choice == .Cells && around != "sheetData" && around != "row" && around != "c") { s.doubt() }
+        s.take_branches(mut part, child, around, choice, mut children)
+    }
+    if has_choice && choice == .Cells && part.name(at) == "c" { children = part.last_of_each(children) }
+    part.nodes[at].children = children
+}
+
+fn Survey.take_branches(mut s: Survey, mut part: Part, offer: u64, around: str, choice: Choosing, mut children: Vec<u64>) {
+    let is_taken = false
+    for branch in part.nodes[offer].children.clone() {
+        if part.name(branch) != "Choice" && part.name(branch) != "Fallback" {
+            s.doubt()
+            s.choose(mut part, branch, choice)
+            children.push(branch)
+            continue
+        }
+        if is_taken && choice == .First { continue }
+        is_taken = true
+        part.nodes[branch].name = around.clone()
+        s.choose(mut part, branch, choice)
+        children.append_cloned(part.nodes[branch].children)
+    }
+    if !is_taken { s.doubt() }
+}
+
+/// Only the last value, formula and text of a cell.
+fn Part.last_of_each(part: Part, children: Vec<u64>) -> Vec<u64> {
+    let kept: Vec<u64> = []
+    for i in 0..children.len() {
+        let name = part.name(children[i])
+        let is_single = name == "v" || name == "f" || name == "is"
+        if !is_single || !children[i + 1..].any({ later => part.name(later) == name }) { kept.push(children[i]) }
+    }
+    kept
+}
+
+/// What the part at `path` refers to inside the file.
+fn Survey.relations(mut s: Survey, path: str) -> Vec<PartRelation> fails { BadPreflight } {
+    let relations: Vec<PartRelation> = []
+    let .Some(part) = s.part(bloodsheet.read.relations_path(path))? else { return relations }
+    if part.has_alternatives(part.root) { s.doubt() }
+    check(part.name(part.root) == "Relationships", BAD_XML)?
+    let children = part.nodes[part.root].children
+    if children.len() > MOST_RELATIONS { s.doubt() }
+    let seen: std.Set<str> = std.Set.new()
+    for child in children[0..std.num.min(children.len(), MOST_RELATIONS)] {
+        if part.name(child) != "Relationship" || (part.attribute(child, "TargetMode") ?? "") == "External" { continue }
+        let .Some(relation) = part.relation(child, bloodsheet.read.folder_of(path), mut seen) else {
+            s.doubt()
+            continue
+        }
+        relations.push(relation)
+    }
+    relations
+}
+
+fn Part.relation(part: Part, at: u64, folder: str, mut seen: std.Set<str>) -> Option<PartRelation> {
+    let id = part.attribute(at, "Id")?
+    let kind = part.attribute(at, "Type")?
+    let written = part.attribute(at, "Target")?
+    if !seen.insert(id.clone()) { return .None }
+    let target = target_path(folder, written)?
+    .Some(PartRelation { id, kind: last_step(kind), target })
+}
+
+fn last_step(path: str) -> str {
+    let slash = std.text.rfind(path, "/") ?? return path.clone()
+    path[slash + 1..].clone()
+}
+
+fn is_unsure(byte: u8) -> bool { byte == '\\' || byte == ':' || byte == '%' || byte == '#' || byte == '?' }
+
+/// The part `target` names seen from `folder`, or nothing if it leads out of the file or is
+/// written in a way that isn't followed.
+fn target_path(folder: str, target: str) -> Option<str> {
+    let bytes: [u8] = target
+    for i in 0..bytes.len() { if is_unsure(bytes[i]) { return .None } }
+    let steps: Vec<str> = if target.starts_with("/") { [] } else { folder.split("/").filter { step => step != "" }.map { step => step.clone() } }
+    for step in target.split("/") {
+        if step == ".." { let _ = steps.pop() ?? return .None } else if step != "" && step != "." { steps.push(step.clone()) }
+    }
+    .Some(std.text.join(steps, "/"))
+}
+
+/// Where the first relation of a kind leads.
+fn target_of(relations: Vec<PartRelation>, kind: str) -> Option<str> {
+    for own in relations { if own.kind == kind { return .Some(own.target.clone()) } }
+    .None
+}

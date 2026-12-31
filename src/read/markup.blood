@@ -25,6 +25,10 @@ pub struct Reader {
     /// Tags open now. After `.Open` it counts the tag just opened, after `.Close` no longer.
     pub depth: u64 = 0
     pub is_empty_tag: bool = false
+    /// Tags nested deeper than this are refused.
+    pub deepest: u64 = DEEPEST
+    /// Whether something like a DOCTYPE was read.
+    pub has_declaration: bool = false
     /// Names of the open tags, one after another, and where each of them starts.
     names: Vec<u8> = []
     name_starts: Vec<u64> = []
@@ -71,14 +75,15 @@ pub fn Reader.next(mut r: Reader) -> Event fails { BadWorkbook } {
                 return .Close
             }
             .Text | .Cdata => return .Text
-            .Comment | .Pi | .Declaration => ()
+            .Declaration => { r.has_declaration = true }
+            .Comment | .Pi => ()
         }
     }
 }
 
 fn Reader.enter(mut r: Reader) fails { BadWorkbook } {
     r.depth += 1
-    if r.depth > DEEPEST { fail BadWorkbook { reason: "The XML is nested too deeply" } }
+    if r.depth > r.deepest { fail BadWorkbook { reason: "The XML is nested too deeply" } }
 }
 
 fn Reader.leave(mut r: Reader) fails { BadWorkbook } {
@@ -134,6 +139,18 @@ pub fn Reader.attributes(r: Reader) -> Vec<XmlAttribute> fails { BadWorkbook } {
     found
 }
 
+/// Every attribute of the tag just read, with its value as it is written.
+pub fn Reader.written_attributes(r: Reader) -> Vec<XmlAttribute> {
+    let buffer = r.scanner.buffer()
+    let found: Vec<XmlAttribute> = []
+    let left = r.token.attrs(buffer)
+    while left.next(buffer) is .Some(own) { found.push(XmlAttribute { name: std.text.from_utf8_lossy(own.qualified(buffer)), value: std.text.from_utf8_lossy(own.raw_value(buffer)) }) }
+    found
+}
+
+/// The value of an attribute that is written like this.
+pub fn attribute_value(written: str) -> str fails { BadWorkbook } { unescaped(written, .Attribute)? }
+
 pub fn Reader.attribute_count(r: Reader) -> u64 { r.token.attr_count }
 
 pub fn Reader.attribute(r: Reader, name: str) -> Option<str> fails { BadWorkbook } {
@@ -181,6 +198,15 @@ pub fn any_number(text: [u8]) -> Option<f64> {
 pub fn Reader.text(r: Reader) -> str fails { BadWorkbook } {
     let content = r.token.content(r.scanner.buffer())
     if r.token.kind is .Cdata { unescaped(content, .Literal)? } else { unescaped(content, .Text)? }
+}
+
+/// Whether every `&` in the text just read has its `;`.
+pub fn Reader.has_closed_references(r: Reader) -> bool {
+    if r.token.kind is .Cdata { return true }
+    let content = r.token.content(r.scanner.buffer())
+    let is_open = false
+    for i in 0..content.len() { if content[i] == '&' { if is_open { return false } else { is_open = true } } else if content[i] == ';' { is_open = false } }
+    !is_open
 }
 
 /// All the text inside the tag just opened, up to its closing tag.

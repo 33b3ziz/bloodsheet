@@ -30,6 +30,7 @@ their formulas, changes cells and how they look, and saves them.
 | Exports as structured data and as Markdown | done, checked against the original |
 | Recovery checkpoints, copies of open workbooks, numbers and dates of other countries | done, checked against the original |
 | Fonts of font packs | done, all of the original's packs come out byte for byte |
+| Font preflight: which fonts a workbook needs before it is opened | done, as a WebAssembly module of its own |
 | Working together on one workbook, over updates that Yjs and the original understand | done, every byte checked against the original |
 | WebAssembly build with the original's JavaScript calls | works, checked with the original's own tests |
 | The JavaScript package around it | not started |
@@ -50,12 +51,15 @@ blood test src/proposal_tests.blood
 blood test src/request_tests.blood
 blood test src/checkpoint_tests.blood
 blood test src/font_tests.blood
+blood test src/preflight_tests.blood
 blood test src/share_tests.blood
 blood test src/together_tests.blood
 blood build src/main.blood -o build/bloodsheet --release
 
 # For browsers and Node, next to web/engine.js. This takes a clang that knows wasm32, and wasm-ld.
 blood build bloodsheet_web --target wasm32-unknown-unknown --emit cdylib --release -o build/bloodsheet.wasm
+# The font preflight, next to preflight/preflight.js
+blood build bloodsheet_preflight --target wasm32-unknown-unknown --emit cdylib --release -o build/preflight.wasm
 
 build/bloodsheet calculate book.xlsx  # works out all formulas, and prints the cells as JSON
 build/bloodsheet cells book.xlsx      # keeps the results in the file, unless some are missing
@@ -80,6 +84,7 @@ node parity/missing-results.mjs /tmp/missing && node parity/cells.mjs build/bloo
 
 node parity/locales.mjs build/bloodsheet 1 2500 /tmp/books/book-1-1.xlsx
 node parity/fonts.mjs THEIRS.js THEIRS.wasm build/bloodsheet.wasm 1 1000 FONT_PACK...
+node parity/preflight.mjs THEIRS.js THEIRS.wasm build/preflight.wasm 1 50 /tmp/books/*.xlsx  # also changed and damaged
 
 # Formulas by themselves, then in whole workbooks
 node parity/formulas.mjs build/bloodsheet all 1 6000
@@ -132,6 +137,7 @@ node parity/speed.mjs build/bloodsheet /tmp/speed 20000
 - Conditional formats and page breaks move along with rows and columns. The original leaves them
   where they were. It also refuses to insert or delete rows when any formula names a table, `A1#`
   or a range across sheets, and loses array formulas when a deletion is taken back.
+- The font preflight refuses XML that isn't well-formed. The original lets some of it pass.
 - Pictures return to their place when the deletion of their columns is taken back. The original
   leaves them where the deletion put them.
 

@@ -1,0 +1,14 @@
+/// What JavaScript calls to learn which fonts a workbook needs.
+namespace bloodsheet_preflight
+
+extern service Page {
+    /// Hands over the fonts as JSON.
+    fn give(fonts: [u8]) = "bloodsheet_give"
+    /// Hands over why there is no answer.
+    fn refuse(reason: [u8]) = "bloodsheet_refuse"
+}
+
+@export("bloodsheet_needed_fonts")
+pub fn needed_fonts(file: [u8]) needs { Page } {
+    try { Page.give(bloodsheet.preflight.needed_fonts(file)?) } catch { bloodsheet.preflight.BadPreflight { reason } => Page.refuse(reason) }
+}
