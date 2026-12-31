@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { VERSION_NOW } from './random-batches.mjs'
 import { RawDocument } from './raw.mjs'
 
 const LARGEST_ANSWER = 1 << 30
@@ -38,13 +39,16 @@ export function ownAnswers(engine, file, calls) {
 const read = (answer) => (answer instanceof Uint8Array ? Buffer.from(answer).toString('base64') : JSON.parse(answer ?? 'null'))
 
 /** What the reference answers. */
-export const askReference = (book, [name, ...args]) => attempt(() => read(book[name](...args)))
+export const askReference = (book, [name, ...args]) => attempt(() => read(book[name](...args.map((own) => (typeof own === 'string' ? own.replace(VERSION_NOW, book.documentVersion()) : own)))))
+
+/** What tells one document's state from another's. */
+const VERSIONS = new Set(['version', 'baseVersion'])
 
 /** The same value however its keys are ordered, without what differs between any two documents. */
 export function plain(value) {
   if (Array.isArray(value)) return value.map(plain)
   if (value === null || typeof value !== 'object') return value
-  const keys = Object.keys(value).filter((key) => key !== 'version').sort()
+  const keys = Object.keys(value).filter((key) => !VERSIONS.has(key)).sort()
   return Object.fromEntries(keys.map((key) => [key, plain(value[key])]))
 }
 

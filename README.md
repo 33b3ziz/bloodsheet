@@ -15,6 +15,7 @@ their formulas, changes cells and how they look, and saves them.
 | Links, tables, column and row sizes | read, checked against the original |
 | The API's reading calls: cells, selections, searches, layout, status | done, checked against the original |
 | The API's editing calls: typing, changes in batches, filling, moving, formats and copies of them, undo | done, checked against the original |
+| Batches of guarded edits, looked at first or made in one go, with receipts | done, checked against the original |
 | Charts: titles, series, moving, resizing, following rows and columns, saving | done, checked against the original |
 | Calculating formulas | done, checked against the original |
 | Typing into cells, styles, number formats, sizes, hiding, merges, links, names, frozen panes, new and moved sheets, undo | done, checked against the original |
@@ -40,6 +41,7 @@ blood test src/edit_tests.blood
 blood test src/drawing_tests.blood
 blood test src/chart_tests.blood
 blood test src/export_tests.blood
+blood test src/batch_tests.blood
 blood build src/main.blood -o build/bloodsheet --release
 
 build/bloodsheet calculate book.xlsx  # works out all formulas, and prints the cells as JSON

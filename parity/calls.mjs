@@ -22,7 +22,12 @@ const SAVED = /^xl\/(charts|drawings)\/[^/]+$/
 const savedParts = (bytes) => Object.fromEntries(Object.entries(unzip(Buffer.from(bytes, 'base64'))).filter(([name]) => SAVED.test(name)))
 /** The original takes quotes away that a sheet's name doesn't need when it rewrites a formula. */
 const withoutNeedlessQuotes = (value) => JSON.parse(JSON.stringify(value ?? null).replaceAll(/'([A-Za-z_]+)'!/g, '$1!').replaceAll(/(\$[A-Z]+\$\d+):\1(?!\d)/g, '$1'))
-const comparable = (name, answer) => withoutNeedlessQuotes(name === 'saveBytes' ? savedParts(answer) : plain(answer))
+const comparable = (name, answer) => withoutNeedlessQuotes(name === 'saveBytes' ? savedParts(answer) : plain(withoutParserWords(answer)))
+
+/** The original refuses some batches of steps that this engine can make. */
+const isBeyond = (theirs) => /cannot (safely|be safely|regenerate|follow)|cannot find where|cannot be rewritten/.test(theirs?.failure?.message)
+/** Only the original says where in a formula it stops being one. */
+const withoutParserWords = (answer) => (answer?.failure ? { ...answer, failure: { ...answer.failure, message: answer.failure.message.replace(/: formula error at .*/, '') } } : answer)
 
 const reasons = new Map()
 /** What only this engine can do. */
@@ -35,6 +40,7 @@ for (const [index, file] of files.entries()) {
   const source = Number(seed) * 1000 + index + 1
   const random = randomSource(source)
   const calls = randomCalls(random, book, Number(count), editShare).filter(([name]) => !only || only.includes(name))
+  if (calls.length === 0) continue
   const own = attempt(() => ownAnswers(engine, file, calls))
   if (own.refused) {
     complain(file, own.refused.slice(0, 300))
@@ -55,8 +61,14 @@ for (const [index, file] of files.entries()) {
       continue
     }
     if (ours?.error !== undefined) {
-      complain(file, `from ${source}`, call, 'only ours refuses:', ours.error)
+      complain(file, `from ${source}`, 'only ours refuses:', ours.error, call)
       if (EDITING.test(name)) break
+      continue
+    }
+    if (isBeyond(theirs.answer)) {
+      beyond.set(`${name}: ${theirs.answer.failure.message}`.slice(0, 200), file)
+      if (EDITING.test(name) && ours.ok) break
+      same++
       continue
     }
     const where = difference(comparable(name, ours), comparable(name, theirs.answer))
@@ -64,13 +76,13 @@ for (const [index, file] of files.entries()) {
       same++
       continue
     }
-    complain(file, `from ${source}`, call, where)
+    complain(file, `from ${source}`, where, call)
     // What comes after may only differ because this did.
     if (editShare) break
   }
   book.free()
 }
 for (const [reason, file] of [...beyond].slice(0, 12)) console.log('only the reference refuses:', reason, file)
-for (const [reason, file] of [...reasons].slice(0, 12)) console.log('other words:', reason, file)
+for (const [reason, file] of [...reasons].filter(([reason]) => !reason.includes("unknown variant `")).slice(0, 12)) console.log('other words:', reason, file)
 console.log(`${same} of ${all} answers the same`)
 process.exitCode = wrongCount() ? 1 : 0

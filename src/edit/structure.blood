@@ -307,7 +307,8 @@ pub fn shifted_ranges(ranges: str, shift: bloodsheet.model.Shift) -> str {
     let moved: Vec<str> = []
     for text in std.text.split_whitespace(ranges) {
         let range = try { bloodsheet.model.CellRange.parse(text)? } catch { bloodsheet.model.BadAddress => { moved.push(text.clone()); continue } }
-        if shift.range(range) is .Some(own) { moved.push(own.a1()) }
+        // Ranges that stay are left as they are written.
+        if shift.range(range) is .Some(own) { moved.push(if own == range { text.clone() } else { own.a1() }) }
     }
     std.text.join(moved, " ")
 }

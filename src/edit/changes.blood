@@ -13,7 +13,7 @@ fn Session.check_sheet(s: Session, sheet: u32) fails { BadEdit } { if sheet.to_u
 
 fn check_cell(at: bloodsheet.model.CellRef) fails { BadEdit } { if at.row >= bloodsheet.model.MAX_ROWS || at.col >= bloodsheet.model.MAX_COLS { fail BadEdit { reason: "cell row ${at.row.to_u64() + 1}, column ${at.col.to_u64() + 1} is out of range" } } }
 
-fn check_size(size: Option<f64>, most: f64, what: str) fails { BadEdit } { if size is .Some(own) && !(own >= 0.0 && own <= most) { fail BadEdit { reason: "$what must be between 0 and $most" } } }
+fn check_size(size: Option<f64>, most: f64, what: str) fails { BadEdit } { if size is .Some(own) && !(own >= 0.0 && own <= most) { fail BadEdit { reason: "$what must be between 0 and ${plain_digits(most)}" } } }
 
 /// A range without dollar signs.
 fn plain_range(range: bloodsheet.model.CellRange) -> bloodsheet.model.CellRange {
@@ -24,7 +24,6 @@ fn plain_range(range: bloodsheet.model.CellRange) -> bloodsheet.model.CellRange 
 }
 
 fn Session.make(mut s: Session, edit: Edit, mut steps: Vec<Restore>) fails { BadEdit } {
-    s.check_allowed(edit)?
     match edit {
         .SetCell { sheet, at, content, formula, style } => {
             s.check_sheet(sheet)?
@@ -118,6 +117,8 @@ fn Session.make(mut s: Session, edit: Edit, mut steps: Vec<Restore>) fails { Bad
 /// Notes everything about a sheet apart from its cells, before some of it is changed.
 fn Session.frame(mut s: Session, sheet: u32, mut steps: Vec<Restore>) -> u64 fails { BadEdit } {
     s.check_sheet(sheet)?
+    // Going back to how things were at first makes up for all that follows.
+    if steps.len() > 0 && steps[steps.len() - 1] is .Frame { sheet: known, .. } && known == sheet { return sheet.to_u64() }
     steps.push(.Frame { sheet, frame: frame_of(s.book.sheets[sheet.to_u64()]) })
     sheet.to_u64()
 }
@@ -302,7 +303,15 @@ fn is_stored_alike(formula: str, known: str, names: Vec<bloodsheet.model.Defined
 
 fn check_formula(formula: str) fails { BadEdit } { if formula.len() > LONGEST_FORMULA { fail BadEdit { reason: "formula exceeds the length limit" } } }
 
-fn Session.set_cell(mut s: Session, sheet: u32, at: bloodsheet.model.CellRef, content: Content, formula: Option<str>, style: Option<u32>, mut steps: Vec<Restore>) fails { BadEdit } {
+/// What becomes of a cell, once that is clear.
+pub enum NewCell {
+    Kept
+    Filled { cell: bloodsheet.model.Cell }
+    /// It is the header of a column, named by its table and its place in there.
+    Header { header: (u64, u64), text: str, style: Option<u32> }
+}
+
+fn Session.given_cell(mut s: Session, sheet: u32, at: bloodsheet.model.CellRef, content: Content, formula: Option<str>, style: Option<u32>) -> NewCell fails { BadEdit } {
     let value: bloodsheet.model.Value = match content {
         .Empty => .Empty
         .Number { value } => {
@@ -315,12 +324,24 @@ fn Session.set_cell(mut s: Session, sheet: u32, at: bloodsheet.model.CellRef, co
     }
     if s.header_at(sheet, at) is .Some(header) {
         if formula is .Some(_) { fail BadEdit { reason: HEADER_FORMULA } }
-        s.write_header(sheet, at, header, s.header_text(value), style, mut steps)?
-        return
+        return .Header { header, text: s.header_text(value), style }
     }
     let cell = bloodsheet.model.Cell { col: at.col, style, value }
     if formula is .Some(own) { cell.formula = .Some(s.introduced_formula(sheet, at, own)?) }
-    steps.push(s.swap_cell(sheet, at.row, at.col, .Some(cell)))
+    .Filled { cell }
+}
+
+fn Session.set_cell(mut s: Session, sheet: u32, at: bloodsheet.model.CellRef, content: Content, formula: Option<str>, style: Option<u32>, mut steps: Vec<Restore>) fails { BadEdit } {
+    let cell = s.given_cell(sheet, at, content, formula, style)?
+    s.put(sheet, at, cell, mut steps)?
+}
+
+fn Session.put(mut s: Session, sheet: u32, at: bloodsheet.model.CellRef, new: NewCell, mut steps: Vec<Restore>) fails { BadEdit } {
+    match new {
+        .Kept => ()
+        .Filled { cell } => steps.push(s.swap_cell(sheet, at.row, at.col, .Some(cell)))
+        .Header { header, text, style } => s.write_header(sheet, at, header, text, style, mut steps)?
+    }
 }
 
 /// Headers are always text.
@@ -334,15 +355,19 @@ fn Session.header_text(s: Session, value: bloodsheet.model.Value) -> str {
     }
 }
 
-/// Types `entry` into its cell. What it means depends on the format the cell has.
+/// Types `entry` into its cell.
 fn Session.enter_one(mut s: Session, sheet: u32, entry: Entry, mut steps: Vec<Restore>) fails { BadEdit } {
+    let cell = s.typed_cell(sheet, entry)?
+    s.put(sheet, entry.at, cell, mut steps)?
+}
+
+/// What typing `entry` gives. What it means depends on the format the cell has.
+pub fn Session.typed_cell(mut s: Session, sheet: u32, entry: Entry) -> NewCell fails { BadEdit } {
     let at = entry.at
-    let own = s.book.sheets[sheet.to_u64()].cell(at.row, at.col)
     let looks = s.book.sheets[sheet.to_u64()].effective_style(at.row, at.col)
     if s.header_at(sheet, at) is .Some(header) {
         if entry.text.starts_with("=") { fail BadEdit { reason: HEADER_FORMULA } }
-        s.write_header(sheet, at, header, std.text.strip_prefix(entry.text, "'") ?? entry.text, s.kept_style(sheet, at, false), mut steps)?
-        return
+        return .Header { header, text: std.text.strip_prefix(entry.text, "'") ?? entry.text, style: s.kept_style(sheet, at, false) }
     }
     let cell = bloodsheet.model.Cell { col: at.col, style: s.kept_style(sheet, at, entry.text.len() == 0) }
     let format: Option<u32> = .None
@@ -361,8 +386,8 @@ fn Session.enter_one(mut s: Session, sheet: u32, entry: Entry, mut steps: Vec<Re
         let only = bloodsheet.model.CellRange { start: at, end: at }
         if s.restyled(only, at, looks, inherited, .Format { choice: .Builtin { id } }) is .Changed { style } { cell.style = style }
     }
-    if own is .None && cell.is_blank() { return }
-    steps.push(s.swap_cell(sheet, at.row, at.col, .Some(cell)))
+    if cell.is_blank() && s.book.sheets[sheet.to_u64()].cell(at.row, at.col) is .None { return .Kept }
+    .Filled { cell }
 }
 
 fn Session.place_of_name(s: Session, name: str, sheet: Option<u32>) -> Option<u64> fails { BadEdit } {
@@ -419,10 +444,15 @@ fn is_row_and_column(upper: str) -> bool {
 
 const FORBIDDEN_IN_SHEET_NAMES: str = "[]:*?/\\"
 
-fn Session.check_sheet_name(s: Session, name: str) fails { BadEdit } {
+/// Whether a sheet could be called `name`, if no other is.
+pub fn is_sheet_name(name: str) -> bool {
     let is_fine = name.trim().len() > 0 && std.text.char_count(name) <= LONGEST_SHEET_NAME && !name.starts_with("'") && !name.ends_with("'")
     for i in 0..FORBIDDEN_IN_SHEET_NAMES.len() { if name.contains(FORBIDDEN_IN_SHEET_NAMES[i..i + 1]) { is_fine = false } }
-    if !is_fine { fail BadEdit { reason: "invalid sheet name: ${bloodsheet.model.quoted(name)}" } }
+    is_fine
+}
+
+fn Session.check_sheet_name(s: Session, name: str) fails { BadEdit } {
+    if !is_sheet_name(name) { fail BadEdit { reason: "invalid sheet name: ${bloodsheet.model.quoted(name)}" } }
     for sheet in s.book.sheets { if sheet.name.lower() == name.lower() { fail BadEdit { reason: "duplicate sheet name: $name" } } }
 }
 

@@ -68,11 +68,20 @@ fn answers(file: Vec<u8>, calls: str, context: str) -> str needs { std.sys.Clock
     for i in 0..list.len() {
         let .Some(items) = list.at_view(i) else { break }
         let now = bloodsheet.api.local_now()?
-        let answer = try { document.call(bloodsheet.api.Call.of(items.to_owned()), now)? } catch { bloodsheet.api.BadRequest { reason } => std.json.encode(Failure { error: reason }) }
+        let answer = try { document.call(bloodsheet.api.Call.of(for_version(items.to_owned(), document.version())), now)? } catch { bloodsheet.api.BadRequest { reason } => std.json.encode(Failure { error: reason }) }
         lines.push(answer)
         lines.push("\n")
     }
     lines
+}
+
+/// Stands for the version the document has when a call is made.
+const VERSION_NOW: str = "@version"
+
+fn for_version(items: std.json.Value, version: str) -> std.json.Value {
+    let text = std.json.encode(items)
+    if !text.contains(VERSION_NOW) { return items.clone() }
+    try { std.json.Value.parse(std.text.replace(text, VERSION_NOW, version))? } catch { std.json.Bad => items.clone() }
 }
 
 @derive(std.Json)

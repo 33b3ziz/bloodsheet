@@ -1,0 +1,330 @@
+/// Reads batches of changes. Fields nobody knows are refused.
+namespace bloodsheet.api
+
+/// Several changes that are made together or not at all.
+struct BatchRequest {
+    expected: str
+    is_from_agent: bool
+    is_recorded: bool
+    now: Option<f64>
+    protection: bloodsheet.edit.Protection
+    steps: Vec<BatchStep>
+}
+
+struct BatchStep {
+    operation: Operation
+    target: Target
+    guards: Option<Vec<Vec<CellGuard>>>
+}
+
+/// What a cell has to be like for a step to be made.
+struct CellGuard {
+    value: Option<bloodsheet.edit.Content> = .None
+    /// The formula, or that there is none.
+    formula: Option<Option<str>> = .None
+    text: Option<str> = .None
+}
+
+/// The cell that formulas were copied from.
+struct CopyOrigin {
+    sheet_id: str
+    row: i64
+    col: i64
+    a1: str
+}
+
+struct Replacement {
+    query: str
+    text: str
+    is_whole: bool
+    is_exact: bool
+    looks_in_formulas: bool
+    is_everywhere: bool
+}
+
+struct WantedRule {
+    kind: str
+    operator: Option<str>
+    formulas: Vec<str>
+    look: bloodsheet.edit.RuleLook
+    has_bad_color: bool
+}
+
+enum Operation {
+    Enter { inputs: Vec<Vec<str>>, origin: Option<CopyOrigin> }
+    SetValues { values: Vec<Vec<bloodsheet.edit.Content>> }
+    SetFormulas { formulas: Vec<Vec<str>>, origin: Option<CopyOrigin> }
+    ChangeFormat { choice: bloodsheet.edit.FormatChoice }
+    /// The patch is only read once it is its turn, as a wrong color in it is refused then.
+    ChangeLook { patch: std.json.Value }
+    CopyLooks { source: Target }
+    Fill { source: Target }
+    Move { source: Target }
+    SetWidths { width: Option<f64> }
+    SetHeights { height: Option<f64> }
+    HideColumns { is_hidden: bool }
+    HideRows { is_hidden: bool }
+    Freeze { rows: f64, cols: f64 }
+    Merge { is_across: bool }
+    Unmerge
+    Filter { is_on: bool }
+    AddTable { name: str, style: Option<str>, has_header: bool, has_totals: bool }
+    AddRule { rule: WantedRule }
+    RemoveRule { id: str }
+    SetName { name: str, formula: str, is_local: bool, is_hidden: Option<bool> }
+    RemoveName { name: str, is_local: bool }
+    Replace { replacement: Replacement }
+    InsertRows { position: str }
+    InsertColumns { position: str }
+    DeleteRows
+    DeleteColumns
+    AddSheet { name: Option<str>, index: Option<u64> }
+    RemoveSheet
+    MoveSheet { index: u64 }
+    RenameSheet { name: str }
+}
+
+const USUAL_TABLE_STYLE: str = "TableStyleMedium2"
+
+/// A request is only allowed to ignore protection where `can_ignore_protection`.
+fn read_batch(json: std.json.Value, can_ignore_protection: bool) -> BatchRequest fails { BadRequest } {
+    let known: Vec<str> = ["expectVersion", "source", "history", "calculation", "steps"]
+    if can_ignore_protection { known.push("protectedSheets") }
+    expect_object(json, known.view_of())?
+    let protection = protection_field(json)?
+    let is_from_agent = json.get_view("source") is .Some(_) && known_word(json, "source", [(false, "host"), (true, "agent")])?
+    if protection == .Ignored && !is_from_agent { fail refused_edit("malformed request: protectedSheets allow requires a standalone agent workbook") }
+    let now: Option<f64> = .None
+    if json.get_view("calculation") is .Some(own) {
+        expect_object(own, ["nowSerial"])?
+        if field_if(own, "nowSerial") is .Some(value) { now = .Some(value.as_f64() ?? fail bad("nowSerial isn't a number")) }
+    }
+    let steps: Vec<BatchStep> = []
+    for own in list_field(json, "steps")? { steps.push(read_step(own)?) }
+    BatchRequest {
+        expected: text_field(json, "expectVersion")?, is_from_agent
+        is_recorded: json.get_view("history") is .None || known_word(json, "history", [(true, "separate"), (false, "none")])?, now, protection, steps
+    }
+}
+
+fn expect_step(json: std.json.Value, own: [str]) fails { BadRequest } {
+    let known: Vec<str> = ["op", "expect"]
+    for field in own { known.push(field.clone()) }
+    expect_object(json, known.view_of())?
+}
+
+fn target_field(json: std.json.Value, key: str) -> Target fails { BadRequest } { read_target(json.get_view(key) ?? fail bad("no $key"))? }
+
+/// The first cell of a sheet, for steps that are about something of the sheet's.
+fn sheet_anchor(id: str) -> Target { Target { sheet_id: id.clone(), place: .A1 { text: "A1" } } }
+
+fn read_step(json: std.json.Value) -> BatchStep fails { BadRequest } {
+    let (operation, target) = read_operation(json)?
+    let guards: Option<Vec<Vec<CellGuard>>> = .None
+    if field_if(json, "expect") is .Some(own) {
+        expect_object(own, ["cells"])?
+        let rows: Vec<Vec<CellGuard>> = []
+        for row in list_field(own, "cells")? { rows.push(read_guards(row)?) }
+        guards = .Some(rows)
+    }
+    BatchStep { operation, target, guards }
+}
+
+fn read_guards(row: std.json.Value) -> Vec<CellGuard> fails { BadRequest } {
+    if !row.is_array() { fail bad("a row of guards isn't a list") }
+    let guards: Vec<CellGuard> = []
+    for i in 0..row.len() {
+        let .Some(own) = row.at_view(i) else { break }
+        expect_object(own, ["value", "formula", "displayText"])?
+        let guard = CellGuard { text: strict_text_if(own, "displayText")? }
+        if field_if(own, "value") is .Some(value) { guard.value = .Some(read_value(value)?) }
+        if own.get_view("formula") is .Some(_) { guard.formula = .Some(strict_text_if(own, "formula")?) }
+        guards.push(guard)
+    }
+    guards
+}
+
+fn read_operation(json: std.json.Value) -> (Operation, Target) fails { BadRequest } {
+    if !json.is_object() { fail bad("an edit step must be an object") }
+    match text_field(json, "op")? {
+        "removeConditionalFormat" => {
+            expect_step(json, ["sheetId", "ruleId"])?
+            (.RemoveRule { id: text_field(json, "ruleId")? }, sheet_anchor(text_field(json, "sheetId")?))
+        }
+        "setDefinedName" => {
+            expect_step(json, ["name", "refersTo", "scope", "hidden"])?
+            let scope = strict_text_if(json, "scope")?
+            (.SetName { name: text_field(json, "name")?, formula: text_field(json, "refersTo")?, is_local: scope is .Some(_), is_hidden: strict_flag_if(json, "hidden")? }, sheet_anchor(scope ?? ""))
+        }
+        "deleteDefinedName" => {
+            expect_step(json, ["name", "scope"])?
+            let scope = strict_text_if(json, "scope")?
+            (.RemoveName { name: text_field(json, "name")?, is_local: scope is .Some(_) }, sheet_anchor(scope ?? ""))
+        }
+        "addSheet" => {
+            expect_step(json, ["name", "index"])?
+            let index: Option<u64> = if json.get_view("index") is .Some(_) { .Some(large_field(json, "index")?) } else { .None }
+            (.AddSheet { name: strict_text_if(json, "name")?, index }, Target { sheet_id: "", place: .A1 { text: "" } })
+        }
+        "removeSheet" => { expect_step(json, ["sheetId"])?; (.RemoveSheet, whole_sheet(json)?) }
+        "moveSheet" => { expect_step(json, ["sheetId", "index"])?; (.MoveSheet { index: large_field(json, "index")? }, whole_sheet(json)?) }
+        "renameSheet" => { expect_step(json, ["sheetId", "name"])?; (.RenameSheet { name: text_field(json, "name")? }, whole_sheet(json)?) }
+        _ => (read_range_operation(json)?, target_field(json, "target")?)
+    }
+}
+
+fn whole_sheet(json: std.json.Value) -> Target fails { BadRequest } { Target { sheet_id: text_field(json, "sheetId")?, place: .A1 { text: WHOLE_SHEET.a1() } } }
+
+fn large_field(json: std.json.Value, key: str) -> u64 fails { BadRequest } {
+    let .Some(value) = json.get_view(key) else { fail bad("no $key") }
+    value.as_u64() ?? fail bad("$key isn't a whole number")
+}
+
+fn number_field(json: std.json.Value, key: str) -> f64 fails { BadRequest } { number_if(json, key) ?? fail bad("no $key") }
+
+/// A number that may be null but has to be there.
+fn size_field(json: std.json.Value, key: str) -> Option<f64> fails { BadRequest } {
+    let .Some(value) = json.get_view(key) else { fail bad("no $key") }
+    if value.is_null() { return .None }
+    .Some(value.as_f64() ?? fail bad("$key isn't a number"))
+}
+
+fn read_range_operation(json: std.json.Value) -> Operation fails { BadRequest } {
+    match text_field(json, "op")? {
+        "setCellInputs" => { expect_step(json, ["target", "inputs", "copyFrom"])?; .Enter { inputs: text_rows(json, "inputs")?, origin: read_origin(json)? } }
+        "setCellValues" => { expect_step(json, ["target", "values"])?; .SetValues { values: read_value_rows(json)? } }
+        "setFormulas" => { expect_step(json, ["target", "formulas", "copyFrom"])?; .SetFormulas { formulas: text_rows(json, "formulas")?, origin: read_origin(json)? } }
+        "setNumberFormat" => { expect_step(json, ["target", "format"])?; .ChangeFormat { choice: read_step_format(json)? } }
+        "patchStyle" => { expect_step(json, ["target", "patch"])?; .ChangeLook { patch: checked_patch(json)? } }
+        "applyFormat" => { expect_step(json, ["target", "source"])?; .CopyLooks { source: target_field(json, "source")? } }
+        "fillRange" => { expect_step(json, ["target", "source"])?; .Fill { source: target_field(json, "source")? } }
+        "moveRange" => { expect_step(json, ["target", "source"])?; .Move { source: target_field(json, "source")? } }
+        "setColumnWidth" => { expect_step(json, ["target", "width"])?; .SetWidths { width: size_field(json, "width")? } }
+        "setRowHeight" => { expect_step(json, ["target", "height"])?; .SetHeights { height: size_field(json, "height")? } }
+        "setColumnsHidden" => { expect_step(json, ["target", "hidden"])?; .HideColumns { is_hidden: flag_field(json, "hidden")? } }
+        "setRowsHidden" => { expect_step(json, ["target", "hidden"])?; .HideRows { is_hidden: flag_field(json, "hidden")? } }
+        "setFreezePanes" => { expect_step(json, ["target", "rows", "columns"])?; .Freeze { rows: number_field(json, "rows")?, cols: number_field(json, "columns")? } }
+        "mergeCells" => { expect_step(json, ["target", "across"])?; .Merge { is_across: flag_or_off(json, "across")? } }
+        "unmergeCells" => { expect_step(json, ["target"])?; .Unmerge }
+        "setAutoFilter" => { expect_step(json, ["target", "enabled"])?; .Filter { is_on: flag_field(json, "enabled")? } }
+        "addTable" => read_new_table(json)?
+        "addConditionalFormat" => { expect_step(json, ["target", "rule"])?; .AddRule { rule: read_wanted_rule(json.get_view("rule") ?? fail bad("no rule"))? } }
+        "replaceText" => read_replacement(json)?
+        "insertRows" => { expect_step(json, ["target", "position"])?; .InsertRows { position: text_field(json, "position")? } }
+        "insertColumns" => { expect_step(json, ["target", "position"])?; .InsertColumns { position: text_field(json, "position")? } }
+        "deleteRows" => { expect_step(json, ["target"])?; .DeleteRows }
+        "deleteColumns" => { expect_step(json, ["target"])?; .DeleteColumns }
+        name => fail bad("unknown variant `$name`")
+    }
+}
+
+/// True or false, or false if nothing is said.
+fn flag_or_off(json: std.json.Value, key: str) -> bool fails { BadRequest } { if json.get_view(key) is .Some(_) { flag_field(json, key)? } else { false } }
+
+fn text_rows(json: std.json.Value, key: str) -> Vec<Vec<str>> fails { BadRequest } {
+    let rows: Vec<Vec<str>> = []
+    for row in list_field(json, key)? {
+        if !row.is_array() { fail bad("$key holds something else than lists") }
+        let texts: Vec<str> = []
+        for i in 0..row.len() { if row.at_view(i) is .Some(own) { texts.push(own.as_str() ?? fail bad("$key holds something else than texts")) } }
+        rows.push(texts)
+    }
+    rows
+}
+
+fn read_value_rows(json: std.json.Value) -> Vec<Vec<bloodsheet.edit.Content>> fails { BadRequest } {
+    let rows: Vec<Vec<bloodsheet.edit.Content>> = []
+    for row in list_field(json, "values")? {
+        if !row.is_array() { fail bad("values holds something else than lists") }
+        let values: Vec<bloodsheet.edit.Content> = []
+        for i in 0..row.len() { if row.at_view(i) is .Some(own) { values.push(read_value(own)?) } }
+        rows.push(values)
+    }
+    rows
+}
+
+fn read_origin(json: std.json.Value) -> Option<CopyOrigin> fails { BadRequest } {
+    let .Some(own) = json.get_view("copyFrom") else { return .None }
+    expect_object(own, ["sheetId", "row", "col", "a1"])?
+    .Some(CopyOrigin { sheet_id: text_field(own, "sheetId")?, row: signed_field(own, "row")?, col: signed_field(own, "col")?, a1: text_field(own, "a1")? })
+}
+
+fn signed_field(json: std.json.Value, key: str) -> i64 fails { BadRequest } {
+    let .Some(value) = json.get_view(key) else { fail bad("no $key") }
+    value.as_i64() ?? fail bad("$key isn't a whole number")
+}
+
+/// A format may be told by its name alone.
+fn read_step_format(json: std.json.Value) -> bloodsheet.edit.FormatChoice fails { BadRequest } {
+    if text_if(json, "format") is .Some(name) { return format_named(name)? }
+    read_choice(json)?
+}
+
+const PATCH_FLAGS: [str; 4] = ["bold", "italic", "underline", "strikethrough"]
+const PATCH_TEXTS: [str; 3] = ["fontFamily", "textColor", "fillColor"]
+
+/// Makes sure that a patch says things of the right kind.
+fn checked_patch(json: std.json.Value) -> std.json.Value fails { BadRequest } {
+    let .Some(patch) = json.get_view("patch") else { fail bad("no patch") }
+    expect_object(patch, ["bold", "italic", "underline", "strikethrough", "fontFamily", "fontSize", "textColor", "fillColor", "border", "horizontalAlignment", "verticalAlignment", "textWrapping", "clear"])?
+    for name in PATCH_FLAGS { let _ = strict_flag_if(patch, name)? }
+    for name in PATCH_TEXTS { let _ = strict_text_if(patch, name)? }
+    if field_if(patch, "fontSize") is .Some(size) && size.as_f64() is .None { fail bad("fontSize isn't a number") }
+    check_word_if(patch, "horizontalAlignment", ["left", "center", "right"])?
+    check_word_if(patch, "verticalAlignment", ["top", "middle", "bottom"])?
+    check_word_if(patch, "textWrapping", ["overflow", "wrap", "clip"])?
+    if patch.get_view("clear") is .Some(_) { for name in texts_field(patch, "clear")? { let _ = property_named(name)? } }
+    if field_if(patch, "border") is .Some(border) {
+        expect_object(border, ["preset", "style", "color"])?
+        check_word_if(border, "preset", ["all", "inner", "horizontal", "vertical", "outer", "left", "top", "right", "bottom", "none"])?
+        check_word_if(border, "style", ["solid", "dashed", "dotted", "double"])?
+        let _ = strict_text_if(border, "color")?
+    }
+    patch.to_owned()
+}
+
+fn check_word_if(json: std.json.Value, key: str, words: [str]) fails { BadRequest } { if strict_text_if(json, key)? is .Some(word) && !is_known_field(words, word) { fail bad("unknown variant `$word`") } }
+
+/// The parts of a look that a patch changes.
+fn patched_properties(patch: std.json.Value) -> Vec<bloodsheet.edit.Property> fails { BadRequest } {
+    let changed: Vec<bloodsheet.edit.Property> = []
+    let .Object { keys, .. } = patch else { return changed }
+    for i in 0..keys.len() { if keys[i] != "clear" && field_if(patch, keys[i]) is .Some(_) { changed.push(if keys[i] == "border" { .Borders } else { property_named(keys[i])? }) } }
+    if patch.get_view("clear") is .Some(_) { for name in texts_field(patch, "clear")? { changed.push(property_named(name)?) } }
+    changed
+}
+
+fn read_new_table(json: std.json.Value) -> Operation fails { BadRequest } {
+    expect_step(json, ["target", "name", "headerRow", "totalsRow", "style"])?
+    let has_header = json.get_view("headerRow") is .None || flag_field(json, "headerRow")?
+    let style: Option<str> = if json.get_view("style") is .Some(_) { strict_text_if(json, "style")? } else { .Some(USUAL_TABLE_STYLE) }
+    .AddTable { name: text_field(json, "name")?, style, has_header, has_totals: flag_or_off(json, "totalsRow")? }
+}
+
+fn read_wanted_rule(json: std.json.Value) -> WantedRule fails { BadRequest } {
+    expect_object(json, ["type", "operator", "formulas", "format"])?
+    let .Some(format) = json.get_view("format") else { fail bad("no format") }
+    if !format.is_object() { fail bad("format isn't an object") }
+    let color = strict_text_if(format, "fontColor")?
+    let fill = strict_text_if(format, "fill")?
+    let look = bloodsheet.edit.RuleLook { text_color: rule_color(color), fill: rule_color(fill), is_bold: strict_flag_if(format, "bold")?, is_italic: strict_flag_if(format, "italic")? }
+    WantedRule {
+        kind: text_field(json, "type")?, operator: strict_text_if(json, "operator")?, formulas: texts_field(json, "formulas")?, look
+        has_bad_color: (color is .Some(_) && look.text_color is .None) || (fill is .Some(_) && look.fill is .None)
+    }
+}
+
+/// Rules have to write their colors with the number sign.
+fn rule_color(text: Option<str>) -> Option<u32> {
+    let own = text?
+    if own.starts_with("#") { hex_color(own) } else { .None }
+}
+
+fn read_replacement(json: std.json.Value) -> Operation fails { BadRequest } {
+    expect_step(json, ["target", "query", "replacement", "entireCell", "lookIn", "matchCase", "within"])?
+    .Replace { replacement: Replacement {
+        query: text_field(json, "query")?, text: text_field(json, "replacement")?, is_whole: flag_or_off(json, "entireCell")?, is_exact: flag_or_off(json, "matchCase")?
+        looks_in_formulas: json.get_view("lookIn") is .Some(_) && known_word(json, "lookIn", [(false, "values"), (true, "formulas")])?
+        is_everywhere: json.get_view("within") is .Some(_) && known_word(json, "within", [(false, "sheet"), (true, "workbook")])?
+    } }
+}

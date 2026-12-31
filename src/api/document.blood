@@ -109,8 +109,7 @@ pub fn Document.call(mut d: Document, call: Call, now: f64) -> str fails { BadRe
         "listDefinedNamesJson" => d.defined_names(call.json(1)?)?
         "conditionalFormatsJson" => d.conditional_formats(call.whole(1)?)?
         "calculationStatusJson" => d.calculation_status()
-        "readCellsJson" => d.read_cells(call.json(1)?)?
-        "findTextJson" => d.find_text(call.json(1)?)?
+        "readCellsJson" | "findTextJson" | "validateEditsJson" | "applyEditsJson" => d.answer_program(call)?
         "editCellJson" => d.edit_cell(call.json(1)?)?
         "editCellsJson" => d.edit_cells(call.json(1)?)?
         "applyOpsJson" => d.apply_edits(call.json(1)?)?
@@ -131,6 +130,18 @@ pub fn Document.call(mut d: Document, call: Call, now: f64) -> str fails { BadRe
         "translateFormulasJson" => translate_formulas(call.json(1)?)?
         "documentVersion" => "\"${d.version()}\""
         name => fail bad("there is no call $name")
+    }
+}
+
+/// The calls that are made for programs, which are told in a uniform way if something is wrong.
+fn Document.answer_program(mut d: Document, call: Call) -> str fails { BadRequest } {
+    if call.text(1)?.len() > MOST_REQUEST_BYTES { return d.refused(refuse("limit-exceeded", "a request carries at most $MOST_REQUEST_BYTES bytes")) }
+    let request = call.json(1)?
+    match call.name() {
+        "readCellsJson" => d.read_cells(request)?
+        "findTextJson" => d.find_text(request)?
+        "validateEditsJson" => d.validate_edits(request)?
+        _ => d.apply_batch(request)?
     }
 }
 

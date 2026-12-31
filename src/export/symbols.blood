@@ -132,7 +132,7 @@ fn meaning_if(font: Option<str>, text: str) -> Option<str> {
 
 /// What a cell's text means where it is in a font of pictures. None if none of it is.
 /// `has_runs` tells whether any text of the workbook has letters that look different.
-fn symbols_shown(book: bloodsheet.model.Workbook, cell: bloodsheet.model.Cell, shown: bloodsheet.format.Shown, has_runs: bool) -> Option<str> {
+pub fn symbols_shown(book: bloodsheet.model.Workbook, cell: bloodsheet.model.Cell, shown: bloodsheet.format.Shown, has_runs: bool) -> Option<str> {
     let .Text { id } = cell.value else { return .None }
     let text = book.texts[id.to_u64()]
     let style = book.styles.own_style(cell.style)

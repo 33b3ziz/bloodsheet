@@ -1,0 +1,45 @@
+/// Batches of changes. `parity/calls.mjs` compares this with another engine.
+namespace bloodsheet
+
+/// Makes `steps`, with single quotes for double ones, if the workbook has the version `expected`.
+fn batch_answer(mut document: bloodsheet.api.Document, call: str, expected: str, steps: str) -> str fails { bloodsheet.api.BadRequest, std.json.Bad } {
+    let request = "{\"expectVersion\":\"$expected\",\"steps\":[${steps.replace("'", "\"")}]}"
+    answer(mut document, "[\"$call\",${std.json.encode(request)}]")?
+}
+
+const TYPE_SEVEN: str = "{'op':'setCellInputs','inputs':[['7']],'target':{'sheetId':'sheet:0','range':{'kind':'a1','a1':'D4'}}}"
+const READ_D4: str = "[\"readCellsJson\",\"{\\\"ranges\\\":[{\\\"sheetId\\\":\\\"sheet:0\\\",\\\"range\\\":{\\\"kind\\\":\\\"a1\\\",\\\"a1\\\":\\\"D4\\\"}}]}\"]"
+
+test "looking at a batch changes nothing" {
+    let document = chart_document()?
+    let preview = batch_answer(mut document, "validateEditsJson", "test-0", TYPE_SEVEN)?
+    assert preview.contains("\"wouldApply\":true")
+    assert preview.contains("\"changedCellCount\":1")
+    assert !answer(mut document, READ_D4)?.contains("\"displayText\":\"7\"")
+}
+
+test "a batch is made, and taken back in one go" {
+    let document = chart_document()?
+    let receipt = batch_answer(mut document, "applyEditsJson", "test-0", "$TYPE_SEVEN,{'op':'patchStyle','patch':{'bold':true},'target':{'sheetId':'sheet:0','range':{'kind':'a1','a1':'D4:E5'}}}")?
+    assert receipt.contains("\"applied\":true")
+    assert receipt.contains("\"version\":\"test-1\"")
+    assert answer(mut document, READ_D4)?.contains("\"displayText\":\"7\"")
+    let _ = answer(mut document, "[\"undoJson\"]")?
+    assert !answer(mut document, READ_D4)?.contains("\"displayText\":\"7\"")
+    assert answer(mut document, "[\"historyStateJson\"]")?.contains("\"undoDepth\":0")
+}
+
+test "nothing of a batch is made if one step can't be" {
+    let document = chart_document()?
+    let guarded = "{'op':'setCellValues','values':[[{'kind':'empty'}]],'target':{'sheetId':'sheet:0','range':{'kind':'a1','a1':'E9'}},'expect':{'cells':[[{'displayText':'nope'}]]}}"
+    let refusal = batch_answer(mut document, "applyEditsJson", "test-0", "$TYPE_SEVEN,$guarded")?
+    assert refusal.contains("\"code\":\"content-mismatch\"")
+    assert refusal.contains("\"stepIndex\":1")
+    assert !answer(mut document, READ_D4)?.contains("\"displayText\":\"7\"")
+}
+
+test "steps that write the same cells, and batches for another version, are refused" {
+    let document = chart_document()?
+    assert batch_answer(mut document, "applyEditsJson", "test-0", "$TYPE_SEVEN,$TYPE_SEVEN")?.contains("\"conflictingStepIndex\":0")
+    assert batch_answer(mut document, "applyEditsJson", "test-9", TYPE_SEVEN)?.contains("\"code\":\"stale-version\"")
+}

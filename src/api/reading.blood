@@ -7,6 +7,10 @@ pub struct Refusal {
     pub code: str
     pub reason: str
     pub target: Option<Target> = .None
+    /// Which step of a batch it is about.
+    pub step: Option<u32> = .None
+    /// An earlier step that it can't be made together with.
+    pub rival: Option<u32> = .None
 }
 
 /// Cells as a request names them.
@@ -23,11 +27,12 @@ pub enum TargetPlace {
 fn refuse(code: str, move reason: str) -> Refusal { Refusal { code: code.clone(), reason } }
 
 fn read_target(json: std.json.Value) -> Target fails { BadRequest } {
+    expect_object(json, ["sheetId", "range"])?
     let sheet_id = text_field(json, "sheetId")?
     let .Some(range) = json.get_view("range") else { fail bad("no range") }
     let place: TargetPlace = match text_field(range, "kind")? {
-        "a1" => .A1 { text: text_field(range, "a1")? }
-        "rowCol" => .Corners { start: corner_field(range, "start")?, end: corner_field(range, "end")? }
+        "a1" => { expect_object(range, ["kind", "a1"])?; .A1 { text: text_field(range, "a1")? } }
+        "rowCol" => { expect_object(range, ["kind", "start", "end"])?; .Corners { start: corner_field(range, "start")?, end: corner_field(range, "end")? } }
         kind => fail bad("an unknown kind of range $kind")
     }
     Target { sheet_id, place }
@@ -35,6 +40,7 @@ fn read_target(json: std.json.Value) -> Target fails { BadRequest } {
 
 fn corner_field(json: std.json.Value, key: str) -> (u32, u32) fails { BadRequest } {
     let .Some(own) = json.get_view(key) else { fail bad("no $key") }
+    expect_object(own, ["row", "col"])?
     (whole_field(own, "row")?, whole_field(own, "col")?)
 }
 
@@ -124,6 +130,8 @@ fn Document.refused(d: Document, refusal: Refusal) -> str {
     json.key("code"); json.text(refusal.code)
     json.key("message"); json.text(refusal.reason)
     if refusal.target is .Some(target) { json.key("target"); json.target(target) }
+    if refusal.step is .Some(index) { json.key("stepIndex"); json.whole(index) }
+    if refusal.rival is .Some(index) { json.key("conflictingStepIndex"); json.whole(index) }
     json.close('}')
     json.close('}')
     json.text_of()
@@ -237,11 +245,14 @@ fn JsonWriter.sheet_entries(mut json: JsonWriter, book: bloodsheet.model.Workboo
 
 const MOST_CELLS_TOLD: u64 = 10_000
 
-fn JsonWriter.places(mut json: JsonWriter, places: Vec<bloodsheet.calc.CellPlace>) {
+/// The first of `places`, as far as anyone would read them.
+fn JsonWriter.places(mut json: JsonWriter, places: Vec<bloodsheet.calc.CellPlace>) { if places.len() > MOST_CELLS_TOLD { json.all_places([places[i] for i in 0..MOST_CELLS_TOLD]) } else { json.all_places(places) } }
+
+fn JsonWriter.all_places(mut json: JsonWriter, places: Vec<bloodsheet.calc.CellPlace>) {
     json.open('[')
-    for i in 0..std.num.min(places.len(), MOST_CELLS_TOLD) {
+    for place in places {
         json.open('{')
-        json.cell_target(places[i].sheet, bloodsheet.model.CellRef { row: places[i].row, col: places[i].col })
+        json.cell_target(place.sheet, bloodsheet.model.CellRef { row: place.row, col: place.col })
         json.close('}')
     }
     json.close(']')

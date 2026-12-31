@@ -103,10 +103,15 @@ pub fn Session.can_undo(s: Session) -> bool { s.undo_steps.len() > 0 }
 pub fn Session.can_redo(s: Session) -> bool { s.redo_steps.len() > 0 }
 
 /// Makes all of `edits`, or none if one of them can't be made. They are taken back together.
-pub fn Session.apply(mut s: Session, edits: Vec<Edit>) fails { BadEdit } {
+pub fn Session.apply(mut s: Session, edits: Vec<Edit>) fails { BadEdit } { s.apply_under(edits, .Respected)? }
+
+pub fn Session.apply_under(mut s: Session, edits: Vec<Edit>, protection: Protection) fails { BadEdit } {
     let ends = s.used_ends()
     let steps: Vec<Restore> = []
-    try { for edit in edits { s.make(edit, mut steps)? } } catch { BadEdit { reason } => {
+    try { for edit in edits {
+        if protection == .Respected { s.check_allowed(edit)? }
+        s.make(edit, mut steps)?
+    } } catch { BadEdit { reason } => {
         let _ = s.put_back(steps)
         fail BadEdit { reason }
     } }

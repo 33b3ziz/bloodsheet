@@ -1,5 +1,6 @@
 // Random calls of the API.
 import { INPUTS, a1 as rangeName, changeMaker } from './random-edits.mjs'
+import { BatchMaker } from './random-batches.mjs'
 import { letters } from './random.mjs'
 
 const MOST_ROWS = 1_048_576
@@ -24,6 +25,7 @@ export class CallMaker {
     this.names = JSON.parse(book.sheetInfoJson()).sheetNames
     this.changes = changeMaker(random, { only: process.env.CHANGES?.split(',') })
     this.charts = Array.from({ length: this.sheets }, (_, sheet) => JSON.parse(book.chartsJson(sheet)))
+    this.batches = new BatchMaker(this)
     this.words = ['a', 'e', '1', '0', '.', 'er', 'TRUE', '#', ' ']
   }
 
@@ -258,6 +260,7 @@ export class CallMaker {
       patchRangeStyleJson: () => [json({ sheet: this.sheet(), range: this.range(), patch: this.changes.patch(), ...this.protection() })],
       setRangeNumberFormatJson: () => [json({ sheet: this.sheet(), range: this.range(), format: this.changes.format(), ...this.protection() })],
       applyFormatJson: () => [json({ sheet: this.sheet(), range: this.range(), format: this.copiedLooks(), ...this.protection() })],
+      applyEditsJson: () => [this.batches.batch(this.happens(0.02))],
       undoJson: () => [],
       redoJson: () => [],
       setActiveSheet: () => [this.random.whole(this.sheets)],
@@ -290,6 +293,7 @@ export class CallMaker {
       conditionalFormatsJson: () => [this.sheet()],
       calculationStatusJson: () => [],
       readCellsJson: () => [json({ ranges: [this.target(), ...(this.happens(0.3) ? [this.target()] : [])], ...(this.happens(0.4) ? { include: ['input'] } : {}) })],
+      validateEditsJson: () => [this.batches.batch(true)],
       findTextJson: () => [json(this.found())],
       exportStructuredJson: () => [json(this.exportOptions())],
       exportMarkdownJson: () => [json(this.exportOptions()), json(this.markdownOptions())],

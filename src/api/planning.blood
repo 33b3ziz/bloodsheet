@@ -1,0 +1,400 @@
+/// Works out what each step of a batch does, against the workbook as it is before any of them.
+namespace bloodsheet.api
+
+const MOST_BATCH_CELLS: u64 = 100_000
+const MOST_BATCH_TEXT: u64 = 1_048_576
+const MOST_MERGES: u64 = 4_096
+
+/// When a step is made. Contents come first, and the layout of the sheet last.
+@derive(Copy, Eq)
+enum Turn {
+    Contents
+    Formats
+    Looks
+    CopiedLooks
+    Layout
+}
+
+const TURNS: [Turn; 5] = [Turn.Contents, Turn.Formats, Turn.Looks, Turn.CopiedLooks, Turn.Layout]
+
+struct Planned {
+    /// Where it is. None for steps about the whole workbook.
+    found: Option<Found>
+    target: Target
+    claims: Claims
+    turn: Turn
+    work: bloodsheet.edit.Work = .Nothing
+    /// A patch that is only looked at once it is its turn.
+    patch: Option<std.json.Value> = .None
+    stats: Option<ReplaceStats> = .None
+}
+
+/// What a batch comes to while its steps are gone through.
+struct Planner {
+    protection: bloodsheet.edit.Protection
+    shadowed: bloodsheet.formula.ShadowedFunctions
+    visits: u64 = 0
+    /// The cells that looks are taken from.
+    sources: u64 = 0
+    text: u64 = 0
+    steps: Vec<Planned> = []
+}
+
+fn refused_step(target: Target, code: str, move reason: str) -> Refusal { Refusal { code: code.clone(), reason, target: .Some(target.clone()) } }
+
+fn too_many_cells(target: Target) -> Refusal { refused_step(target, "limit-exceeded", "a batch addresses at most $MOST_BATCH_CELLS target and guard cells") }
+
+fn Planner.note_text(mut planner: Planner, length: u64, target: Target) fails { Refusal } {
+    planner.text += length
+    if planner.text > MOST_BATCH_TEXT { fail refused_step(target, "limit-exceeded", "a batch carries at most $MOST_BATCH_TEXT UTF-16 units of text") }
+}
+
+fn Found.rows(found: Found) -> u64 { (found.range.end.row - found.range.start.row + 1).to_u64() }
+
+fn Found.cols(found: Found) -> u64 { (found.range.end.col - found.range.start.col + 1).to_u64() }
+
+fn Found.target(found: Found) -> Target { Target { sheet_id: sheet_key(found.sheet), place: .A1 { text: found.range.a1() } } }
+
+/// The cell in row `row` and column `col` of a range.
+fn Found.at(found: Found, row: u64, col: u64) -> bloodsheet.model.CellRef { bloodsheet.model.CellRef { row: found.range.start.row + row.to_u32(), col: found.range.start.col + col.to_u32() } }
+
+fn Found.fits<T>(found: Found, rows: Vec<Vec<T>>) -> bool {
+    if rows.len() != found.rows() { return false }
+    for i in 0..rows.len() { if rows[i].len() != found.cols() { return false } }
+    true
+}
+
+fn Document.plan_step(mut d: Document, mut planner: Planner, step: BatchStep, index: u32) -> Planned fails { Refusal } {
+    let target = step.target
+    if step.operation is .SetName { .. } | .RemoveName { .. } { return d.plan_name(step)? }
+    if step.operation is .Move { source } { return d.plan_move(planner, step, source)? }
+    let found = d.find(target)?
+    let claims = try { step.operation.claims()? } catch { BadRequest { reason } => { fail refused_step(target, "invalid-step", reason) } }
+    if step.operation is .Fill { source } { claims.source = .Some(d.fill_source(source, found, target)?) }
+    let is_replacing = step.operation is .Replace { .. }
+    let has_layout = claims.layout is .Some(_)
+    if step.guards is .Some(_) && (is_replacing || has_layout) { fail refused_step(target, "invalid-step", if has_layout { "layout steps take no expect guards" } else { "replaceText takes no expect guards" }) }
+    if !is_replacing && !has_layout {
+        planner.visits += found.range.area() * (if step.guards is .Some(_) { 2 } else { 1 })
+        if planner.visits > MOST_BATCH_CELLS { fail too_many_cells(target) }
+    }
+    d.check_open(planner.protection, step, found, claims)?
+    check_shape(step, found)?
+    planner.note_text(guards_length(step) + d.text_in(step.operation, found, claims), target)?
+    if step.guards is .Some(guards) { check_guard_shape(guards, found, target)? }
+    if step.operation is .SetFormulas { formulas, origin: .None } {
+        for i in 0..formulas.len() { for j in 0..formulas[i].len() { check_formula_source(formulas[i][j], found.at(i, j), target)? } }
+    }
+    for i in 0..planner.steps.len() {
+        let earlier = planner.steps[i]
+        let .Some(own) = earlier.found else { continue }
+        if own.sheet != found.sheet || !earlier.claims.conflicts(claims, own.range, found.range) { continue }
+        let refusal = refused_step(target, "overlapping-steps", "step $index writes what step $i already writes in the same ${if has_layout { "layout" } else { "cells" }}")
+        refusal.rival = .Some(i.to_u32())
+        fail refusal
+    }
+    if !is_replacing && !has_layout && !(step.operation is .Fill { .. } | .CopyLooks { .. }) {
+        if write_lock(d.session.book.sheets[found.sheet.to_u64()], found.range) is .Some(lock) { fail refused_step(target, "locked-target", "${lock.0.a1()} ${lock.1}") }
+    }
+    if step.guards is .Some(guards) { d.check_guards(planner, guards, found, target)? }
+    d.plan_work(mut planner, step, found, claims)?
+}
+
+fn Document.fill_source(d: Document, source: Target, found: Found, target: Target) -> bloodsheet.model.CellRange fails { Refusal } {
+    let own = d.find(source)?
+    if own.sheet != found.sheet { fail refused_step(target, "invalid-step", "fill source and target must be on the same sheet") }
+    try { bloodsheet.edit.check_fill_shape(own.range, found.range)? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_step(target, "invalid-step", reason) } }
+    own.range
+}
+
+/// Whether the sheet lets a step do what it does.
+fn Document.check_open(d: Document, protection: bloodsheet.edit.Protection, step: BatchStep, found: Found, claims: Claims) fails { Refusal } {
+    let sheet = d.session.book.sheets[found.sheet.to_u64()]
+    if sheet.facts.kind != .Worksheet {
+        if step.operation is .Replace { replacement } && replacement.is_everywhere { return }
+        fail refused_step(step.target, "unsupported", "sheet ${bloodsheet.model.quoted(sheet.name)} is not a worksheet")
+    }
+    if step.operation is .Replace { .. } | .Freeze { .. } { return }
+    if protection == .Ignored || !sheet.facts.is_protected() { return }
+    if claims.has_content {
+        try { d.session.check_writable(found.sheet, found.range, claims.source)? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_step(step.target, "locked-target", reason) } }
+        return
+    }
+    let action = match step.operation {
+        .ChangeFormat { .. } | .ChangeLook { .. } | .CopyLooks { .. } => "formatCells"
+        .SetWidths { .. } | .HideColumns { .. } => "formatColumns"
+        .SetHeights { .. } | .HideRows { .. } => "formatRows"
+        .Filter { .. } => "autoFilter"
+        _ => ""
+    }
+    if sheet.facts.forbids(action) { fail refused_step(step.target, "locked-target", "sheet ${bloodsheet.model.quoted(sheet.name)} is protected") }
+}
+
+fn check_shape(step: BatchStep, found: Found) fails { Refusal } {
+    let size = "the values must be ${found.rows()} rows of ${found.cols()} cells"
+    match step.operation {
+        .Enter { inputs: rows, .. } | .SetFormulas { formulas: rows, .. } => { if !found.fits(rows) { fail refused_step(step.target, "invalid-step", "$size, one per target cell") } }
+        .SetValues { values } => { if !found.fits(values) { fail refused_step(step.target, "invalid-step", size) } }
+        .Replace { replacement } => { if replacement.query == "" { fail refused_step(step.target, "invalid-step", "a replaceText query cannot be empty") } }
+        .ChangeFormat { choice } => { if choice is .Own { code } && code == "" { fail refused_step(step.target, "invalid-step", "a custom number format needs a pattern") } }
+        _ => ()
+    }
+}
+
+fn check_guard_shape(guards: Vec<Vec<CellGuard>>, found: Found, target: Target) fails { Refusal } {
+    if !found.fits(guards) { fail refused_step(target, "invalid-step", "the guard must be ${found.rows()} rows of ${found.cols()} cells, one per target cell") }
+}
+
+fn content_length(content: bloodsheet.edit.Content) -> u64 { if content is .Text { text } { utf16_length(text) } else { 0 } }
+
+fn guards_length(step: BatchStep) -> u64 {
+    let .Some(guards) = step.guards else { return 0 }
+    let length: u64 = 0
+    for row in guards {
+        for guard in row {
+            length += utf16_length(guard.text ?? "")
+            if guard.formula is .Some(formula) && formula is .Some(own) { length += utf16_length(own) }
+            if guard.value is .Some(value) { length += content_length(value) }
+        }
+    }
+    length
+}
+
+/// How much text a step brings along.
+fn Document.text_in(d: Document, operation: Operation, found: Found, claims: Claims) -> u64 {
+    let length: u64 = 0
+    match operation {
+        .Enter { inputs: rows, .. } | .SetFormulas { formulas: rows, .. } => { for row in rows { for text in row { length += utf16_length(text) } } }
+        .SetValues { values } => { for row in values { for value in row { length += content_length(value) } } }
+        .Replace { replacement } => { length = utf16_length(replacement.query) + utf16_length(replacement.text) }
+        .AddRule { rule } => { for formula in rule.formulas { length += utf16_length(formula) } }
+        .Fill { .. } => { if claims.source is .Some(source) { length = d.filled_length(found, source) } }
+        _ => ()
+    }
+    length
+}
+
+fn Document.cell_length(d: Document, cell: bloodsheet.model.Cell) -> u64 {
+    let length = if cell.value is .Text { id } { utf16_length(d.session.book.texts[id.to_u64()]) } else { 0 }
+    if cell.formula is .Some(id) { length + utf16_length(d.session.book.formulas[id.to_u64()]) } else { length }
+}
+
+fn Document.filled_length(d: Document, found: Found, source: bloodsheet.model.CellRange) -> u64 {
+    let length: u64 = 0
+    let rows = source.end.row - source.start.row + 1
+    let cols = source.end.col - source.start.col + 1
+    for (at, cell) in cells_within(d.session.book.sheets[found.sheet.to_u64()], source) {
+        let copies = ((found.range.end.row - at.row) / rows + 1).to_u64() * ((found.range.end.col - at.col) / cols + 1).to_u64() - 1
+        length += copies * d.cell_length(cell)
+    }
+    length
+}
+
+fn check_formula_source(source: str, at: bloodsheet.model.CellRef, target: Target) fails { Refusal } {
+    let problem = if source == "" { "is empty" } else if source.starts_with("=") { "starts with `=`; pass the source without it" }
+        else if source.len() > LONGEST_TRANSLATED { "exceeds the formula length limit" } else if !bloodsheet.calc.is_formula(source) { "does not parse" } else { return }
+    fail refused_step(target, "invalid-step", "the formula for ${at.a1()} $problem")
+}
+
+/// Whether the cells are what the step says they have to be.
+fn Document.check_guards(mut d: Document, planner: Planner, guards: Vec<Vec<CellGuard>>, found: Found, target: Target) fails { Refusal } {
+    for i in 0..guards.len() {
+        for j in 0..guards[i].len() {
+            let at = found.at(i, j)
+            if d.mismatch(planner.shadowed, guards[i][j], found.sheet, at) is .Some(part) { fail refused_step(target, "content-mismatch", "the $part of ${at.a1()} does not match its guard") }
+        }
+    }
+}
+
+/// What of a cell isn't as `guard` has it.
+fn Document.mismatch(mut d: Document, shadowed: bloodsheet.formula.ShadowedFunctions, guard: CellGuard, sheet: u32, at: bloodsheet.model.CellRef) -> Option<str> {
+    let found = d.session.book.sheets[sheet.to_u64()].cell(at.row, at.col)
+    let cell = found ?? bloodsheet.model.Cell { col: at.col }
+    if guard.value is .Some(value) && !d.holds(cell.value, value) { return .Some("value") }
+    if guard.formula is .Some(wanted) {
+        let shown: Option<str> = if cell.formula is .Some(id) { .Some(bloodsheet.formula.shown_formula(d.session.book.formulas[id.to_u64()], shadowed, .Some(sheet))) } else { .None }
+        let own: Option<str> = if wanted is .Some(formula) { .Some(bloodsheet.formula.shown_formula(formula, shadowed, .Some(sheet))) } else { .None }
+        if shown != own { return .Some("formula") }
+    }
+    let .Some(text) = guard.text else { return .None }
+    if found is .None { return if text == "" { .None } else { .Some("display text") } }
+    let shown = d.display.shown(d.session.book, cell.value, d.session.book.styles.format_id(cell.style))
+    if shown.text == text { return .None }
+    let has_runs = d.session.book.rich_texts.len() + d.session.book.odd_texts.len() > 0
+    if bloodsheet.export.symbols_shown(d.session.book, cell, shown, has_runs) == .Some(text.clone()) { .None } else { .Some("display text") }
+}
+
+fn Document.holds(d: Document, value: bloodsheet.model.Value, wanted: bloodsheet.edit.Content) -> bool {
+    match wanted {
+        .Empty => value is .Empty
+        .Number { value: number } => value == .Number { value: number }
+        .Text { text } => if value is .Text { id } { d.session.book.texts[id.to_u64()] == text } else { false }
+        .Bool { value: is_true } => value == .Bool { value: is_true }
+        .Error { kind } => value == .Error { kind }
+    }
+}
+
+/// What a step does, now that nothing speaks against it.
+fn Document.plan_work(mut d: Document, mut planner: Planner, step: BatchStep, found: Found, move claims: Claims) -> Planned fails { Refusal } {
+    let planned = Planned { found: .Some(found), target: found.target(), claims, turn: .Contents }
+    let sheet = found.sheet
+    match step.operation {
+        .Enter { inputs, origin } => { planned.work = d.plan_inputs(inputs, origin, found, step.target)? }
+        .SetValues { values } => { planned.work = d.plan_values(values, found, step.target)? }
+        .SetFormulas { formulas, origin } => { planned.work = d.plan_formulas(formulas, origin, found, step.target)? }
+        .Replace { replacement } => {
+            let (cells, stats) = d.plan_replace(mut planner, replacement, found, step.target)?
+            planned.work = .Write { sheet, cells }
+            planned.stats = .Some(stats)
+        }
+        .Fill { .. } => { planned.work = d.plan_fill(planner.protection, found, planned.claims, step.target)? }
+        .ChangeFormat { choice } => {
+            planned.turn = .Formats
+            planned.work = .Make { edits: [.ChangeFormat { sheet, range: found.range, choice: choice.clone() }] }
+        }
+        .ChangeLook { patch } => {
+            planned.turn = .Looks
+            if planned.claims.looks.len() > 0 { planned.patch = .Some(patch.clone()) }
+        }
+        .CopyLooks { source } => {
+            planned.turn = .CopiedLooks
+            planned.work = .Make { edits: [.CopyLooks { sheet, range: found.range, looks: d.looks_to_copy(mut planner, source)? }] }
+        }
+        _ => {
+            planned.turn = .Layout
+            planned.work = .Make { edits: d.plan_layout(mut planner, step, found)? }
+        }
+    }
+    planned
+}
+
+fn Document.looks_to_copy(d: Document, mut planner: Planner, source: Target) -> bloodsheet.edit.CopiedLooks fails { Refusal } {
+    let from = d.find(source)?
+    planner.sources += from.range.area()
+    if planner.sources > MOST_BATCH_CELLS { fail refused_step(source, "limit-exceeded", "a batch captures at most $MOST_BATCH_CELLS source cells") }
+    let sheet = d.session.book.sheets[from.sheet.to_u64()]
+    if sheet.facts.kind != .Worksheet { fail refused_step(source, "unsupported", "sheet ${bloodsheet.model.quoted(sheet.name)} is not a worksheet") }
+    d.session.copied_looks(from.sheet, from.range)
+}
+
+/// The cell that formulas come from, if they come from one.
+fn Document.origin_of(d: Document, origin: Option<CopyOrigin>, target: Target) -> Option<bloodsheet.model.CellRef> fails { Refusal } {
+    let .Some(own) = origin else { return .None }
+    if d.sheet_with_id(own.sheet_id) is .None { fail Refusal { target: .Some(Target { sheet_id: own.sheet_id.clone(), place: .A1 { text: own.a1.clone() } }), ..no_such_sheet(own.sheet_id) } }
+    if own.row < 0 || own.row >= bloodsheet.model.MAX_ROWS.to_i64() || own.col < 0 || own.col >= bloodsheet.model.MAX_COLS.to_i64() { fail refused_step(target, "invalid-step", OUTSIDE_GRID.clone()) }
+    let at = bloodsheet.model.CellRef { row: own.row.to_u32(), col: own.col.to_u32() }
+    if plain_cell(own.a1) != .Some(at) { fail refused_step(target, "invalid-step", "copyFrom.a1 does not match its row and column") }
+    .Some(at)
+}
+
+const OUTSIDE_GRID: str = "the copy source is outside the grid"
+
+/// A formula as it is after its cell is copied from `origin` to the start of the target. That
+/// block of cells is copied as one, so `at` has to come from within the sheet as well.
+fn shifted_source(source: str, origin: bloodsheet.model.CellRef, found: Found, at: bloodsheet.model.CellRef, target: Target) -> str fails { Refusal } {
+    let start = found.range.start
+    if at.row - start.row >= bloodsheet.model.MAX_ROWS - origin.row || at.col - start.col >= bloodsheet.model.MAX_COLS - origin.col { fail refused_step(target, "invalid-step", OUTSIDE_GRID.clone()) }
+    try { translated(source, origin, start)? } catch { BadRequest { .. } => { fail refused_step(target, "invalid-step", "the formula for ${at.a1()} exceeds the formula length limit") } }
+}
+
+/// How a step says what is wrong with one of its cells.
+fn cell_problem(what: str, at: bloodsheet.model.CellRef, is_header: bool, reason: str) -> str { if is_header { reason.clone() } else { "the $what for ${at.a1()}: $reason" } }
+
+fn Document.plan_inputs(mut d: Document, inputs: Vec<Vec<str>>, origin: Option<CopyOrigin>, found: Found, target: Target) -> bloodsheet.edit.Work fails { Refusal } {
+    let from = d.origin_of(origin, target)?
+    let cells: Vec<(bloodsheet.model.CellRef, bloodsheet.edit.NewCell)> = []
+    for i in 0..inputs.len() {
+        for j in 0..inputs[i].len() {
+            let at = found.at(i, j)
+            let entry = bloodsheet.edit.Entry { at, text: inputs[i][j].clone() }
+            if from is .Some(own) && entry.text.starts_with("=") { entry = bloodsheet.edit.Entry { at, text: "=${shifted_source(entry.text[1..].clone(), own, found, at, target)?}", is_copied: true } }
+            let new = try { d.session.typed_cell(found.sheet, entry)? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_step(target, "invalid-step", cell_problem("input", at, d.session.is_header(found.sheet, at), reason)) } }
+            if d.session.is_new(found.sheet, at, new) { cells.push((at, new)) }
+        }
+    }
+    .Write { sheet: found.sheet, cells }
+}
+
+fn Document.plan_values(mut d: Document, values: Vec<Vec<bloodsheet.edit.Content>>, found: Found, target: Target) -> bloodsheet.edit.Work fails { Refusal } {
+    let cells: Vec<(bloodsheet.model.CellRef, bloodsheet.edit.NewCell)> = []
+    for i in 0..values.len() {
+        for j in 0..values[i].len() {
+            let at = found.at(i, j)
+            let new = try { d.session.valued_cell(found.sheet, at, values[i][j])? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_step(target, "invalid-step", "the value for ${at.a1()}: $reason") } }
+            if d.session.is_new(found.sheet, at, new) { cells.push((at, new)) }
+        }
+    }
+    .Write { sheet: found.sheet, cells }
+}
+
+fn Document.plan_formulas(mut d: Document, formulas: Vec<Vec<str>>, origin: Option<CopyOrigin>, found: Found, target: Target) -> bloodsheet.edit.Work fails { Refusal } {
+    let from = d.origin_of(origin, target)?
+    let cells: Vec<(bloodsheet.model.CellRef, bloodsheet.edit.NewCell)> = []
+    for i in 0..formulas.len() {
+        for j in 0..formulas[i].len() {
+            let at = found.at(i, j)
+            let source = formulas[i][j].clone()
+            if from is .Some(own) {
+                source = shifted_source(source, own, found, at, target)?
+                check_formula_source(source, at, target)?
+            }
+            let new = try { d.session.formula_cell(found.sheet, at, source, from is .Some(_))? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_step(target, "invalid-step", cell_problem("formula", at, d.session.is_header(found.sheet, at), reason)) } }
+            if d.session.is_new(found.sheet, at, new) { cells.push((at, new)) }
+        }
+    }
+    .Write { sheet: found.sheet, cells }
+}
+
+fn Document.plan_fill(mut d: Document, protection: bloodsheet.edit.Protection, found: Found, claims: Claims, target: Target) -> bloodsheet.edit.Work fails { Refusal } {
+    let .Some(source) = claims.source else { return .Nothing }
+    if protection == .Respected { try { d.session.check_fill(found.sheet, source, found.range)? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_step(target, "locked-target", reason) } } }
+    let cells = try { d.session.filled_cells(found.sheet, source, found.range)? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_step(target, "unsupported", reason) } }
+    .Place { sheet: found.sheet, cells }
+}
+
+fn Document.plan_name(d: Document, step: BatchStep) -> Planned fails { Refusal } {
+    let is_local = if step.operation is .SetName { is_local: own, .. } | .RemoveName { is_local: own, .. } { own } else { false }
+    let sheet: Option<u32> = if is_local { .Some((d.find(step.target)?).sheet) } else { .None }
+    if step.guards is .Some(_) { fail refused_step(step.target, "invalid-step", "defined-name edits take no expect guards") }
+    let edit: bloodsheet.edit.Edit = match step.operation {
+        .SetName { name, formula, is_hidden, .. } => .SetName { name: name.clone(), formula: formula.clone(), sheet, is_hidden }
+        .RemoveName { name, .. } => .RemoveName { name: name.clone(), sheet }
+        _ => fail refused_step(step.target, "invalid-step", "an edit step has no defined-name operation")
+    }
+    let name = if step.operation is .SetName { name: own, .. } | .RemoveName { name: own, .. } { own.clone() } else { "" }
+    if std.text.ascii_lower_str(name) == "_xlnm._filterdatabase" { fail refused_step(step.target, "unsupported", "_xlnm._FilterDatabase can only be edited through AutoFilter") }
+    Planned { found: .None, target: step.target.clone(), claims: Claims {}, turn: .Layout, work: .Make { edits: [edit] } }
+}
+
+fn Document.plan_move(mut d: Document, planner: Planner, step: BatchStep, source: Target) -> Planned fails { Refusal } {
+    let target = step.target
+    let .Some(from_sheet) = d.sheet_with_id(source.sheet_id) else { fail Refusal { target: .Some(source.clone()), ..no_such_sheet(source.sheet_id) } }
+    let .Some(sheet) = d.sheet_with_id(target.sheet_id) else { fail Refusal { target: .Some(target.clone()), ..no_such_sheet(target.sheet_id) } }
+    if from_sheet != sheet { fail refused_step(target, "invalid-step", "move source and target must be on the same sheet") }
+    let from = d.find(source)?
+    let found = d.find(target)?
+    if found.range.area() != 1 && (found.rows() != from.rows() || found.cols() != from.cols()) { fail refused_step(target, "invalid-step", "move target must be one cell or match the source dimensions") }
+    if d.session.book.sheets[sheet.to_u64()].facts.kind != .Worksheet { fail refused_step(target, "unsupported", "sheet $sheet is not an editable worksheet") }
+    if from.range.area() > MOST_BATCH_CELLS { fail refused_step(target, "limit-exceeded", "range ${from.rows()}x${from.cols()} exceeds the $MOST_BATCH_CELLS-cell copy cap") }
+    let start = found.range.start
+    let end = (start.row.to_u64() + from.rows(), start.col.to_u64() + from.cols())
+    if end.0 > bloodsheet.model.MAX_ROWS.to_u64() || end.1 > bloodsheet.model.MAX_COLS.to_u64() { fail refused_step(target, "invalid-step", "cell row ${end.0}, column ${end.1} is out of range") }
+    let to = bloodsheet.model.CellRange { start, end: found.at(from.rows() - 1, from.cols() - 1) }
+    if planner.protection == .Respected { try {
+        d.session.check_writable(sheet, from.range, .None)?
+        d.session.check_writable(sheet, to, .None)?
+    } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_step(target, "locked-target", reason) } } }
+    let shared = if shared_cells(from.range, to) is .Some(both) { both.area() } else { 0 }
+    if from.range.area() * 2 - shared + (if step.guards is .Some(_) { found.range.area() } else { 0 }) > MOST_BATCH_CELLS { fail too_many_cells(target) }
+    let length = guards_length(step)
+    for (_, cell) in cells_within(d.session.book.sheets[sheet.to_u64()], from.range) { length += d.cell_length(cell) }
+    let budget = Planner { protection: planner.protection, shadowed: planner.shadowed.clone() }
+    budget.note_text(length, target)?
+    if step.guards is .Some(guards) {
+        check_guard_shape(guards, found, target)?
+        d.check_guards(planner, guards, found, target)?
+    }
+    let edits: Vec<bloodsheet.edit.Edit> = [.MoveCells { sheet, source: from.range, target: start }]
+    try { d.session.check_edits(edits)? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_step(target, "unsupported", reason) } }
+    Planned { found: .Some(found), target: found.target(), claims: Claims { has_content: true }, turn: .Contents, work: .Make { edits } }
+}

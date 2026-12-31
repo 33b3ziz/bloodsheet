@@ -38,7 +38,7 @@ fn Session.check_unlocked(s: Session, sheet: u32, at: bloodsheet.model.CellRef) 
 }
 
 /// Whether all cells of `range` can be written into, apart from those in `spared`.
-fn Session.check_writable(s: Session, sheet: u32, range: bloodsheet.model.CellRange, spared: Option<bloodsheet.model.CellRange>) fails { BadEdit } {
+pub fn Session.check_writable(s: Session, sheet: u32, range: bloodsheet.model.CellRange, spared: Option<bloodsheet.model.CellRange>) fails { BadEdit } {
     if !s.book.sheets[sheet.to_u64()].facts.is_protected() { return }
     for row in range.start.row..=range.end.row {
         for col in range.start.col..=range.end.col {
@@ -97,7 +97,7 @@ fn Edit.worksheet(edit: Edit) -> Option<u32> {
 }
 
 /// Protection keeps rows, columns and tables from coming and going.
-fn Session.check_allowed(s: Session, edit: Edit) fails { BadEdit } {
+pub fn Session.check_allowed(s: Session, edit: Edit) fails { BadEdit } {
     let .Some(sheet) = edit.worksheet() else { return }
     s.check_worksheet(sheet)?
     let (action, doing) = match edit {

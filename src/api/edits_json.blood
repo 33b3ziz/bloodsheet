@@ -140,17 +140,20 @@ priv fn read_shift(json: std.json.Value, is_row: bool, is_insert: bool) -> blood
 
 fn read_cell_edit(json: std.json.Value) -> bloodsheet.edit.Edit fails { BadRequest } {
     let .Some(cell) = json.get_view("cell") else { fail bad("no cell") }
-    let content: bloodsheet.edit.Content = .Empty
-    if cell.get_view("value") is .Some(value) {
-        content = match text_field(value, "kind")? {
-            "number" => .Number { value: number_if(value, "value") ?? fail bad("no value") }
-            "text" => .Text { text: text_field(value, "value")? }
-            "bool" => .Bool { value: flag_if(value, "value") ?? false }
-            "error" => .Error { kind: bloodsheet.model.ErrorKind.parse(text_field(value, "value")?) ?? fail bad("an unknown error") }
-            _ => .Empty
-        }
-    }
+    let content: bloodsheet.edit.Content = if cell.get_view("value") is .Some(value) { read_value(value)? } else { .Empty }
     .SetCell { sheet: whole_field(json, "sheet")?, at: cell_field(json, "at")?, content, formula: text_if(cell, "formula"), style: whole_or_none(cell, "style") }
+}
+
+/// What a cell holds.
+fn read_value(json: std.json.Value) -> bloodsheet.edit.Content fails { BadRequest } {
+    match text_field(json, "kind")? {
+        "number" => .Number { value: number_if(json, "value") ?? fail bad("no value") }
+        "text" => .Text { text: text_field(json, "value")? }
+        "bool" => .Bool { value: flag_if(json, "value") ?? fail bad("no value") }
+        "error" => .Error { kind: bloodsheet.model.ErrorKind.parse(text_field(json, "value")?) ?? fail bad("an unknown error") }
+        "empty" => .Empty
+        kind => fail bad("an unknown kind of value $kind")
+    }
 }
 
 fn read_pane(json: std.json.Value) -> Option<bloodsheet.model.FrozenPane> fails { BadRequest } {
@@ -166,13 +169,20 @@ fn read_link(json: std.json.Value) -> bloodsheet.model.Hyperlink fails { BadRequ
 
 fn color_if(json: std.json.Value, key: str) -> Option<u32> fails { BadRequest } {
     let .Some(text) = text_if(json, key) else { return .None }
+    .Some(hex_color(text) ?? fail BadRequest { reason: "invalid color ${bloodsheet.model.quoted(text)}; expected #rrggbb" })
+}
+
+fn hex_color(text: str) -> Option<u32> {
     let digits = std.text.strip_prefix(text, "#") ?? text
-    if digits.len() != 6 { fail bad("invalid color $text") }
-    if bloodsheet.model.parse_rgb(digits) is .Some(color) { .Some(color) } else { fail bad("invalid color $text") }
+    if digits.len() == 6 { bloodsheet.model.parse_rgb(digits) } else { .None }
 }
 
 fn read_patch(json: std.json.Value) -> bloodsheet.edit.LookPatch fails { BadRequest } {
     let .Some(own) = json.get_view("patch") else { fail bad("no patch") }
+    read_looks(own)?
+}
+
+fn read_looks(own: std.json.Value) -> bloodsheet.edit.LookPatch fails { BadRequest } {
     let patch = bloodsheet.edit.LookPatch {
         is_bold: flag_if(own, "bold"), is_italic: flag_if(own, "italic"), is_underlined: flag_if(own, "underline")
         is_struck: flag_if(own, "strikethrough"), font: text_if(own, "fontFamily"), points: number_if(own, "fontSize")
@@ -224,7 +234,12 @@ fn property_named(name: str) -> bloodsheet.edit.Property fails { BadRequest } {
 
 fn read_choice(json: std.json.Value) -> bloodsheet.edit.FormatChoice fails { BadRequest } {
     let .Some(format) = json.get_view("format") else { fail bad("no format") }
-    match text_field(format, "type")? {
+    if text_field(format, "type")? == "custom" { return .Own { code: text_field(format, "pattern")? } }
+    format_named(text_field(format, "type")?)?
+}
+
+fn format_named(name: str) -> bloodsheet.edit.FormatChoice fails { BadRequest } {
+    match name {
         "automatic" => .Builtin { id: 0 }
         "plainText" => .Builtin { id: 49 }
         "number" => .Builtin { id: 4 }
@@ -233,9 +248,8 @@ fn read_choice(json: std.json.Value) -> bloodsheet.edit.FormatChoice fails { Bad
         "currency" => .Own { code: "$$#,##0.00" }
         "date" => .Builtin { id: 14 }
         "time" => .Builtin { id: 20 }
-        "custom" => .Own { code: text_field(format, "pattern")? }
         "increaseDecimal" => .MoreDecimals
         "decreaseDecimal" => .FewerDecimals
-        kind => fail bad("an unknown format $kind")
+        _ => fail bad("an unknown format $name")
     }
 }
