@@ -66,6 +66,7 @@ pub struct LookPatch {
 }
 
 /// A way of showing numbers to change to.
+@derive(Eq)
 pub enum FormatChoice {
     Builtin { id: u32 }
     Own { code: str }
@@ -246,6 +247,12 @@ fn builtin_place(mut styles: bloodsheet.model.Styles, id: u32) -> u32 {
 pub fn code_of(styles: bloodsheet.model.Styles, style: Option<u32>) -> str {
     let id = styles.format_id(style)
     styles.own_code(id) ?? bloodsheet.format.builtin_code(id) ?? "General"
+}
+
+/// The code that decides what typed text means. A format that nobody knows isn't the general one.
+fn typing_code(styles: bloodsheet.model.Styles, style: Option<u32>) -> str {
+    let id = styles.format_id(style)
+    styles.own_code(id) ?? bloodsheet.format.builtin_code(id) ?? ""
 }
 
 fn code_shown(number: bloodsheet.model.NumberLook) -> str {

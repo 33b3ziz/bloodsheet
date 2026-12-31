@@ -18,6 +18,8 @@ pub struct Request {
     pub paper: Option<Paper> = .None
     /// What conditional formats change about cells, by row and column.
     pub effects: std.BTreeMap<(u32, u32), bloodsheet.model.StyleChange> = std.BTreeMap.new()
+    /// Changes that are suggested for the sheet.
+    pub ghosts: Vec<Ghost> = []
 }
 
 /// The rows and columns that are going to be drawn.
@@ -93,6 +95,8 @@ struct Frame {
     family: str
     link_color: u32
     regions: Vec<ChartRegion> = []
+    /// The cells that suggested changes are drawn in instead of what they say.
+    haunted: std.BTreeMap<(u32, u32), bool> = std.BTreeMap.new()
 }
 
 const GRIDLINE_COLOR: u32 = 0xd4d4d4
@@ -120,7 +124,7 @@ pub fn draw_sheet(book: bloodsheet.model.Workbook, mut request: Request, mut kep
     frame.canvas.json.key("commands")
     frame.canvas.json.open('[')
     frame.canvas.fill_rect(Rect { x: 0.0, y: 0.0, w: viewport.width, h: viewport.height }, PAPER_COLOR, .None)
-    let outcome = try { frame.draw(book, viewport, mut kept.charts)?; true } catch { TooManyStrokes {} => false }
+    let outcome = try { frame.draw(book, request, mut kept.charts)?; true } catch { TooManyStrokes {} => false }
     frame.canvas.json.close(']')
     frame.grid_facts(book)
     frame.link_regions(book)
@@ -157,14 +161,16 @@ fn Frame.of(book: bloodsheet.model.Workbook, mut request: Request, mut kept: Kep
         link_color: book.styles.palette.theme[LINK_SLOT]
     }
     frame.look_around(book)
-    frame.find_scrolled_merges(book)
+    for ghost in request.ghosts { if ghost.is_shown() { frame.haunted.insert((ghost.at.row, ghost.at.col), true) } }
+    frame.find_scrolled_merges(book, request.ghosts)
     for i in 0..frame.merges.ranges.len() { if frame.scrolled.contains(i) { let _ = frame.effects.remove((frame.merges.ranges[i].start.row, frame.merges.ranges[i].start.col)) } }
     frame.find_anchors(book)
     frame
 }
 
 /// Draws from the back to the front.
-fn Frame.draw(mut f: Frame, book: bloodsheet.model.Workbook, viewport: bloodsheet.layout.Viewport, mut charts: ChartKeeper) fails { TooManyStrokes } {
+fn Frame.draw(mut f: Frame, book: bloodsheet.model.Workbook, request: Request, mut charts: ChartKeeper) fails { TooManyStrokes } {
+    let viewport = request.viewport
     let has_gridlines = if f.paper is .Some(paper) { paper.has_gridlines } else { !book.sheets[f.sheet].format.hides_gridlines }
     let is_paper = f.paper is .Some(_)
     if is_paper {
@@ -178,8 +184,9 @@ fn Frame.draw(mut f: Frame, book: bloodsheet.model.Workbook, viewport: bloodshee
     if is_paper && has_gridlines { f.paper_edge(viewport) }
     f.inherited_borders(book)
     for i in 0..f.anchors.len() { f.borders(book, f.anchors[i].at, f.anchors[i].look, f.anchors[i].merge, f.anchors[i].room) }
-    for i in 0..f.anchors.len() { f.cell_text(book, f.anchors[i]) }
+    for i in 0..f.anchors.len() { if !f.haunted.contains((f.anchors[i].at.row, f.anchors[i].at.col)) { f.cell_text(book, f.anchors[i]) } }
     f.link_labels(book)
+    f.ghosts(book, request.ghosts)
     let shown = viewport
     if f.rows.is_cut { shown.height = f.rows.drawn_end() }
     f.drawings(book, shown, mut charts)?
@@ -245,7 +252,7 @@ fn Frame.room_in_view(f: Frame, at: bloodsheet.model.CellRef, merge: Option<u64>
 }
 
 /// Finds the merged ranges that begin before the scrolled part of the window and show something.
-fn Frame.find_scrolled_merges(mut f: Frame, book: bloodsheet.model.Workbook) {
+fn Frame.find_scrolled_merges(mut f: Frame, book: bloodsheet.model.Workbook, ghosts: Vec<Ghost>) {
     if f.paper is .Some(_) || f.merges.ranges.len() == 0 { return }
     let row = f.rows.scrolled_line()
     let col = f.cols.scrolled_line()
@@ -255,9 +262,14 @@ fn Frame.find_scrolled_merges(mut f: Frame, book: bloodsheet.model.Workbook) {
         let range = f.merges.ranges[i]
         let crosses = (row is .Some(line) && range.start.row <= line && line <= range.end.row) || (col is .Some(line) && range.start.col <= line && line <= range.end.col)
         if !crosses || !f.rows.shows(range.start.row, range.end.row) || !f.cols.shows(range.start.col, range.end.col) { continue }
-        if sheet.hides_row(range.start.row) || sheet.hides_col(range.start.col) || !f.has_something(book, range.start) { continue }
+        if sheet.hides_row(range.start.row) || sheet.hides_col(range.start.col) || !(f.has_something(book, range.start) || is_haunted(ghosts, range.start)) { continue }
         if f.scrolled_merge(range) is .Some(found) { let _ = f.scrolled.put(i, found) }
     }
+}
+
+fn is_haunted(ghosts: Vec<Ghost>, at: bloodsheet.model.CellRef) -> bool {
+    for ghost in ghosts { if ghost.at == at { return true } }
+    false
 }
 
 /// Whether there is anything to draw in a merged range that starts at `at`.

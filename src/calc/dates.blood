@@ -309,6 +309,14 @@ pub fn is_formula(text: str) -> bool {
     !(script.read(text) is .None)
 }
 
+/// Whether a formula names a table.
+pub fn refers_to_table(formula: str) -> bool {
+    let script = Script {}
+    let _ = script.read(formula)
+    for node in script.nodes { if node is .Table { .. } { return true } }
+    false
+}
+
 fn Calc.this_year(mut c: Calc) -> Option<i64> {
     let .Some(now) = c.now else {
         c.unsupported += 1

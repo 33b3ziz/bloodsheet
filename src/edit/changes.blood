@@ -24,6 +24,16 @@ fn plain_range(range: bloodsheet.model.CellRange) -> bloodsheet.model.CellRange 
 }
 
 fn Session.make(mut s: Session, edit: Edit, mut steps: Vec<Restore>) fails { BadEdit } {
+    let turn = s.turn_of(edit)
+    s.make_only(edit, mut steps)?
+    if turn is .Some(own) {
+        steps.push(.Proposals { kept: s.proposals.clone(), turn: own.inverse() })
+        s.turn_proposals(own, [])
+    }
+}
+
+/// Makes a change without having the proposals follow it.
+fn Session.make_only(mut s: Session, edit: Edit, mut steps: Vec<Restore>) fails { BadEdit } {
     match edit {
         .SetCell { sheet, at, content, formula, style } => {
             s.check_sheet(sheet)?
@@ -371,7 +381,7 @@ pub fn Session.typed_cell(mut s: Session, sheet: u32, entry: Entry) -> NewCell f
     }
     let cell = bloodsheet.model.Cell { col: at.col, style: s.kept_style(sheet, at, entry.text.len() == 0) }
     let format: Option<u32> = .None
-    match read_typed(entry.text, code_of(s.book.styles, looks), s.book.date_system, s.calculation.now) {
+    match read_typed(entry.text, typing_code(s.book.styles, looks), s.book.date_system, s.calculation.now) {
         .Nothing => ()
         .Text { text } => { check_text(text)?; cell.value = s.add_text(text) }
         .Bool { value } => { cell.value = .Bool { value } }

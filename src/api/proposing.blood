@@ -1,0 +1,123 @@
+/// Calls for changes that somebody suggests and somebody else accepts or rejects.
+namespace bloodsheet.api
+
+fn Document.propose(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
+    let agent = text_field(args, "agentId")?
+    let note = text_if(args, "note")
+    let .Some(list) = args.get_view("edits") else { fail bad("no edits") }
+    let wanted: Vec<bloodsheet.edit.Suggestion> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(item) { wanted.push(read_suggestion(item)?) } }
+    let proposal = try { d.session.propose(agent, note, wanted)? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_edit(reason) } }
+    let json = JsonWriter {}
+    json.proposal(d.session, proposal)
+    json.text_of()
+}
+
+fn read_suggestion(json: std.json.Value) -> bloodsheet.edit.Suggestion fails { BadRequest } {
+    let format: Option<bloodsheet.edit.FormatChoice> = .None
+    if json.get_view("numberFormat") is .Some(own) && !own.is_null() { format = .Some(read_format(own)?) }
+    bloodsheet.edit.Suggestion { sheet: whole_field(json, "sheet")?, at: place_field(json)?, text: text_field(json, "input")?, format }
+}
+
+/// A proposal, and which of its cells aren't what they were when it was made.
+fn JsonWriter.proposal(mut json: JsonWriter, session: bloodsheet.edit.Session, proposal: bloodsheet.edit.Proposal) {
+    let stale: Vec<str> = []
+    let is_blocked = false
+    json.open('{')
+    json.key("id"); json.text(proposal.id)
+    json.key("agentId"); json.text(proposal.agent)
+    json.key("note"); json.text_or_nothing(proposal.note)
+    json.key("cells")
+    json.open('[')
+    for edit in proposal.edits {
+        let wanted = edit.wanted
+        json.open('{')
+        json.key("sheet"); json.whole(wanted.sheet)
+        json.key("row"); json.whole(wanted.at.row)
+        json.key("col"); json.whole(wanted.at.col)
+        json.key("a1"); json.text(wanted.at.a1())
+        json.key("oldText"); json.text(edit.old_text)
+        json.key("newText"); json.text(edit.new_text)
+        if session.is_stale(edit) {
+            json.key("stale"); json.flag(true)
+            stale.push(wanted.at.a1())
+        }
+        is_blocked = is_blocked || edit.is_lost
+        json.close('}')
+    }
+    json.close(']')
+    json.key("staleTargets"); json.texts(stale)
+    if is_blocked { json.key("forceBlocked"); json.flag(true) }
+    json.close('}')
+}
+
+fn Document.list_proposals(d: Document) -> str {
+    let json = JsonWriter {}
+    json.open('{')
+    json.key("proposals")
+    json.open('[')
+    for own in d.session.proposals { json.proposal(d.session, own) }
+    json.close(']')
+    json.close('}')
+    json.text_of()
+}
+
+fn Document.accept_proposal(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
+    let id = text_field(args, "id")?
+    let before = d.session.changes
+    let written = try { d.session.accept(id, flag_if(args, "force") ?? false)? } catch {
+        bloodsheet.edit.BadEdit { reason } => { fail refused_edit(reason) }
+        bloodsheet.edit.StaleProposal { places } => { fail BadRequest { reason: stale_proposal(places) } }
+    }
+    let json = JsonWriter {}
+    json.open('{')
+    d.outcome_facts(before, written, mut json)
+    json.key("proposalId"); json.text(id)
+    json.close('}')
+    json.text_of()
+}
+
+/// Which cells keep a proposal from being accepted, for programs.
+fn stale_proposal(places: Vec<bloodsheet.calc.CellPlace>) -> str {
+    let cells = [bloodsheet.model.CellRef { row: place.row, col: place.col }.a1() for place in places]
+    let json = JsonWriter {}
+    json.open('{')
+    json.key("code"); json.text("staleProposal")
+    json.key("message"); json.text("stale: ${std.text.join(cells, ", ")}")
+    json.key("cells"); json.texts(cells)
+    json.key("targets")
+    json.open('[')
+    for place in places {
+        json.open('{')
+        json.key("sheet"); json.whole(place.sheet)
+        json.cell_target(place.sheet, bloodsheet.model.CellRef { row: place.row, col: place.col })
+        json.close('}')
+    }
+    json.close(']')
+    json.close('}')
+    json.text_of()
+}
+
+fn Document.reject_proposal(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
+    let is_removed = d.session.reject(text_field(args, "id")?)
+    "{\"removed\":$is_removed}"
+}
+
+/// What the proposals would change on a sheet, to be drawn into its cells.
+fn Document.ghosts_on(d: Document, sheet: u32) -> Vec<bloodsheet.draw.Ghost> {
+    [bloodsheet.draw.Ghost {
+        at: bloodsheet.model.CellRef { row: own.place.row, col: own.place.col }
+        old_text: own.old_text.clone()
+        new_text: own.new_text.clone()
+        usual: usual_side(own.content)
+    } for own in d.session.ghosts_on(sheet)]
+}
+
+/// Where in a cell something is if the cell doesn't say.
+fn usual_side(content: bloodsheet.edit.Content) -> bloodsheet.draw.Align {
+    match content {
+        .Number { .. } => .Right
+        .Bool { .. } => .Center
+        _ => .Left
+    }
+}

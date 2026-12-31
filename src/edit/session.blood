@@ -15,6 +15,7 @@ pub struct Entry {
 }
 
 /// What a cell is given without going through what a person would type.
+@derive(Eq)
 pub enum Content {
     Empty
     Number { value: f64 }
@@ -64,6 +65,9 @@ enum Restore {
     GiveSheet { index: u32, sheet: bloodsheet.model.Sheet, names: Vec<bloodsheet.model.DefinedName>, tables: Vec<bloodsheet.model.Table> }
     MoveSheet { from: u32, to: u32 }
     Structure { layout: Layout }
+    /// Proposals as they were before a change moved cells or sheets, and the way back for those
+    /// that came later.
+    Proposals { kept: Vec<Proposal>, turn: Turn }
 }
 
 pub struct Session {
@@ -78,6 +82,10 @@ pub struct Session {
     pub changes: u64 = 0
     undo_steps: Vec<Vec<Restore>> = []
     redo_steps: Vec<Vec<Restore>> = []
+    /// Changes that wait to be accepted.
+    pub proposals: Vec<Proposal> = []
+    /// How many proposals there have been.
+    proposals_made: u64 = 0
 }
 
 pub fn Session.start(move opened: bloodsheet.calc.Calculated, move source: Vec<u8>, calculation: bloodsheet.calc.CalcOptions) -> Session {
@@ -147,9 +155,10 @@ fn Session.record(mut s: Session, move steps: Vec<Restore>) -> bool {
 
 /// Whether taking `steps` back would make a difference.
 fn Session.has_change(s: Session, steps: Vec<Restore>) -> bool {
+    if s.has_moved_sheets(steps) { return true }
+    for step in steps { if step is .Proposals { kept, .. } && kept != s.proposals { return true } }
+    // Now every sheet is where it was, and the other steps can be held against it.
     for step in steps {
-        // What a step says about other sheets only holds while they are where they were.
-        if step.moves_sheets() { return true }
         // What came after this one was made to what it leads back to.
         if step is .Structure { layout } { return !s.is_same_layout(layout) }
         if s.changes_something(step) { return true }
@@ -243,6 +252,11 @@ fn Session.put_one_back(mut s: Session, move step: Restore) -> Restore {
             s.move_sheet(from, to)
             .MoveSheet { from: to, to: from }
         }
+        .Proposals { kept, turn } => {
+            let current = s.proposals.clone()
+            s.turn_proposals(turn, kept)
+            .Proposals { kept: current, turn: turn.inverse() }
+        }
     }
 }
 
@@ -265,6 +279,12 @@ fn Restore.moves_sheets(step: Restore) -> bool {
     }
 }
 
+/// Whether sheets aren't where they were before `steps`, so that those are about other places.
+fn Session.has_moved_sheets(s: Session, steps: Vec<Restore>) -> bool {
+    for step in steps { if step.moves_sheets() || (step is .Structure { layout } && layout.sheets.len() != s.book.sheets.len()) { return true } }
+    false
+}
+
 /// Whether putting something back would make a difference.
 fn Session.changes_something(s: Session, step: Restore) -> bool {
     match step {
@@ -274,6 +294,7 @@ fn Session.changes_something(s: Session, step: Restore) -> bool {
         .Tables { tables } => tables != s.book.tables
         .Structure { layout } => !s.is_same_layout(layout)
         .MoveSheet { .. } | .TakeSheet { .. } | .GiveSheet { .. } => step.moves_sheets()
+        .Proposals { kept, .. } => kept != s.proposals
     }
 }
 

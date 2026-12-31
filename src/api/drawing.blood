@@ -4,7 +4,7 @@ namespace bloodsheet.api
 fn Document.display_list(mut d: Document, sheet: u32, request: std.json.Value) -> str fails { BadRequest } {
     let viewport = try { read_viewport(request)? } catch { BadRequest { reason } => { fail BadRequest { reason: "bad viewport: $reason" } } }
     let _ = d.sheet_at(sheet)?
-    let wanted = bloodsheet.draw.Request { sheet, viewport, most_cells: MOST_SHOWN_CELLS }
+    let wanted = bloodsheet.draw.Request { sheet, viewport, most_cells: MOST_SHOWN_CELLS, ghosts: d.ghosts_on(sheet) }
     d.drawn(mut wanted)?
 }
 

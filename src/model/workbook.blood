@@ -1,7 +1,7 @@
 /// A whole workbook in memory. Rows, columns and sheets count from 0.
 namespace bloodsheet.model
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Cell {
     pub col: u32
     pub style: Option<u32> = .None

@@ -245,6 +245,15 @@ export class CallMaker {
     }
   }
 
+  /** Text for some cells, close together so that it is about things that are there. */
+  suggestions() {
+    return this.some(3, () => ({ ...this.located(), input: this.random.pick(INPUTS), ...(this.happens(0.2) ? { numberFormat: this.changes.format() } : {}) }))
+  }
+
+  proposal() {
+    return `p${1 + this.random.whole(4)}`
+  }
+
   edit() {
     const json = JSON.stringify
     const makers = {
@@ -261,6 +270,9 @@ export class CallMaker {
       setRangeNumberFormatJson: () => [json({ sheet: this.sheet(), range: this.range(), format: this.changes.format(), ...this.protection() })],
       applyFormatJson: () => [json({ sheet: this.sheet(), range: this.range(), format: this.copiedLooks(), ...this.protection() })],
       applyEditsJson: () => [this.batches.batch(this.happens(0.02))],
+      proposeJson: () => [json({ agentId: 'helper', ...(this.happens(0.5) ? { note: this.random.pick(TITLES) } : {}), edits: this.suggestions() })],
+      acceptProposalJson: () => [json({ id: this.proposal(), ...(this.happens(0.4) ? { force: this.happens(0.7) } : {}) })],
+      rejectProposalJson: () => [json({ id: this.proposal() })],
       undoJson: () => [],
       redoJson: () => [],
       setActiveSheet: () => [this.random.whole(this.sheets)],
@@ -289,6 +301,7 @@ export class CallMaker {
       captureFormatJson: () => [json(this.ranged())],
       mergedRangesJson: () => [json(this.ranged())],
       historyStateJson: () => [],
+      listProposalsJson: () => [],
       listDefinedNamesJson: () => ['{}'],
       conditionalFormatsJson: () => [this.sheet()],
       calculationStatusJson: () => [],

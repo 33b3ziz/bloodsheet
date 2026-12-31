@@ -13,7 +13,7 @@ fn Document.picture_list(mut d: Document, request: std.json.Value) -> str fails 
     let sheet = d.session.book.active_sheet
     let at = d.lay_out(sheet)
     try { bloodsheet.draw.check_picture(d.session.book.sheets[sheet.to_u64()], d.laid_out[at].grid, viewport, 1.0, MOST_SHOWN_CELLS)? } catch { problem => { fail BadRequest { reason: problem.reason() } } }
-    d.drawn(mut bloodsheet.draw.Request { sheet, viewport, most_cells: MOST_SHOWN_CELLS })?
+    d.drawn(mut bloodsheet.draw.Request { sheet, viewport, most_cells: MOST_SHOWN_CELLS, ghosts: d.ghosts_on(sheet) })?
 }
 
 /// Draws a range, or everything on the active sheet, at any scale.

@@ -1,0 +1,104 @@
+/// Changes that somebody suggests, drawn into the cells they are about: what is there now is
+/// struck out, and what would be there is marked as new.
+namespace bloodsheet.draw
+
+pub struct Ghost {
+    pub at: bloodsheet.model.CellRef
+    pub old_text: str
+    pub new_text: str
+    /// Where in the cell the text is if the cell doesn't say.
+    pub usual: Align
+}
+
+const OLD_COLOR: u32 = 0xc62828
+const NEW_COLOR: u32 = 0x2e7d32
+const OLD_HIGHLIGHT: str = "#c628281a"
+const NEW_HIGHLIGHT: str = "#2e7d321a"
+/// How wide a letter is taken to be, in parts of its height.
+const LETTER_WIDTH: f32 = 0.6
+/// The gap between the old text and the new one beside it.
+const BESIDE_GAP: f32 = 6.0
+/// How small the texts get when one is above the other.
+const SMALLEST_SCALE: f32 = 0.6
+const ROUNDING: f32 = 1e-3
+
+fn Ghost.is_shown(ghost: Ghost) -> bool { ghost.old_text != ghost.new_text }
+
+/// One text of a change, at a place in its cell.
+struct GhostLine {
+    text: str
+    is_new: bool
+    x: f32
+    y: f32
+    size: f32
+    align: Align = .Left
+}
+
+fn Frame.ghosts(mut f: Frame, book: bloodsheet.model.Workbook, ghosts: Vec<Ghost>) {
+    for ghost in ghosts {
+        if !ghost.is_shown() { continue }
+        let merge = f.merge_at(ghost.at)
+        let is_scrolled = if merge is .Some(index) { f.merges.ranges[index].start == ghost.at && f.scrolled.contains(index) } else { false }
+        if !f.is_in_window(ghost.at) && !is_scrolled { continue }
+        let .Some(room) = f.room_at(ghost.at, merge) else { continue }
+        let index = f.look_at(book, ghost.at)
+        let look = f.looks.list[index.to_u64()].clone()
+        let lettering = f.lettering(look, bloodsheet.model.StyleChange {}, 0)
+        lettering.family = if look.font is .Some(font) { font.family.clone() } else { .None }
+        let align = if look.across is .None | .Some(.General) { ghost.usual } else { align_of(look.across, .Empty) }
+        for line in ghost_lines(ghost, room, lettering.size, align) {
+            let own = lettering.clone()
+            own.size = line.size
+            own.color = if line.is_new { NEW_COLOR } else { OLD_COLOR }
+            own.is_struck = !line.is_new
+            let preview = Preview { highlight: (if line.is_new { NEW_HIGHLIGHT } else { OLD_HIGHLIGHT }).clone(), is_new: line.is_new }
+            f.canvas.label(Label { x: line.x, y: line.y, text: line.text.clone(), look: own, clip: room.clip, align: line.align, preview: .Some(preview) })
+        }
+    }
+}
+
+fn ghost_lines(ghost: Ghost, room: CellBox, size: f32, align: Align) -> Vec<GhostLine> {
+    let gap = bloodsheet.layout.TEXT_GAP
+    let x = room.x + gap
+    let width = std.f32.max(room.w - 2.0 * gap, 0.0)
+    let y = baseline(room, size, .Bottom, .None)
+    if ghost.old_text.is_empty() || ghost.new_text.is_empty() {
+        let is_new = ghost.old_text.is_empty()
+        let x = match align {
+            .Left => x
+            .Right => room.x + room.w - gap
+            .Center => room.x + room.w / 2.0
+        }
+        return [GhostLine { text: cut_to(if is_new { ghost.new_text } else { ghost.old_text }, width, size), is_new, x, y, size, align }]
+    }
+    let old_width = width_of(ghost.old_text, size)
+    if old_width + BESIDE_GAP + width_of(ghost.new_text, size) <= width + ROUNDING {
+        return [
+            GhostLine { text: ghost.old_text.clone(), is_new: false, x, y, size },
+            GhostLine { text: ghost.new_text.clone(), is_new: true, x: x + old_width + BESIDE_GAP, y, size },
+        ]
+    }
+    let line_ratio = (ASCENT + DESCENT) * bloodsheet.layout.PIXELS_PER_POINT.to_f32()
+    let small = size * std.f32.min(std.f32.max(room.h / (2.0 * size * line_ratio), SMALLEST_SCALE), 1.0)
+    let line_height = small * line_ratio
+    let first = room.y + std.f32.max((room.h - 2.0 * line_height) / 2.0, 0.0) + pixels(small) * ASCENT
+    [
+        GhostLine { text: cut_to(ghost.new_text, width, small), is_new: true, x, y: first, size: small },
+        GhostLine { text: cut_to(ghost.old_text, width, small), is_new: false, x, y: first + line_height, size: small },
+    ]
+}
+
+fn width_of(text: str, size: f32) -> f32 { bloodsheet.chart.letter_count(text).to_f32() * size * bloodsheet.layout.PIXELS_PER_POINT.to_f32() * LETTER_WIDTH }
+
+/// As much of a text as fits.
+fn cut_to(text: str, width: f32, size: f32) -> str {
+    if width_of(text, size) <= width + ROUNDING { return text.clone() }
+    let count = ((width + ROUNDING) / (pixels(size) * LETTER_WIDTH)).to_i64() - 1
+    let start = ""
+    for letter in std.text.chars(text) {
+        if count <= 0 { break }
+        std.text.push_char(mut start, letter)
+        count -= 1
+    }
+    "$start…"
+}

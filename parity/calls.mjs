@@ -14,7 +14,7 @@ const [engine, seed, count, ...files] = process.argv.slice(2)
 const only = process.env.ONLY?.split(',')
 const editShare = Number(process.env.EDITS ?? 0)
 /** Calls after which two workbooks aren't the same any more if one of them refuses. */
-const EDITING = /^(edit|apply|fill|move|resize|patch|set|undo|redo)/
+const EDITING = /^(accept|propose|reject|edit|apply|fill|move|resize|patch|set|undo|redo)/
 
 /** What of a saved file is compared. */
 const SAVED = /^xl\/(charts|drawings)\/[^/]+$/

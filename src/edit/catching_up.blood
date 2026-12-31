@@ -31,6 +31,7 @@ fn Session.effect_of(s: Session, step: Restore) -> Effect {
         .Cell { sheet, row, col, cell } => s.effect_of_cell(cell, s.book.sheets[sheet.to_u64()].cell(row, col))
         .Frame { sheet, frame } => if has_same_sizes(frame, s.book.sheets[sheet.to_u64()]) && frame.auto_filter == s.book.sheets[sheet.to_u64()].auto_filter { .None } else { .Values }
         .MoveSheet { from, to } => if from == to { .None } else { .References }
+        .Proposals { .. } => .None
         .Names { .. } | .Tables { .. } | .TakeSheet { .. } | .GiveSheet { .. } | .Structure { .. } => .References
     }
 }
@@ -65,9 +66,11 @@ fn Session.changes_extent(s: Session, step: Restore) -> bool {
 /// Works out what the last change asks for, whichever way it went. The used parts of the sheets
 /// ended at `ends` before.
 fn Session.catch_up_with(mut s: Session, was_undone: bool, ends: Vec<Option<bloodsheet.model.CellRef>>) {
-    let effect = Effect.None
     let steps = if was_undone { s.redo_steps } else { s.undo_steps }
-    for step in steps[steps.len() - 1] {
+    let last = steps[steps.len() - 1]
+    let effect: Effect = if s.has_moved_sheets(last) { .References } else { .None }
+    for step in last {
+        if effect == .References { break }
         effect = effect.or(s.effect_of(step))
         if effect == .None && s.changes_extent(step) && ends != s.used_ends() { effect = .Values }
     }

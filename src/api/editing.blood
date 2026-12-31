@@ -15,17 +15,21 @@ fn protection_field(json: std.json.Value) -> bloodsheet.edit.Protection fails { 
 /// What came of the last change, if there was one since the workbook had been changed
 /// `changes_before` times. Cells in `edited` aren't told again.
 fn Document.outcome(mut d: Document, changes_before: u64, edited: Vec<bloodsheet.calc.CellPlace>) -> str {
+    let json = JsonWriter {}
+    json.open('{')
+    d.outcome_facts(changes_before, edited, mut json)
+    json.close('}')
+    json.text_of()
+}
+
+fn Document.outcome_facts(mut d: Document, changes_before: u64, edited: Vec<bloodsheet.calc.CellPlace>, mut json: JsonWriter) {
     let was_applied = d.session.changes != changes_before
     if was_applied { d.note_changes() }
     let content = d.content(d.session.book.active_sheet)
-    let json = JsonWriter {}
-    json.open('{')
     json.key("applied"); json.flag(was_applied)
     json.key("sheetInfo"); json.sheet_info(d.session.book, d.session.book.active_sheet, content)
     json.key("changed"); json.texts(if was_applied { [d.address(place) for place in d.session.report.changed if !is_among(edited, place)] } else { [] })
     json.key("limitedCells"); json.texts(if was_applied { [d.address(place) for place in d.session.report.limited] } else { [] })
-    json.close('}')
-    json.text_of()
 }
 
 fn is_among(places: Vec<bloodsheet.calc.CellPlace>, wanted: bloodsheet.calc.CellPlace) -> bool {

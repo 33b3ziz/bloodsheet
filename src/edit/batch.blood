@@ -100,6 +100,8 @@ fn Session.changes_of(s: Session, steps: Vec<Restore>) -> PartChanges {
                 for at in s.changed_cells(layout) { places.insert(at, true) }
                 if layout.names != s.book.names { changes.has_layout = true }
             }
+            // Proposals follow by themselves, and are beside the workbook.
+            .Proposals { .. } => ()
             _ => { if s.changes_something(step) { changes.has_layout = true } }
         }
     }
@@ -231,7 +233,7 @@ pub fn Session.formula_cell(mut s: Session, sheet: u32, at: bloodsheet.model.Cel
 /// Whether typing `text` into a cell is meant to give a formula, but can't.
 pub fn Session.is_broken_formula(s: Session, sheet: u32, at: bloodsheet.model.CellRef, text: str) -> bool {
     let style = s.book.sheets[sheet.to_u64()].effective_style(at.row, at.col)
-    if read_typed(text, code_of(s.book.styles, style), s.book.date_system, .None) is .Formula { text: formula } { !bloodsheet.calc.is_formula(formula) } else { false }
+    if read_typed(text, typing_code(s.book.styles, style), s.book.date_system, .None) is .Formula { text: formula } { !bloodsheet.calc.is_formula(formula) } else { false }
 }
 
 pub fn Session.is_header(s: Session, sheet: u32, at: bloodsheet.model.CellRef) -> bool { s.header_at(sheet, at) is .Some(_) }

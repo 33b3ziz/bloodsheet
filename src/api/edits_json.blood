@@ -234,6 +234,10 @@ fn property_named(name: str) -> bloodsheet.edit.Property fails { BadRequest } {
 
 fn read_choice(json: std.json.Value) -> bloodsheet.edit.FormatChoice fails { BadRequest } {
     let .Some(format) = json.get_view("format") else { fail bad("no format") }
+    read_format(format)?
+}
+
+fn read_format(format: std.json.Value) -> bloodsheet.edit.FormatChoice fails { BadRequest } {
     if text_field(format, "type")? == "custom" { return .Own { code: text_field(format, "pattern")? } }
     format_named(text_field(format, "type")?)?
 }

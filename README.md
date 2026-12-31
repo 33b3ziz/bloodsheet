@@ -16,6 +16,7 @@ their formulas, changes cells and how they look, and saves them.
 | The API's reading calls: cells, selections, searches, layout, status | done, checked against the original |
 | The API's editing calls: typing, changes in batches, filling, moving, formats and copies of them, undo | done, checked against the original |
 | Batches of guarded edits, looked at first or made in one go, with receipts | done, checked against the original |
+| Suggested changes, drawn into their cells until somebody accepts or rejects them | done, checked against the original |
 | Charts: titles, series, moving, resizing, following rows and columns, saving | done, checked against the original |
 | Calculating formulas | done, checked against the original |
 | Typing into cells, styles, number formats, sizes, hiding, merges, links, names, frozen panes, new and moved sheets, undo | done, checked against the original |

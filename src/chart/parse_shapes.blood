@@ -187,7 +187,7 @@ pub fn first_letters(text: str, count: u64) -> str {
     text[0..at].clone()
 }
 
-fn letter_count(text: str) -> u64 {
+pub fn letter_count(text: str) -> u64 {
     let count: u64 = 0
     for _ in std.text.chars(text) { count += 1 }
     count

@@ -1,0 +1,217 @@
+/// Changes that somebody suggests. They wait beside the workbook until they are accepted or
+/// rejected, and are only accepted without force while they still do what they did at first.
+namespace bloodsheet.edit
+
+/// Text to put into a cell, and maybe a number format.
+@derive(Eq)
+pub struct Suggestion {
+    pub sheet: u32
+    pub at: bloodsheet.model.CellRef
+    pub text: str
+    pub format: Option<FormatChoice> = .None
+}
+
+@derive(Eq)
+pub struct ProposedEdit {
+    pub wanted: Suggestion
+    /// The cell as it was when this was suggested.
+    before: Option<bloodsheet.model.Cell>
+    pub old_text: str
+    pub new_text: str
+    /// Whether its cell or what its formula refers to is gone for good.
+    pub is_lost: bool = false
+}
+
+/// How a cell would look after a proposal, and how it looks without.
+@derive(Eq)
+pub struct Ghost {
+    pub place: bloodsheet.calc.CellPlace
+    pub old_text: str
+    pub new_text: str
+    /// What decides on which side of the cell it is.
+    pub content: Content
+}
+
+@derive(Eq)
+pub struct Proposal {
+    pub id: str
+    pub agent: str
+    pub note: Option<str>
+    pub edits: Vec<ProposedEdit>
+    pub ghosts: Vec<Ghost>
+}
+
+/// A proposal that can't be accepted because of what happened in these cells.
+pub struct StaleProposal {
+    pub places: Vec<bloodsheet.calc.CellPlace>
+}
+
+fn Suggestion.place(wanted: Suggestion) -> bloodsheet.calc.CellPlace { bloodsheet.calc.CellPlace { sheet: wanted.sheet, row: wanted.at.row, col: wanted.at.col } }
+
+/// A copy to try things out on, which works all its formulas out anew.
+fn Session.sketch(s: Session) -> Session { Session { book: s.book.clone(), source: [], calculation: s.calculation } }
+
+pub fn Session.propose(mut s: Session, agent: str, note: Option<str>, wanted: Vec<Suggestion>) -> Proposal fails { BadEdit } {
+    let sketch = s.sketch()
+    let _ = sketch.suggest(wanted)?
+    sketch.calculate()
+    let edits: Vec<ProposedEdit> = []
+    for own in wanted {
+        let before = s.cell_at(own.place())
+        edits.push(ProposedEdit { wanted: own.clone(), before, old_text: s.shown_at(own.place()), new_text: sketch.shown_at(own.place()) })
+    }
+    s.proposals_made += 1
+    let proposal = Proposal { id: "p${s.proposals_made}", agent: agent.clone(), note: if note is .Some(text) { .Some(text.clone()) } else { .None }, ghosts: s.ghosts_of(sketch, edits), edits }
+    s.proposals.push(proposal.clone())
+    proposal
+}
+
+/// Does what is suggested, and tells how to take it back.
+fn Session.suggest(mut s: Session, wanted: Vec<Suggestion>) -> Vec<Restore> fails { BadEdit } {
+    let steps: Vec<Restore> = []
+    try { for own in wanted { s.suggest_one(own, mut steps)? } } catch { BadEdit { reason } => {
+        let _ = s.put_back(steps)
+        fail BadEdit { reason }
+    } }
+    steps
+}
+
+fn Session.suggest_one(mut s: Session, wanted: Suggestion, mut steps: Vec<Restore>) fails { BadEdit } {
+    s.check_worksheet(wanted.sheet)?
+    check_cell(wanted.at)?
+    s.check_unlocked(wanted.sheet, wanted.at)?
+    let format: Option<Edit> = if wanted.format is .Some(choice) { .Some(.ChangeFormat { sheet: wanted.sheet, range: bloodsheet.model.CellRange { start: wanted.at, end: wanted.at }, choice: choice.clone() }) } else { .None }
+    if format is .Some(edit) { s.check_allowed(edit)? }
+    s.enter_one(wanted.sheet, Entry { at: wanted.at, text: wanted.text.clone() }, mut steps)?
+    if format is .Some(edit) { s.make(edit, mut steps)? }
+}
+
+fn Session.cell_at(s: Session, place: bloodsheet.calc.CellPlace) -> Option<bloodsheet.model.Cell> { if place.sheet.to_u64() < s.book.sheets.len() { s.book.sheets[place.sheet.to_u64()].cell(place.row, place.col) } else { .None } }
+
+fn Session.shown_at(s: Session, place: bloodsheet.calc.CellPlace) -> str {
+    let .Some(cell) = s.cell_at(place) else { return "" }
+    let display = bloodsheet.format.Display {}
+    display.text(s.book, cell)
+}
+
+/// What cell `place` holds in `after`, or in `s` if that is nothing.
+fn Session.content_after(s: Session, after: Session, place: bloodsheet.calc.CellPlace) -> Content {
+    if after.cell_at(place) is .Some(cell) && !(cell.value is .Empty) { return after.content_of(cell.value) }
+    if s.cell_at(place) is .Some(cell) { s.content_of(cell.value) } else { .Empty }
+}
+
+fn Session.content_of(s: Session, value: bloodsheet.model.Value) -> Content {
+    match value {
+        .Empty => .Empty
+        .Number { value: number } => .Number { value: number }
+        .Text { id } => .Text { text: s.book.texts[id.to_u64()].clone() }
+        .Bool { value: is_true } => .Bool { value: is_true }
+        .Error { kind } => .Error { kind }
+    }
+}
+
+/// What would look different in `after`: the cells of `edits`, and formulas that depend on them.
+fn Session.ghosts_of(s: Session, after: Session, edits: Vec<ProposedEdit>) -> Vec<Ghost> {
+    let ghosts: Vec<Ghost> = []
+    let direct: std.BTreeMap<(u32, u32, u32), bool> = std.BTreeMap.new()
+    for edit in edits {
+        let place = edit.wanted.place()
+        direct.insert((place.sheet, place.row, place.col), true)
+        ghosts.push(Ghost { place, old_text: edit.old_text.clone(), new_text: edit.new_text.clone(), content: s.content_after(after, place) })
+    }
+    for i in 0..s.book.sheets.len() {
+        for row in s.book.sheets[i].rows {
+            for cell in row.cells {
+                let place = bloodsheet.calc.CellPlace { sheet: i.to_u32(), row: row.row, col: cell.col }
+                if cell.formula is .None || direct.contains((place.sheet, place.row, place.col)) { continue }
+                let .Some(new) = after.cell_at(place) else { continue }
+                if new.formula is .None || (new.style == cell.style && new.value == cell.value) { continue }
+                let old_text = s.shown_at(place)
+                let new_text = after.shown_at(place)
+                if old_text != new_text { ghosts.push(Ghost { place, old_text, new_text, content: s.content_after(after, place) }) }
+            }
+        }
+    }
+    std.slice.sort_by(mut ghosts, { a, b => (a.place.sheet, a.place.row, a.place.col).cmp((b.place.sheet, b.place.row, b.place.col)) })
+    ghosts
+}
+
+/// Whether the cell isn't the way it was when this was suggested.
+pub fn Session.is_stale(s: Session, edit: ProposedEdit) -> bool {
+    if edit.is_lost || edit.wanted.sheet.to_u64() >= s.book.sheets.len() { return true }
+    let old = edit.before ?? bloodsheet.model.Cell { col: 0 }
+    let now = s.cell_at(edit.wanted.place()) ?? bloodsheet.model.Cell { col: 0 }
+    old.style != now.style || !s.has_same_formula(old, now) || !s.is_same_value(old.value, now.value)
+}
+
+fn Session.place_of_proposal(s: Session, id: str) -> Option<u64> {
+    for i in 0..s.proposals.len() { if s.proposals[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Session.reject(mut s: Session, id: str) -> bool {
+    let place = s.place_of_proposal(id) ?? return false
+    let _ = bloodsheet.model.take_out(mut s.proposals, place)
+    true
+}
+
+/// Makes the changes of a proposal, and gives the cells it wrote. Force makes them even if the
+/// cells aren't what they were, as long as they are there.
+pub fn Session.accept(mut s: Session, id: str, is_forced: bool) -> Vec<bloodsheet.calc.CellPlace> fails { BadEdit, StaleProposal } {
+    let place = s.place_of_proposal(id) ?? fail BadEdit { reason: "no proposal $id" }
+    let proposal = s.proposals[place].clone()
+    let stale = [edit.wanted.place() for edit in proposal.edits if edit.is_lost || (!is_forced && s.is_stale(edit))]
+    if stale.len() > 0 { fail StaleProposal { places: stale } }
+    let wanted: Vec<Suggestion> = [edit.wanted.clone() for edit in proposal.edits]
+    if !is_forced { s.check_results(place, wanted)? }
+    let steps = s.suggest(wanted)?
+    let _ = s.reject(id)
+    if !s.record(steps) { return [] }
+    let written = s.written_last()
+    s.follow_entries()
+    written
+}
+
+/// Makes sure that a proposal still leads to the results it was shown with. If not, it is shown
+/// with the new ones from now on.
+fn Session.check_results(mut s: Session, place: u64, wanted: Vec<Suggestion>) fails { BadEdit, StaleProposal } {
+    let sketch = s.sketch()
+    let steps = sketch.suggest(wanted)?
+    if !sketch.has_change(steps) { return }
+    sketch.calculate()
+    let proposal = s.proposals[place].clone()
+    for i in 0..proposal.edits.len() { proposal.edits[i].new_text = sketch.shown_at(proposal.edits[i].wanted.place()) }
+    let ghosts = s.ghosts_of(sketch, proposal.edits)
+    if ghosts == proposal.ghosts { return }
+    proposal.ghosts = ghosts
+    let places = [edit.wanted.place() for edit in proposal.edits]
+    s.proposals[place] = proposal
+    fail StaleProposal { places }
+}
+
+/// The cells that the last change wrote into.
+fn Session.written_last(s: Session) -> Vec<bloodsheet.calc.CellPlace> {
+    let places: Vec<bloodsheet.calc.CellPlace> = []
+    for step in s.undo_steps[s.undo_steps.len() - 1] { if step is .Cell { sheet, row, col, .. } { places.push(bloodsheet.calc.CellPlace { sheet, row, col }) } }
+    places
+}
+
+/// What the proposals would change on a sheet. Those that don't fit any more aren't shown.
+pub fn Session.ghosts_on(s: Session, sheet: u32) -> Vec<Ghost> {
+    let shown: std.BTreeMap<(u32, u32), Ghost> = std.BTreeMap.new()
+    for proposal in s.proposals {
+        let stale: std.BTreeMap<(u32, u32, u32), bool> = std.BTreeMap.new()
+        let direct: std.BTreeMap<(u32, u32, u32), bool> = std.BTreeMap.new()
+        for edit in proposal.edits {
+            let place = edit.wanted.place()
+            direct.insert((place.sheet, place.row, place.col), true)
+            if s.is_stale(edit) { stale.insert((place.sheet, place.row, place.col), true) }
+        }
+        for ghost in proposal.ghosts {
+            let place = (ghost.place.sheet, ghost.place.row, ghost.place.col)
+            if ghost.place.sheet != sheet || stale.contains(place) || (!direct.contains(place) && stale.len() > 0) { continue }
+            shown.insert((ghost.place.row, ghost.place.col), ghost.clone())
+        }
+    }
+    [ghost.clone() for (_, ghost) in shown.entries_cloned()]
+}
