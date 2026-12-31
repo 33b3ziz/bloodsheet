@@ -9,10 +9,13 @@ const REFUSAL = 2
 
 const EVERYTHING = 0
 const KEEP_RESULTS = 1
+const LIKE_ANOTHER = 2
 
 const DAYS_TO_1970 = 25569
 const MS_PER_MINUTE = 60_000
 const MS_PER_DAY = 86_400_000
+/** Snapshots are cut finer than asked for, so that several pieces go into one message. */
+const PIECES_PER_BUDGET = 4
 /** The number of a workbook that is not open. */
 const CLOSED = 0n
 const CLOSED_ALREADY = 'the workbook is closed'
@@ -120,8 +123,26 @@ const unavailable = (what) => {
 const freed = new FinalizationRegistry((handle) => engine?.bloodsheet_close(handle))
 const KEY = Symbol('document')
 
+/** Which of the changes to a workbook a checkpoint covers. */
+function recoverySequence(given) {
+  if (!Number.isSafeInteger(given) || given < 0) throw new TypeError('Invalid recovery sequence')
+  return BigInt(given)
+}
+
+function checkBudget(records, bytes) {
+  if (!(records > 0 && bytes > 0)) throw new Error('snapshot budget must be positive')
+}
+
+const reopened = (bytes, sequence) => {
+  const handle = lend([bytes], (start, length) => engine.bloodsheet_restore(start, length, sequence))
+  if (handle === CLOSED) taken(Error)
+  return new XlsxDocument(KEY, handle)
+}
+
 export class XlsxDocument {
   #handle
+  /** A copy that is being handed over: its bytes, how far it has got and the version it is of. */
+  #snapshot
 
   constructor(key, handle) {
     if (key !== KEY) throw new Error('cannot invoke `new` directly')
@@ -152,12 +173,12 @@ export class XlsxDocument {
     return unavailable('collaboration')
   }
 
-  static openRecoveryCheckpoint() {
-    return unavailable('recovery checkpoints')
+  static openRecoveryCheckpoint(bytes, throughSequence) {
+    return reopened(bytes, recoverySequence(throughSequence))
   }
 
-  static openWithPeerHydrationJson() {
-    return unavailable('peer snapshots')
+  static openWithPeerHydrationJson(bytes, hydration) {
+    return XlsxDocument.#open(bytes, LIKE_ANOTHER, hydration)
   }
 
   static version() {
@@ -199,6 +220,34 @@ export class XlsxDocument {
     engine.bloodsheet_close(handle)
   }
 
+  recoveryCheckpoint(throughSequence, keepsHistory) {
+    return this.ask('recoveryCheckpoint', [recoverySequence(throughSequence), keepsHistory === true], Error)
+  }
+
+  beginPeerSnapshot(records, bytes) {
+    this.#snapshot = undefined
+    checkBudget(records, bytes)
+    const whole = this.recoveryCheckpoint(0)
+    this.#snapshot = { whole, at: 0, piece: Math.ceil(bytes / PIECES_PER_BUDGET), version: this.documentVersion() }
+  }
+
+  nextPeerSnapshotChunk() {
+    const snapshot = this.#snapshot
+    if (!snapshot) throw new Error('workbook peer snapshot is not active')
+    if (snapshot.version !== this.documentVersion()) {
+      this.#snapshot = undefined
+      throw new Error('workbook changed during peer snapshot')
+    }
+    if (snapshot.at >= snapshot.whole.length) return undefined
+    const piece = snapshot.whole.slice(snapshot.at, snapshot.at + snapshot.piece)
+    snapshot.at += piece.length
+    return piece
+  }
+
+  endPeerSnapshot() {
+    this.#snapshot = undefined
+  }
+
   adoptPeerVersion(version) {
     this.ask('adoptPeerVersion', [version], Error)
   }
@@ -212,7 +261,7 @@ const PLAIN_CALLS = [
   'displayListProfiledJson', 'editCellJson', 'editCellProfiledJson', 'editCellsJson', 'editChartsJson',
   'exportMarkdownJson', 'exportStructuredJson', 'fillRangeJson', 'findTextJson', 'historyStateJson',
   'listDefinedNamesJson', 'listProposalsJson', 'mediaBytes', 'mergedRangesJson', 'moveChartJson',
-  'moveRangeJson', 'patchRangeStyleJson', 'pngDisplayListJson', 'printDisplayListJson', 'proposeJson',
+  'moveRangeJson', 'patchRangeStyleJson', 'peerHydrationJson', 'pngDisplayListJson', 'printDisplayListJson', 'proposeJson',
   'rangeCellsJson', 'rangePngDisplayListJson', 'readCellsJson', 'readSheetLayoutJson', 'recalculateJson',
   'redoJson', 'rejectProposalJson', 'resizeChartJson', 'saveBytes', 'saveWarningsJson', 'searchTextJson',
   'selectionDataJson', 'selectionFormattingJson', 'setRangeNumberFormatJson', 'sheetInfoForJson',
@@ -228,9 +277,58 @@ for (const name of PLAIN_CALLS) {
   })
 }
 
+/** Puts together what `nextPeerSnapshotChunk` hands over, a little at a time. */
 export class XlsxSnapshotBuilder {
-  constructor() {
-    unavailable('peer snapshots')
+  #pieces = []
+  #whole = new Uint8Array(0)
+  #joined = 0
+  #filled = 0
+  #isFreed = false
+
+  #checkOpen() {
+    if (this.#isFreed) throw new Error('the snapshot builder is freed')
+  }
+
+  push(piece) {
+    this.#checkOpen()
+    this.#pieces.push(piece)
+  }
+
+  /** Joins about as many bytes as it is allowed to, and tells whether that was all. */
+  advance(records, bytes) {
+    this.#checkOpen()
+    checkBudget(records, bytes)
+    this.#makeRoom()
+    const end = this.#filled + bytes
+    while (this.#joined < this.#pieces.length && this.#filled < end) {
+      const piece = this.#pieces[this.#joined++]
+      this.#whole.set(piece, this.#filled)
+      this.#filled += piece.length
+    }
+    return this.#joined === this.#pieces.length
+  }
+
+  #makeRoom() {
+    const size = this.#pieces.reduce((sum, piece) => sum + piece.length, 0)
+    if (size === this.#whole.length) return
+    const whole = new Uint8Array(size)
+    whole.set(this.#whole.subarray(0, this.#filled))
+    this.#whole = whole
+  }
+
+  finish() {
+    this.#checkOpen()
+    if (this.#joined < this.#pieces.length) throw new Error('snapshot is not ready')
+    const whole = this.#whole
+    this.free()
+    return reopened(whole, 0n)
+  }
+
+  free() {
+    this.#checkOpen()
+    this.#isFreed = true
+    this.#pieces = []
+    this.#whole = new Uint8Array(0)
   }
 }
 
@@ -239,6 +337,7 @@ function releaseAtScopeEnd(Owner) {
   Owner.prototype[Symbol.dispose] = Owner.prototype.free
 }
 releaseAtScopeEnd(XlsxDocument)
+releaseAtScopeEnd(XlsxSnapshotBuilder)
 
 function convert(bytes, texts) {
   lend([bytes, packed(texts)], (file, fileLength, call, length) => engine.bloodsheet_convert(file, fileLength, call, length))

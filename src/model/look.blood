@@ -33,7 +33,7 @@ pub fn Styles.look(styles: Styles, style: Option<u32>) -> Look {
 }
 
 /// Where a style comes from.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub enum StyleSource {
     File
     /// Made for cells that got a look from elsewhere.

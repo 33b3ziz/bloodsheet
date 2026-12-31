@@ -1,7 +1,7 @@
 /// What came of working out a workbook.
 namespace bloodsheet.calc
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, bind.Pack)
 pub struct CellPlace {
     pub sheet: u32
     pub row: u32
@@ -9,13 +9,14 @@ pub struct CellPlace {
 }
 
 /// A formula that kept its value because of functions nobody can work out here.
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub struct KeptCell {
     pub place: CellPlace
     pub functions: Vec<str>
 }
 
 /// Cells are told sheet by sheet and row by row.
+@derive(bind.Pack)
 pub struct Report {
     /// Cells that hold something else than before.
     pub changed: Vec<CellPlace> = []

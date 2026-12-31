@@ -3,7 +3,7 @@
 namespace bloodsheet.edit
 
 /// Text to put into a cell, and maybe a number format.
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub struct Suggestion {
     pub sheet: u32
     pub at: bloodsheet.model.CellRef
@@ -11,7 +11,7 @@ pub struct Suggestion {
     pub format: Option<FormatChoice> = .None
 }
 
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub struct ProposedEdit {
     pub wanted: Suggestion
     /// The cell as it was when this was suggested.
@@ -23,7 +23,7 @@ pub struct ProposedEdit {
 }
 
 /// How a cell would look after a proposal, and how it looks without.
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub struct Ghost {
     pub place: bloodsheet.calc.CellPlace
     pub old_text: str
@@ -32,7 +32,7 @@ pub struct Ghost {
     pub content: Content
 }
 
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub struct Proposal {
     pub id: str
     pub agent: str

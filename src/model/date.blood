@@ -2,7 +2,7 @@
 /// 1900 has a 29 February that never happened (number 60), kept so old files still add up.
 namespace bloodsheet.model
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub enum DateSystem {
     From1900
     From1904

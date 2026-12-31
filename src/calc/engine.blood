@@ -31,6 +31,9 @@ pub fn Engine.has_new_money(e: Engine, book: bloodsheet.model.Workbook) -> bool 
 /// Remembers which currency signs a workbook has whose formulas are worked out already.
 pub fn Engine.note_money(mut e: Engine, book: bloodsheet.model.Workbook) { e.calc.money = money_signs(book) }
 
+/// Whether it has worked out anything, and so knows about a workbook what isn't written in it.
+pub fn Engine.has_run(e: Engine) -> bool { e.is_current || e.calc.cells.len() > 0 }
+
 /// Works out every formula.
 pub fn Engine.calculate(mut e: Engine, mut book: bloodsheet.model.Workbook, options: CalcOptions) -> Report {
     e.begin(mut book, options)

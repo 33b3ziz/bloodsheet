@@ -2,11 +2,13 @@
 namespace bloodsheet.edit
 
 /// A change that moves cells or sheets, and what they were called before it.
+@derive(bind.Pack)
 struct Turn {
     kind: TurnKind
     sheets: Vec<str>
 }
 
+@derive(bind.Pack)
 enum TurnKind {
     Shift { sheet: u32, shift: bloodsheet.model.Shift }
     Add { index: u32, name: str }

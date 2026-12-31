@@ -5,7 +5,7 @@
 /// other in a circle come out as 0.
 namespace bloodsheet.calc
 
-@derive(Copy)
+@derive(Copy, bind.Pack)
 pub struct CalcOptions {
     /// What NOW gives, as days counted from 1900.
     pub now: Option<f64> = .None

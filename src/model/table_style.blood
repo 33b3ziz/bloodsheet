@@ -40,7 +40,7 @@ pub fn table_part(name: str) -> Option<u32> {
 }
 
 /// How one part of a table looks. Stripes are `size` rows or columns wide.
-@derive(Copy, Eq)
+@derive(Copy, Eq, bind.Pack)
 pub struct TableElement {
     pub part: u32
     pub size: u32 = 1
@@ -48,7 +48,7 @@ pub struct TableElement {
 }
 
 /// Which parts of a table are to be shown.
-@derive(Copy, Eq)
+@derive(Copy, Eq, bind.Pack)
 pub struct ShownParts {
     pub has_first_column: bool = false
     pub has_last_column: bool = false

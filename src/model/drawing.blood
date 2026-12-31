@@ -2,7 +2,7 @@
 namespace bloodsheet.model
 
 /// A point inside a cell. The offsets are in EMU, of which an inch has 914,400.
-@derive(Copy, Eq)
+@derive(Copy, Eq, bind.Pack)
 pub struct CornerCell {
     pub col: u32
     pub col_offset: i64
@@ -11,7 +11,7 @@ pub struct CornerCell {
 }
 
 /// What happens to a drawing between two cells when rows or columns come or go.
-@derive(Copy, Eq)
+@derive(Copy, Eq, bind.Pack)
 pub enum Anchoring {
     /// It moves and gets larger or smaller with both cells.
     BothCells
@@ -22,7 +22,7 @@ pub enum Anchoring {
 }
 
 /// Where a drawing is.
-@derive(Copy, Eq)
+@derive(Copy, Eq, bind.Pack)
 pub enum Placement {
     Between { from: CornerCell, to: CornerCell, anchoring: Anchoring }
     At { from: CornerCell, width: i64, height: i64 }
@@ -62,7 +62,7 @@ fn carried(index: u32, from: u32, to: u32, limit: u32) -> Option<u32> {
 }
 
 /// What a chart's reference to cells is for.
-@derive(Copy, Eq)
+@derive(Copy, Eq, bind.Pack)
 pub enum ReferenceUse {
     SeriesName
     Categories
@@ -73,13 +73,13 @@ pub enum ReferenceUse {
     Other
 }
 
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub struct ChartReference {
     pub use: ReferenceUse
     pub formula: str
 }
 
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub struct Chart {
     /// The part of the file that describes it.
     pub part: str
@@ -95,7 +95,7 @@ pub struct Chart {
 pub fn Chart.id(chart: Chart) -> str { "${chart.drawing}#${chart.place}" }
 
 /// How much of a picture is cut off at each side, in 100,000ths. Below 0 there is room around it.
-@derive(Copy, Eq)
+@derive(Copy, Eq, bind.Pack)
 pub struct PictureCrop {
     pub left: i64 = 0
     pub top: i64 = 0
@@ -103,7 +103,7 @@ pub struct PictureCrop {
     pub bottom: i64 = 0
 }
 
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub struct Picture {
     /// The part with the picture itself.
     pub part: str
@@ -114,6 +114,7 @@ pub struct Picture {
 }
 
 /// What the file has about a chart.
+@derive(bind.Pack)
 pub struct ChartSource {
     pub xml: Vec<u8>
     /// What is drawn over the chart.

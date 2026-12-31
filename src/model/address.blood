@@ -5,7 +5,7 @@ pub const MAX_ROWS: u32 = 1_048_576
 pub const MAX_COLS: u32 = 16_384
 const LETTERS: u32 = 26
 
-@derive(Copy, Eq, Hash, Show)
+@derive(Copy, Eq, Hash, Show, bind.Pack)
 pub struct CellRef {
     pub row: u32
     pub col: u32
@@ -14,7 +14,7 @@ pub struct CellRef {
 }
 
 /// A block of cells. `start` is never below or right of `end`.
-@derive(Copy, Eq, Hash, Show)
+@derive(Copy, Eq, Hash, Show, bind.Pack)
 pub struct CellRange {
     pub start: CellRef
     pub end: CellRef

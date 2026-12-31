@@ -15,7 +15,7 @@ pub struct Entry {
 }
 
 /// What a cell is given without going through what a person would type.
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub enum Content {
     Empty
     Number { value: f64 }
@@ -56,6 +56,7 @@ pub enum Edit {
 }
 
 /// How to put things back the way they were. Doing so gives the way forward again.
+@derive(bind.Pack)
 enum Restore {
     Cell { sheet: u32, row: u32, col: u32, cell: Option<bloodsheet.model.Cell> }
     /// A sheet without its cells.
@@ -74,7 +75,7 @@ enum Restore {
 pub struct Session {
     pub book: bloodsheet.model.Workbook
     /// The file it was read from.
-    source: Vec<u8>
+    pub source: Vec<u8>
     pub calculation: bloodsheet.calc.CalcOptions
     /// What came of the last calculation.
     pub report: bloodsheet.calc.Report = bloodsheet.calc.Report {}

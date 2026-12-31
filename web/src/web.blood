@@ -47,6 +47,8 @@ fn texts_in(packed: [u8]) -> Vec<str> {
 
 /// How to open a workbook.
 const KEEP_RESULTS: u32 = 1
+/// As another open workbook made from the same file is, which `about` tells of instead of the context.
+const LIKE_ANOTHER: u32 = 2
 
 /// Opens a workbook and gives a number that stands for it, or 0 after a refusal. `about` holds
 /// what makes its versions unlike all others and the context to calculate with, or `null`.
@@ -54,12 +56,14 @@ const KEEP_RESULTS: u32 = 1
 pub fn open(file: [u8], how: u32, about: [u8], now: f64, chance: u32) -> u64 needs { Page } {
     let texts = texts_in(about)
     let opened: Option<bloodsheet.api.Document> = try {
+        if how == LIKE_ANOTHER { .Some(bloodsheet.api.Document.open_as_peer(file.to_vec(), texts[1].clone())?) } else {
         let opening = bloodsheet.api.Opening {
             recalculation: if how == KEEP_RESULTS { .Stale } else { .All }
             context: bloodsheet.api.read_context(texts[1])?
             id: texts[0].clone()
         }
         .Some(bloodsheet.api.Document.open(file.to_vec(), opening, bloodsheet.api.Moment { now, chance: .Some(chance) })?)
+        }
     } catch {
         bloodsheet.read.BadWorkbook { reason } => {
             tell(.Refusal, reason)
@@ -71,6 +75,16 @@ pub fn open(file: [u8], how: u32, about: [u8], now: f64, chance: u32) -> u64 nee
         }
     }
     let .Some(document) = opened else { return 0 }
+    std.hot.box_new(document)
+}
+
+/// Opens a copy that `recoveryCheckpoint` made at `place`, like `open`.
+@export("bloodsheet_restore")
+pub fn restore(checkpoint: [u8], place: u64) -> u64 needs { Page } {
+    let document = try { bloodsheet.api.Document.restore(checkpoint, place)? } catch { bloodsheet.api.BadRequest { reason } => {
+        tell(.Refusal, reason)
+        return 0
+    } }
     std.hot.box_new(document)
 }
 
@@ -90,6 +104,7 @@ pub fn call(document: u64, call: [u8], now: f64, chance: u32) needs { Page } {
     try {
         match own.name {
             "saveBytes" => Page.give(Answer.Bytes.number(), book.saved()?.view_of())
+            "recoveryCheckpoint" => Page.give(Answer.Bytes.number(), book.checkpoint_for(own)?.view_of())
             "mediaBytes" => Page.give(Answer.Bytes.number(), book.media(own.args[0])?.view_of())
             _ => { provide { PageWatch } { tell(.Text, book.timed_call(own, bloodsheet.api.Moment { now, chance: .Some(chance) })?) } }
         }

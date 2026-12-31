@@ -1,7 +1,7 @@
 /// Rows or columns put in or taken out of a sheet, and where that leaves everything else.
 namespace bloodsheet.model
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, bind.Pack)
 pub struct Shift {
     pub is_row: bool
     pub is_insert: bool
@@ -10,7 +10,7 @@ pub struct Shift {
 }
 
 /// A change that references to a sheet have to follow. Sheets are named as they were called then.
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub enum Move {
     Shifted { sheet: str, origin: Option<u32>, shift: Shift }
     Renamed { from: str, to: str }
@@ -21,7 +21,7 @@ pub enum Move {
 }
 
 /// A change of structure, and which sheets there were when it was made.
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub struct MoveRecord {
     pub change: Move
     pub sheets: Vec<str>

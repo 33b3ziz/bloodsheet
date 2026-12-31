@@ -1,7 +1,7 @@
 namespace bloodsheet.model
 
 /// What a cell holds. Text lives in the workbook's pool and is named by its place there.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub enum Value {
     Empty
     Number { value: f64 }
@@ -10,7 +10,7 @@ pub enum Value {
     Error { kind: ErrorKind }
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub enum ErrorKind {
     Div0
     NotAvailable

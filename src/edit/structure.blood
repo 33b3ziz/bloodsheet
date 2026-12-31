@@ -3,6 +3,7 @@ namespace bloodsheet.edit
 
 
 /// Everything a change of structure can touch.
+@derive(bind.Pack)
 struct Layout {
     sheets: Vec<bloodsheet.model.Sheet>
     names: Vec<bloodsheet.model.DefinedName>
@@ -12,7 +13,7 @@ struct Layout {
 }
 
 /// A sheet that is in only one of two layouts, and which sheets were looked at around that.
-@derive(Copy)
+@derive(Copy, bind.Pack)
 struct Removal {
     index: u32
     is_undone: bool = false

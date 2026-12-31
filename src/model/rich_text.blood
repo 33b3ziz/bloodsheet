@@ -1,7 +1,7 @@
 /// Text in which some letters look different from the others.
 namespace bloodsheet.model
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub enum RunHeight {
     Normal
     Raised
@@ -9,7 +9,7 @@ pub enum RunHeight {
 }
 
 /// What a run says about its letters. What it leaves out is as in the cell.
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub struct RunStyle {
     pub name: Option<str> = .None
     pub points: Option<f64> = .None
@@ -22,7 +22,7 @@ pub struct RunStyle {
 }
 
 /// Letters next to each other that look the same, from byte `start` to before byte `end`.
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub struct RichRun {
     pub start: u64
     pub end: u64

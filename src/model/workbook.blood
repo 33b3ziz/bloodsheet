@@ -1,7 +1,7 @@
 /// A whole workbook in memory. Rows, columns and sheets count from 0.
 namespace bloodsheet.model
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, bind.Pack)
 pub struct Cell {
     pub col: u32
     pub style: Option<u32> = .None
@@ -13,12 +13,13 @@ pub struct Cell {
 pub fn Cell.is_blank(cell: Cell) -> bool { cell.style is .None && cell.value is .Empty && cell.formula is .None }
 
 /// One row's cells, from left to right.
+@derive(bind.Pack)
 pub struct Row {
     pub row: u32
     pub cells: Vec<Cell> = []
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub struct FrozenPane {
     pub rows: u32
     pub cols: u32
@@ -26,7 +27,7 @@ pub struct FrozenPane {
     pub top_left: CellRef
 }
 
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub struct Hyperlink {
     pub range: CellRange
     pub target: Option<str>
@@ -35,7 +36,7 @@ pub struct Hyperlink {
     pub display: Option<str>
 }
 
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub struct ConditionalRule {
     pub id: u32
     pub kind: str
@@ -50,14 +51,14 @@ pub struct ConditionalRule {
     pub given_fill: str = ""
 }
 
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub struct ConditionalFormat {
     /// The ranges it applies to, with spaces between them.
     pub ranges: str
     pub rules: Vec<ConditionalRule>
 }
 
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub struct AutoFilter {
     pub range: CellRange
     pub source: str
@@ -68,14 +69,14 @@ pub struct AutoFilter {
     pub is_sorted: bool
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, bind.Pack)
 pub struct ColumnStyle {
     pub first: u32
     pub last: u32
     pub style: u32
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, bind.Pack)
 pub struct SheetFormat {
     /// In points.
     pub row_height: Option<f64> = .None
@@ -115,7 +116,7 @@ pub struct Sheet {
     pub pictures: Vec<Picture> = []
 }
 
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub struct DefinedName {
     pub name: str
     pub formula: str
@@ -123,7 +124,7 @@ pub struct DefinedName {
     pub is_hidden: bool
 }
 
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub struct Table {
     pub name: str
     pub sheet: u32
@@ -139,6 +140,7 @@ pub struct Table {
     pub elements: Vec<TableElement> = []
 }
 
+@derive(bind.Pack)
 pub struct Workbook {
     pub sheets: Vec<Sheet> = []
     pub active_sheet: u32 = 0

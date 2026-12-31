@@ -1,7 +1,7 @@
 /// What a file says about a sheet besides its cells and looks.
 namespace bloodsheet.model
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, bind.Pack)
 pub enum SheetKind {
     Worksheet
     /// Holds nothing but a chart.
@@ -11,7 +11,7 @@ pub enum SheetKind {
     Other
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, bind.Pack)
 pub enum Visibility {
     Visible
     Hidden
@@ -22,6 +22,7 @@ pub enum Visibility {
 }
 
 /// Headers and footers as the file has them, with codes such as `&P`. Blank ones are left out.
+@derive(bind.Pack)
 pub struct HeaderFooter {
     pub differs_first: bool = false
     pub differs_even: bool = false
@@ -32,6 +33,7 @@ pub struct HeaderFooter {
     pub first: HeaderPair = HeaderPair {}
 }
 
+@derive(bind.Pack)
 pub struct HeaderPair {
     pub header: Option<str> = .None
     pub footer: Option<str> = .None
@@ -39,6 +41,7 @@ pub struct HeaderPair {
 
 pub fn HeaderPair.is_blank(pair: HeaderPair) -> bool { pair.header is .None && pair.footer is .None }
 
+@derive(bind.Pack)
 pub struct SheetFacts {
     pub kind: SheetKind = .Worksheet
     pub visibility: Visibility = .Visible

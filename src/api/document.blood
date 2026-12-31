@@ -182,6 +182,7 @@ fn Document.answer(mut d: Document, call: Call) -> str fails { BadRequest } {
         // Whatever a file couldn't hold is refused when it is about to be put into the workbook.
         "saveWarningsJson" => "[]"
         "adoptPeerVersion" => d.adopt_version(call.text(1)?)?
+        "peerHydrationJson" => d.peer_hydration()?
         "saveBytes" => as_text(d.saved()?)
         "displayListCellLimit" => "$MOST_SHOWN_CELLS"
         "historyStateJson" => d.history_state()
