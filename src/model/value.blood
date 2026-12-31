@@ -23,7 +23,7 @@ pub enum ErrorKind {
     Calc
 }
 
-const ERROR_KINDS: [ErrorKind; 9] = [
+pub const ERROR_KINDS: [ErrorKind; 9] = [
     ErrorKind.Div0, ErrorKind.NotAvailable, ErrorKind.Name, ErrorKind.Null, ErrorKind.Num
     ErrorKind.Ref, ErrorKind.Value, ErrorKind.Spill, ErrorKind.Calc
 ]

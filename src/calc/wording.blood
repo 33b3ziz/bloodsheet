@@ -1,0 +1,749 @@
+/// Functions that take texts apart and put them together.
+namespace bloodsheet.calc
+
+/// `text`, unless it is longer than a cell can hold.
+fn short_enough(move text: str) -> str fails { Wrong } {
+    if text.len() > LONGEST_CELL_TEXT && std.text.char_count(text) > LONGEST_CELL_TEXT { fail Wrong { kind: .Value } }
+    text
+}
+
+/// Argument `i` as a text that fits in a cell.
+fn Calc.phrase(mut c: Calc, args: Args, i: u32) -> str fails { Wrong } { short_enough(c.text(args, i)?)? }
+
+fn Calc.only_phrase(mut c: Calc, args: Args) -> str fails { Wrong } {
+    check_count(args, 1, 1)?
+    c.phrase(args, 0)?
+}
+
+/// Where the letter `count` letters after byte `start` begins, or the end of `text`.
+fn letters_on(text: str, start: u64, count: u64) -> u64 {
+    let at = start
+    let left = count
+    while left > 0 && at < text.len() {
+        at += std.text.decode_char(text, at).len
+        left -= 1
+    }
+    at
+}
+
+/// Argument `i` as a count of letters.
+fn Calc.letter_count(mut c: Calc, args: Args, i: u32) -> u64 fails { Wrong } {
+    let count = c.whole(args, i)?
+    if count < 0 { fail Wrong { kind: .Value } }
+    count.to_u64()
+}
+
+/// Argument `i` as the place of a letter, counted from 1.
+fn Calc.letter_place(mut c: Calc, args: Args, i: u32) -> u64 fails { Wrong } {
+    let place = c.whole(args, i)?
+    if place < 1 { fail Wrong { kind: .Value } }
+    place.to_u64()
+}
+
+/// LEFT and RIGHT.
+fn Calc.text_end(mut c: Calc, args: Args, is_left: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 2)?
+    let text = c.phrase(args, 0)?
+    let count: u64 = if args.count == 2 { c.letter_count(args, 1)? } else { 1 }
+    if is_left { return c.text_value(text[0..letters_on(text, 0, count)].clone()) }
+    let all = std.text.char_count(text)
+    c.text_value(text[letters_on(text, 0, if count < all { all - count } else { 0 })..].clone())
+}
+
+/// The bytes of `text` between which `count` letters from place `first` are.
+fn letter_span(text: str, first: u64, count: u64) -> (u64, u64) {
+    let start = letters_on(text, 0, first - 1)
+    (start, letters_on(text, start, count))
+}
+
+fn Calc.middle(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 3)?
+    let text = c.phrase(args, 0)?
+    let first = c.whole(args, 1)?
+    let count = c.whole(args, 2)?
+    if first < 1 || count < 0 { fail Wrong { kind: .Value } }
+    let (start, end) = letter_span(text, first.to_u64(), count.to_u64())
+    c.text_value(text[start..end].clone())
+}
+
+/// Replaces letters at a place.
+fn Calc.replace_part(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 4, 4)?
+    let text = c.phrase(args, 0)?
+    let first = c.whole(args, 1)?
+    let count = c.whole(args, 2)?
+    let other = c.phrase(args, 3)?
+    if first < 1 || count < 0 { fail Wrong { kind: .Value } }
+    let (start, end) = letter_span(text, first.to_u64(), count.to_u64())
+    c.text_value("${text[0..start]}$other${text[end..]}")
+}
+
+/// Puts another text in place of one, everywhere or only the given time it occurs.
+fn Calc.substitute(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 4)?
+    let text = c.phrase(args, 0)?
+    let old = c.phrase(args, 1)?
+    let other = c.phrase(args, 2)?
+    if old.len() == 0 { return c.text_value(text) }
+    let wanted: Option<u64> = if args.count == 4 { .Some(c.letter_place(args, 3)?) } else { .None }
+    let joined = Joined {}
+    let start: u64 = 0
+    let seen: u64 = 0
+    loop {
+        let at = std.text.find_from(text, old, start) ?? break
+        seen += 1
+        joined.add(text[start..at].clone())?
+        joined.add(if (wanted ?? seen) == seen { other } else { old })?
+        start = at + old.len()
+    }
+    joined.add(text[start..].clone())?
+    c.text_value(joined.text)
+}
+
+/// Where `sought` starts within `text`, in letters.
+fn letters_before(text: str, sought: str) -> Option<u64> {
+    let at = text.find(sought) ?? return .None
+    .Some(std.text.char_count(text[0..at].clone()))
+}
+
+/// The same without regard to case.
+fn letters_before_any_case(text: str, sought: str) -> Option<u64> {
+    if sought.len() == 0 { return .Some(0) }
+    let place = letters_before(text.lower(), sought.lower())?
+    let passed: u64 = 0
+    let letters: u64 = 0
+    // Some letters are longer in lower case.
+    for letter in std.text.chars(text) {
+        passed += std.text.char_count(std.text.from_scalar(letter).lower())
+        if passed > place { return .Some(letters) }
+        letters += 1
+    }
+    .None
+}
+
+/// Where a pattern starts within `text`.
+fn pattern_place(pattern: [PatternPart], text: str) -> Option<u64> {
+    let letters = folded_letters(text)
+    if letters.len() == 0 { return .None }
+    let place: Option<u64> = .None
+    let start: u64 = 0
+    let first: u64 = 0
+    while first <= pattern.len() {
+        let end = first
+        while end < pattern.len() && pattern[end] != .AnyText { end += 1 }
+        let at = run_place(pattern[first..end], letters, start)?
+        if place is .None { place = .Some(at) }
+        start = at + (end - first)
+        first = end + 1
+    }
+    place
+}
+
+/// Where a run of a pattern without `*` occurs from `start` on.
+fn run_place(run: [PatternPart], letters: [u32], start: u64) -> Option<u64> {
+    let at = start
+    while at + run.len() <= letters.len() {
+        let is_here = true
+        for i in 0..run.len() { if !run[i].takes(letters[at + i]) { is_here = false } }
+        if is_here { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+/// FIND and SEARCH.
+fn Calc.locate(mut c: Calc, args: Args, is_exact: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 3)?
+    let sought = c.phrase(args, 0)?
+    let text = c.phrase(args, 1)?
+    let first: u64 = if args.count == 3 { c.letter_place(args, 2)? } else { 1 }
+    if first > std.text.char_count(text) + 1 { fail Wrong { kind: .Value } }
+    let rest = text[letters_on(text, 0, first - 1)..].clone()
+    let place = if is_exact { letters_before(rest, sought) } else if is_pattern(sought) { pattern_place(pattern_of(sought), rest) } else { letters_before_any_case(rest, sought) }
+    count(first + (place ?? fail Wrong { kind: .Value }))
+}
+
+/// TRIM. Only leaves single spaces between words.
+fn single_spaced(text: str) -> str {
+    let words: Vec<str> = []
+    for word in text.split(" ") { if word.len() > 0 { words.push(word.clone()) } }
+    std.text.join(words, " ")
+}
+
+/// PROPER. Every first letter of a word becomes a capital.
+fn capitalized(text: str) -> str {
+    let out = ""
+    let is_inside = false
+    for letter in std.text.chars(text) {
+        let own = std.text.from_scalar(letter)
+        let is_letter = std.text.is_alphabetic(letter)
+        out.push(if !is_letter { own } else if is_inside { own.lower() } else { own.upper() })
+        is_inside = is_letter
+    }
+    out
+}
+
+const FIRST_PRINTED: u32 = 0x20
+const DELETE_SIGN: u32 = 0x7f
+const LAST_CONTROL: u32 = 0x9f
+
+fn is_control(code: u32) -> bool { code < FIRST_PRINTED || (code >= DELETE_SIGN && code <= LAST_CONTROL) }
+
+/// CLEAN.
+fn without_controls(text: str) -> str {
+    let out = ""
+    for letter in std.text.chars(text) { if !is_control(letter) { std.text.push_char(mut out, letter) } }
+    out
+}
+
+fn Calc.changed_text(mut c: Calc, args: Args, change: str -> str) -> bloodsheet.model.Value fails { Wrong } { c.text_value(change(c.only_phrase(args)?)) }
+
+fn Calc.repeat_text(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let text = c.phrase(args, 0)?
+    let count = c.letter_count(args, 1)?
+    if text.len() == 0 { return c.text_value("") }
+    if count > LONGEST_CELL_TEXT || std.text.char_count(text) * count > LONGEST_CELL_TEXT { fail Wrong { kind: .Value } }
+    c.text_value(std.text.repeat(text, count))
+}
+
+fn Calc.is_exact(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let first = c.phrase(args, 0)?
+    flag(first == c.phrase(args, 1)?)
+}
+
+/// T.
+fn Calc.text_only(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 1)?
+    let value = right(c.value(args, 0))?
+    if value is .Text { .. } { value } else { c.text_value("") }
+}
+
+const WINDOWS_START: u32 = 0x80
+const LATIN_START: u32 = 0xa0
+const LATIN_END: u32 = 0xff
+const UNKNOWN_LETTER: u32 = 63
+/// The letters Windows has where Latin-1 has none, from 0x80 on.
+const WINDOWS_LETTERS: [u32; 32] = [
+    0x20AC, 0x81, 0x201A, 0x192, 0x201E, 0x2026, 0x2020, 0x2021
+    0x2C6, 0x2030, 0x160, 0x2039, 0x152, 0x8D, 0x17D, 0x8F
+    0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014
+    0x2DC, 0x2122, 0x161, 0x203A, 0x153, 0x9D, 0x17E, 0x178
+]
+
+fn Calc.letter_of(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 1)?
+    let code = c.letter_place(args, 0)?
+    if code > LATIN_END.to_u64() { fail Wrong { kind: .Value } }
+    let letter = code.to_u32()
+    c.text_value(std.text.from_scalar(if letter >= WINDOWS_START && letter < LATIN_START { WINDOWS_LETTERS[(letter - WINDOWS_START).to_u64()] } else { letter }))
+}
+
+fn windows_code(letter: u32) -> u32 {
+    for i in 0..WINDOWS_LETTERS.len() { if WINDOWS_LETTERS[i] == letter { return WINDOWS_START + i.to_u32() } }
+    if letter < WINDOWS_START || (letter >= LATIN_START && letter <= LATIN_END) { letter } else { UNKNOWN_LETTER }
+}
+
+/// The first letter of the only argument.
+fn Calc.first_letter(mut c: Calc, args: Args) -> u32 fails { Wrong } {
+    let text = c.only_phrase(args)?
+    if text.len() == 0 { fail Wrong { kind: .Value } }
+    std.text.decode_char(text, 0).c
+}
+
+const LAST_LETTER: f64 = 1_114_111.0
+const FIRST_SURROGATE: u32 = 0xd800
+const LAST_SURROGATE: u32 = 0xdfff
+
+fn Calc.unicode_letter(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let code = c.only_number(args)?.trunc()
+    if !(code >= 1.0 && code <= LAST_LETTER) { fail Wrong { kind: .Value } }
+    let letter = code.to_u32()
+    if letter >= FIRST_SURROGATE && letter <= LAST_SURROGATE { fail Wrong { kind: .NotAvailable } }
+    c.text_value(std.text.from_scalar(letter))
+}
+
+/// VALUE.
+fn Calc.number_in_text(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } { num(c.loose_number(c.only_phrase(args)?) ?? fail Wrong { kind: .Value }) }
+
+/// The first letter of argument `i`.
+fn Calc.separator(mut c: Calc, args: Args, i: u32, otherwise: u32) -> u32 fails { Wrong } {
+    if i >= args.count { return otherwise }
+    let text = c.phrase(args, i)?
+    if text.len() == 0 { fail Wrong { kind: .Value } }
+    std.text.decode_char(text, 0).c
+}
+
+fn Calc.number_value(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 3)?
+    let text = c.phrase(args, 0)?
+    let point = c.separator(args, 1, '.')?
+    let group = c.separator(args, 2, ',')?
+    let plain = ""
+    for letter in std.text.chars(text) {
+        if letter == group || std.text.is_whitespace(letter) { continue }
+        if letter == point { plain.push(".") } else { std.text.push_char(mut plain, letter) }
+    }
+    let is_percent = plain.ends_with("%")
+    let body = if is_percent { plain[0..plain.len() - 1].clone() } else { plain }
+    let number = c.text_number(body) ?? fail Wrong { kind: .Value }
+    num(if is_percent { number / 100.0 } else { number })
+}
+
+// Numbers written out
+
+/// The digits of a number, and how many of them are before the point.
+struct WrittenNumber {
+    digits: Vec<u8>
+    point: i64
+}
+
+const WRITTEN_DIGITS: u64 = 15
+
+fn written_number(x: f64) -> WrittenNumber {
+    let text = bloodsheet.format.scientific_even(x.abs(), WRITTEN_DIGITS - 1)
+    let split = text.find("e") ?? text.len()
+    let digits: Vec<u8> = []
+    for i in 0..split { if text.byte(i) != '.' { digits.push(text.byte(i) - '0') } }
+    WrittenNumber { digits, point: signed_whole(text[split + 1..].clone()) + 1 }
+}
+
+/// Rounds to the first `count` digits.
+fn WrittenNumber.keep(mut w: WrittenNumber, count: i64) {
+    if count < 0 {
+        w.digits.clear()
+        return
+    }
+    let kept = count.to_u64()
+    if kept >= w.digits.len() { return }
+    let is_up = w.digits[kept] >= 5
+    w.digits.truncate(kept)
+    if !is_up { return }
+    let at = kept
+    while at > 0 && w.digits[at - 1] == 9 {
+        w.digits[at - 1] = 0
+        at -= 1
+    }
+    if at > 0 {
+        w.digits[at - 1] += 1
+        return
+    }
+    w.digits.insert(0, 1) ?? ()
+    w.point += 1
+}
+
+/// The digits from place `start` up to `end`, with zeros where there are none.
+fn WrittenNumber.slice(w: WrittenNumber, start: i64, end: i64) -> str {
+    let text = ""
+    for i in start..end { text.push(if i >= 0 && i.to_u64() < w.digits.len() { "${w.digits[i.to_u64()]}" } else { "0" }) }
+    text
+}
+
+fn WrittenNumber.is_zero(w: WrittenNumber) -> bool {
+    for digit in w.digits { if digit != 0 { return false } }
+    true
+}
+
+fn without_leading_zeros(text: str) -> str {
+    let start: u64 = 0
+    while start + 1 < text.len() && text.byte(start) == '0' { start += 1 }
+    text[start..].clone()
+}
+
+fn grouped(whole: str) -> str {
+    let out = ""
+    for i in 0..whole.len() {
+        if i > 0 && (whole.len() - i) % GROUP_DIGITS == 0 { out.push(",") }
+        out.push(whole[i..i + 1])
+    }
+    out
+}
+
+/// `x` with the given digits after the point, or rounded before it if that is negative.
+fn fixed_text(x: f64, decimals: i64, is_grouped: bool) -> str {
+    let written = written_number(x)
+    written.keep(written.point + decimals)
+    let before = written.slice(0, written.point)
+    let whole = if before.len() == 0 { "0" } else { without_leading_zeros(before) }
+    let sign = if x < 0.0 && !written.is_zero() { "-" } else { "" }
+    let body = if is_grouped { grouped(whole) } else { whole }
+    if decimals <= 0 { return "$sign$body" }
+    "$sign$body.${written.slice(written.point, written.point + decimals)}"
+}
+
+const MOST_FIXED: i64 = 127
+const LEAST_FIXED: i64 = -400
+const USUAL_FIXED: i64 = 2
+
+/// How many digits argument 1 asks for.
+fn Calc.fixed_places(mut c: Calc, args: Args) -> i64 fails { Wrong } {
+    if args.count < 2 { return USUAL_FIXED }
+    let places = c.whole(args, 1)?
+    if places > MOST_FIXED { fail Wrong { kind: .Value } }
+    std.num.max(places, LEAST_FIXED)
+}
+
+fn Calc.fixed(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 3)?
+    let x = c.number(args, 0)?
+    let places = c.fixed_places(args)?
+    let is_plain = args.count == 3 && c.loosely(args, 2)?
+    c.text_value(fixed_text(x, places, !is_plain))
+}
+
+/// Argument `i` as true or false where a text has to be a number.
+fn Calc.loosely(mut c: Calc, args: Args, i: u32) -> bool fails { Wrong } { c.plain_number(c.value(args, i))? != 0.0 }
+
+fn Calc.dollar(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 2)?
+    let x = c.number(args, 0)?
+    let amount = fixed_text(x.abs(), c.fixed_places(args)?, true)
+    let has_size = false
+    for i in 0..amount.len() { if amount.byte(i) >= '1' && amount.byte(i) <= '9' { has_size = true } }
+    c.text_value(if x < 0.0 && has_size { "($$$amount)" } else { "$$$amount" })
+}
+
+/// The format for `code`, read only once.
+fn Calc.format_place(mut c: Calc, code: str) -> u64 {
+    if c.formats.index_of_str_opt(code) is .Some(at) { return at }
+    c.formats.put(code.clone(), bloodsheet.format.Format.parse(code))
+}
+
+/// TEXT.
+fn Calc.formatted(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let value = filled(right(c.value(args, 0))?)
+    let code = c.phrase(args, 1)?
+    if code.len() == 0 { return c.text_value("") }
+    let at = c.format_place(code)
+    match value {
+        .Number { value: x } => c.text_value(c.formats.values_view()[at].show_number(x, c.book.date_system).text.clone())
+        .Bool { .. } => c.text_value(c.text_of(value)?)
+        .Text { id } => {
+            let text = c.words(id).to_owned()
+            if c.readable_number(text) is .Some(x) && c.formats.values_view()[at].shows_number(x) {
+                return c.text_value(c.formats.values_view()[at].show_number(x, c.book.date_system).text.clone())
+            }
+            c.text_value(c.formats.values_view()[at].show_text(text).text.clone())
+        }
+        _ => value
+    }
+}
+
+/// The number or day a text stands for.
+fn Calc.readable_number(mut c: Calc, text: str) -> Option<f64> {
+    if c.text_number(text) is .Some(number) { return .Some(number) }
+    if year_first_date(text, c.book.date_system) is .Some(day) { return .Some(day) }
+    if text.contains(":") { return .None }
+    let before = c.unsupported
+    let day = c.date_in(text)
+    if day is .None { c.unsupported = before }
+    if day is .Some(own) { .Some(own.to_f64()) } else { .None }
+}
+
+// Joining
+
+/// Texts put together, as long as they fit in a cell.
+struct Joined {
+    text: str = ""
+    letters: u64 = 0
+    has_any: bool = false
+}
+
+fn Joined.add(mut joined: Joined, piece: str) fails { Wrong } {
+    joined.letters += std.text.char_count(piece)
+    if joined.letters > LONGEST_CELL_TEXT { fail Wrong { kind: .Value } }
+    joined.text.push(piece)
+}
+
+/// Adds a piece after `mark`, unless it is the first one.
+fn Joined.add_after(mut joined: Joined, mark: str, piece: str) fails { Wrong } {
+    if joined.has_any { joined.add(mark)? }
+    joined.has_any = true
+    joined.add(piece)?
+}
+
+fn Calc.is_bare(c: Calc, value: bloodsheet.model.Value) -> bool { value is .Empty || (value is .Text { id } && c.words(id).len() == 0) }
+
+fn Calc.join_values(mut c: Calc, mut joined: Joined, values: Vec<bloodsheet.model.Value>, mark: str, skips_bare: bool) fails { Wrong } {
+    for value in values { if !skips_bare || !c.is_bare(value) { joined.add_after(mark, c.text_of(value)?)? } }
+}
+
+/// The values of argument `i`, and how many cells past the used part of the sheet it covers.
+fn Calc.joinable(mut c: Calc, args: Args, i: u32) -> (Vec<bloodsheet.model.Value>, u64) fails { Wrong } {
+    let place = c.arg(args, i)
+    let .Some(area) = c.area_at(place) else { return ([c.evaluate(place)], 0) }
+    let values = c.area_values(area)?
+    let unread = area.count() - values.len()
+    (values, unread)
+}
+
+fn Calc.join_texts(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    if args.count < 3 { fail Wrong { kind: .Value } }
+    let mark = c.phrase(args, 0)?
+    let skips_bare = c.loosely(args, 1)?
+    let joined = Joined {}
+    for i in 2..args.count {
+        let (values, unread) = c.joinable(args, i)?
+        c.join_values(mut joined, values, mark, skips_bare)?
+        if skips_bare || unread == 0 { continue }
+        let marks = if joined.has_any { unread } else { unread - 1 }
+        joined.has_any = true
+        if mark.len() == 0 { continue }
+        if marks > LONGEST_CELL_TEXT { fail Wrong { kind: .Value } }
+        joined.add(std.text.repeat(mark, marks))?
+    }
+    c.text_value(joined.text)
+}
+
+fn Calc.concatenate(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let joined = Joined {}
+    for i in 0..args.count { c.join_values(mut joined, c.joinable(args, i)?.0, "", false)? }
+    c.text_value(joined.text)
+}
+
+/// All values of the arguments from `first` on, or none if they are all single values.
+fn Calc.joined_blocks(mut c: Calc, args: Args, first: u32) -> Option<Vec<bloodsheet.model.Value>> fails { Wrong } {
+    let answers: Vec<Answer> = []
+    let has_block = false
+    for i in first..args.count {
+        let answer = c.answer(c.arg(args, i))
+        if answer is .Many { .. } { has_block = true }
+        answers.push(answer)
+    }
+    if !has_block { return .None }
+    let values: Vec<bloodsheet.model.Value> = []
+    for answer in answers {
+        match answer {
+            .Many { block } => { for value in block.cells { values.push(value) } }
+            .One { value } => values.push(value)
+            .Function { .. } => fail Wrong { kind: .Value }
+        }
+    }
+    .Some(values)
+}
+
+fn Calc.join_blocks(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    if args.count < 3 { fail Wrong { kind: .Value } }
+    let .Some(values) = c.joined_blocks(args, 2)? else { return c.join_texts(args)? }
+    let mark = c.text_of(c.answer(c.arg(args, 0)).first())?
+    let skips_bare = c.optional_truth(args, 1, true)?
+    let joined = Joined {}
+    c.join_values(mut joined, values, mark, skips_bare)?
+    c.text_value(joined.text)
+}
+
+fn Calc.concatenate_blocks(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let .Some(values) = c.joined_blocks(args, 0)? else { return c.concatenate(args)? }
+    let joined = Joined {}
+    c.join_values(mut joined, values, "", false)?
+    c.text_value(joined.text)
+}
+
+// Splitting
+
+/// How many bytes of `text` from `at` on spell `sought` in lower case, or 0.
+fn folded_span(text: str, at: u64, sought: [std.text.Char]) -> u64 {
+    let end = at
+    let matched: u64 = 0
+    while matched < sought.len() {
+        if end >= text.len() { return 0 }
+        let letter = std.text.decode_char(text, end)
+        for lower in std.text.chars(std.text.from_scalar(letter.c).lower()) {
+            if matched >= sought.len() || sought[matched] != lower { return 0 }
+            matched += 1
+        }
+        end += letter.len
+    }
+    end - at
+}
+
+fn is_text_at(text: str, at: u64, sought: str) -> bool {
+    if at + sought.len() > text.len() { return false }
+    for i in 0..sought.len() { if text.byte(at + i) != sought.byte(i) { return false } }
+    true
+}
+
+/// Where `mark` starts and ends each time it occurs in `text`.
+fn mark_spans(text: str, mark: str, ignores_case: bool) -> Vec<(u64, u64)> {
+    let folded = [letter for letter in std.text.chars(mark.lower())]
+    let spans: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let length = if ignores_case { folded_span(text, at, folded) } else if is_text_at(text, at, mark) { mark.len() } else { 0 }
+        if length > 0 {
+            spans.push((at, at + length))
+            at += length
+        } else { at += std.text.decode_char(text, at).len }
+    }
+    spans
+}
+
+/// TEXTBEFORE and TEXTAFTER.
+fn Calc.beside_mark(mut c: Calc, args: Args, is_before: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 6)?
+    let text = c.phrase(args, 0)?
+    let mark = c.phrase(args, 1)?
+    let which = c.whole_or(args, 2, 1)?
+    if which == 0 { fail Wrong { kind: .Value } }
+    let ignores_case = c.whole_or(args, 3, 0)? != 0
+    let ends_with_mark = c.whole_or(args, 4, 0)? != 0
+    if mark.len() == 0 { return c.text_value(if is_before { "" } else { text }) }
+    let spans = mark_spans(text, mark, ignores_case)
+    if ends_with_mark { spans.push((text.len(), text.len())) }
+    let count = spans.len().to_i64()
+    let place = if which > 0 { which - 1 } else if which >= -count { count + which } else { count }
+    if place >= count { return if c.has(args, 5) { c.value(args, 5) } else { wrong(.NotAvailable) } }
+    let (start, end) = spans[place.to_u64()]
+    c.text_value(if is_before { text[0..start].clone() } else { text[end..].clone() })
+}
+
+/// The texts of argument `i` that aren't empty.
+fn Calc.marks(mut c: Calc, args: Args, i: u32) -> Vec<str> fails { Wrong } {
+    let marks: Vec<str> = []
+    if !c.has(args, i) { return marks }
+    for value in c.block(args, i)?.cells {
+        let mark = c.text_of(value)?
+        if mark.len() > 0 { marks.push(mark) }
+    }
+    marks
+}
+
+fn is_ascii_same(a: u8, b: u8) -> bool { std.text.ascii_lower(a) == std.text.ascii_lower(b) }
+
+fn is_mark_at(text: str, at: u64, mark: str, ignores_case: bool) -> bool {
+    if !ignores_case { return is_text_at(text, at, mark) }
+    if at + mark.len() > text.len() { return false }
+    for i in 0..mark.len() { if !is_ascii_same(text.byte(at + i), mark.byte(i)) { return false } }
+    true
+}
+
+/// Splits `text` at any of the marks, at the longest where several fit.
+fn split_at_marks(text: str, marks: Vec<str>, ignores_case: bool) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let length: u64 = 0
+        for mark in marks { if mark.len() > length && is_mark_at(text, at, mark, ignores_case) { length = mark.len() } }
+        if length == 0 {
+            at += std.text.decode_char(text, at).len
+            continue
+        }
+        parts.push(text[start..at].clone())
+        at += length
+        start = at
+    }
+    parts.push(text[start..].clone())
+    parts
+}
+
+fn Calc.split_text(mut c: Calc, args: Args) -> Answer fails { Wrong } {
+    check_count(args, 1, 6)?
+    let text = c.text_of(c.answer(c.arg(args, 0)).first())?
+    if text.len() == 0 { fail Wrong { kind: .NotAvailable } }
+    let across = c.marks(args, 1)?
+    let down = c.marks(args, 2)?
+    let skips_bare = c.optional_truth(args, 3, false)?
+    let ignores_case = c.optional_number(args, 4, 0.0)? != 0.0
+    let pad = c.optional(args, 5)? ?? wrong(.NotAvailable)
+    c.must_step(text.len() * (across.len() + down.len()))?
+    let lines: Vec<Vec<str>> = []
+    let width: u64 = 0
+    for line in split_at_marks(text, down, ignores_case) {
+        let parts: Vec<str> = []
+        for part in split_at_marks(line, across, ignores_case) { if !skips_bare || part.len() > 0 { parts.push(part.clone()) } }
+        width = std.num.max(width, parts.len())
+        if parts.len() > 0 { lines.push(parts) }
+    }
+    if width == 0 { return one(c.text_value("")) }
+    c.must_spend(checked_size(lines.len(), width)?)?
+    let cells: Vec<bloodsheet.model.Value> = []
+    for line in lines { for col in 0..width { cells.push(if col < line.len() { c.text_value(line[col].clone()) } else { pad }) } }
+    block_answer(lines.len(), width, cells)
+}
+
+/// Joins the arguments, of which each may be a formula too long to be one text.
+fn Calc.long_text(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    if args.count == 0 { fail Wrong { kind: .Value } }
+    let joined = Joined {}
+    for i in 0..args.count { joined.add(c.text(args, i)?)? }
+    c.text_value(joined.text)
+}
+
+// Values as they would be typed
+
+/// Whether argument 1 asks for texts in quotation marks.
+fn Calc.is_strict(mut c: Calc, args: Args) -> bool fails { Wrong } {
+    let kind = c.whole_or(args, 1, 0)?
+    if kind != 0 && kind != 1 { fail Wrong { kind: .Value } }
+    kind == 1
+}
+
+fn Calc.typed(c: Calc, value: bloodsheet.model.Value, is_strict: bool) -> str fails { Wrong } {
+    match value {
+        .Error { kind } => kind.text()
+        .Text { id } => {
+            let words = c.words(id).to_owned()
+            if is_strict { "\"${words.replace("\"", "\"\"")}\"" } else { words }
+        }
+        _ => c.text_of(value)?
+    }
+}
+
+fn Calc.value_to_text(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 2)?
+    let is_strict = c.is_strict(args)?
+    let value = c.value(args, 0)
+    c.text_value(c.typed(value, is_strict)?)
+}
+
+/// Texts longer than this can't fit in a cell however they are counted.
+const LONGEST_BYTES: u64 = 4 * 32_767
+
+fn Calc.array_to_text(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 2)?
+    let is_strict = c.is_strict(args)?
+    let answer = c.answer(c.arg(args, 0))
+    if answer is .One { value } && is_wrong(value) && c.area_at(c.arg(args, 0)) is .None { return value }
+    let block = any_block(answer)
+    let out = if is_strict { "{" } else { "" }
+    for i in 0..block.cells.len() {
+        if i > 0 { out.push(if !is_strict { ", " } else if i % block.cols == 0 { ";" } else { "," }) }
+        out.push(c.typed(block.cells[i], is_strict)?)
+        if out.len() > LONGEST_BYTES { fail Wrong { kind: .Value } }
+    }
+    if is_strict { out.push("}") }
+    c.text_value(out)
+}
+
+/// PHONETIC, which here is only the texts typed into cells.
+fn Calc.typed_texts(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 1)?
+    let .Some(area) = c.area_at(c.arg(args, 0)) else {
+        let _ = right(c.value(args, 0))?
+        fail Wrong { kind: .NotAvailable }
+    }
+    let out = ""
+    let walk = c.walk(area)?
+    while walk.next(mut c) is .Some(found) {
+        if found.value is .Text { id } && found.formula is .None { out.push(c.words(id)) }
+        if out.len() > LONGEST_BYTES { fail Wrong { kind: .Value } }
+    }
+    c.text_value(out)
+}
+
+fn url_encoded(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if std.text.is_ascii_alnum(byte) || byte == '-' || byte == '.' || byte == '_' || byte == '~' { out.push(text[i..i + 1]) } else { out.push("%${hex_digit(byte / HEX)}${hex_digit(byte % HEX)}") }
+    }
+    out
+}
+
+const HEX: u8 = 16
+const HEX_DIGITS: str = "0123456789ABCDEF"
+
+fn hex_digit(digit: u8) -> str { HEX_DIGITS[digit.to_u64()..digit.to_u64() + 1].clone() }

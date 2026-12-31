@@ -1,0 +1,338 @@
+/// DSUM, DGET and the other functions that treat a range as records with labels on top.
+namespace bloodsheet.calc
+
+/// One cell of the conditions.
+enum Condition {
+    Field { col: u64, criterion: Criterion }
+    /// A formula written for the first record, tried on each by moving what it refers to.
+    Computed { root: u32, row: u32, col: u32 }
+    Constant { holds: bool }
+}
+
+struct Query {
+    records: Area
+    /// Records past the end of the sheet's used part, which are all empty.
+    blank: u64
+    field: Option<u64>
+    /// The records wanted meet all conditions of any of these.
+    rows: Vec<Vec<Condition>>
+    sheet: u32
+}
+
+/// The records a query found, by their places under the labels.
+struct Matches {
+    places: Vec<u64>
+    blank: u64
+}
+
+fn is_truthy(value: bloodsheet.model.Value) -> bool {
+    match value {
+        .Bool { value: own } => own
+        .Number { value: x } => x != 0.0
+        _ => false
+    }
+}
+
+fn Calc.cell_of(mut c: Calc, area: Area, row: u64, col: u64) -> bloodsheet.model.Value fails { Wrong } {
+    let value = c.read(area.sheet, area.row + row.to_u32(), area.col + col.to_u32())
+    c.must_go_on()?
+    value
+}
+
+fn Calc.label(c: Calc, value: bloodsheet.model.Value) -> Option<str> {
+    match value {
+        .Text { id } => if c.words(id).len() == 0 { .None } else { .Some(c.words(id).lower()) }
+        .Number { .. } | .Bool { .. } => .Some(c.counted_text(value))
+        _ => .None
+    }
+}
+
+/// The values of the first row, as labels.
+fn Calc.labels(mut c: Calc, area: Area) -> Vec<Option<str>> fails { Wrong } {
+    let labels: Vec<Option<str>> = []
+    for col in 0..area.cols {
+        let value = c.cell_of(area, 0, col)?
+        labels.push(c.label(value))
+    }
+    labels
+}
+
+fn label_place(labels: [Option<str>], wanted: str) -> Option<u64> {
+    for i in 0..labels.len() { if labels[i] is .Some(own) && own == wanted { return .Some(i) } }
+    .None
+}
+
+/// Which column argument 1 names, by its label or number. None if it is left out.
+fn Calc.asked_field(mut c: Calc, args: Args, labels: [Option<str>]) -> Option<u64> fails { Wrong } {
+    if c.is_omitted(args, 1) { return .None }
+    match right(c.value(args, 1))? {
+        .Empty => .None
+        .Number { value: x } => {
+            let place = x.trunc()
+            if !(place >= 1.0 && place <= labels.len().to_f64()) { fail Wrong { kind: .Value } }
+            .Some(place.to_u64() - 1)
+        }
+        .Text { id } => .Some(label_place(labels, c.words(id).lower()) ?? fail Wrong { kind: .Value })
+        _ => fail Wrong { kind: .Value }
+    }
+}
+
+fn Calc.query(mut c: Calc, args: Args) -> Query fails { Wrong } {
+    check_count(args, 3, 3)?
+    let records = c.area(args, 0)?
+    records.cols = c.bounded(records).cols
+    let labels = c.labels(records)?
+    let field = c.asked_field(args, labels)?
+    let given = c.area(args, 2)?
+    if given.rows < 2 { fail Wrong { kind: .Value } }
+    let rows = c.condition_rows(c.bounded(given), labels, records)?
+    // The rows past the used part have no conditions, so any record will do.
+    if c.bounded(given).rows < given.rows { rows.push([]) }
+    let query = Query { records, blank: 0, field, rows, sheet: given.sheet }
+    let used_rows = c.used[records.sheet.to_u64()].0
+    let used = left_after(used_rows, records.row)
+    if !query.computes() && used_rows > 0 && used < records.rows {
+        query.blank = records.rows - used
+        query.records.rows = used
+    }
+    query
+}
+
+fn Query.computes(query: Query) -> bool {
+    for row in query.rows { for condition in row { if condition is .Computed { .. } { return true } } }
+    false
+}
+
+fn Calc.condition_rows(mut c: Calc, area: Area, labels: [Option<str>], records: Area) -> Vec<Vec<Condition>> fails { Wrong } {
+    let fields: Vec<Option<u64>> = []
+    for own in c.labels(area)? { fields.push(if own is .Some(name) { label_place(labels, name) } else { .None }) }
+    let rows: Vec<Vec<Condition>> = []
+    for row in 1..area.rows {
+        let conditions: Vec<Condition> = []
+        for col in 0..area.cols {
+            let value = c.cell_of(area, row, col)?
+            let condition = if fields[col] is .Some(field) { c.field_condition(field, value) } else { c.free_condition(area, row, col, value, records)? }
+            if condition is .Some(_) { conditions.push(condition ?? continue) }
+        }
+        rows.push(conditions)
+    }
+    rows
+}
+
+fn is_nothing(c: Calc, value: bloodsheet.model.Value) -> bool { value is .Empty || (value is .Text { id } && c.words(id).len() == 0) }
+
+fn Calc.field_condition(mut c: Calc, col: u64, value: bloodsheet.model.Value) -> Option<Condition> {
+    if is_nothing(c, value) { return .None }
+    if value is .Error { .. } { return .Some(.Constant { holds: false }) }
+    if value is .Text { id } {
+        let text = c.words(id).to_owned()
+        // Plain words also match longer texts that begin with them.
+        if c.is_plain_word(text) { return .Some(.Field { col, criterion: c.criterion_from("$text*") }) }
+    }
+    .Some(.Field { col, criterion: c.criterion_of(value) })
+}
+
+fn Calc.is_plain_word(c: Calc, text: str) -> bool {
+    if text.starts_with("<") || text.starts_with(">") || text.starts_with("=") || c.text_number(text) is .Some(_) { return false }
+    let upper = std.text.ascii_upper_str(text)
+    upper != "TRUE" && upper != "FALSE"
+}
+
+/// A condition under no known label: a formula to try on every record, or a value that holds or not.
+fn Calc.free_condition(mut c: Calc, area: Area, row: u64, col: u64, value: bloodsheet.model.Value, records: Area) -> Option<Condition> fails { Wrong } {
+    let at_row = area.row + row.to_u32()
+    let at_col = area.col + col.to_u32()
+    if c.book.sheets[area.sheet.to_u64()].cell(at_row, at_col) is .Some(cell) && cell.formula is .Some(formula) {
+        let .Some(root) = c.cells[formula.to_u64()].root else { return .Some(.Constant { holds: false }) }
+        if !c.stays_inside(root, records, area.sheet) {
+            c.unsupported += 1
+            fail Wrong { kind: .Name }
+        }
+        return .Some(.Computed { root, row: at_row, col: at_col })
+    }
+    if is_nothing(c, value) { .None } else { .Some(.Constant { holds: is_truthy(value) }) }
+}
+
+fn Calc.found_records(mut c: Calc, query: Query) -> Matches fails { Wrong } {
+    let places: Vec<u64> = []
+    for place in 1..query.records.rows {
+        for row in query.rows {
+            c.must_spend(1)?
+            if c.holds_all(query, row, place)? {
+                places.push(place)
+                break
+            }
+        }
+    }
+    let takes_blank = false
+    for row in query.rows { if c.takes_blank(row) { takes_blank = true } }
+    Matches { places, blank: if takes_blank { query.blank } else { 0 } }
+}
+
+fn Calc.takes_blank(c: Calc, conditions: [Condition]) -> bool {
+    for condition in conditions {
+        let is_met = match condition {
+            .Field { criterion, .. } => c.meets(.Empty, criterion)
+            .Constant { holds } => holds
+            .Computed { .. } => false
+        }
+        if !is_met { return false }
+    }
+    true
+}
+
+fn Calc.holds_all(mut c: Calc, query: Query, conditions: [Condition], place: u64) -> bool fails { Wrong } {
+    for condition in conditions {
+        let is_met = match condition {
+            .Field { col, criterion } => {
+                let value = c.cell_of(query.records, place, col)?
+                c.meets(value, criterion)
+            }
+            .Constant { holds } => holds
+            .Computed { root, row, col } => {
+                c.must_spend(1)?
+                c.computed_holds(query.sheet, root, row, col, (place - 1).to_u32())?
+            }
+        }
+        if !is_met { return false }
+    }
+    true
+}
+
+/// Whether a formula holds when it is moved `by` rows down.
+fn Calc.computed_holds(mut c: Calc, sheet: u32, root: u32, row: u32, col: u32, by: u32) -> bool fails { Wrong } {
+    if row + by >= bloodsheet.model.MAX_ROWS { return false }
+    let node_count = c.script.nodes.len()
+    let arg_count = c.script.args.len()
+    let formula_count = c.script.formulas.len()
+    let moved = c.script.moved_down(root, by) ?? return false
+    let from_sheet = c.sheet
+    let from = c.at
+    let unsupported = c.unsupported
+    let missing = c.missing.len()
+    c.sheet = sheet
+    c.at = .Some(bloodsheet.model.CellRef { row: row + by, col })
+    let value = c.evaluate(moved)
+    c.sheet = from_sheet
+    c.at = from
+    if c.script.formulas.len() == formula_count {
+        c.script.nodes.truncate(node_count)
+        c.script.args.truncate(arg_count)
+    }
+    if c.unsupported > unsupported || c.missing.len() > missing { fail Wrong { kind: .Name } }
+    is_truthy(value)
+}
+
+// Moving formulas
+
+/// `at` further down, unless its row is fixed. None when it leaves the sheet.
+fn moved_cell(at: bloodsheet.model.CellRef, by: u32) -> Option<bloodsheet.model.CellRef> {
+    let own = at
+    if !own.is_row_fixed { own.row += by }
+    if own.row < bloodsheet.model.MAX_ROWS { .Some(own) } else { .None }
+}
+
+fn is_whole_height(range: bloodsheet.model.CellRange) -> bool { range.start.row == 0 && range.end.row == bloodsheet.model.MAX_ROWS - 1 }
+
+/// A copy of the formula at `place`, as if it stood `by` rows further down.
+fn Script.moved_down(mut script: Script, place: u32, by: u32) -> Option<u32> {
+    let node = script.nodes[place.to_u64()]
+    let moved: Node = match node {
+        .Range { sheet, range, is_cell } => {
+            if is_whole_height(range) { return .Some(place) }
+            let start = moved_cell(range.start, by)?
+            let end = moved_cell(range.end, by)?
+            .Range { sheet, range: bloodsheet.model.CellRange.between(start, end), is_cell }
+        }
+        .Negative { of } => .Negative { of: script.moved_down(of, by)? }
+        .Positive { of } => .Positive { of: script.moved_down(of, by)? }
+        .Percent { of } => .Percent { of: script.moved_down(of, by)? }
+        .Pair { operator, left, right } => .Pair { operator, left: script.moved_down(left, by)?, right: script.moved_down(right, by)? }
+        .Span { start, end } => .Span { start: script.moved_down(start, by)?, end: script.moved_down(end, by)? }
+        .Constant { cols, items } => .Constant { cols, items: script.moved_args(items, by)? }
+        .Call { name, function, args } => .Call { name, function, args: script.moved_args(args, by)? }
+        .Number { .. } | .Text { .. } | .Bool { .. } | .Error { .. } | .Omitted | .Table { .. } | .Name { .. } => return .Some(place)
+    }
+    .Some(script.add(moved))
+}
+
+fn Script.moved_args(mut script: Script, args: Args, by: u32) -> Option<Args> {
+    let places: Vec<u32> = []
+    for i in args.first..args.first + args.count { places.push(script.moved_down(script.args[i.to_u64()], by)?) }
+    .Some(script.add_args(places))
+}
+
+/// Whether a formula only refers to cells of the records, wherever it is moved to. Only then are
+/// the cells it needs known to be worked out first.
+fn Calc.stays_inside(c: Calc, place: u32, records: Area, sheet: u32) -> bool {
+    let last = if records.rows > 2 { records.rows - 2 } else { return true }
+    match c.node(place) {
+        .Range { sheet: named, range, .. } => {
+            if is_whole_height(range) || (range.start.is_row_fixed && range.end.is_row_fixed) { return true }
+            if !range.start.is_row_fixed && range.end.is_row_fixed && range.start.row < range.end.row { return false }
+            let from: Option<u32> = if named is .None { .Some(sheet) } else { c.sheet_of(named) }
+            if from is .None || (from ?? sheet) != records.sheet { return false }
+            let (top, start_low) = row_reach(range.start, last)
+            let (end_top, bottom) = row_reach(range.end, last)
+            let highest = std.num.min(top, end_top)
+            let lowest = std.num.max(start_low, bottom)
+            highest >= records.row.to_u64() && lowest <= records.last_row().to_u64() && range.start.col >= records.col && range.end.col <= records.last_col()
+        }
+        .Negative { of } | .Positive { of } | .Percent { of } => c.stays_inside(of, records, sheet)
+        .Pair { left, right, .. } => c.stays_inside(left, records, sheet) && c.stays_inside(right, records, sheet)
+        .Constant { items, .. } => c.all_stay_inside(items, records, sheet)
+        .Span { .. } => false
+        .Call { function, args, .. } => match function {
+            .Offset | .Indirect | .Index | .Choose | .Xlookup => false
+            _ => c.all_stay_inside(args, records, sheet)
+        }
+        .Number { .. } | .Text { .. } | .Bool { .. } | .Error { .. } | .Omitted | .Table { .. } | .Name { .. } => true
+    }
+}
+
+/// The first and last row a cell can be moved to. The records' first row has been looked at already.
+fn row_reach(at: bloodsheet.model.CellRef, last: u64) -> (u64, u64) {
+    let row = at.row.to_u64()
+    if at.is_row_fixed { (row, row) } else { (row + 1, row + last) }
+}
+
+fn Calc.all_stay_inside(c: Calc, args: Args, records: Area, sheet: u32) -> bool {
+    for i in 0..args.count { if !c.stays_inside(c.arg(args, i), records, sheet) { return false } }
+    true
+}
+
+// The functions
+
+/// DSUM, DAVERAGE and all others that boil the numbers of a field down.
+fn Calc.database_summary(mut c: Calc, args: Args, summary: Summary) -> bloodsheet.model.Value fails { Wrong } {
+    let query = c.query(args)?
+    let field = query.field ?? fail Wrong { kind: .Value }
+    let numbers: Vec<f64> = []
+    for place in c.found_records(query)?.places { add_found(mut numbers, c.cell_of(query.records, place, field)?)? }
+    summarized(summary, numbers)?
+}
+
+/// DCOUNT and DCOUNTA. Without a field they count the records themselves.
+fn Calc.database_count(mut c: Calc, args: Args, only_numbers: bool) -> bloodsheet.model.Value fails { Wrong } {
+    let query = c.query(args)?
+    let matches = c.found_records(query)?
+    let .Some(field) = query.field else { return count(matches.places.len() + matches.blank) }
+    let found: u64 = 0
+    for place in matches.places {
+        let value = c.cell_of(query.records, place, field)?
+        if if only_numbers { value is .Number { .. } } else { !(value is .Empty) } { found += 1 }
+    }
+    count(found)
+}
+
+/// DGET.
+fn Calc.database_value(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let query = c.query(args)?
+    let field = query.field ?? fail Wrong { kind: .Value }
+    let matches = c.found_records(query)?
+    let found = matches.places.len() + matches.blank
+    if found == 0 { fail Wrong { kind: .Value } }
+    must_hold(found == 1)?
+    if matches.blank == 1 { return num(0.0) }
+    filled(c.cell_of(query.records, matches.places[0], field)?)
+}

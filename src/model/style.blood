@@ -368,3 +368,9 @@ pub fn Styles.own_code(styles: Styles, id: u32) -> Option<str> {
     .None
 }
 
+/// Whether the workbook has a code of its own for a number format.
+pub fn Styles.has_format(styles: Styles, id: u32) -> bool {
+    for format in styles.formats { if format.id == id { return true } }
+    false
+}
+

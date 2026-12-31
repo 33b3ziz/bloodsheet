@@ -1,0 +1,170 @@
+/// Works out one formula and puts what it comes to into its cells.
+namespace bloodsheet.calc
+
+const MOST_FILLED: u64 = 262_144
+
+/// Works out `formula` and stores the result, unless it has to wait for another one.
+fn Calc.work_out(mut c: Calc, formula: u32) {
+    let cell = c.cells[formula.to_u64()]
+    let sheet = cell.sheet
+    let at = bloodsheet.model.CellRef { row: cell.row, col: cell.col }
+    let root = cell.root
+    c.restart(sheet, at)
+    c.current = formula
+    let .Some(own_root) = root else { return }
+    let start = c.saved_constant(own_root)
+    let range = c.book.sheets[sheet.to_u64()].arrays.get_cloned((at.row, at.col))
+    let source = c.book.formulas[formula.to_u64()].clone()
+    let answer = if range is .Some(_) { c.answer(start) } else { one(filled(c.evaluate_formula(start, source))) }
+    if c.waits_for is .Some(_) || c.uses_other_book { return }
+    c.store(formula, at, range, answer)
+}
+
+/// Whether nothing is known about any of these functions, not even that they are out of reach.
+fn are_unheard_of(names: Vec<str>) -> bool {
+    for name in names { if is_out_of_reach(name) { return false } }
+    names.len() > 0
+}
+
+fn Calc.store(mut c: Calc, formula: u32, at: bloodsheet.model.CellRef, range: Option<bloodsheet.model.CellRange>, answer: Answer) {
+    let is_spent = c.spent_errors > 0
+    let is_unsupported = c.unsupported > 0 || c.missing.len() > 0
+    let missing = c.missing.clone()
+    let sheet = c.sheet
+    if c.has_missing {
+        // Looking at the references starts the state over, but the answer still needs its texts.
+        let words = c.new_texts.clone()
+        c.add_inherited(mut missing, formula)
+        c.new_texts = words
+    }
+    let has_value = !(c.held_value(sheet, at.row, at.col) is .Empty)
+    let is_answered = are_unheard_of(missing) && !has_value
+    if missing.len() > 0 && !is_answered {
+        c.hold(formula, missing)
+        return
+    }
+    c.cells[formula.to_u64()].missing = []
+    if !is_answered && (is_spent || is_unsupported) && has_value { return }
+    if is_spent {
+        let _ = c.put_value(sheet, at.row, at.col, wrong(.Num))
+        return
+    }
+    let .Some(authored) = range else {
+        let _ = c.put_value(sheet, at.row, at.col, answer.first())
+        return
+    }
+    let filled_range = fill_range(at, answer, authored)
+    if is_unsupported && filled_range != authored { c.fill(sheet, at, authored, authored, one(wrong(.Name))) } else { c.fill(sheet, at, authored, filled_range, answer) }
+}
+
+/// What a cell holds now.
+fn Calc.held_value(c: Calc, sheet: u32, row: u32, col: u32) -> bloodsheet.model.Value { if c.book.sheets[sheet.to_u64()].cell(row, col) is .Some(cell) { cell.value } else { .Empty } }
+
+/// The cells an array formula fills. A block takes the room it needs, a single value all the
+/// room there was.
+fn fill_range(at: bloodsheet.model.CellRef, answer: Answer, authored: bloodsheet.model.CellRange) -> bloodsheet.model.CellRange {
+    let (rows, cols) = match answer {
+        .Many { block } => (block.rows, block.cols)
+        .One { .. } | .Function { .. } => ((authored.end.row - authored.start.row).to_u64() + 1, (authored.end.col - authored.start.col).to_u64() + 1)
+    }
+    let own_rows = std.num.min(rows, MOST_FILLED)
+    let own_cols = std.num.min(cols, std.num.max(MOST_FILLED / own_rows, 1))
+    bloodsheet.model.CellRange {
+        start: at
+        end: bloodsheet.model.CellRef {
+            row: std.num.min(at.row.to_u64() + own_rows - 1, bloodsheet.model.MAX_ROWS.to_u64() - 1).to_u32()
+            col: std.num.min(at.col.to_u64() + own_cols - 1, bloodsheet.model.MAX_COLS.to_u64() - 1).to_u32()
+        }
+    }
+}
+
+/// Fills `range` with `answer` and empties what was filled before, `before`.
+fn Calc.fill(mut c: Calc, sheet: u32, at: bloodsheet.model.CellRef, before: bloodsheet.model.CellRange, range: bloodsheet.model.CellRange, answer: Answer) {
+    let is_blocked = c.is_blocked(sheet, at, before, range)
+    let own_range = if is_blocked { bloodsheet.model.CellRange { start: at, end: at } } else { range }
+    let old = area_of(sheet, before)
+    let new = area_of(sheet, own_range)
+    for row in old.row..old.last_row() + 1 { for col in old.col..old.last_col() + 1 { if !new.holds(row, col) { c.fill_cell(sheet, row, col, .Empty) } } }
+    // A block is as wide as the range it fills, or wider if that reaches the sheet's end.
+    for row in new.row..new.last_row() + 1 {
+        for col in new.col..new.last_col() + 1 {
+            let value = if is_blocked { wrong(.Spill) } else { filled(answer.spread((row - new.row).to_u64(), (col - new.col).to_u64())) }
+            if row == at.row && col == at.col {
+                let _ = c.put_value(sheet, row, col, value)
+                continue
+            }
+            if c.fill_cell(sheet, row, col, value) && !old.holds(row, col) { c.moved.push(Area { sheet, row, col, rows: 1, cols: 1 }) }
+        }
+    }
+    c.book.sheets[sheet.to_u64()].arrays.insert((at.row, at.col), own_range)
+}
+
+/// The value for a cell of the filled range. Only single values repeat.
+fn Answer.spread(answer: Answer, row: u64, col: u64) -> bloodsheet.model.Value {
+    match answer {
+        .Many { block } => block.at(row, col)
+        .One { value } => value
+        .Function { .. } => wrong(.Calc)
+    }
+}
+
+/// Fills a cell unless it has a formula of its own. True if that changed it.
+fn Calc.fill_cell(mut c: Calc, sheet: u32, row: u32, col: u32, value: bloodsheet.model.Value) -> bool {
+    if c.has_formula(sheet, row, col) { return false }
+    c.put_value(sheet, row, col, value)
+}
+
+fn Calc.has_formula(c: Calc, sheet: u32, row: u32, col: u32) -> bool {
+    if c.book.sheets[sheet.to_u64()].cell(row, col) is .Some(cell) && cell.formula is .Some(_) { true } else { false }
+}
+
+/// Whether something is in the way of an array formula.
+fn Calc.is_blocked(c: Calc, sheet: u32, at: bloodsheet.model.CellRef, before: bloodsheet.model.CellRange, range: bloodsheet.model.CellRange) -> bool {
+    let area = area_of(sheet, range)
+    if area.count() == 1 { return false }
+    let old = area_of(sheet, before)
+    for row in area.row..area.last_row() + 1 {
+        for col in area.col..area.last_col() + 1 {
+            if (row == at.row && col == at.col) || old.holds(row, col) { continue }
+            if c.has_formula(sheet, row, col) || !(c.held_value(sheet, row, col) is .Empty) { return true }
+        }
+    }
+    false
+}
+
+/// Stores a value in a cell. True if it wasn't there yet.
+fn Calc.put_value(mut c: Calc, sheet: u32, row: u32, col: u32, value: bloodsheet.model.Value) -> bool {
+    let stored = c.as_stored(sheet, row, col, value)
+    let place = sheet.to_u64()
+    let before = c.held_value(sheet, row, col)
+    if c.is_same(before, stored) { return false }
+    if stored is .Text { id } && id >= FIRST_NEW_TEXT {
+        c.book.texts.push(c.words(id).to_owned())
+        stored = .Text { id: c.book.texts.len().to_u32() - 1 }
+    }
+    if c.book.sheets[place].set_value(row, col, stored) || stored is .Empty { return true }
+    c.book.sheets[place].set_cell(row, bloodsheet.model.Cell { col, value: stored })
+    let (rows, cols) = c.used[place]
+    c.used[place] = (std.num.max(rows, row + 1), std.num.max(cols, col + 1))
+    true
+}
+
+fn Calc.is_same(c: Calc, a: bloodsheet.model.Value, b: bloodsheet.model.Value) -> bool {
+    if a is .Text { id: x } && b is .Text { id: y } { return x == y || c.words(x) == c.words(y) }
+    a == b
+}
+
+/// Numbers too small to be exact are 0, and some workbooks only keep the decimals they show.
+fn Calc.as_stored(c: Calc, sheet: u32, row: u32, col: u32, value: bloodsheet.model.Value) -> bloodsheet.model.Value {
+    let .Number { value: number } = value else { return value }
+    if number.abs() < SMALLEST_NORMAL { return count(0) }
+    if c.book.has_full_precision { return value }
+    let own = c.book.sheets[sheet.to_u64()]
+    let style: Option<u32> = if own.cell(row, col) is .Some(cell) && cell.style is .Some(id) { .Some(id) } else { own.inherited_style(row, col) }
+    let id = c.book.styles.format_id(style)
+    let code = c.book.styles.own_code(id) ?? bloodsheet.format.builtin_code(id) ?? return value
+    let .Some(decimals) = bloodsheet.format.Format.parse(code).shown_decimals(number) else { return value }
+    let rounded = round_plain(number, decimals)
+    if !rounded.is_finite() { return value }
+    .Number { value: if rounded == 0.0 { 0.0 } else { rounded } }
+}

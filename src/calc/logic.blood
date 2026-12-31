@@ -1,0 +1,107 @@
+/// Functions about true and false, and about what kind of value something is.
+namespace bloodsheet.calc
+
+fn Calc.if_value(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 3)?
+    if c.truth(args, 0)? { return c.value(args, 1) }
+    if args.count == 3 { c.value(args, 2) } else { flag(false) }
+}
+
+/// IFERROR, or IFNA when only missing values are caught.
+fn Calc.caught(mut c: Calc, args: Args, is_any: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let unsupported = c.unsupported
+    let value = c.value(args, 0)
+    if !is_caught(value, is_any) { return value }
+    if is_any { c.unsupported = std.num.min(c.unsupported, unsupported) }
+    c.value(args, 1)
+}
+
+fn Calc.ifs(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    if args.count == 0 || args.count % 2 != 0 { fail Wrong { kind: .Value } }
+    let i: u32 = 0
+    while i < args.count {
+        if c.truth(args, i)? { return c.value(args, i + 1) }
+        i += 2
+    }
+    wrong(.NotAvailable)
+}
+
+fn Calc.switch(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    if args.count < 3 { fail Wrong { kind: .Value } }
+    let subject = right(c.value(args, 0))?
+    let i: u32 = 1
+    while i + 1 < args.count {
+        let candidate = right(c.value(args, i))?
+        if c.compare(subject, candidate) is .Equal { return c.value(args, i + 1) }
+        i += 2
+    }
+    if i < args.count { c.value(args, i) } else { wrong(.NotAvailable) }
+}
+
+@derive(Copy, Eq)
+enum Joint {
+    And
+    Or
+    Xor
+}
+
+/// AND, OR and XOR. Texts and empty cells are passed over.
+fn Calc.joint(mut c: Calc, args: Args, joint: Joint) -> bloodsheet.model.Value fails { Wrong } {
+    let truths: u64 = 0
+    let seen: u64 = 0
+    for i in 0..args.count {
+        let place = c.arg(args, i)
+        let values: Vec<bloodsheet.model.Value> = if c.area_at(place) is .Some(area) { c.area_values(area)? } else { [c.evaluate(place)] }
+        for value in values {
+            let is_true = match value {
+                .Bool { value } => value
+                .Number { value } => value != 0.0
+                .Error { kind } => fail Wrong { kind }
+                .Empty | .Text { .. } => continue
+            }
+            seen += 1
+            if is_true { truths += 1 }
+        }
+    }
+    if seen == 0 { fail Wrong { kind: .Value } }
+    flag(match joint {
+        .And => truths == seen
+        .Or => truths > 0
+        .Xor => truths % 2 == 1
+    })
+}
+
+fn Calc.not(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 1)?
+    flag(!c.truth(args, 0)?)
+}
+
+/// `value` from a function that takes no arguments.
+fn bare(args: Args, value: bloodsheet.model.Value) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 0, 0)?
+    value
+}
+
+/// Whether the only argument is of a certain kind.
+fn Calc.is_kind(mut c: Calc, args: Args, is_wanted: bloodsheet.model.Value -> bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 1)?
+    flag(is_wanted(c.value(args, 0)))
+}
+
+/// ISODD, or ISEVEN.
+fn Calc.is_parity(mut c: Calc, args: Args, is_odd: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 1)?
+    let value = c.value(args, 0)
+    flag((c.plain_number(value)?.trunc().to_i64() % 2 != 0) == is_odd)
+}
+
+fn Calc.as_number(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 1)?
+    let value = c.value(args, 0)
+    match value {
+        .Number { .. } | .Error { .. } => value
+        .Bool { value } => count(if value { 1 } else { 0 })
+        .Text { .. } | .Empty => count(0)
+    }
+}

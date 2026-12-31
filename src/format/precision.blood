@@ -1,0 +1,55 @@
+/// How many decimals a number format shows, for workbooks that calculate with what they show.
+namespace bloodsheet.format
+
+const THOUSAND_DIGITS: i64 = 3
+
+/// The decimals of `n` that show, below 0 for places left of the point. None if that can't be told.
+pub fn Format.shown_decimals(f: Format, n: f64) -> Option<i64> {
+    if f.is_general || !n.is_finite() { return .None }
+    let count = std.num.min(f.sections.len(), NUMBER_SECTIONS)
+    for i in 0..count { if f.sections[i].condition is .Some(_) { return .None } }
+    let section = f.sections[f.choose(n).0]
+    if section.is_unclear || section.is_date() || section.fraction is .Some(_) { return .None }
+    let pieces = section.pieces
+    if has_piece(pieces, { piece => piece is .General || piece is .Text || piece is .Slash }) { return .None }
+    let end = place_of_exponent(pieces)
+    let point = end
+    let first = end
+    let last: u64 = 0
+    for i in 0..end {
+        if pieces[i] is .Digit { .. } {
+            if first == end { first = i }
+            last = i
+        }
+        if pieces[i] is .Dot {
+            if point < end { return .None }
+            point = i
+        }
+    }
+    if first == end { return .None }
+    for i in first..last + 1 { if !(pieces[i] is .Digit { .. } || pieces[i] is .Dot || pieces[i] is .Comma) { return .None } }
+    let decimals = digit_kinds(pieces[point..end]).len().to_i64() + 2 * count_percent(pieces).to_i64()
+    let scale = read_commas(pieces[0..point]).1 + (if point < end { read_commas(pieces[point + 1..end]).1 } else { 0 })
+    if end == pieces.len() { return .Some(decimals - THOUSAND_DIGITS * scale.to_i64()) }
+    if scale != 0 || n == 0.0 || digit_kinds(pieces[0..point]).len() != 1 || !is_plain_exponent(pieces[end + 1..]) { return .None }
+    .Some(decimals - (bloodsheet.maths.log10(n.abs()) + 2.0 * count_percent(pieces).to_f64()).floor().to_i64())
+}
+
+fn place_of_exponent(pieces: [Piece]) -> u64 {
+    for i in 0..pieces.len() { if pieces[i] is .Exponent { .. } { return i } }
+    pieces.len()
+}
+
+fn is_plain_exponent(pieces: [Piece]) -> bool {
+    for piece in pieces { if !(piece is .Digit { .. } || piece is .Literal { .. } || piece is .Gap { .. } || piece is .Fill { .. }) { return false } }
+    digit_kinds(pieces).len() > 0
+}
+
+/// Whether the part of the format for `n` shows any of its digits.
+pub fn Format.shows_number(f: Format, n: f64) -> bool {
+    if f.is_general { return false }
+    let section = f.sections[f.choose(n).0]
+    let pieces = section.pieces.view_of()
+    if has_piece(pieces, { piece => piece is .General || piece is .Text }) { return false }
+    section.is_date() || section.fraction is .Some(_) || has_piece(pieces, { piece => piece is .Digit(_) })
+}

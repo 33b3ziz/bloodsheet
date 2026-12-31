@@ -1,0 +1,323 @@
+/// Complex numbers, which cells hold as texts like `3+4i`.
+namespace bloodsheet.calc
+
+const LN_2: f64 = 0.693_147_180_559_945_309_417_232_121_458_176_568
+const LN_10: f64 = 2.302_585_092_994_045_684_017_991_454_684_364_21
+
+@derive(Copy)
+struct Complex {
+    re: f64
+    im: f64
+}
+
+const COMPLEX_ZERO: Complex = Complex { re: 0.0, im: 0.0 }
+const COMPLEX_ONE: Complex = Complex { re: 1.0, im: 0.0 }
+
+fn Complex.is_zero(z: Complex) -> bool { z.re == 0.0 && z.im == 0.0 }
+
+fn Complex.is_finite(z: Complex) -> bool { z.re.is_finite() && z.im.is_finite() }
+
+fn Complex.plus(a: Complex, b: Complex) -> Complex { Complex { re: a.re + b.re, im: a.im + b.im } }
+
+fn Complex.minus(a: Complex, b: Complex) -> Complex { Complex { re: a.re - b.re, im: a.im - b.im } }
+
+fn Complex.times(a: Complex, b: Complex) -> Complex { Complex { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re } }
+
+fn Complex.over(a: Complex, b: Complex) -> Option<Complex> {
+    if b.is_zero() { return .None }
+    let scale = b.re * b.re + b.im * b.im
+    let plain = Complex { re: (a.re * b.re + a.im * b.im) / scale, im: (a.im * b.re - a.re * b.im) / scale }
+    if scale.is_finite() && scale >= std.f64.MIN_POSITIVE && plain.is_finite() { return .Some(plain) }
+    // The squares are too large or too small, so divide by the larger part first.
+    if b.re.abs() >= b.im.abs() {
+        let ratio = b.im / b.re
+        let size = b.re + b.im * ratio
+        return .Some(Complex { re: (a.re + a.im * ratio) / size, im: (a.im - a.re * ratio) / size })
+    }
+    let ratio = b.re / b.im
+    let size = b.re * ratio + b.im
+    .Some(Complex { re: (a.re * ratio + a.im) / size, im: (a.im * ratio - a.re) / size })
+}
+
+fn Complex.size(z: Complex) -> f64 { bloodsheet.maths.hypot(z.re, z.im) }
+
+/// Two numbers whose product is the size, for when that itself is too large.
+fn Complex.size_parts(z: Complex) -> (f64, f64) {
+    let largest = std.num.max(z.re.abs(), z.im.abs())
+    (largest, bloodsheet.maths.hypot(z.re / largest, z.im / largest))
+}
+
+fn Complex.log_size(z: Complex) -> f64 {
+    let size = z.size()
+    if size.is_finite() { return bloodsheet.maths.ln(size) }
+    let (largest, rest) = z.size_parts()
+    bloodsheet.maths.ln(largest) + bloodsheet.maths.ln(rest)
+}
+
+fn Complex.angle(z: Complex) -> f64 { bloodsheet.maths.atan2(z.im, z.re) }
+
+fn at_angle(size: f64, angle: f64) -> Complex { Complex { re: size * bloodsheet.maths.cos(angle), im: size * bloodsheet.maths.sin(angle) } }
+
+fn Complex.power(z: Complex, n: f64) -> Option<Complex> {
+    if z.is_zero() { return if n > 0.0 { .Some(COMPLEX_ZERO) } else { .None } }
+    let size = z.size()
+    let (largest, rest) = z.size_parts()
+    let powered = if size.is_finite() { bloodsheet.maths.pow(size, n) } else { bloodsheet.maths.pow(largest, n) * bloodsheet.maths.pow(rest, n) }
+    .Some(at_angle(powered, n * z.angle()))
+}
+
+fn Complex.root(z: Complex) -> Complex {
+    let size = z.size()
+    let (largest, rest) = z.size_parts()
+    at_angle(if size.is_finite() { size.sqrt() } else { largest.sqrt() * rest.sqrt() }, z.angle() / 2.0)
+}
+
+fn Complex.exponential(z: Complex) -> Complex { at_angle(bloodsheet.maths.exp(z.re), z.im) }
+
+fn Complex.log(z: Complex) -> Complex { Complex { re: z.log_size(), im: z.angle() } }
+
+fn Complex.log2(z: Complex) -> Complex { Complex { re: z.log_size() / LN_2, im: z.angle() / LN_2 } }
+
+fn Complex.log10(z: Complex) -> Complex {
+    let size = z.size()
+    Complex { re: if size.is_finite() { bloodsheet.maths.log10(size) } else { z.log_size() / LN_10 }, im: z.angle() / LN_10 }
+}
+
+fn Complex.sine(z: Complex) -> Complex { Complex { re: bloodsheet.maths.sin(z.re) * bloodsheet.maths.cosh(z.im), im: bloodsheet.maths.cos(z.re) * bloodsheet.maths.sinh(z.im) } }
+
+fn Complex.cosine(z: Complex) -> Complex { Complex { re: bloodsheet.maths.cos(z.re) * bloodsheet.maths.cosh(z.im), im: -bloodsheet.maths.sin(z.re) * bloodsheet.maths.sinh(z.im) } }
+
+/// Turned a quarter, so that functions of angles become those of hyperbolas.
+fn Complex.swapped(z: Complex) -> Complex { Complex { re: z.im, im: z.re } }
+
+fn Complex.hyperbolic_sine(z: Complex) -> Complex { z.swapped().sine().swapped() }
+
+fn Complex.hyperbolic_cosine(z: Complex) -> Complex {
+    let turned = z.swapped().cosine()
+    Complex { re: turned.re, im: -turned.im }
+}
+
+/// Which of sine and cosine something is divided by.
+@derive(Copy, Eq)
+enum Divisor {
+    Sine
+    Cosine
+}
+
+fn divided(re: f64, im: f64, scale: f64) -> Option<Complex> { if scale == 0.0 { .None } else { .Some(Complex { re: re / scale, im: im / scale }) } }
+
+/// Twice the square of the size of the sine or cosine of `z`.
+fn Complex.double_square(z: Complex, by: Divisor) -> f64 {
+    let turn = bloodsheet.maths.cos(2.0 * z.re)
+    bloodsheet.maths.cosh(2.0 * z.im) + (if by == .Sine { -turn } else { turn })
+}
+
+/// Whether that square is neither so small that it is inexact nor too large.
+fn is_good_scale(scale: f64) -> bool { scale.is_finite() && scale >= 1.0 }
+
+/// The square of the size of the sine or cosine of `z`, by that of the hyperbolic cosine of its second part.
+fn Complex.scaled_square(z: Complex, by: Divisor) -> f64 {
+    let own = (if by == .Sine { bloodsheet.maths.sin(z.re) } else { bloodsheet.maths.cos(z.re) }) * (1.0 / bloodsheet.maths.cosh(z.im))
+    let rest = bloodsheet.maths.tanh(z.im)
+    own * own + rest * rest
+}
+
+/// Tangent, or cotangent when divided by the sine.
+fn Complex.tangent(z: Complex, by: Divisor) -> Option<Complex> {
+    let sign = if by == .Sine { -1.0 } else { 1.0 }
+    let scale = z.double_square(by)
+    if is_good_scale(scale) { return divided(bloodsheet.maths.sin(2.0 * z.re), sign * bloodsheet.maths.sinh(2.0 * z.im), scale) }
+    let s = 1.0 / bloodsheet.maths.cosh(z.im)
+    divided(bloodsheet.maths.sin(z.re) * bloodsheet.maths.cos(z.re) * s * s, sign * bloodsheet.maths.tanh(z.im), z.scaled_square(by))
+}
+
+/// One divided by the sine or cosine.
+fn Complex.inverse_of(z: Complex, by: Divisor) -> Option<Complex> {
+    let sine = bloodsheet.maths.sin(z.re)
+    let cosine = bloodsheet.maths.cos(z.re)
+    let (re, im) = if by == .Sine { (sine, -cosine) } else { (cosine, sine) }
+    let scale = z.double_square(by)
+    if is_good_scale(scale) { return divided(2.0 * re * bloodsheet.maths.cosh(z.im), 2.0 * im * bloodsheet.maths.sinh(z.im), scale) }
+    let s = 1.0 / bloodsheet.maths.cosh(z.im)
+    divided(re * s, im * bloodsheet.maths.tanh(z.im) * s, z.scaled_square(by))
+}
+
+/// One divided by the hyperbolic sine.
+fn Complex.hyperbolic_cosecant(z: Complex) -> Option<Complex> {
+    let turned = z.swapped().inverse_of(.Sine)?
+    .Some(Complex { re: -turned.im, im: -turned.re })
+}
+
+/// One divided by the hyperbolic cosine.
+fn Complex.hyperbolic_secant(z: Complex) -> Option<Complex> {
+    let turned = z.swapped().inverse_of(.Cosine)?
+    .Some(Complex { re: turned.re, im: -turned.im })
+}
+
+// Reading and writing
+
+/// A complex number and the letter it was written with, if any.
+@derive(Copy)
+struct ComplexText {
+    z: Complex
+    unit: Option<u8>
+}
+
+/// Where the second part of `3+4` begins. Signs of exponents don't count.
+fn second_part(body: str) -> Option<u64> {
+    let at = body.len()
+    while at > 1 {
+        at -= 1
+        let mark = body.byte(at)
+        let before = body.byte(at - 1)
+        if (mark == '+' || mark == '-') && before != 'e' && before != 'E' { return .Some(at) }
+    }
+    .None
+}
+
+/// Whether `text` is nothing but a plain number, perhaps with a sign and an exponent.
+fn is_real(text: str) -> bool {
+    let (body, _) = split_sign(text)
+    let mark = body.find("e") ?? body.find("E") ?? body.len()
+    if mark < body.len() {
+        let (exponent, _) = split_sign(body[mark + 1..].clone())
+        if !is_all_digits(exponent) { return false }
+    }
+    let digits = body[0..mark].clone()
+    let point = digits.find(".") ?? digits.len()
+    is_all_digits("${digits[0..point]}${if point < digits.len() { digits[point + 1..].clone() } else { "" }}")
+}
+
+fn real_part(text: str) -> Option<f64> {
+    if !is_real(text) { return .None }
+    let x = bloodsheet.read.any_number(text)?
+    if x.is_finite() { .Some(x) } else { .None }
+}
+
+fn read_complex(text: str) -> Option<ComplexText> {
+    if text.len() == 0 { return .Some(ComplexText { z: COMPLEX_ZERO, unit: .None }) }
+    let unit = text.byte(text.len() - 1)
+    if unit != 'i' && unit != 'j' { return .Some(ComplexText { z: Complex { re: real_part(text)?, im: 0.0 }, unit: .None }) }
+    let body = text[0..text.len() - 1].clone()
+    let split = second_part(body)
+    let re: f64 = if split is .Some(at) { real_part(body[0..at].clone())? } else { 0.0 }
+    let factor = if split is .Some(at) { body[at..].clone() } else { body }
+    let im: f64 = match factor {
+        "" | "+" => 1.0
+        "-" => -1.0
+        _ => real_part(factor)?
+    }
+    .Some(ComplexText { z: Complex { re, im }, unit: .Some(unit) })
+}
+
+fn write_complex(z: Complex, unit: u8) -> str {
+    let real = if z.re == 0.0 { "" } else { fifteen_digits(z.re) }
+    if z.im == 0.0 { return if z.re == 0.0 { "0" } else { real } }
+    let size = fifteen_digits(z.im.abs())
+    let sign = if z.im < 0.0 { "-" } else if z.re == 0.0 { "" } else { "+" }
+    let factor = if size == "1" { "" } else { size }
+    "$real$sign$factor${std.text.from_utf8_lossy([unit])}"
+}
+
+fn Calc.complex_in(c: Calc, value: bloodsheet.model.Value) -> ComplexText fails { Wrong } {
+    match value {
+        .Text { id } => read_complex(c.words(id).to_owned()) ?? fail Wrong { kind: .Num }
+        .Number { value: x } => ComplexText { z: Complex { re: x, im: 0.0 }, unit: .None }
+        .Empty => ComplexText { z: COMPLEX_ZERO, unit: .None }
+        .Bool { .. } => fail Wrong { kind: .Value }
+        .Error { kind } => fail Wrong { kind }
+    }
+}
+
+fn Calc.complex_at(mut c: Calc, args: Args, i: u32) -> ComplexText fails { Wrong } { c.complex_in(c.value(args, i))? }
+
+/// The letter two numbers have in common.
+fn common_unit(a: Option<u8>, b: Option<u8>) -> Option<u8> fails { Wrong } {
+    if a is .Some(x) && b is .Some(y) && x != y { fail Wrong { kind: .Value } }
+    if a is .Some(_) { a } else { b }
+}
+
+fn Calc.complex_value(mut c: Calc, z: Complex, unit: Option<u8>) -> bloodsheet.model.Value fails { Wrong } {
+    must_hold(z.is_finite())?
+    c.text_value(write_complex(z, unit ?? 'i'))
+}
+
+// The functions
+
+fn Calc.complex_unit(mut c: Calc, args: Args) -> u8 fails { Wrong } {
+    if !c.has(args, 2) { return 'i' }
+    match right(c.value(args, 2))? {
+        .Empty => 'i'
+        .Text { id } => {
+            let unit = c.words(id).to_owned()
+            if unit == "" || unit == "i" { 'i' } else if unit == "j" { 'j' } else { fail Wrong { kind: .Value } }
+        }
+        _ => fail Wrong { kind: .Value }
+    }
+}
+
+/// COMPLEX.
+fn Calc.made_complex(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 3)?
+    let re = c.strict_number(args, 0)?
+    let im = c.strict_number(args, 1)?
+    let unit = c.complex_unit(args)?
+    c.complex_value(Complex { re, im }, .Some(unit))?
+}
+
+/// Functions that give a plain number.
+fn Calc.complex_part(mut c: Calc, args: Args, part: (Complex) -> f64) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 1)?
+    // Adding nothing turns -0 into 0.
+    num(part(c.complex_at(args, 0)?.z) + 0.0)
+}
+
+/// IMARGUMENT.
+fn Calc.complex_angle(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 1)?
+    let z = c.complex_at(args, 0)?.z
+    if z.is_zero() { fail Wrong { kind: .Div0 } }
+    num(z.angle() + 0.0)
+}
+
+fn Calc.complex_changed(mut c: Calc, args: Args, change: (Complex) -> Option<Complex>) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 1)?
+    let own = c.complex_at(args, 0)?
+    c.complex_value(change(own.z) ?? fail Wrong { kind: .Num }, own.unit)?
+}
+
+/// IMDIV and IMSUB.
+fn Calc.complex_pair(mut c: Calc, args: Args, combine: (Complex, Complex) -> Option<Complex>) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let a = c.complex_at(args, 0)?
+    let b = c.complex_at(args, 1)?
+    let unit = common_unit(a.unit, b.unit)?
+    c.complex_value(combine(a.z, b.z) ?? fail Wrong { kind: .Num }, unit)?
+}
+
+/// IMPOWER.
+fn Calc.complex_power(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let own = c.complex_at(args, 0)?
+    let n = c.strict_number(args, 1)?
+    c.complex_value(own.z.power(n) ?? fail Wrong { kind: .Num }, own.unit)?
+}
+
+const MOST_COMPLEX_ARGS: u32 = 255
+
+/// IMSUM and IMPRODUCT.
+fn Calc.complex_total(mut c: Calc, args: Args, start: Complex, combine: (Complex, Complex) -> Complex) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, MOST_COMPLEX_ARGS)?
+    let total = start
+    let unit: Option<u8> = .None
+    for i in 0..args.count {
+        let (values, is_block) = c.argument_values(c.arg(args, i))?
+        for value in values {
+            if is_block && value is .Empty { continue }
+            let own = c.complex_in(value)?
+            unit = common_unit(unit, own.unit)?
+            total = combine(total, own.z)
+        }
+    }
+    c.complex_value(total, unit)?
+}

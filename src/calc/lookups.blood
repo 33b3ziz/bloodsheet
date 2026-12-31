@@ -1,0 +1,446 @@
+/// Functions that look something up.
+namespace bloodsheet.calc
+
+/// Whether two values are of a kind that has an order.
+fn is_comparable(value: bloodsheet.model.Value, target: bloodsheet.model.Value) -> bool {
+    match value {
+        .Number { .. } => target is .Number { .. } || target is .Empty
+        .Text { .. } => target is .Text { .. }
+        .Bool { .. } => target is .Bool { .. }
+        .Empty | .Error { .. } => false
+    }
+}
+
+/// Whether a value is the one looked for. Empty cells never are.
+fn Calc.is_hit(c: Calc, value: bloodsheet.model.Value, target: bloodsheet.model.Value, is_found: bool) -> bool {
+    if is_found && value is .Empty { return false }
+    c.compare(value, target) is .Equal
+}
+
+/// What `*` and `?` in a text to look for stand for.
+fn Calc.sought_pattern(c: Calc, target: bloodsheet.model.Value) -> Option<Vec<PatternPart>> {
+    let .Text { id } = target else { return .None }
+    let text = c.words(id).to_owned()
+    if is_pattern(text) { .Some(pattern_of(text)) } else { .None }
+}
+
+fn Calc.fits_pattern(c: Calc, value: bloodsheet.model.Value, pattern: [PatternPart]) -> bool { value is .Text { id } && matches_pattern(pattern, c.words(id).to_owned()) }
+
+/// The value of argument `i` to look for.
+fn Calc.sought(mut c: Calc, args: Args, i: u32) -> bloodsheet.model.Value fails { Wrong } { filled(right(c.value(args, i))?) }
+
+const LONGEST_SOUGHT: u64 = 255
+const FIRST_WIDE_LETTER: u32 = 0x10000
+
+/// How long a text is when letters outside the usual 65,536 count twice.
+fn wide_length(text: str) -> u64 {
+    let length: u64 = 0
+    for letter in std.text.chars(text) { length += if letter >= FIRST_WIDE_LETTER { 2 } else { 1 } }
+    length
+}
+
+/// The first line of cells holding what is looked for.
+fn Calc.exact_line(mut c: Calc, line: Area, target: bloodsheet.model.Value) -> Option<u64> fails { Wrong } {
+    let pattern = c.sought_pattern(target)
+    let walk = c.walk(line)?
+    while walk.next(mut c) is .Some(found) {
+        let is_hit = if pattern is .Some(parts) { c.fits_pattern(found.value, parts) } else { c.is_hit(found.value, target, true) }
+        if is_hit { return .Some(found.row + found.col) }
+    }
+    .None
+}
+
+/// The last line at or before what is looked for, by halving. Values of another kind are skipped.
+fn Calc.nearest_line(mut c: Calc, line: Area, is_down: bool, target: bloodsheet.model.Value) -> Option<u64> fails { Wrong } {
+    let low: u64 = 0
+    let high = line.count()
+    let nearest: Option<u64> = .None
+    while low < high {
+        let middle = low + (high - low) / 2
+        let at = middle
+        let is_before = false
+        while at < high {
+            let value = right_or_spent(c.read(line.sheet, line.row + (if is_down { at.to_u32() } else { 0 }), line.col + (if is_down { 0 } else { at.to_u32() })), c.is_spent)?
+            if is_comparable(value, target) {
+                is_before = !(c.compare(value, target) is .Greater)
+                break
+            }
+            at += 1
+        }
+        if is_before {
+            nearest = .Some(at)
+            low = at + 1
+        } else {
+            high = middle
+        }
+    }
+    nearest
+}
+
+/// Errors in cells are values like others, but not the one that says too much was read.
+fn right_or_spent(value: bloodsheet.model.Value, is_spent: bool) -> bloodsheet.model.Value fails { Wrong } {
+    if is_spent { fail Wrong { kind: .Num } }
+    value
+}
+
+/// VLOOKUP and HLOOKUP.
+fn Calc.table_lookup(mut c: Calc, args: Args, is_down: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 4)?
+    let target = c.sought(args, 0)?
+    let area = c.area(args, 1)?
+    let index = c.whole(args, 2)?
+    if index < 1 { fail Wrong { kind: .Value } }
+    let is_nearest = args.count < 4 || c.number(args, 3)? != 0.0
+    if index.to_u64() > (if is_down { area.cols } else { area.rows }) { fail Wrong { kind: .Ref } }
+    if is_down && target is .Text { id } && c.words(id).len() > LONGEST_SOUGHT && wide_length(c.words(id).to_owned()) > LONGEST_SOUGHT { fail Wrong { kind: .Value } }
+    let line = c.bounded(area)
+    if is_down { line.cols = 1 } else { line.rows = 1 }
+    let found = if is_nearest { c.nearest_line(line, is_down, target)? } else { c.exact_line(line, target)? }
+    let at = (found ?? fail Wrong { kind: .NotAvailable }).to_u32()
+    let off = (index - 1).to_u32()
+    c.read(area.sheet, area.row + (if is_down { at } else { off }), area.col + (if is_down { off } else { at }))
+}
+
+/// Where MATCH finds something among values, by going from the first to the last.
+priv fn Calc.match_place(c: Calc, values: [bloodsheet.model.Value], target: bloodsheet.model.Value, kind: i64, is_found: bool, is_line: bool) -> Option<u64> {
+    if kind == 0 {
+        let pattern: Option<Vec<PatternPart>> = if is_line { c.sought_pattern(target) } else { .None }
+        for i in 0..values.len() { if (if pattern is .Some(parts) { c.fits_pattern(values[i], parts) } else { c.is_hit(values[i], target, is_found) }) { return .Some(i) } }
+        return .None
+    }
+    let nearest: Option<u64> = .None
+    for i in 0..values.len() {
+        if !is_comparable(values[i], target) { continue }
+        let order = c.compare(values[i], target)
+        if if kind > 0 { order is .Greater } else { order is .Less } { break }
+        nearest = .Some(i)
+    }
+    nearest
+}
+
+fn placed_or_missing(place: Option<u64>) -> bloodsheet.model.Value { if place is .Some(at) { count(at + 1) } else { wrong(.NotAvailable) } }
+
+fn Calc.match_value(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 3)?
+    let target = c.sought(args, 0)?
+    let kind = if args.count == 3 { c.whole(args, 2)? } else { 1 }
+    // Any other number than 0 and 1 counts as -1.
+    let own_kind: i64 = if kind == 0 || kind == 1 { kind } else { -1 }
+    if c.area_at(c.arg(args, 1)) is .Some(area) {
+        if own_kind == 0 && (area.rows == 1 || area.cols == 1) { return placed_or_missing(c.exact_line(area, target)?) }
+        return placed_or_missing(c.match_place(c.area_values(c.bounded(area))?, target, own_kind, true, area.rows == 1 || area.cols == 1))
+    }
+    let block = c.block(args, 1)?
+    placed_or_missing(c.match_place(block.cells, target, own_kind, false, block.is_line()))
+}
+
+fn Calc.match_block(mut c: Calc, args: Args) -> Answer fails { Wrong } {
+    check_count(args, 2, 3)?
+    if c.area_at(c.arg(args, 1)) is .Some(_) { return c.repeated(0, .Match, args) }
+    let keys = c.right_answer(args, 0)?
+    let block = c.block(args, 1)?
+    let kind = c.optional_number(args, 2, 1.0)?.trunc()
+    let (rows, cols) = keys.size()
+    c.must_spend(checked_size(rows, cols)?)?
+    let cells: Vec<bloodsheet.model.Value> = []
+    for row in 0..rows {
+        for col in 0..cols {
+            c.must_go_on()?
+            if row + col > 0 { c.must_step(block.cells.len())? }
+            cells.push(placed_or_missing(c.match_place(block.cells, filled(keys.stretched(row, col)), sign_of(kind).to_i64(), false, block.is_line())))
+        }
+    }
+    block_answer(rows, cols, cells)
+}
+
+/// Argument `i` as an answer that isn't a single error.
+fn Calc.right_answer(mut c: Calc, args: Args, i: u32) -> Answer fails { Wrong } {
+    let answer = c.answer(c.arg(args, i))
+    if answer is .One { value } { let _ = right(value)? }
+    answer
+}
+
+/// How XLOOKUP and XMATCH search.
+@derive(Copy)
+struct Search {
+    /// 0 for the same value, -1 and 1 for the next smaller or larger one, 2 for patterns.
+    mode: i64
+    is_reverse: bool
+}
+
+const PATTERNS: i64 = 2
+
+fn search_of(mode: f64, direction: f64) -> Search fails { Wrong } {
+    let kind = mode.to_i64()
+    let way = direction.to_i64()
+    if kind < -1 || kind > PATTERNS || way == 0 || way.abs() > 2 { fail Wrong { kind: .Value } }
+    Search { mode: kind, is_reverse: way < 0 }
+}
+
+/// Where a value is found among others.
+fn Calc.searched(c: Calc, values: [bloodsheet.model.Value], target: bloodsheet.model.Value, search: Search, is_found: bool) -> Option<u64> {
+    let last = values.len()
+    if search.mode == PATTERNS && target is .Error { .. } { return .None }
+    let is_patterned = search.mode == PATTERNS && (target is .Text { .. } || target is .Empty)
+    let text = if is_patterned && target is .Text { id } { c.words(id).to_owned() } else { "" }
+    let pattern = pattern_of(text)
+    let is_nearest = search.mode == 1 || search.mode == -1
+    let nearest: Option<u64> = .None
+    for i in 0..last {
+        let at = if search.is_reverse { last - 1 - i } else { i }
+        let value = values[at]
+        if is_patterned {
+            if c.fits_pattern(value, pattern) || (pattern.len() == 0 && value is .Empty) { return .Some(at) }
+            continue
+        }
+        if !is_nearest {
+            if c.is_hit(value, target, is_found) { return .Some(at) }
+            continue
+        }
+        if !is_comparable(value, target) { continue }
+        let order = c.compare(value, target)
+        if order is .Equal { return .Some(at) }
+        if (order is .Greater) != (search.mode == 1) { continue }
+        if nearest is .Some(best) {
+            let step = c.compare(value, values[best])
+            if if search.mode == 1 { step is .Less } else { step is .Greater } { nearest = .Some(at) }
+        } else {
+            nearest = .Some(at)
+        }
+    }
+    nearest
+}
+
+fn Calc.xmatch_value(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 4)?
+    let target = right(c.value(args, 0))?
+    let area = c.area(args, 1)?
+    let mode = if args.count > 2 { c.whole(args, 2)? } else { 0 }
+    let direction = if args.count > 3 { c.whole(args, 3)? } else { 1 }
+    let search = search_of(mode.to_f64(), direction.to_f64())?
+    if mode == PATTERNS && (direction.abs() != 1 || (area.rows != 1 && area.cols != 1) || c.text_of(target)?.len() == 0) { fail Wrong { kind: .Value } }
+    placed_or_missing(c.searched(c.area_values(c.bounded(area))?, target, search, true))
+}
+
+fn Calc.xmatch_block(mut c: Calc, args: Args) -> Answer fails { Wrong } {
+    check_count(args, 2, 4)?
+    let keys = c.right_answer(args, 0)?
+    let (block, is_found) = c.found_block(args, 1)?
+    let search = search_of(c.optional_number(args, 2, 0.0)?.trunc(), c.optional_number(args, 3, 1.0)?.trunc())?
+    let (rows, cols) = keys.size()
+    c.must_spend(checked_size(rows, cols)?)?
+    let cells: Vec<bloodsheet.model.Value> = []
+    for row in 0..rows {
+        for col in 0..cols {
+            c.must_go_on()?
+            if row + col > 0 { c.must_step(block.cells.len())? }
+            cells.push(placed_or_missing(c.searched(block.cells, keys.stretched(row, col), search, is_found)))
+        }
+    }
+    block_answer(rows, cols, cells)
+}
+
+/// Whether the lines of the data beside a line of keys are its rows. None if they don't fit.
+fn data_way(key_rows: u64, key_cols: u64, rows: u64, cols: u64) -> Option<bool> {
+    if key_rows == 1 && key_cols == 1 { return if rows == 1 { .Some(true) } else if cols == 1 { .Some(false) } else { .None } }
+    if key_cols == 1 && rows == key_rows { return .Some(true) }
+    if key_rows == 1 && cols == key_cols { return .Some(false) }
+    .None
+}
+
+/// Whether an area and a block may stand beside each other as keys and data.
+fn Calc.lines_up(c: Calc, area: Area, block: Block, is_keys: bool) -> bool {
+    if block.cells.len() == 1 && area.count() != 1 { return false }
+    let used = c.bounded(area)
+    let stood = area
+    if area.is_full_height() && used.rows == block.rows && block.rows > 1 { stood.rows = block.rows }
+    if area.is_full_width() && used.cols == block.cols && block.cols > 1 { stood.cols = block.cols }
+    for own in [area, stood] {
+        let way = if is_keys { data_way(own.rows, own.cols, block.rows, block.cols) } else { data_way(block.rows, block.cols, own.rows, own.cols) }
+        if way is .Some(_) { return true }
+    }
+    false
+}
+
+fn Calc.xlookup_search(mut c: Calc, args: Args) -> Search fails { Wrong } { search_of(c.optional_number(args, 4, 0.0)?.trunc(), c.optional_number(args, 5, 1.0)?.trunc())? }
+
+fn Calc.xlookup_block(mut c: Calc, args: Args) -> Answer fails { Wrong } {
+    check_count(args, 3, 6)?
+    let keys = c.right_answer(args, 0)?
+    let (block, is_found) = c.found_block(args, 1)?
+    let data = c.block(args, 2)?
+    c.xlookup_in(args, keys, block, is_found, data)?
+}
+
+fn Calc.xlookup_in(mut c: Calc, args: Args, keys: Answer, block: Block, is_found: bool, data: Block) -> Answer fails { Wrong } {
+    let search = c.xlookup_search(args)?
+    let is_down = data_way(block.rows, block.cols, data.rows, data.cols) ?? fail Wrong { kind: .Value }
+    let missing: Option<bloodsheet.model.Value> = .None
+    let width = if is_down { data.cols } else { data.rows }
+    let (key_rows, key_cols): (u64, u64) = if width == 1 { keys.size() } else { (1, 1) }
+    c.must_spend(checked_size(key_rows, key_cols)?)?
+    let cells: Vec<bloodsheet.model.Value> = []
+    for row in 0..key_rows {
+        for col in 0..key_cols {
+            c.must_go_on()?
+            if row + col > 0 { c.must_step(block.cells.len())? }
+            if c.searched(block.cells, keys.stretched(row, col), search, is_found) is .Some(at) {
+                for i in 0..width { cells.push(if is_down { data.at(at, i) } else { data.at(i, at) }) }
+                continue
+            }
+            if missing is .None { missing = .Some(if c.has(args, 3) { c.answer(c.arg(args, 3)).first() } else { wrong(.NotAvailable) }) }
+            cells.push(missing ?? wrong(.NotAvailable))
+        }
+    }
+    if width == 1 { return block_answer(key_rows, key_cols, cells) }
+    let length = cells.len()
+    if is_down { block_answer(1, length, cells) } else { block_answer(length, 1, cells) }
+}
+
+/// The cells argument `i` refers to. Fails if it refers to some that aren't there.
+fn Calc.area_if_any(mut c: Calc, args: Args, i: u32) -> Option<Area> fails { Wrong } {
+    match c.place_of(c.arg(args, i)) {
+        .Here { area } => .Some(area)
+        .Broken { kind } => fail Wrong { kind }
+        .Nowhere => .None
+    }
+}
+
+/// A way of searching given by a single value.
+fn Calc.search_number(mut c: Calc, args: Args, i: u32, otherwise: f64) -> f64 fails { Wrong } {
+    if i >= args.count { return otherwise }
+    let value = c.value(args, i)
+    if value is .Empty { otherwise } else { c.plain_number(value)?.trunc() }
+}
+
+fn Calc.xlookup_value(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 6)?
+    let target = right(c.value(args, 0))?
+    let place = c.area_if_any(args, 1)?
+    let .Some(keys) = place else {
+        let (block, is_found) = c.found_block(args, 1)?
+        if c.area_if_any(args, 2)? is .Some(area) && !c.lines_up(area, block, false) { fail Wrong { kind: .Value } }
+        return c.xlookup_in(args, one(target), block, is_found, c.block(args, 2)?)?.first()
+    }
+    let beside = c.area_if_any(args, 2)?
+    let .Some(result) = beside else {
+        let data = c.block(args, 2)?
+        if !c.lines_up(keys, data, true) { fail Wrong { kind: .Value } }
+        let block = block_of(c.area_answer(keys))?
+        return c.xlookup_in(args, one(target), block, true, data)?.first()
+    }
+    if keys.rows != result.rows || keys.cols != result.cols || std.num.min(keys.rows, keys.cols) != 1 { fail Wrong { kind: .Value } }
+    let mode = c.search_number(args, 4, 0.0)?
+    let search = search_of(mode, c.search_number(args, 5, 1.0)?)?
+    // Only searching from the last to the first makes a difference to the answer.
+    if search.mode == PATTERNS && c.text_of(target)?.len() == 0 { search.mode = 0 }
+    let values = c.area_values(c.bounded(keys))?
+    if c.searched(values, target, search, true) is .Some(at) {
+        return c.read(result.sheet, result.row + (if keys.cols == 1 { at.to_u32() } else { 0 }), result.col + (if keys.cols == 1 { 0 } else { at.to_u32() }))
+    }
+    if c.has(args, 3) { c.value(args, 3) } else { wrong(.NotAvailable) }
+}
+
+/// LOOKUP
+fn Calc.lookup(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 3)?
+    let target = right(c.value(args, 0))?
+    let source = any_block(c.answer(c.arg(args, 1)))
+    let is_wide = source.cols > source.rows
+    let keys: Vec<bloodsheet.model.Value> = []
+    let results: Vec<bloodsheet.model.Value> = []
+    if args.count == 3 {
+        keys = source.cells
+        results = any_block(c.answer(c.arg(args, 2))).cells
+    } else {
+        for i in 0..(if is_wide { source.cols } else { source.rows }) {
+            keys.push(if is_wide { source.at(0, i) } else { source.at(i, 0) })
+            results.push(if is_wide { source.at(source.rows - 1, i) } else { source.at(i, source.cols - 1) })
+        }
+    }
+    let nearest: Option<u64> = .None
+    for i in 0..keys.len() { if is_comparable(keys[i], target) && !(c.compare(keys[i], target) is .Greater) { nearest = .Some(i) } }
+    if nearest is .Some(at) && at < results.len() { results[at] } else { wrong(.NotAvailable) }
+}
+
+fn Calc.choose(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    if args.count < 2 { fail Wrong { kind: .Value } }
+    let index = c.whole(args, 0)?
+    if index < 1 || index >= args.count.to_i64() { fail Wrong { kind: .Value } }
+    c.value(args, index.to_u32())
+}
+
+fn Calc.area_count(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 1)?
+    if c.union_areas(c.arg(args, 0))? is .Some(areas) { return count(areas.len()) }
+    let _ = c.area(args, 0)?
+    count(1)
+}
+
+/// TRANSPOSE of a single value. A formula that isn't an array formula keeps what it had for more.
+fn Calc.transposed_value(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 1)?
+    if c.area_at(c.arg(args, 0)) is .Some(area) && area.count() > 1 {
+        c.unsupported += 1
+        fail Wrong { kind: .Value }
+    }
+    filled(c.value(args, 0))
+}
+
+fn fixed_mark(is_fixed: bool) -> str { if is_fixed { "$$" } else { "" } }
+
+/// `R5`, `R[5]` or `R`.
+fn numbered_part(letter: str, index: i64, is_fixed: bool) -> str { if is_fixed { "$letter$index" } else if index == 0 { letter.clone() } else { "$letter[$index]" } }
+
+/// A sheet's name as it is written in a formula.
+fn quoted_sheet(name: str) -> str {
+    let is_plain = name.len() > 0 && !std.text.is_ascii_digit(name.byte(0))
+    for letter in std.text.chars(name) { if !std.text.is_alphabetic(letter) && !is_numeric(letter) && !(letter >= '0' && letter <= '9') && letter != '_' && letter != '.' { is_plain = false } }
+    if is_plain { name.clone() } else { "'${name.replace("'", "''")}'" }
+}
+
+@derive(Copy)
+struct FixedParts {
+    row: bool
+    col: bool
+}
+
+fn fixed_parts(kind: i64) -> FixedParts fails { Wrong } {
+    match kind {
+        1 => FixedParts { row: true, col: true }
+        2 => FixedParts { row: true, col: false }
+        3 => FixedParts { row: false, col: true }
+        4 => FixedParts { row: false, col: false }
+        _ => fail Wrong { kind: .Value }
+    }
+}
+
+fn Calc.address(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 5)?
+    let row = c.whole(args, 0)?
+    let col = c.whole(args, 1)?
+    let fixed = fixed_parts(if c.has(args, 2) { c.whole(args, 2)? } else { 1 })?
+    let is_lettered = !c.has(args, 3) || c.truth(args, 3)?
+    let sheet = if c.has(args, 4) { "${quoted_sheet(c.text(args, 4)?)}!" } else { "" }
+    if !is_lettered { return c.text_value("$sheet${numbered_part("R", row, fixed.row)}${numbered_part("C", col, fixed.col)}") }
+    if row < 1 || col < 1 || row > bloodsheet.model.MAX_ROWS.to_i64() || col > bloodsheet.model.MAX_COLS.to_i64() { fail Wrong { kind: .Value } }
+    c.text_value("$sheet${fixed_mark(fixed.col)}${bloodsheet.model.column_letters((col - 1).to_u32())}${fixed_mark(fixed.row)}$row")
+}
+
+fn Calc.hyperlink(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 2)?
+    let target = right(c.value(args, 0))?
+    let shown = right(if c.has(args, 1) { c.value(args, 1) } else { target })?
+    if shown is .Empty { c.text_value("") } else { shown }
+}
+
+/// The formula in a cell, as FORMULATEXT shows it.
+fn Calc.formula_text(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 1)?
+    let area = c.area_at(c.arg(args, 0)) ?? fail Wrong { kind: .NotAvailable }
+    let cell = c.book.sheets[area.sheet.to_u64()].cell(area.row, area.col) ?? fail Wrong { kind: .NotAvailable }
+    let formula = cell.formula ?? fail Wrong { kind: .NotAvailable }
+    let source = c.book.formulas[formula.to_u64()].clone()
+    let is_array = c.book.sheets[area.sheet.to_u64()].arrays.contains((area.row, area.col))
+    c.text_value(if is_array { "{=$source}" } else { "=$source" })
+}

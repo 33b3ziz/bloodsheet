@@ -1,0 +1,131 @@
+/// Functions that round, by the fifteen digits of a number that count.
+namespace bloodsheet.calc
+
+const LARGEST_POWER: i64 = 22
+const COUNTED_DIGITS: i64 = 15
+const FRACTION_SIZE: u32 = 52
+const FRACTION_MASK: u64 = 0x000F_FFFF_FFFF_FFFF
+const EXPONENT_MASK: u64 = 0x7ff
+const SMALLEST_EXPONENT: i64 = -1074
+const EXPONENT_START: i64 = 1075
+
+fn round_plain(x: f64, digits: i64) -> f64 {
+    let factor = bloodsheet.format.ten_to(digits)
+    std.f64.round(x * factor) / factor
+}
+
+/// `digits` × 10^`exponent`.
+fn from_decimal(digits: u64, exponent: i64) -> f64 {
+    if exponent >= 0 && exponent <= LARGEST_POWER { return digits.to_f64() * bloodsheet.format.ten_to(exponent) }
+    if exponent < 0 && exponent >= -LARGEST_POWER { return digits.to_f64() / bloodsheet.format.ten_to(-exponent) }
+    std.num.parse_f64("${digits}e$exponent") ?? 0.0
+}
+
+/// Whether `x` has no digits past the wanted ones.
+fn is_exact_at(x: f64, digits: i64) -> bool {
+    let bits = x.to_bits()
+    let fraction = bits & FRACTION_MASK
+    let biased = (bits >> FRACTION_SIZE) & EXPONENT_MASK
+    let mantissa = if biased == 0 { fraction } else { fraction | (FRACTION_MASK + 1) }
+    let exponent = if biased == 0 { SMALLEST_EXPONENT } else { biased.to_i64() - EXPONENT_START }
+    if mantissa == 0 { return true }
+    while mantissa % 2 == 0 {
+        mantissa /= 2
+        exponent += 1
+    }
+    if digits >= 0 { return digits > FAR_AWAY || exponent + digits >= 0 }
+    let places = -digits
+    if places > LARGEST_POWER || exponent < places { return false }
+    for _ in 0..places {
+        if mantissa % 5 != 0 { return false }
+        mantissa /= 5
+    }
+    true
+}
+
+/// Rounds half away from zero.
+fn round_counted(x: f64, digits: i64) -> f64 {
+    if !x.is_finite() || x == 0.0 { return x }
+    if is_exact_at(x, digits) { return x }
+    let own = bloodsheet.format.first_fifteen(x.abs())
+    let cut = if digits.abs() > FAR_AWAY { if digits > 0 { 0 } else { FAR_AWAY } } else { -digits - own.exponent }
+    if cut > COUNTED_DIGITS { return 0.0 }
+    let kept = own.mantissa
+    let exponent = own.exponent
+    if cut > 0 {
+        let unit = bloodsheet.format.power_of_ten(cut.to_u64())
+        kept = own.mantissa / unit + (if 2 * (own.mantissa % unit) >= unit { 1 } else { 0 })
+        exponent += cut
+    }
+    if kept == 0 { return 0.0 }
+    let size = from_decimal(kept, exponent)
+    if !size.is_finite() { return round_plain(x, digits) }
+    if x < 0.0 { -size } else { size }
+}
+
+fn with_sign(size: f64, like: f64) -> f64 { if like < 0.0 { -size } else { size } }
+
+fn to_fifteen(x: f64) -> f64 {
+    let own = bloodsheet.format.first_fifteen(x.abs())
+    with_sign(from_decimal(own.mantissa, own.exponent), x)
+}
+
+/// `x` without the noise calculations leave behind right next to a whole number.
+fn without_noise(x: f64) -> f64 {
+    let size = x.abs()
+    let near = std.f64.round(size)
+    let gap = (size - near).abs()
+    if size >= LARGEST_PLAIN || gap > 1e-14 * size { return x }
+    if gap <= 5e-16 * size { with_sign(near, x) } else { to_fifteen(x) }
+}
+
+fn Calc.round(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let x = c.number(args, 0)?
+    num(round_counted(x, c.whole(args, 1)?))
+}
+
+const MOST_FACTOR_DIGITS: i64 = 400
+
+/// ROUNDUP, or ROUNDDOWN and TRUNC when digits are only cut off.
+fn Calc.round_one_way(mut c: Calc, args: Args, is_up: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 2)?
+    let x = c.number(args, 0)?
+    let digits = if args.count == 2 { c.whole(args, 1)? } else { 0 }
+    if x == 0.0 || is_exact_at(x, digits) { return num(x) }
+    let factor = bloodsheet.format.ten_to(std.num.clamp(digits, -MOST_FACTOR_DIGITS, MOST_FACTOR_DIGITS))
+    let scaled = x * factor
+    if scaled == 0.0 { scaled = with_sign(SMALLEST_NORMAL, x) }
+    if digits >= 0 && scaled.abs() >= LARGEST_PLAIN { return num(to_fifteen(x)) }
+    let clean = without_noise(scaled)
+    let steps = if !is_up { clean.trunc() } else if clean < 0.0 { clean.floor() } else { clean.ceil() }
+    if steps == 0.0 { count(0) } else { num(steps / factor) }
+}
+
+fn Calc.round_to_step(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let x = c.number(args, 0)?
+    let step = c.number(args, 1)?
+    if step == 0.0 { return count(0) }
+    if (x < 0.0) != (step < 0.0) && x != 0.0 { fail Wrong { kind: .Num } }
+    num(std.f64.round(x / step) * step)
+}
+
+/// CEILING, or FLOOR.
+fn Calc.to_multiple(mut c: Calc, args: Args, is_up: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let x = c.number(args, 0)?
+    let step = c.number(args, 1)?
+    if step == 0.0 { return if x == 0.0 || is_up { count(0) } else { wrong(.Div0) } }
+    if x > 0.0 && step < 0.0 { fail Wrong { kind: .Num } }
+    let steps = x / step
+    if x != x.trunc() || step != step.trunc() { steps = without_noise(steps) }
+    num((if is_up { steps.ceil() } else { steps.floor() }) * step)
+}
+
+/// EVEN, or ODD: the next such number away from zero.
+fn Calc.to_parity(mut c: Calc, args: Args, is_odd: bool) -> bloodsheet.model.Value fails { Wrong } {
+    let x = c.only_number(args)?
+    let size = if is_odd { ((x.abs() + 1.0) / 2.0).ceil() * 2.0 - 1.0 } else { (x.abs() / 2.0).ceil() * 2.0 }
+    num(with_sign(size, x))
+}

@@ -1,0 +1,408 @@
+/// What cells are, rather than what they hold: CELL, TYPE, SHEET and the like.
+namespace bloodsheet.calc
+
+fn error_number(kind: bloodsheet.model.ErrorKind) -> u64 {
+    match kind {
+        .Null => 1
+        .Div0 => 2
+        .Value => 3
+        .Ref => 4
+        .Name => 5
+        .Num => 6
+        .NotAvailable => 7
+        .Spill => 9
+        .Calc => 14
+    }
+}
+
+fn Calc.error_type(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 1)?
+    if c.value(args, 0) is .Error { kind } { count(error_number(kind)) } else { wrong(.NotAvailable) }
+}
+
+/// Argument 0 as a word in small letters.
+fn Calc.asked_fact(mut c: Calc, args: Args) -> str fails { Wrong } {
+    let value = right(c.value(args, 0))?
+    if value is .Text { id } { std.text.ascii_lower_str(c.words(id).to_owned()) } else { fail Wrong { kind: .Value } }
+}
+
+/// INFO. Most of it is about the program and the computer, so the cell keeps what it had.
+fn Calc.environment(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 1)?
+    match c.asked_fact(args)? {
+        "recalc" => c.text_value("Automatic")
+        "memavail" | "memused" | "totmem" => wrong(.NotAvailable)
+        "numfile" => {
+            c.unsupported += 1
+            count(c.book.sheets.len())
+        }
+        "origin" => {
+            c.unsupported += 1
+            c.text_value("$$A:$$A$$1")
+        }
+        "directory" | "osversion" | "release" | "system" => {
+            c.unsupported += 1
+            wrong(.NotAvailable)
+        }
+        _ => wrong(.Value)
+    }
+}
+
+/// Fails with the error an argument is, or with #VALUE! if it is a value and not a place.
+fn Calc.no_place(mut c: Calc, args: Args, i: u32) -> bloodsheet.model.Value {
+    let value = c.value(args, i)
+    if is_wrong(value) { value } else { wrong(.Value) }
+}
+
+fn Calc.is_formula(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 1)?
+    if c.area_at(c.arg(args, 0)) is .Some(area) { flag(c.has_formula(area.sheet, area.row, area.col)) } else { c.no_place(args, 0) }
+}
+
+fn Calc.is_place(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 1)?
+    flag(try { c.all_areas(c.arg(args, 0))? is .Some(_) } catch { Wrong { .. } => false })
+}
+
+fn Calc.sheet_number(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 0, 1)?
+    if !c.has(args, 0) { return count(c.sheet.to_u64() + 1) }
+    if c.all_areas(c.arg(args, 0))? is .Some(areas) { return count(areas[0].sheet.to_u64() + 1) }
+    let value = c.value(args, 0)
+    let .Text { id } = value else { return if is_wrong(value) { value } else { wrong(.Value) } }
+    count((c.sheet_named(c.words(id)) ?? fail Wrong { kind: .NotAvailable }).to_u64() + 1)
+}
+
+/// SHEETS. All areas of a union are on one sheet.
+fn Calc.sheet_count(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 0, 1)?
+    if !c.has(args, 0) { return count(c.book.sheets.len()) }
+    if c.all_areas(c.arg(args, 0))? is .Some(_) { count(1) } else { c.no_place(args, 0) }
+}
+
+const TYPE_NUMBER: u64 = 1
+const TYPE_TEXT: u64 = 2
+const TYPE_TRUTH: u64 = 4
+const TYPE_ERROR: u64 = 16
+const TYPE_BLOCK: u64 = 64
+const TYPE_FUNCTION: u64 = 128
+
+fn type_of(value: bloodsheet.model.Value) -> u64 {
+    match value {
+        .Empty | .Number { .. } => TYPE_NUMBER
+        .Text { .. } => TYPE_TEXT
+        .Bool { .. } => TYPE_TRUTH
+        .Error { .. } => TYPE_ERROR
+    }
+}
+
+fn Calc.is_union(mut c: Calc, place: u32) -> bool { try { c.union_areas(place)? is .Some(_) } catch { Wrong { .. } => true } }
+
+fn Calc.type_number(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 1)?
+    let place = c.arg(args, 0)
+    if c.is_union(place) { return count(TYPE_ERROR) }
+    if c.area_at(place) is .Some(area) { return count(if area.count() > 1 { TYPE_BLOCK } else { type_of(c.evaluate(place)) }) }
+    if !is_given(place) && c.node(place) is .Constant { .. } { return count(TYPE_BLOCK) }
+    let answer = c.answer(place)
+    if answer is .Function { .. } { return count(TYPE_FUNCTION) }
+    let (rows, cols) = answer.size()
+    count(if rows > 1 || cols > 1 { TYPE_BLOCK } else { type_of(answer.first()) })
+}
+
+// CELL
+
+/// A cell CELL is asked about.
+@derive(Copy)
+struct Subject {
+    sheet: u32
+    row: u32
+    col: u32
+    is_itself: bool = false
+}
+
+/// The cell argument 1 starts at, or the formula's own.
+fn Calc.subject(mut c: Calc, args: Args) -> Subject fails { Wrong } {
+    if c.has(args, 1) {
+        if c.area_at(c.arg(args, 1)) is .Some(area) { return Subject { sheet: area.sheet, row: area.row, col: area.col } }
+        let _ = right(c.value(args, 1))?
+        fail Wrong { kind: .Value }
+    }
+    let at = c.at ?? fail Wrong { kind: .Value }
+    c.unsupported += 1
+    Subject { sheet: c.sheet, row: at.row, col: at.col, is_itself: true }
+}
+
+/// What is in the cell. A formula that asks about its own cell doesn't wait for itself.
+fn Calc.content(mut c: Calc, at: Subject) -> bloodsheet.model.Value {
+    if !at.is_itself { return c.read(at.sheet, at.row, at.col) }
+    if c.book.sheets[at.sheet.to_u64()].cell(at.row, at.col) is .Some(cell) { cell.value } else { .Empty }
+}
+
+fn Calc.cell_fact(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 2)?
+    let asked = c.asked_fact(args)?
+    let at = c.subject(args)?
+    match asked {
+        "address" => c.cell_address(at)
+        "col" => count(at.col.to_u64() + 1)
+        "row" => count(at.row.to_u64() + 1)
+        "contents" => filled(c.content(at))
+        "type" => {
+            let value = c.content(at)
+            c.text_value(if value is .Empty { "b" } else if value is .Text { .. } { "l" } else { "v" })
+        }
+        "prefix" => {
+            let is_text = c.content(at) is .Text { .. }
+            c.text_value(if is_text { side_mark(c.style_at(at).alignment) } else { "" })
+        }
+        "protect" => is_on(is_locked(c.style_at(at).protection))
+        "format" => {
+            let shape = c.format_shape(at)
+            c.text_value("${shape.code}${if shape.has_color { "-" } else { "" }}${if shape.has_brackets { "()" } else { "" }}")
+        }
+        "color" => is_on(c.format_shape(at).has_color)
+        "parentheses" => is_on(c.format_shape(at).has_brackets)
+        "filename" => {
+            c.unsupported += 1
+            c.text_value("")
+        }
+        "width" => {
+            c.unsupported += 1
+            wrong(.Value)
+        }
+        _ => wrong(.Value)
+    }
+}
+
+fn is_locked(protection: Option<bloodsheet.model.Protection>) -> bool { if protection is .Some(own) { own.is_locked } else { true } }
+
+fn is_on(value: bool) -> bloodsheet.model.Value { count(if value { 1 } else { 0 }) }
+
+fn Calc.cell_address(mut c: Calc, at: Subject) -> bloodsheet.model.Value {
+    let own = "$$${bloodsheet.model.column_letters(at.col)}$$${at.row + 1}"
+    if at.sheet == c.sheet { return c.text_value(own) }
+    c.unsupported += 1
+    c.text_value("${quoted_sheet(c.book.sheets[at.sheet.to_u64()].name)}!$own")
+}
+
+/// The style of a cell, or of its row or column if it isn't there.
+fn Calc.style_at(c: Calc, at: Subject) -> bloodsheet.model.CellStyle { c.book.styles.own_style(c.style_id_at(at)) }
+
+fn Calc.style_id_at(c: Calc, at: Subject) -> Option<u32> {
+    let sheet = c.book.sheets[at.sheet.to_u64()]
+    if sheet.cell(at.row, at.col) is .Some(cell) && cell.style is .Some(style) { return .Some(style) }
+    sheet.inherited_style(at.row, at.col)
+}
+
+/// The sign Lotus 1-2-3 put before a text to say which side it is on.
+fn side_mark(alignment: Option<bloodsheet.model.Alignment>) -> str {
+    let across: Option<bloodsheet.model.Across> = if alignment is .Some(own) { own.across } else { .None }
+    match across ?? .General {
+        .General | .Left => "'"
+        .Right => "\""
+        .Center | .CenterContinuous => "^"
+        .Fill => "\\"
+        .Justify | .Distributed => ""
+    }
+}
+
+// The short codes CELL has for number formats
+
+struct FormatShape {
+    code: str
+    has_color: bool
+    has_brackets: bool
+}
+
+/// Part of a date: its letter, with `n` for minutes that count on past an hour, and how often it is repeated.
+@derive(Copy)
+struct ClockPart {
+    letter: u8
+    length: u64
+}
+
+/// What one part of a format has in it.
+struct SectionFacts {
+    decimals: u64 = 0
+    is_past_point: bool = false
+    has_digits: bool = false
+    has_thousands: bool = false
+    has_percent: bool = false
+    is_scientific: bool = false
+    is_fraction: bool = false
+    has_currency: bool = false
+    has_brackets: bool = false
+    has_color: bool = false
+    is_general: bool = false
+    has_half_day: bool = false
+    clock: Vec<ClockPart> = []
+}
+
+fn SectionFacts.has(facts: SectionFacts, letter: u8) -> bool {
+    for part in facts.clock { if part.letter == letter { return true } }
+    false
+}
+
+/// How long the longest month is. An `m` next to hours or seconds is minutes.
+fn SectionFacts.month(facts: SectionFacts) -> u64 {
+    let longest: u64 = 0
+    for i in 0..facts.clock.len() {
+        if facts.clock[i].letter != 'm' { continue }
+        let is_minutes = (i > 0 && facts.clock[i - 1].letter == 'h') || (i + 1 < facts.clock.len() && facts.clock[i + 1].letter == 's')
+        if !is_minutes { longest = std.num.max(longest, facts.clock[i].length) }
+    }
+    longest
+}
+
+fn Calc.format_shape(c: Calc, at: Subject) -> FormatShape {
+    let id = c.book.styles.format_id(c.style_id_at(at))
+    shape_of(c.book.styles.own_code(id) ?? bloodsheet.format.builtin_code(id) ?? "General")
+}
+
+fn shape_of(code: str) -> FormatShape {
+    let sections = format_sections(code)
+    let first = facts_of(sections[0])
+    let has_color = if sections.len() > 1 { facts_of(sections[1]).has_color } else { first.has_color }
+    FormatShape { code: first.code(), has_color, has_brackets: first.has_brackets }
+}
+
+fn SectionFacts.code(facts: SectionFacts) -> str {
+    if facts.clock.len() > 0 || facts.has_half_day { return facts.date_code() }
+    if (facts.is_general && !facts.has_digits) || facts.is_fraction { return "G" }
+    let letter = if facts.has_percent { "P" } else if facts.is_scientific { "S" } else if facts.has_currency { "C" } else if facts.has_thousands { "," } else if facts.has_digits { "F" } else { return "G" }
+    "$letter${facts.decimals}"
+}
+
+const WRITTEN_MONTH: u64 = 3
+
+fn SectionFacts.date_code(facts: SectionFacts) -> str {
+    let month = facts.month()
+    let has_year = facts.has('y')
+    let has_day = facts.has('d')
+    let has_seconds = facts.has('s')
+    let has_time = facts.has_half_day || facts.has('h') || has_seconds || facts.has('n')
+    if !has_year && !has_day && month == 0 {
+        return if facts.has_half_day { if has_seconds { "D6" } else { "D7" } } else if has_seconds { "D8" } else { "D9" }
+    }
+    if has_time { return "D4" }
+    if has_day && month >= WRITTEN_MONTH { return if has_year { "D1" } else { "D2" } }
+    if has_year && !has_day && month > 0 { return "D3" }
+    if has_day && !has_year && month > 0 { "D5" } else { "D4" }
+}
+
+/// Where the piece at `at` ends when quotation marks and escaped letters are single pieces.
+fn piece_end(code: str, at: u64) -> u64 {
+    let byte = code.byte(at)
+    if byte == '"' {
+        let end = std.text.find_from(code, "\"", at + 1) ?? return code.len()
+        return end + 1
+    }
+    let next = at + std.text.decode_char(code, at).len
+    if (byte == '\\' || byte == '_' || byte == '*') && next < code.len() { next + std.text.decode_char(code, next).len } else { next }
+}
+
+fn format_sections(code: str) -> Vec<str> {
+    let sections: Vec<str> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < code.len() {
+        if code.byte(at) == ';' {
+            sections.push(code[start..at].clone())
+            start = at + 1
+        }
+        at = piece_end(code, at)
+    }
+    sections.push(code[start..].clone())
+    sections
+}
+
+fn is_currency(letter: u32) -> bool { letter == '$' || letter == '€' || letter == '£' || letter == '¥' || letter == '¤' }
+
+fn has_currency(text: str) -> bool {
+    for letter in std.text.chars(text) { if is_currency(letter) { return true } }
+    false
+}
+
+fn has_word_at(code: str, at: u64, word: str) -> bool { is_mark_at(code, at, word, true) }
+
+fn facts_of(section: str) -> SectionFacts {
+    let facts = SectionFacts {}
+    let at: u64 = 0
+    while at < section.len() { at = facts.take(section, at) }
+    facts
+}
+
+/// Notes what is at `at` and says where to go on.
+fn SectionFacts.take(mut facts: SectionFacts, section: str, at: u64) -> u64 {
+    let end = piece_end(section, at)
+    let next: u8 = if at + 1 < section.len() { section.byte(at + 1) } else { ' ' }
+    match std.text.ascii_lower(section.byte(at)) {
+        '"' => if has_currency(section[at..end].clone()) { facts.has_currency = true }
+        '\\' => {
+            if has_currency(section[at..end].clone()) { facts.has_currency = true }
+            if next == '(' { facts.has_brackets = true }
+        }
+        '_' | '*' => ()
+        '[' => {
+            let close = std.text.find_from(section, "]", at) ?? section.len()
+            facts.take_condition(section[at + 1..close].clone())
+            return std.num.min(close + 1, section.len())
+        }
+        '0' | '#' | '?' => {
+            facts.has_digits = true
+            if facts.is_past_point && !facts.is_scientific { facts.decimals += 1 }
+        }
+        '.' => facts.is_past_point = true
+        ',' => if facts.has_digits && (next == '0' || next == '#' || next == '?') { facts.has_thousands = true }
+        '%' => facts.has_percent = true
+        'e' => if next == '+' || next == '-' {
+            facts.is_scientific = true
+            return at + 2
+        }
+        '/' => if facts.has_digits { facts.is_fraction = true }
+        '(' => facts.has_brackets = true
+        'g' => if has_word_at(section, at, GENERAL_WORD) {
+            facts.is_general = true
+            return at + GENERAL_WORD.len()
+        }
+        'a' => for word in HALF_DAY_WORDS {
+            if has_word_at(section, at, word) {
+                facts.has_half_day = true
+                return at + word.len()
+            }
+        }
+        'y' | 'd' | 'h' | 's' | 'm' => return facts.take_clock(section, at)
+        _ => if has_currency(section[at..end].clone()) { facts.has_currency = true }
+    }
+    end
+}
+
+const GENERAL_WORD: str = "general"
+const HALF_DAY_WORDS: [str; 2] = ["am/pm", "a/p"]
+
+fn SectionFacts.take_clock(mut facts: SectionFacts, section: str, at: u64) -> u64 {
+    let letter = std.text.ascii_lower(section.byte(at))
+    let end = at
+    while end < section.len() && std.text.ascii_lower(section.byte(end)) == letter { end += 1 }
+    facts.clock.push(ClockPart { letter, length: end - at })
+    end
+}
+
+const FORMAT_COLORS: [str; 8] = ["black", "blue", "cyan", "green", "magenta", "red", "white", "yellow"]
+
+/// Notes what is between `[` and `]`.
+fn SectionFacts.take_condition(mut facts: SectionFacts, inner: str) {
+    if inner.starts_with("$$") {
+        if inner.len() > 1 && inner.byte(1) != '-' { facts.has_currency = true }
+        return
+    }
+    let lower = std.text.ascii_lower_str(inner)
+    let is_color = lower.starts_with("color")
+    for color in FORMAT_COLORS { if lower == color { is_color = true } }
+    if is_color { facts.has_color = true }
+    if is_color || lower.len() == 0 { return }
+    let letter = lower.byte(0)
+    if letter == 'h' || letter == 's' { facts.clock.push(ClockPart { letter, length: 1 }) }
+    if letter == 'm' { facts.clock.push(ClockPart { letter: 'n', length: 1 }) }
+}

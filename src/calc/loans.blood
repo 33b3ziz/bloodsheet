@@ -1,0 +1,191 @@
+/// Loans and savings with the same payment every period.
+namespace bloodsheet.calc
+
+/// What a loan comes to: `rate` per period, `payment` in each of `periods`, and `start` borrowed.
+@derive(Copy)
+struct Loan {
+    rate: f64
+    periods: f64
+    payment: f64 = 0.0
+    start: f64 = 0.0
+    /// Payments at the start of each period rather than its end.
+    is_early: bool = false
+}
+
+fn Loan.growth(loan: Loan) -> f64 { bloodsheet.maths.pow(1.0 + loan.rate, loan.periods) }
+
+/// How much more a payment counts for when it comes early.
+fn Loan.timing(loan: Loan) -> f64 { if loan.is_early { 1.0 + loan.rate } else { 1.0 } }
+
+/// What `start` and all payments have grown to.
+fn Loan.grown(loan: Loan) -> f64 {
+    if loan.rate == 0.0 { return loan.start + loan.payment * loan.periods }
+    let growth = loan.growth()
+    let own = loan.start * growth
+    if loan.payment == 0.0 { own } else { own + loan.payment * loan.timing() * (growth - 1.0) / loan.rate }
+}
+
+/// The payment that leaves `left` at the end.
+fn Loan.level_payment(loan: Loan, left: f64) -> f64 fails { Wrong } {
+    must_hold(loan.periods != 0.0)?
+    if loan.rate == 0.0 { return -(loan.start + left) / loan.periods }
+    let growth = loan.growth()
+    -(loan.start * growth + left) * loan.rate / ((growth - 1.0) * loan.timing())
+}
+
+/// The part of the payment in `period` that is interest.
+fn Loan.interest(loan: Loan, period: f64) -> f64 {
+    let before = loan
+    before.periods = if loan.is_early { period - 2.0 } else { period - 1.0 }
+    if !loan.is_early { return -before.grown() * loan.rate }
+    if period == 1.0 { 0.0 } else { (-before.grown() - loan.payment) * loan.rate }
+}
+
+/// Argument `i` where texts with dates don't count as numbers, or 0 if it isn't there.
+fn Calc.plain_or_zero(mut c: Calc, args: Args, i: u32) -> f64 fails { Wrong } { if c.has(args, i) { c.plain_number(c.value(args, i))? } else { 0.0 } }
+
+/// The three numbers and the two optional ones that FV, PMT, PV and NPER all take.
+fn Calc.loan_numbers(mut c: Calc, args: Args) -> (f64, f64, f64, f64, bool) fails { Wrong } {
+    check_count(args, 3, 5)?
+    let (a, b, third) = c.three_numbers(args)?
+    let fourth = c.plain_or_zero(args, 3)?
+    (a, b, third, fourth, c.plain_or_zero(args, 4)? != 0.0)
+}
+
+/// FV.
+fn Calc.future_value(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let (rate, periods, payment, start, is_early) = c.loan_numbers(args)?
+    num(-(Loan { rate, periods, payment, start, is_early }).grown())
+}
+
+/// PMT.
+fn Calc.payment(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let (rate, periods, start, left, is_early) = c.loan_numbers(args)?
+    num((Loan { rate, periods, start, is_early }).level_payment(left)?)
+}
+
+/// PV.
+fn Calc.present_value(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let (rate, periods, payment, left, is_early) = c.loan_numbers(args)?
+    let loan = Loan { rate, periods, payment, is_early }
+    if rate == 0.0 { return num(-(left + payment * periods)) }
+    let growth = loan.growth()
+    num(-(left + payment * loan.timing() * (growth - 1.0) / rate) / growth)
+}
+
+/// NPER.
+fn Calc.period_count(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let (rate, payment, start, left, is_early) = c.loan_numbers(args)?
+    if rate == 0.0 {
+        must_hold(payment != 0.0)?
+        return num(-(start + left) / payment)
+    }
+    let own = payment * (Loan { rate, periods: 0.0, is_early }).timing()
+    let above = own - left * rate
+    let below = start * rate + own
+    must_hold(!(above / below <= 0.0))?
+    num(bloodsheet.maths.ln(above / below) / bloodsheet.maths.ln(1.0 + rate))
+}
+
+/// NPV.
+fn Calc.net_value(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    if args.count < 2 { fail Wrong { kind: .Value } }
+    let rate = c.number(args, 0)?
+    must_hold(rate != -1.0)?
+    let discount = 1.0
+    let total = 0.0
+    for i in 1..args.count {
+        for flow in c.numbers_in(args, i)? {
+            discount *= 1.0 + rate
+            total += flow / discount
+        }
+    }
+    num(total)
+}
+
+const RATE_STEPS: u64 = 200
+const RATE_TOLERANCE: f64 = 1e-7
+const FIRST_STEP: f64 = 0.001
+const USUAL_GUESS: f64 = 0.1
+/// How far from nothing a balance may be, for each unit of money that moves.
+const BALANCE_TOLERANCE: f64 = 1e-14
+
+/// RATE.
+fn Calc.loan_rate(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 6)?
+    let periods = c.number(args, 0)?
+    let payment = c.number_or(args, 1, 0.0)?
+    let start = c.number(args, 2)?
+    let left = c.number_or(args, 3, 0.0)?
+    let is_early = c.number_or(args, 4, 0.0)? != 0.0
+    let guess = c.number_or(args, 5, USUAL_GUESS)?
+    must_hold(periods > 0.0)?
+    num(rate_of(Loan { rate: guess, periods, payment, start, is_early }, left)?)
+}
+
+/// The rate at which a loan leaves `-left`, starting from the rate it has.
+fn rate_of(loan: Loan, left: f64) -> f64 fails { Wrong } {
+    let near = std.num.max(RATE_TOLERANCE, BALANCE_TOLERANCE * (loan.start.abs() + left.abs() + (loan.payment * loan.periods).abs()))
+    let trial = loan
+    let before = loan.rate
+    let before_left = trial.grown() + left
+    let rate = before + FIRST_STEP
+    trial.rate = rate
+    let rate_left = trial.grown() + left
+    for _ in 0..RATE_STEPS {
+        must_hold(rate_left.is_finite() && rate_left != before_left)?
+        let next = rate - rate_left * (rate - before) / (rate_left - before_left)
+        trial.rate = next
+        let next_left = trial.grown() + left
+        must_hold(next.is_finite() && next_left.is_finite())?
+        if (next - rate).abs() < RATE_TOLERANCE && next_left.abs() < near { return next }
+        before = rate
+        before_left = rate_left
+        rate = next
+        rate_left = next_left
+    }
+    must_hold(rate_left.abs() < near)?
+    rate
+}
+
+/// IPMT and PPMT.
+fn Calc.payment_part(mut c: Calc, args: Args, is_interest: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 4, 6)?
+    let (rate, period, periods) = c.three_numbers(args)?
+    let start = c.number(args, 3)?
+    let left = c.number_or(args, 4, 0.0)?
+    let is_early = c.number_or(args, 5, 0.0)? != 0.0
+    must_hold(period >= 1.0 && period <= periods)?
+    let loan = Loan { rate, periods, start, is_early }
+    loan.payment = loan.level_payment(left)?
+    let interest = loan.interest(period)
+    num(if is_interest { interest } else { loan.payment - interest })
+}
+
+/// CUMIPMT and CUMPRINC.
+fn Calc.payment_parts(mut c: Calc, args: Args, is_interest: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 6, 6)?
+    let (rate, periods, start) = c.three_numbers(args)?
+    let first = c.number(args, 3)?.trunc()
+    let last = c.number(args, 4)?.trunc()
+    let kind = c.number(args, 5)?
+    must_hold(rate > 0.0 && periods > 0.0 && start > 0.0)?
+    must_hold(first >= 1.0 && last >= first && last <= periods && (kind == 0.0 || kind == 1.0))?
+    c.must_spend((last - first + 1.0).to_u64())?
+    let loan = Loan { rate, periods, start, is_early: kind == 1.0 }
+    loan.payment = loan.level_payment(0.0)?
+    let total = 0.0
+    for i in 0..(last - first).to_u64() + 1 {
+        let interest = loan.interest(first + i.to_f64())
+        total += if is_interest { interest } else { loan.payment - interest }
+    }
+    num(total)
+}
+
+/// ISPMT.
+fn Calc.even_interest(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 4, 4)?
+    let (rate, period, periods) = c.three_numbers(args)?
+    let start = c.number(args, 3)?
+    num(start * rate * (share(period, periods)? - 1.0))
+}

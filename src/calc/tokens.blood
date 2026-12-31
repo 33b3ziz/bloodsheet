@@ -1,0 +1,410 @@
+/// Splits formulas into their smallest parts.
+namespace bloodsheet.calc
+
+const MOST_TOKENS: u64 = 10_000
+const LONGEST_FORMULA: u64 = 32_768
+const MOST_TABLE_ITEMS: u64 = 16
+const LARGEST_LITERAL: f64 = 1e308
+const SMALLEST_LITERAL: f64 = 1e-309
+const SMALLEST_NORMAL: f64 = 2.2250738585072014e-308
+/// Digits past this many count as 0.
+const LITERAL_DIGITS: u64 = 15
+
+/// A formula that is broken, or that uses other workbooks or something else not supported.
+@derive(Copy)
+struct BadFormula {}
+
+@derive(Copy)
+enum Part {
+    /// Something that stands by itself.
+    Leaf { node: Node }
+    Word { word: u32 }
+    Sign { operator: Operator }
+    PercentSign
+    Open
+    Close
+    Comma
+    Colon
+    OpenBrace
+    CloseBrace
+    Semicolon
+}
+
+struct Splitter {
+    source: str
+    at: u64 = 0
+    parts: Vec<Part> = []
+}
+
+fn read_tokens(mut script: Script, formula: str) -> Vec<Part> fails { BadFormula } {
+    if formula.len() > LONGEST_FORMULA { fail BadFormula {} }
+    let s = Splitter { source: formula.clone() }
+    loop {
+        let has_space = s.skip_space()
+        if s.at >= s.source.len() { return s.parts }
+        let part = s.next(mut script)?
+        if has_space && s.parts.len() > 0 && is_overlap(s.parts[s.parts.len() - 1], part) { fail BadFormula {} }
+        s.parts.push(part)
+        if s.parts.len() > MOST_TOKENS { fail BadFormula {} }
+    }
+}
+
+/// Two references with only a space between them mean the cells they share, which isn't supported.
+fn is_overlap(left: Part, right: Part) -> bool {
+    if right is .Open { return left is .Close || is_place(left) }
+    (left is .Close || left is .Word { .. } || is_place(left)) && (right is .Word { .. } || is_place(right))
+}
+
+fn is_place(part: Part) -> bool {
+    let .Leaf { node } = part else { return false }
+    match node {
+        .Range { .. } | .Table { .. } => true
+        .Name { .. } => true
+        .Error { kind } => kind == .Ref
+        _ => false
+    }
+}
+
+fn Splitter.peek(s: Splitter) -> u8 { s.byte(s.at) }
+
+/// 0 past the end.
+fn Splitter.byte(s: Splitter, at: u64) -> u8 { if at < s.source.len() { s.source.byte(at) } else { 0 } }
+
+fn is_blank_byte(byte: u8) -> bool { byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' }
+
+/// Whether a plain space was among what was skipped.
+fn Splitter.skip_space(mut s: Splitter) -> bool {
+    let has_space = false
+    while is_blank_byte(s.peek()) {
+        if s.peek() == ' ' { has_space = true }
+        s.at += 1
+    }
+    has_space
+}
+
+fn Splitter.after_space(s: Splitter) -> u64 {
+    let at = s.at
+    while is_blank_byte(s.byte(at)) { at += 1 }
+    at
+}
+
+fn Splitter.starts(s: Splitter, text: str) -> bool {
+    let bytes: [u8] = s.source
+    s.at + text.len() <= bytes.len() && std.bytes.eq(bytes[s.at..s.at + text.len()], text)
+}
+
+/// Letters of other alphabets all count, along with signs outside ASCII.
+fn is_word_byte(byte: u8) -> bool { std.text.is_ascii_alnum(byte) || byte == '_' || byte == '.' || byte == '$' || byte == '\\' || byte >= 0x80 }
+
+fn Splitter.word(mut s: Splitter) -> str {
+    let start = s.at
+    while is_word_byte(s.peek()) { s.at += 1 }
+    s.source[start..s.at].clone()
+}
+
+fn Splitter.next(mut s: Splitter, mut script: Script) -> Part fails { BadFormula } {
+    let byte = s.peek()
+    if std.text.is_ascii_digit(byte) { return s.number_or_rows()? }
+    if byte == '.' { return s.number()? }
+    if byte == '"' { return s.text(mut script)? }
+    if byte == '#' { return s.error()? }
+    if byte == '\'' { return s.quoted_sheet(mut script)? }
+    if byte == '<' {
+        s.at += 1
+        if s.peek() == '=' { s.at += 1; return .Sign { operator: .AtMost } }
+        if s.peek() == '>' { s.at += 1; return .Sign { operator: .Different } }
+        return .Sign { operator: .Less }
+    }
+    if byte == '>' {
+        s.at += 1
+        if s.peek() == '=' { s.at += 1; return .Sign { operator: .AtLeast } }
+        return .Sign { operator: .More }
+    }
+    if is_word_byte(byte) { return s.word_or_place(mut script)? }
+    s.at += 1
+    match byte {
+        '(' => .Open
+        ')' => .Close
+        ',' => .Comma
+        ':' => .Colon
+        '{' => .OpenBrace
+        '}' => .CloseBrace
+        ';' => .Semicolon
+        '%' => .PercentSign
+        '+' => .Sign { operator: .Add }
+        '-' => .Sign { operator: .Subtract }
+        '*' => .Sign { operator: .Multiply }
+        '/' => .Sign { operator: .Divide }
+        '^' => .Sign { operator: .Raise }
+        '&' => .Sign { operator: .Join }
+        '=' => .Sign { operator: .Equal }
+        _ => fail BadFormula {}
+    }
+}
+
+fn leaf(node: Node) -> Part { .Leaf { node } }
+
+fn Splitter.skip_digits(mut s: Splitter) -> u64 {
+    let start = s.at
+    while std.text.is_ascii_digit(s.peek()) { s.at += 1 }
+    s.at - start
+}
+
+fn Splitter.number(mut s: Splitter) -> Part fails { BadFormula } {
+    let start = s.at
+    let _ = s.skip_digits()
+    if s.peek() == '.' {
+        s.at += 1
+        let _ = s.skip_digits()
+    }
+    let end = s.at
+    if s.peek() == 'e' || s.peek() == 'E' {
+        s.at += 1
+        if s.peek() == '+' || s.peek() == '-' { s.at += 1 }
+        if s.skip_digits() == 0 { fail BadFormula {} }
+    }
+    let kept = "${first_digits(s.source[start..end].clone())}${s.source[end..s.at]}"
+    let value = bloodsheet.read.any_number(kept) ?? fail BadFormula {}
+    if value >= LARGEST_LITERAL || (value != 0.0 && value < SMALLEST_LITERAL) { fail BadFormula {} }
+    leaf(.Number { value: if value < SMALLEST_NORMAL { 0.0 } else { value } })
+}
+
+/// `digits` with zeros after the first fifteen that count.
+fn first_digits(digits: str) -> str {
+    let kept = ""
+    let count: u64 = 0
+    for i in 0..digits.len() {
+        let is_digit = digits.byte(i) != '.'
+        if is_digit && (count > 0 || digits.byte(i) != '0') { count += 1 }
+        kept.push(if is_digit && count > LITERAL_DIGITS { "0" } else { digits[i..i + 1] })
+    }
+    kept
+}
+
+fn Splitter.number_or_rows(mut s: Splitter) -> Part fails { BadFormula } {
+    let start = s.at
+    let _ = s.skip_digits()
+    let first = s.source[start..s.at].clone()
+    if s.range_after(first)? is .Some(range) { return leaf(.Range { sheet: .None, range, is_cell: false }) }
+    s.at = start
+    s.number()?
+}
+
+fn Splitter.text(mut s: Splitter, mut script: Script) -> Part fails { BadFormula } {
+    let text = s.quoted('"')?
+    leaf(.Text { word: script.word(text) })
+}
+
+/// What stands between two `mark`s. A doubled mark is one of the text's own.
+fn Splitter.quoted(mut s: Splitter, mark: u8) -> str fails { BadFormula } {
+    s.at += 1
+    let text = ""
+    let start = s.at
+    loop {
+        if s.at >= s.source.len() { fail BadFormula {} }
+        let is_mark = s.peek() == mark
+        s.at += 1
+        if !is_mark { continue }
+        if s.peek() != mark {
+            text.push(s.source[start..s.at - 1])
+            return text
+        }
+        text.push(s.source[start..s.at])
+        s.at += 1
+        start = s.at
+    }
+}
+
+fn Splitter.error(mut s: Splitter) -> Part fails { BadFormula } {
+    for kind in bloodsheet.model.ERROR_KINDS {
+        if s.starts(kind.text()) {
+            s.at += kind.text().len()
+            return leaf(.Error { kind })
+        }
+    }
+    fail BadFormula {}
+}
+
+fn Splitter.quoted_sheet(mut s: Splitter, mut script: Script) -> Part fails { BadFormula } {
+    let sheet = s.quoted('\'')?
+    if s.peek() != '!' || sheet.contains("/") || sheet.contains("\\") || sheet.contains(":") { fail BadFormula {} }
+    s.at += 1
+    s.place_on(mut script, sheet)?
+}
+
+/// Something on `sheet`, whose name and `!` were just read.
+fn Splitter.place_on(mut s: Splitter, mut script: Script, sheet: str) -> Part fails { BadFormula } {
+    if is_blank_byte(s.peek()) { fail BadFormula {} }
+    if s.starts("#REF!") { return s.error()? }
+    let word = s.word()
+    if word == "" || s.peek() == '[' { fail BadFormula {} }
+    let place: Option<u32> = .Some(script.word(sheet))
+    if s.address(word)? is .Some((range, is_cell)) { return leaf(.Range { sheet: place, range, is_cell }) }
+    leaf(.Name { sheet: place, name: script.word(word) })
+}
+
+fn Splitter.word_or_place(mut s: Splitter, mut script: Script) -> Part fails { BadFormula } {
+    let word = s.word()
+    if s.byte(s.after_space()) == '!' {
+        let first = word.byte(0)
+        let is_plain = (std.text.is_ascii_alpha(first) || first == '_' || first >= 0x80) && !word.contains("$$") && !word.contains("\\")
+        if s.peek() != '!' || !is_plain { fail BadFormula {} }
+        s.at += 1
+        return s.place_on(mut script, word)?
+    }
+    if s.peek() == ':' && s.is_sheet_span(word) { fail BadFormula {} }
+    if s.peek() == '[' { return s.table(mut script, word)? }
+    if s.peek() == '(' { return .Word { word: script.word(word) } }
+    let upper = std.text.ascii_upper_str(word)
+    if upper == "TRUE" { return leaf(.Bool { value: true }) }
+    if upper == "FALSE" { return leaf(.Bool { value: false }) }
+    if s.address(word)? is .Some((range, is_cell)) { return leaf(.Range { sheet: .None, range, is_cell }) }
+    .Word { word: script.word(word) }
+}
+
+/// `Sheet1:Sheet3!`, a reference through several sheets.
+fn Splitter.is_sheet_span(s: Splitter, first: str) -> bool {
+    if known_cell(first) is .Some(_) || !std.text.is_ascii_alpha(first.byte(0)) && first.byte(0) != '_' && first.byte(0) < 0x80 { return false }
+    let at = s.at + 1
+    if s.byte(at) == '\'' {
+        at += 1
+        while at < s.source.len() && s.byte(at) != '\'' { at += 1 }
+        return s.byte(at + 1) == '!'
+    }
+    while is_word_byte(s.byte(at)) { at += 1 }
+    s.byte(at) == '!' && at > s.at + 1
+}
+
+/// The cell or range `word` starts, and whether it is a single cell.
+fn Splitter.address(mut s: Splitter, word: str) -> Option<(bloodsheet.model.CellRange, bool)> fails { BadFormula } {
+    if s.range_after(word)? is .Some(range) { return .Some((range, false)) }
+    if !s.ends_address() { return .None }
+    let .Some(cell) = known_cell(word) else { return .None }
+    .Some((bloodsheet.model.CellRange { start: cell, end: cell }, true))
+}
+
+fn known_cell(word: str) -> Option<bloodsheet.model.CellRef> {
+    try { .Some(bloodsheet.model.CellRef.parse(std.text.ascii_upper_str(word))?) } catch { bloodsheet.model.BadAddress => .None }
+}
+
+fn Splitter.ends_address(s: Splitter) -> bool { s.peek() != '[' && s.peek() != '(' && s.byte(s.after_space()) != '!' }
+
+/// The range from `word` over the colon that follows to the word behind it, if that makes one.
+fn Splitter.range_after(mut s: Splitter, word: str) -> Option<bloodsheet.model.CellRange> fails { BadFormula } {
+    let start = s.at
+    let colon = s.after_space()
+    if s.byte(colon) != ':' { return .None }
+    s.at = colon + 1
+    let _ = s.skip_space()
+    let is_tight = s.at == start + 1
+    let end = s.word()
+    let is_ended = s.ends_address()
+    if whole_range(word, end) is .Some((range, is_whole)) {
+        if is_ended && (is_tight || is_whole) { return .Some(range) }
+        if !is_ended && (is_tight || is_whole) { fail BadFormula {} }
+    }
+    s.at = start
+    .None
+}
+
+/// The range between two cells, columns or rows, and whether it runs across the whole sheet.
+fn whole_range(first: str, last: str) -> Option<(bloodsheet.model.CellRange, bool)> {
+    if known_cell(first) is .Some(a) && known_cell(last) is .Some(b) { return .Some((bloodsheet.model.CellRange.between(a, b), false)) }
+    let last_row = bloodsheet.model.MAX_ROWS - 1
+    let last_col = bloodsheet.model.MAX_COLS - 1
+    if known_cell("${first}1") is .Some(a) && known_cell("${last}1") is .Some(b) && !has_digit(first) && !has_digit(last) {
+        let range = bloodsheet.model.CellRange.between(a, b)
+        range.start.row = 0
+        range.end.row = last_row
+        return .Some((range, true))
+    }
+    if row_alone(first) is .Some(a) && row_alone(last) is .Some(b) {
+        let range = bloodsheet.model.CellRange.between(a, b)
+        range.start.col = 0
+        range.end.col = last_col
+        return .Some((range, true))
+    }
+    .None
+}
+
+fn has_digit(text: str) -> bool {
+    for i in 0..text.len() { if std.text.is_ascii_digit(text.byte(i)) { return true } }
+    false
+}
+
+/// `$5` as the first cell of that row.
+fn row_alone(text: str) -> Option<bloodsheet.model.CellRef> {
+    let digits: u64 = if text.starts_with("$$") { 1 } else { 0 }
+    if digits == text.len() || !std.text.is_ascii_digit(text.byte(digits)) { return .None }
+    known_cell("A$text")
+}
+
+fn Splitter.table(mut s: Splitter, mut script: Script, name: str) -> Part fails { BadFormula } {
+    let part = s.table_part()?
+    let place = script.parts.len().to_u32()
+    script.parts.push(part)
+    leaf(.Table { name: script.word(name), part: place })
+}
+
+fn Splitter.table_part(mut s: Splitter) -> TablePart fails { BadFormula } {
+    s.at += 1
+    let part = TablePart {}
+    if s.peek() == ']' {
+        s.at += 1
+        return part
+    }
+    let nested = s.after_space()
+    if s.byte(nested) == '@' && s.byte(nested + 1) == '[' {
+        s.at = nested + 1
+        part.bands.push(.ThisRow)
+    } else if s.byte(nested) != '[' {
+        s.table_item(mut part)?
+        return part
+    }
+    let items: u64 = 0
+    loop {
+        let _ = s.skip_space()
+        let byte = s.peek()
+        s.at += 1
+        if byte == ']' { return part }
+        if byte == '[' {
+            items += 1
+            if items > MOST_TABLE_ITEMS { fail BadFormula {} }
+            s.table_item(mut part)?
+        } else if byte != ',' && byte != ':' { fail BadFormula {} }
+    }
+}
+
+/// One band or column up to its closing bracket.
+fn Splitter.table_item(mut s: Splitter, mut part: TablePart) fails { BadFormula } {
+    if s.peek() == '@' {
+        s.at += 1
+        part.bands.push(.ThisRow)
+    }
+    let is_band = s.peek() == '#'
+    let item = ""
+    while s.peek() != ']' {
+        if s.peek() == '\'' { s.at += 1 }
+        if s.at >= s.source.len() { fail BadFormula {} }
+        let size = std.text.decode_char(s.source, s.at).len
+        item.push(s.source[s.at..s.at + size])
+        s.at += size
+    }
+    s.at += 1
+    if item == "" { return }
+    if is_band { part.bands.push(band(item) ?? fail BadFormula {}) }
+    else if part.first_column is .None { part.first_column = .Some(item) }
+    else if part.last_column is .None { part.last_column = .Some(item) }
+    else { fail BadFormula {} }
+}
+
+fn band(name: str) -> Option<Band> {
+    match std.text.ascii_lower_str(name) {
+        "#all" => .Some(.All)
+        "#headers" => .Some(.Headers)
+        "#data" => .Some(.Data)
+        "#totals" => .Some(.Totals)
+        "#this row" => .Some(.ThisRow)
+        _ => .None
+    }
+}

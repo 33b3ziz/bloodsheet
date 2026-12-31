@@ -1,0 +1,586 @@
+/// Functions about dates and times of day. Days are counted from 1900 in here, whatever way the
+/// workbook counts them.
+namespace bloodsheet.calc
+
+const LAST_DAY: i64 = 2_958_465
+/// How much later 1904 workbooks start counting.
+const DAYS_TO_1904: i64 = 1_462
+const FIRST_YEAR: i64 = 1900
+const LAST_YEAR: i64 = 9999
+const MONTHS: i64 = 12
+const WEEK: i64 = 7
+
+fn is_day(day: i64) -> bool { day >= 0 && day <= LAST_DAY }
+
+fn from_workbook(day: i64, system: bloodsheet.model.DateSystem) -> i64 {
+    if system is .From1904 && day >= 0 { day + DAYS_TO_1904 } else { day }
+}
+
+fn to_workbook(day: i64, system: bloodsheet.model.DateSystem) -> Option<i64> {
+    if system is .From1900 { return .Some(day) }
+    if day >= DAYS_TO_1904 { .Some(day - DAYS_TO_1904) } else { .None }
+}
+
+fn day_parts(day: i64) -> Option<bloodsheet.model.Day> {
+    if !is_day(day) { return .None }
+    let system: bloodsheet.model.DateSystem = .From1900
+    system.day(day)
+}
+
+fn needed_parts(day: i64) -> bloodsheet.model.Day fails { Wrong } { day_parts(day) ?? fail Wrong { kind: .Num } }
+
+/// The number of a day, where months and days may run past the end of a year or month.
+fn day_number(year: i64, month: i64, day: i64) -> Option<i64> {
+    if year == FIRST_YEAR && month == 2 && day == 29 { return .Some(bloodsheet.model.PHANTOM_LEAP_DAY) }
+    if month.abs() > FAR_AWAY || day.abs() > FAR_AWAY { return .None }
+    let own_year = year + bloodsheet.model.floor_div(month - 1, MONTHS)
+    let own_month = bloodsheet.model.floor_mod(month - 1, MONTHS) + 1
+    let first = bloodsheet.model.Day { year: own_year, month: own_month, day: 1 }
+    let count = first.since_1970() + day - 1 + bloodsheet.model.BASE_1900
+    let number = if count >= bloodsheet.model.PHANTOM_LEAP_DAY { count + 1 } else { count }
+    if is_day(number) { .Some(number) } else { .None }
+}
+
+fn needed_number(year: i64, month: i64, day: i64) -> i64 fails { Wrong } { day_number(year, month, day) ?? fail Wrong { kind: .Num } }
+
+/// Argument `i` as a day.
+fn Calc.day_at(mut c: Calc, args: Args, i: u32) -> i64 fails { Wrong } { from_workbook(c.number(args, i)?.floor().to_i64(), c.book.date_system) }
+
+fn Calc.day_value(c: Calc, day: i64) -> bloodsheet.model.Value {
+    if to_workbook(day, c.book.date_system) is .Some(own) { whole(own) } else { wrong(.Num) }
+}
+
+fn Calc.date(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 3)?
+    let year = c.whole(args, 0)?
+    let month = c.whole(args, 1)?
+    let day = c.whole(args, 2)?
+    if year >= 0 && year < FIRST_YEAR { year += FIRST_YEAR }
+    if year < 0 || year > LAST_YEAR { fail Wrong { kind: .Num } }
+    c.day_value(needed_number(year, month, day)?)
+}
+
+@derive(Copy, Eq)
+enum DayPart {
+    Year
+    Month
+    Day
+}
+
+/// YEAR, MONTH and DAY.
+fn Calc.part_of_day(mut c: Calc, args: Args, part: DayPart) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 1)?
+    let parts = needed_parts(c.day_at(args, 0)?)?
+    whole(match part {
+        .Year => parts.year
+        .Month => parts.month
+        .Day => parts.day
+    })
+}
+
+const ISO_WEEKS: i64 = 21
+
+/// The day a week starts on, counted from Sunday, for WEEKNUM's second argument.
+fn week_start(kind: i64) -> i64 fails { Wrong } {
+    match kind {
+        1 | 17 => 0
+        2 | 11 => 1
+        12 => 2
+        13 => 3
+        14 => 4
+        15 => 5
+        16 => 6
+        _ => fail Wrong { kind: .Num }
+    }
+}
+
+fn Calc.week_number(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 2)?
+    let day = c.day_at(args, 0)?
+    let kind = if args.count == 2 { c.whole(args, 1)? } else { 1 }
+    if kind == ISO_WEEKS { return iso_week(day)? }
+    let start = week_start(kind)?
+    let first = needed_number(needed_parts(day)?.year, 1, 1)?
+    let offset = bloodsheet.model.floor_mod(bloodsheet.model.floor_mod(first - 1, WEEK) - start, WEEK)
+    whole(bloodsheet.model.floor_div(day - first + offset, WEEK) + 1)
+}
+
+fn Calc.iso_week_number(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 1)?
+    iso_week(c.day_at(args, 0)?)?
+}
+
+/// Weeks start on Monday, and the first one holds the year's first Thursday.
+fn iso_week(day: i64) -> bloodsheet.model.Value fails { Wrong } {
+    let _ = needed_parts(day)?
+    let since_monday = (bloodsheet.model.floor_mod(day - 1, WEEK) + 6) % WEEK
+    let thursday = day - since_monday + 3
+    let first = needed_number(needed_parts(thursday)?.year, 1, 1)?
+    whole((thursday - first) / WEEK + 1)
+}
+
+fn Calc.weekday(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 2)?
+    let day = c.day_at(args, 0)?
+    let kind = if args.count == 2 { c.whole(args, 1)? } else { 1 }
+    if !is_day(day) { fail Wrong { kind: .Num } }
+    let place = day % WEEK
+    if kind == 1 { return whole(if place == 0 { WEEK } else { place }) }
+    if kind == 2 || kind == 11 { return whole((place + 5) % WEEK + 1) }
+    if kind == 3 { return whole((place + 5) % WEEK) }
+    if kind < 12 || kind > 17 { fail Wrong { kind: .Num } }
+    let first = (2 + kind - 11) % WEEK
+    whole(bloodsheet.model.floor_mod(place - first, WEEK) + 1)
+}
+
+/// EDATE, or EOMONTH when it's the month's last day that is wanted.
+fn Calc.other_month(mut c: Calc, args: Args, is_end: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let day = c.day_at(args, 0)?
+    let months = c.whole(args, 1)?
+    let parts = needed_parts(day)?
+    if months.abs() > FAR_AWAY { fail Wrong { kind: .Num } }
+    let total = parts.year * MONTHS + parts.month - 1 + months
+    let year = bloodsheet.model.floor_div(total, MONTHS)
+    let month = bloodsheet.model.floor_mod(total, MONTHS) + 1
+    let last = bloodsheet.model.days_in(year, month)
+    c.day_value(needed_number(year, month, if is_end { last } else { std.num.min(parts.day, last) })?)
+}
+
+/// NOW, or TODAY without the time.
+fn Calc.now_value(mut c: Calc, args: Args, has_time: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 0, 0)?
+    let .Some(now) = c.now else {
+        c.unsupported += 1
+        fail Wrong { kind: .Value }
+    }
+    let moment = if has_time { now } else { now.floor() }
+    if c.book.date_system is .From1900 { return num(moment) }
+    if moment < DAYS_TO_1904.to_f64() { fail Wrong { kind: .Num } }
+    num(moment - DAYS_TO_1904.to_f64())
+}
+
+@derive(Copy, Eq)
+enum TimePart {
+    Hour
+    Minute
+    Second
+}
+
+const DAY_SECONDS: i64 = 86_400
+
+/// HOUR, MINUTE and SECOND.
+fn Calc.part_of_time(mut c: Calc, args: Args, part: TimePart) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 1)?
+    let moment = c.number(args, 0)?
+    let seconds = std.f64.round((moment - moment.floor()) * bloodsheet.model.SECONDS_PER_DAY).to_i64() % DAY_SECONDS
+    whole(match part {
+        .Hour => seconds / 3600
+        .Minute => seconds / 60 % 60
+        .Second => seconds % 60
+    })
+}
+
+fn Calc.time(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 3)?
+    let hour = c.number(args, 0)?
+    let minute = c.number(args, 1)?
+    let second = c.number(args, 2)?
+    let day = (hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second) / bloodsheet.model.SECONDS_PER_DAY
+    let part = day % 1.0
+    num(if part < 0.0 { part + 1.0 } else { part })
+}
+
+/// Whether the first month and day come earlier in a year than the second.
+fn is_earlier(a: bloodsheet.model.Day, b: bloodsheet.model.Day) -> bool { a.month < b.month || (a.month == b.month && a.day < b.day) }
+
+fn Calc.date_difference(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 3)?
+    let start = c.day_at(args, 0)?
+    let end = c.day_at(args, 1)?
+    let unit = c.text(args, 2)?.upper()
+    if end < start { fail Wrong { kind: .Num } }
+    let a = needed_parts(start)?
+    let b = needed_parts(end)?
+    let months = (b.year - a.year) * MONTHS + b.month - a.month - (if b.day < a.day { 1 } else { 0 })
+    match unit {
+        "D" => whole(end - start)
+        "Y" => whole(b.year - a.year - (if is_earlier(b, a) { 1 } else { 0 }))
+        "M" => whole(months)
+        "YM" => whole(months % MONTHS)
+        "MD" => {
+            if b.day >= a.day { return whole(b.day - a.day) }
+            let before = if b.month == 1 { bloodsheet.model.days_in(b.year - 1, MONTHS) } else { bloodsheet.model.days_in(b.year, b.month - 1) }
+            whole(before - a.day + b.day)
+        }
+        "YD" => whole(end - needed_number(if is_earlier(b, a) { b.year - 1 } else { b.year }, a.month, a.day)?)
+        _ => fail Wrong { kind: .Value }
+    }
+}
+
+/// The text argument 0 has to be.
+fn Calc.only_text(mut c: Calc, args: Args) -> str fails { Wrong } {
+    check_count(args, 1, 1)?
+    let .Text { id } = right(c.value(args, 0))? else { fail Wrong { kind: .Value } }
+    c.words(id).to_owned()
+}
+
+fn Calc.date_value(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let text = c.only_text(args)?
+    whole(c.date_in(text) ?? fail Wrong { kind: .Value })
+}
+
+fn Calc.time_value(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let text = c.only_text(args)?.trim().clone()
+    let colon = text.find(":") ?? fail Wrong { kind: .Value }
+    let space = std.text.rfind(text[0..colon].clone(), " ") ?? colon
+    let start = if space == colon { 0 } else { space + 1 }
+    let day = read_clock(text[start..].clone()) ?? fail Wrong { kind: .Value }
+    num(day - day.floor())
+}
+
+/// A day for DAYS, which also takes `1,234.5`.
+fn Calc.day_count_at(mut c: Calc, args: Args, i: u32) -> i64 fails { Wrong } {
+    let value = c.value(args, i)
+    let day: f64 = 0.0
+    if value is .Text { id } {
+        let text = c.words(id).to_owned()
+        let plain: Option<f64> = read_number(text)
+        if plain is .None { plain = read_grouped(text.trim()) }
+        let .Some(number) = plain else { return c.date_in(text) ?? fail Wrong { kind: .Value } }
+        day = number.trunc()
+    } else { day = c.plain_number(value)?.trunc() }
+    let last = if c.book.date_system is .From1900 { LAST_DAY } else { LAST_DAY - DAYS_TO_1904 }
+    if !(day >= 0.0 && day <= last.to_f64()) { fail Wrong { kind: .Num } }
+    day.to_i64()
+}
+
+fn Calc.days(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let end = c.day_count_at(args, 0)?
+    whole(end - c.day_count_at(args, 1)?)
+}
+
+/// A date as it is written, where the year may be missing.
+@derive(Copy)
+struct Written {
+    year: Option<i64>
+    month: i64
+    day: i64
+}
+
+fn small_number(text: str) -> Option<i64> {
+    if !is_all_digits(text) { return .None }
+    .Some((std.text.parse_u64(text) ?? return .None).to_i64())
+}
+
+/// Reads a day out of a text such as `3 March 2024`, `2024-03-03` or `3/3`.
+fn Calc.date_in(mut c: Calc, text: str) -> Option<i64> {
+    let written = written_date(date_fields(text)?)?
+    let year = if written.year is .Some(own) { own } else { c.this_year()? }
+    if year < FIRST_YEAR || year > LAST_YEAR || written.month < 1 || written.month > MONTHS { return .None }
+    if year == FIRST_YEAR && written.month == 2 && written.day == 29 { return to_workbook(bloodsheet.model.PHANTOM_LEAP_DAY, c.book.date_system) }
+    if written.day < 1 || written.day > bloodsheet.model.days_in(year, written.month) { return .None }
+    to_workbook(day_number(year, written.month, written.day)?, c.book.date_system)
+}
+
+fn Calc.this_year(mut c: Calc) -> Option<i64> {
+    let .Some(now) = c.now else {
+        c.unsupported += 1
+        return .None
+    }
+    .Some(day_parts(now.floor().to_i64())?.year)
+}
+
+fn written_date(fields: Vec<str>) -> Option<Written> { if fields.len() == 3 { three_fields(fields[0], fields[1], fields[2]) } else { two_fields(fields[0], fields[1]) } }
+
+fn is_half_day_word(word: str) -> bool {
+    match std.text.ascii_lower_str(word) {
+        "am" | "pm" | "a.m." | "p.m." => true
+        _ => false
+    }
+}
+
+/// The words and numbers a date is made of, if there are two or three.
+fn date_fields(text: str) -> Option<Vec<str>> {
+    let fields: Vec<str> = []
+    for piece in std.text.split_whitespace(text) {
+        let word = piece.clone()
+        if word.contains(":") { break }
+        if is_half_day_word(word) { continue }
+        add_date_fields(mut fields, word)?
+    }
+    if fields.len() == 2 || fields.len() == 3 { .Some(fields) } else { .None }
+}
+
+/// Splits a word where signs are, and between letters and digits. None for signs dates don't have.
+fn add_date_fields(mut fields: Vec<str>, word: str) -> Option<bool> {
+    let start: u64 = 0
+    let at: u64 = 0
+    let has_digits = false
+    while at < word.len() {
+        let letter = std.text.decode_char(word, at)
+        let byte = word.byte(at)
+        let is_digit = std.text.is_ascii_digit(byte)
+        if is_digit || std.text.is_alphabetic(letter.c) || is_numeric(letter.c) {
+            if at > start && is_digit != has_digits {
+                fields.push(word[start..at].clone())
+                start = at
+            }
+            has_digits = is_digit
+        } else if byte == '/' || byte == '-' || byte == ',' || byte == '.' {
+            if at > start { fields.push(word[start..at].clone()) }
+            start = at + 1
+        } else { return .None }
+        at += letter.len
+    }
+    if at > start { fields.push(word[start..at].clone()) }
+    .Some(true)
+}
+
+fn three_fields(a: str, b: str, c: str) -> Option<Written> {
+    if month_named(a) is .Some(month) { return .Some(Written { year: .Some(year_field(c)?), month, day: small_number(b)? }) }
+    if month_named(b) is .Some(month) { return .Some(Written { year: .Some(year_field(c)?), month, day: small_number(a)? }) }
+    if a.len() == 4 && is_all_digits(a) { return .Some(Written { year: small_number(a), month: small_number(b)?, day: small_number(c)? }) }
+    .Some(Written { year: .Some(year_field(c)?), month: small_number(a)?, day: small_number(b)? })
+}
+
+fn two_fields(a: str, b: str) -> Option<Written> {
+    if month_named(a) is .Some(month) { return month_and(month, b) }
+    if month_named(b) is .Some(month) { return month_and(month, a) }
+    month_and(small_number(a)?, b)
+}
+
+/// A month with either a year or a day.
+fn month_and(month: i64, other: str) -> Option<Written> {
+    let number = small_number(other)?
+    if other.len() == 4 || number > 31 { return .Some(Written { year: .Some(number), month, day: 1 }) }
+    .Some(Written { year: .None, month, day: number })
+}
+
+const FIRST_OLD_YEAR: i64 = 30
+
+/// Years of two digits are from 1930 to 2029.
+fn year_field(text: str) -> Option<i64> {
+    let number = small_number(text)?
+    if text.len() > 2 { return .Some(number) }
+    .Some(if number < FIRST_OLD_YEAR { 2000 + number } else { FIRST_YEAR + number })
+}
+
+const MONTH_NAMES: [str; 12] = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
+const SHORTEST_MONTH: u64 = 3
+
+fn month_named(text: str) -> Option<i64> {
+    if text.len() < SHORTEST_MONTH { return .None }
+    let wanted = std.text.ascii_lower_str(text)
+    for i in 0..MONTH_NAMES.len() { if MONTH_NAMES[i].starts_with(wanted) { return .Some(i.to_i64() + 1) } }
+    .None
+}
+
+/// Whether a text is a date in any order of day and month.
+fn is_date_text(text: str) -> bool {
+    let .Some(fields) = date_fields(text) else { return false }
+    if is_possible(written_date(fields)) { return true }
+    let first = fields[0].clone()
+    fields[0] = fields[1].clone()
+    fields[1] = first
+    is_possible(written_date(fields))
+}
+
+fn is_possible(written: Option<Written>) -> bool {
+    let .Some(date) = written else { return false }
+    let year = date.year ?? 2000
+    year >= FIRST_YEAR && year <= LAST_YEAR && date.month >= 1 && date.month <= MONTHS && date.day >= 1 && date.day <= bloodsheet.model.days_in(year, date.month)
+}
+
+/// Reads `2024-03-01` or `2024/3/1 8:30 PM`.
+fn year_first_date(text: str, system: bloodsheet.model.DateSystem) -> Option<f64> {
+    for i in 0..text.len() { if text.byte(i) < ' ' || text.byte(i) > '~' { return .None } }
+    let own = text.trim().clone()
+    let split = own.find(" ") ?? own.len()
+    let date = own[0..split].clone()
+    let clock = own[split..].trim().clone()
+    let fields = date.split(if date.contains("-") { "-" } else { "/" }).map { field => field.clone() }
+    if fields.len() != 3 || fields[0].len() != 4 || fields[1].len() > 2 || fields[2].len() > 2 { return .None }
+    let year = small_number(fields[0])?
+    let month = small_number(fields[1])?
+    let day = small_number(fields[2])?
+    if year < FIRST_YEAR || month < 1 || month > MONTHS || day < 1 { return .None }
+    let is_phantom = year == FIRST_YEAR && month == 2 && day == 29
+    if !is_phantom && day > bloodsheet.model.days_in(year, month) { return .None }
+    let number = to_workbook(day_number(year, month, day)?, system)?.to_f64()
+    if split == own.len() { return .Some(number) }
+    for i in 0..clock.len() { if !std.text.is_ascii_digit(clock.byte(i)) && !" :.AMPamp".contains(clock[i..i + 1].clone()) { return .None } }
+    let time = read_clock(clock)?
+    if time < 1.0 { .Some(number + time) } else { .None }
+}
+
+const YEAR_OF_360: f64 = 360.0
+const YEAR_OF_365: f64 = 365.0
+
+fn Calc.year_part(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 3)?
+    let start = c.day_at(args, 0)?
+    let end = c.day_at(args, 1)?
+    let basis = c.whole_or(args, 2, 0)?
+    if !is_day(start) || !is_day(end) { fail Wrong { kind: .Num } }
+    num(year_fraction(std.num.min(start, end), std.num.max(start, end), basis)?)
+}
+
+/// The years between two days, by one of the five ways banks count them.
+fn year_fraction(start: i64, end: i64, basis: i64) -> f64 fails { Wrong } {
+    let days = (end - start).to_f64()
+    match basis {
+        0 => days_of_360(start, end, false)?.to_f64() / YEAR_OF_360
+        1 => days / year_length(start, end)?
+        2 => days / YEAR_OF_360
+        3 => days / YEAR_OF_365
+        4 => days_of_360(start, end, true)?.to_f64() / YEAR_OF_360
+        _ => fail Wrong { kind: .Num }
+    }
+}
+
+fn is_february_end(day: bloodsheet.model.Day) -> bool { day.month == 2 && day.day == bloodsheet.model.days_in(day.year, 2) }
+
+/// The days between two dates if every month had 30.
+fn days_of_360(start: i64, end: i64, is_european: bool) -> i64 fails { Wrong } {
+    months_of_30(needed_parts(std.num.max(start, 1))?, needed_parts(std.num.max(end, 1))?, is_european)
+}
+
+fn months_of_30(a: bloodsheet.model.Day, b: bloodsheet.model.Day, is_european: bool) -> i64 {
+    let first = a.day
+    let last = b.day
+    if is_european {
+        first = std.num.min(first, 30)
+        last = std.num.min(last, 30)
+    } else {
+        if is_february_end(a) {
+            if is_february_end(b) { last = 30 }
+            first = 30
+        }
+        if first == 31 { first = 30 }
+        if last == 31 && first == 30 { last = 30 }
+    }
+    (b.year - a.year) * 360 + (b.month - a.month) * 30 + last - first
+}
+
+/// How long the years between two dates are on average.
+fn year_length(start: i64, end: i64) -> f64 fails { Wrong } {
+    let a = needed_parts(std.num.max(start, 1))?
+    let b = needed_parts(std.num.max(end, 1))?
+    let is_within_year = a.year == b.year || (a.year + 1 == b.year && !is_earlier(a, b))
+    if !is_within_year {
+        let days: i64 = 0
+        for year in a.year..b.year + 1 { days += if bloodsheet.model.is_leap(year) { 366 } else { 365 } }
+        return days.to_f64() / (b.year - a.year + 1).to_f64()
+    }
+    if a.year == b.year && bloodsheet.model.is_leap(a.year) { return 366.0 }
+    for year in a.year..b.year + 1 {
+        if bloodsheet.model.is_leap(year) && day_number(year, 2, 29) is .Some(leap_day) && leap_day >= start && leap_day <= end { return 366.0 }
+    }
+    365.0
+}
+
+const EVERY_DAY_OFF: u64 = 7
+
+/// The days of a week that are off, from Monday on.
+struct Weekend {
+    is_off: Vec<bool>
+}
+
+fn Weekend.has(weekend: Weekend, day: i64) -> bool { weekend.is_off[bloodsheet.model.floor_mod(day - 2, WEEK).to_u64()] }
+
+fn Weekend.count(weekend: Weekend) -> u64 {
+    let days: u64 = 0
+    for is_off in weekend.is_off { if is_off { days += 1 } }
+    days
+}
+
+fn weekend_numbered(code: i64) -> Weekend fails { Wrong } {
+    let is_off = std.Vec.filled(EVERY_DAY_OFF, false)
+    if code >= 1 && code <= 7 {
+        is_off[((code + 4) % WEEK).to_u64()] = true
+        is_off[((code + 5) % WEEK).to_u64()] = true
+    } else if code >= 11 && code <= 17 { is_off[bloodsheet.model.floor_mod(code - 12, WEEK).to_u64()] = true }
+    else { fail Wrong { kind: .Num } }
+    Weekend { is_off }
+}
+
+/// A weekend as a number or as seven signs like `0000011`.
+fn Calc.weekend_at(mut c: Calc, args: Args, i: u32) -> Weekend fails { Wrong } {
+    let value: bloodsheet.model.Value = if i < args.count { c.value(args, i) } else { .Empty }
+    if value is .Empty { return weekend_numbered(1)? }
+    let .Text { id } = value else { return weekend_numbered(c.plain_number(value)?.trunc().to_i64())? }
+    let text = c.words(id).to_owned()
+    if text.len() != EVERY_DAY_OFF { fail Wrong { kind: .Value } }
+    let is_off: Vec<bool> = []
+    for at in 0..text.len() {
+        if text.byte(at) != '0' && text.byte(at) != '1' { fail Wrong { kind: .Value } }
+        is_off.push(text.byte(at) == '1')
+    }
+    Weekend { is_off }
+}
+
+fn Calc.holidays_at(mut c: Calc, args: Args, i: u32) -> Vec<i64> fails { Wrong } {
+    let days: Vec<i64> = []
+    if !c.has(args, i) { return days }
+    for value in any_block(c.answer(c.arg(args, i))).cells {
+        let number: f64 = match value {
+            .Number { value } => value
+            .Error { kind } => fail Wrong { kind }
+            .Text { id } => c.text_number(c.words(id).to_owned()) ?? fail Wrong { kind: .Value }
+            .Empty | .Bool { .. } => continue
+        }
+        days.push(from_workbook(number.floor().to_i64(), c.book.date_system))
+    }
+    days
+}
+
+/// NETWORKDAYS, and NETWORKDAYS.INTL which is told what the weekend is.
+fn Calc.work_days(mut c: Calc, args: Args, has_weekend: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, if has_weekend { 4 } else { 3 })?
+    let weekend = if has_weekend { c.weekend_at(args, 2)? } else { weekend_numbered(1)? }
+    let start = c.day_at(args, 0)?
+    let end = c.day_at(args, 1)?
+    let holidays = c.holidays_at(args, if has_weekend { 3 } else { 2 })?
+    if !is_day(start) || !is_day(end) { fail Wrong { kind: .Num } }
+    let first = std.num.min(start, end)
+    let last = std.num.max(start, end)
+    let span = last - first + 1
+    let weeks = span / WEEK
+    let days = weeks * (WEEK - weekend.count().to_i64())
+    for offset in 0..span % WEEK { if !weekend.has(first + weeks * WEEK + offset) { days += 1 } }
+    let seen: Vec<i64> = []
+    for holiday in holidays {
+        if holiday < first || holiday > last || weekend.has(holiday) || seen.contains(holiday) { continue }
+        seen.push(holiday)
+        days -= 1
+    }
+    num(if start <= end { days.to_f64() } else { -days.to_f64() })
+}
+
+/// WORKDAY, and WORKDAY.INTL which is told what the weekend is.
+fn Calc.work_day(mut c: Calc, args: Args, has_weekend: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, if has_weekend { 4 } else { 3 })?
+    let weekend = if has_weekend { c.weekend_at(args, 2)? } else { weekend_numbered(1)? }
+    let day = c.day_at(args, 0)?
+    let days = c.whole(args, 1)?
+    let holidays = c.holidays_at(args, if has_weekend { 3 } else { 2 })?
+    if !is_day(day) || days > LAST_DAY || days < -LAST_DAY { fail Wrong { kind: .Num } }
+    if weekend.count() == EVERY_DAY_OFF { fail Wrong { kind: .Value } }
+    let step: i64 = if days < 0 { -1 } else { 1 }
+    let left = days.abs()
+    let per_week = WEEK - weekend.count().to_i64()
+    if holidays.len() == 0 {
+        day += step * (left / per_week) * WEEK
+        left %= per_week
+        if !is_day(day) { fail Wrong { kind: .Num } }
+    }
+    while left > 0 {
+        c.must_spend(1)?
+        day += step
+        if !is_day(day) { fail Wrong { kind: .Num } }
+        if !weekend.has(day) && !holidays.contains(day) { left -= 1 }
+    }
+    c.day_value(day)
+}

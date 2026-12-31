@@ -1,0 +1,566 @@
+/// GROUPBY and PIVOTBY, which sum tables up by what their rows have in common.
+namespace bloodsheet.calc
+
+/// The functions values are put through, side by side unless `is_down`.
+struct Aggregate {
+    functions: Vec<u32>
+    is_down: bool
+    values: Block
+    /// The rows that take part.
+    rows: Vec<u64>
+}
+
+/// How one side of the answer is grouped, sorted and totalled.
+struct Side {
+    fields: Option<Block>
+    /// How many levels of totals there are; below 0 they go first.
+    totals: i64
+    /// Whether all fields count as one level.
+    is_flat: bool = false
+    order: Vec<SortColumn>
+    needs_values: bool = false
+    most_groups: u64
+}
+
+/// A column to sort by: one of the fields, or of the values after them.
+@derive(Copy)
+struct SortColumn {
+    place: u64
+    is_down: bool
+}
+
+/// Rows with the same fields, or a total over several such groups.
+struct Group {
+    /// A row that has these fields, and how many of them the group is about.
+    sample: u64
+    depth: u64
+    rows: Vec<u64>
+    values: Vec<bloodsheet.model.Value> = []
+    label: str = ""
+}
+
+const FLAT: i64 = 1
+const NO_HEADERS: i64 = 0
+const HIDDEN_HEADERS: i64 = 1
+const MADE_HEADERS: i64 = 2
+const SHOWN_HEADERS: i64 = 3
+
+fn Side.width(side: Side) -> u64 { if side.fields is .Some(block) { block.cols } else { 0 } }
+
+fn Side.levels(side: Side) -> u64 { side.totals.abs().to_u64() }
+
+fn Side.sorts_by_values(side: Side) -> bool {
+    for column in side.order { if column.place >= side.width() { return true } }
+    false
+}
+
+// Reading the arguments
+
+fn Calc.aggregate_of(mut c: Calc, args: Args, i: u32, move values: Block) -> Aggregate fails { Wrong } {
+    let place: u32 = match c.answer(c.arg(args, i)) {
+        .Function { place: own } => own
+        .One { value } => {
+            let _ = right(value)?
+            fail Wrong { kind: .Value }
+        }
+        .Many { .. } => fail Wrong { kind: .Value }
+    }
+    let members = c.lambdas[place.to_u64()].members.clone()
+    let is_down = members.len() > 0 && c.lambdas[place.to_u64()].is_upright
+    let functions: Vec<u32> = if members.len() == 0 { [place] } else { members }
+    for function in functions {
+        let count = c.lambdas[function.to_u64()].params.len()
+        if count != 1 && count != 2 { fail Wrong { kind: .Value } }
+    }
+    if functions.len() > 1 && (is_down || values.cols > 1) {
+        c.unsupported += 1
+        fail Wrong { kind: .Calc }
+    }
+    Aggregate { functions, is_down, values, rows: [] }
+}
+
+fn Aggregate.across(own: Aggregate) -> u64 { if own.is_down { 1 } else { own.functions.len() } }
+
+fn Aggregate.down(own: Aggregate) -> u64 { if own.is_down { own.functions.len() } else { 1 } }
+
+/// How many columns of values each group gets.
+fn Aggregate.width(own: Aggregate) -> u64 { own.values.cols * own.across() }
+
+fn is_number_or_truth(value: bloodsheet.model.Value) -> bool { value is .Number { .. } || value is .Bool { .. } }
+
+/// Whether texts stand on top of numbers.
+fn has_header_row(block: Block) -> bool {
+    if block.rows < 2 { return false }
+    let has_text = false
+    let has_number = false
+    for col in 0..block.cols {
+        if is_number_or_truth(block.at(0, col)) { return false }
+        if block.at(0, col) is .Text { .. } { has_text = true }
+        if is_number_or_truth(block.at(1, col)) { has_number = true }
+    }
+    has_text && has_number
+}
+
+/// Whether the first row is headers, and whether to show any.
+fn Calc.headers(mut c: Calc, args: Args, i: u32, values: Block, levels: u64) -> (bool, bool) fails { Wrong } {
+    if c.optional(args, i)? is .None {
+        let has = has_header_row(values)
+        return (has, has && levels > 1)
+    }
+    match c.optional_number(args, i, 0.0)?.trunc().to_i64() {
+        NO_HEADERS => (false, false)
+        HIDDEN_HEADERS => (true, false)
+        MADE_HEADERS => (false, true)
+        SHOWN_HEADERS => (true, true)
+        _ => fail Wrong { kind: .Value }
+    }
+}
+
+fn Calc.total_levels(mut c: Calc, args: Args, i: u32, width: u64, is_flat: bool) -> i64 fails { Wrong } {
+    let usual: i64 = if width > 0 { 1 } else { 0 }
+    if c.optional(args, i)? is .None { return usual }
+    let levels = c.optional_number(args, i, 0.0)?.trunc().to_i64()
+    if levels > width.to_i64() || levels < -width.to_i64() || (is_flat && (levels >= 2 || levels <= -2)) { fail Wrong { kind: .Value } }
+    levels
+}
+
+fn Calc.sort_columns(mut c: Calc, args: Args, i: u32, width: u64, value_width: u64) -> Vec<SortColumn> fails { Wrong } {
+    let columns: Vec<SortColumn> = []
+    let .Some(block) = c.optional_block(args, i)? else {
+        for place in 0..width { columns.push(SortColumn { place, is_down: false }) }
+        return columns
+    }
+    if !block.is_line() { fail Wrong { kind: .Value } }
+    let most = (width + value_width).to_i64()
+    for value in block.cells {
+        let given = c.plain_number(value)?.trunc().to_i64()
+        if given == 0 || given > most || given < -most { fail Wrong { kind: .Value } }
+        columns.push(SortColumn { place: given.abs().to_u64() - 1, is_down: given < 0 })
+    }
+    columns
+}
+
+/// The rows from `first` on that argument `i` lets through.
+fn Calc.rows_let_through(mut c: Calc, args: Args, i: u32, first: u64, count: u64) -> Vec<u64> fails { Wrong } {
+    if first >= count { fail Wrong { kind: .Calc } }
+    c.must_step(count - first)?
+    let filter = c.optional_block(args, i)?
+    if filter is .Some(block) && (block.cols != 1 || block.rows != count) { fail Wrong { kind: .Value } }
+    let rows: Vec<u64> = []
+    for row in first..count { if filter is .None || c.truth_of(any_cell(filter, row))? { rows.push(row) } }
+    if rows.len() == 0 { fail Wrong { kind: .Calc } }
+    rows
+}
+
+fn any_cell(block: Option<Block>, row: u64) -> bloodsheet.model.Value { if block is .Some(own) { own.at(row, 0) } else { .Empty } }
+
+// Putting rows into groups
+
+/// Something that is the same for rows whose columns from `first` to before `end` are.
+fn Calc.fields_key(c: Calc, fields: Block, row: u64, first: u64, end: u64) -> str {
+    let key = ""
+    for col in first..end {
+        match fields.at(row, col) {
+            .Empty => key.push("z:")
+            .Number { value: x } => key.push("n:${exact_text(x + 0.0)}")
+            .Text { id } => {
+                let lower = c.words(id).lower()
+                key.push("t${lower.len()}:$lower")
+            }
+            .Bool { value } => key.push(if value { "b:1" } else { "b:0" })
+            .Error { kind } => key.push("e:${kind.text()}")
+        }
+        key.push(KEY_END)
+    }
+    key
+}
+
+fn Calc.groups_of(mut c: Calc, fields: Block, rows: [u64]) -> Vec<Group> fails { Wrong } {
+    c.must_step(rows.len() * fields.cols)?
+    let groups: Vec<Group> = []
+    let seen: std.Map<str, u64> = std.Map.new()
+    for row in rows {
+        let key = c.fields_key(fields, row, 0, fields.cols)
+        if seen.lookup_str(key) is .Some(at) { groups[at].rows.push(row) } else {
+            let _ = seen.put(key, groups.len())
+            groups.push(Group { sample: row, depth: fields.cols, rows: [row] })
+        }
+    }
+    groups
+}
+
+/// One column of the values, at `rows` only.
+fn Aggregate.column(own: Aggregate, rows: [u64], col: u64) -> Answer { .Many { block: Block { rows: rows.len(), cols: 1, cells: [own.values.at(row, col) for row in rows] } } }
+
+const LEAST_GROUP_STEPS: u64 = 16
+
+/// What a function makes of some rows of a column. Some also take the rows of the total.
+fn Calc.aggregated(mut c: Calc, own: Aggregate, function: u32, rows: [u64], total_rows: [u64], col: u64) -> bloodsheet.model.Value fails { Wrong } {
+    c.must_step(std.num.max(rows.len(), LEAST_GROUP_STEPS))?
+    let passed: Vec<Passed> = [Passed { value: own.column(rows, col) }]
+    if c.lambdas[function.to_u64()].params.len() == 2 {
+        c.must_step(std.num.max(total_rows.len(), LEAST_GROUP_STEPS))?
+        passed.push(Passed { value: own.column(total_rows, col) })
+    }
+    let answer = c.invoke(function, passed)
+    c.must_go_on()?
+    if answer is .Many { block } && block.cells.len() != 1 { fail Wrong { kind: .Calc } }
+    answer.first()
+}
+
+/// What all functions make of all columns, for some rows.
+fn Calc.all_aggregated(mut c: Calc, own: Aggregate, rows: [u64], total_rows: [u64]) -> Vec<bloodsheet.model.Value> fails { Wrong } {
+    let values: Vec<bloodsheet.model.Value> = []
+    if own.is_down {
+        for function in own.functions { for col in 0..own.values.cols { values.push(c.aggregated(own, function, rows, total_rows, col)?) } }
+        return values
+    }
+    for col in 0..own.values.cols { for function in own.functions { values.push(c.aggregated(own, function, rows, total_rows, col)?) } }
+    values
+}
+
+/// Which of two groups comes first, looking at fields up to and including `last`.
+fn Calc.group_order(c: Calc, fields: Block, order: [SortColumn], last: u64, a: Group, b: Group) -> std.Ordering {
+    for column in order {
+        let is_field = column.place < fields.cols
+        if is_field && column.place > last { continue }
+        let place = if is_field { column.place } else { column.place - fields.cols }
+        let own = if is_field { c.sorting(fields.at(a.sample, place), fields.at(b.sample, place), column.is_down) } else { c.sorting(a.values[place], b.values[place], column.is_down) }
+        if !(own is .Equal) { return own }
+    }
+    .Equal
+}
+
+/// Which of two complete groups comes first; all fields decide when nothing else does.
+fn Calc.whole_order(c: Calc, fields: Block, order: [SortColumn], a: Group, b: Group) -> std.Ordering {
+    let own = c.group_order(fields, order, fields.cols, a, b)
+    if !(own is .Equal) { return own }
+    for col in 0..fields.cols {
+        let next = c.sorting(fields.at(a.sample, col), fields.at(b.sample, col), false)
+        if !(next is .Equal) { return next }
+    }
+    .Equal
+}
+
+fn Calc.sort_groups(mut c: Calc, mut groups: Vec<Group>, fields: Block, side: Side) fails { Wrong } {
+    c.spend_sorting(groups.len(), side.order.len())?
+    std.slice.sort_by(mut groups, { a, b => c.whole_order(fields, side.order, a, b) })
+}
+
+/// Groups that share a field, and what they come to together.
+struct GroupBranch {
+    whole: Group
+    parts: Vec<Group>
+}
+
+fn Calc.branches(mut c: Calc, fields: Block, move groups: Vec<Group>, depth: u64) -> Vec<GroupBranch> fails { Wrong } {
+    c.must_step(groups.len() * fields.cols)?
+    let branches: Vec<GroupBranch> = []
+    let seen: std.Map<str, u64> = std.Map.new()
+    for group in move groups {
+        let key = c.fields_key(fields, group.sample, depth, depth + 1)
+        if seen.lookup_str(key) is .Some(at) {
+            for row in group.rows { branches[at].whole.rows.push(row) }
+            branches[at].parts.push(group)
+        } else {
+            let _ = seen.put(key, branches.len())
+            branches.push(GroupBranch { whole: Group { sample: group.sample, depth: depth + 1, rows: group.rows.clone() }, parts: [group] })
+        }
+    }
+    branches
+}
+
+/// Sorts groups field by field, with totals for the outer ones.
+fn Calc.nested(mut c: Calc, own: Aggregate, side: Side, fields: Block, move groups: Vec<Group>, depth: u64) -> Vec<Group> fails { Wrong } {
+    if depth + 1 >= fields.cols {
+        c.sort_groups(mut groups, fields, side)?
+        return groups
+    }
+    let branches = c.branches(fields, groups, depth)?
+    let has_totals = depth + 1 < side.levels()
+    for i in 0..branches.len() {
+        c.spend_sorting(branches[i].whole.rows.len(), 1)?
+        std.slice.sort_by(mut branches[i].whole.rows, { a, b => compare_counts(a, b) })
+        if (has_totals && side.needs_values) || side.sorts_by_values() {
+            let rows = branches[i].whole.rows.clone()
+            branches[i].whole.values = c.all_aggregated(own, rows, own.rows)?
+        }
+    }
+    c.spend_sorting(branches.len(), side.order.len())?
+    std.slice.sort_by(mut branches, { a, b => c.group_order(fields, side.order, depth, a.whole, b.whole).then(c.sorting(fields.at(a.whole.sample, depth), fields.at(b.whole.sample, depth), false)) })
+    let items: Vec<Group> = []
+    for branch in move branches {
+        let parts = c.nested(own, side, fields, branch.parts, depth + 1)?
+        if has_totals && side.totals < 0 { items.push(branch.whole.clone()) }
+        for part in move parts { items.push(part) }
+        if has_totals && side.totals > 0 { items.push(branch.whole) }
+    }
+    items
+}
+
+/// All groups of one side in order, with their totals.
+fn Calc.side_items(mut c: Calc, own: Aggregate, side: Side) -> Vec<Group> fails { Wrong } {
+    let everything = Group { sample: 0, depth: 0, rows: own.rows.clone(), label: if side.levels() >= 2 { "Grand Total" } else { "Total" } }
+    if side.needs_values && (side.fields is .None || side.totals != 0) { everything.values = c.all_aggregated(own, own.rows, own.rows)? }
+    let .Some(fields) = side.fields else { return [everything] }
+    let groups = c.groups_of(fields, own.rows)?
+    must_hold(groups.len() <= side.most_groups)?
+    if side.needs_values || side.sorts_by_values() {
+        for i in 0..groups.len() {
+            let rows = groups[i].rows.clone()
+            groups[i].values = c.all_aggregated(own, rows, own.rows)?
+        }
+    }
+    let items: Vec<Group> = if side.is_flat || fields.cols <= 1 {
+        c.sort_groups(mut groups, fields, side)?
+        groups
+    } else { c.nested(own, side, fields, groups, 0)? }
+    if side.totals == 0 { return items }
+    if side.totals > 0 {
+        items.push(everything)
+        return items
+    }
+    let turned: Vec<Group> = [everything]
+    for item in move items { turned.push(item) }
+    turned
+}
+
+// Writing the answer
+
+fn Calc.push_empty(mut c: Calc, mut cells: Vec<bloodsheet.model.Value>, count: u64) { for _ in 0..count { cells.push(c.text_value("")) } }
+
+/// The field of a group in column `col`, or the name of a total.
+fn Calc.push_field(mut c: Calc, mut cells: Vec<bloodsheet.model.Value>, side: Side, group: Group, col: u64) {
+    let name = if group.depth == 0 && col == 0 { group.label } else { "" }
+    if side.fields is .Some(fields) && col < group.depth { cells.push(fields.at(group.sample, col)) } else { cells.push(c.text_value(name.clone())) }
+}
+
+/// The headers of a block, or numbered ones when it has none.
+fn Calc.header_cells(mut c: Calc, block: Block, has_headers: bool, prefix: str) -> Vec<bloodsheet.model.Value> {
+    let cells: Vec<bloodsheet.model.Value> = []
+    for col in 0..block.cols {
+        let own = block.at(0, col)
+        cells.push(if !has_headers { c.text_value("$prefix ${col + 1}") } else if own is .Empty { c.text_value("") } else { own })
+    }
+    cells
+}
+
+fn Calc.push_value_headers(mut c: Calc, mut cells: Vec<bloodsheet.model.Value>, own: Aggregate, has_headers: bool) {
+    for header in c.header_cells(own.values, has_headers, "Value") { for _ in 0..own.across() { cells.push(header) } }
+}
+
+fn Calc.push_function_names(mut c: Calc, mut cells: Vec<bloodsheet.model.Value>, own: Aggregate) {
+    for _ in 0..own.values.cols {
+        for function in own.functions {
+            let name = (c.lambdas[function.to_u64()].name ?? "").clone()
+            cells.push(c.text_value(name))
+        }
+    }
+}
+
+fn one_if(is_so: bool) -> u64 { if is_so { 1 } else { 0 } }
+
+fn Calc.group_by(mut c: Calc, args: Args) -> Answer fails { Wrong } {
+    check_count(args, 3, 8)?
+    let fields = c.block(args, 0)?
+    let values = c.block(args, 1)?
+    if fields.rows != values.rows { fail Wrong { kind: .Value } }
+    let own = c.aggregate_of(args, 2, values)?
+    let (has_headers, shows_headers) = c.headers(args, 3, own.values, fields.cols)?
+    let relation = c.optional_number(args, 7, 0.0)?.trunc().to_i64()
+    if relation != 0 && relation != FLAT { fail Wrong { kind: .Value } }
+    let totals = c.total_levels(args, 4, fields.cols, relation == FLAT)?
+    let cols = fields.cols + own.width()
+    let order = c.sort_columns(args, 5, fields.cols, own.width())?
+    own.rows = c.rows_let_through(args, 6, one_if(has_headers), fields.rows)?
+    let side = Side { fields: .Some(fields.clone()), totals, is_flat: relation == FLAT, order, needs_values: true, most_groups: MOST_BLOCK_CELLS / cols / own.down() }
+    let items = c.side_items(own, side)?
+    let has_names = own.across() > 1
+    let rows = items.len() * own.down() + one_if(has_names) + one_if(shows_headers)
+    c.must_spend(checked_size(rows, cols)?)?
+    let cells: Vec<bloodsheet.model.Value> = []
+    if has_names {
+        c.push_empty(mut cells, fields.cols)
+        c.push_function_names(mut cells, own)
+    }
+    if shows_headers {
+        for header in c.header_cells(fields, has_headers, "Row Field") { cells.push(header) }
+        c.push_value_headers(mut cells, own, has_headers)
+    }
+    for item in items {
+        for line in 0..own.down() {
+            for col in 0..fields.cols { c.push_field(mut cells, side, item, col) }
+            for i in 0..own.width() { cells.push(item.values[line * own.width() + i]) }
+        }
+    }
+    block_answer(rows, cols, cells)
+}
+
+// PIVOTBY
+
+/// What PIVOTBY hands to functions as the total.
+@derive(Copy, Eq)
+enum Whole {
+    Column
+    Row
+    All
+    ParentColumn
+    ParentRow
+}
+
+const WHOLES: [Whole; 5] = [
+    .Column
+    .Row
+    .All
+    .ParentColumn
+    .ParentRow
+]
+
+/// The rows in both lists, which are in order.
+fn Calc.rows_in_both(mut c: Calc, a: [u64], b: [u64]) -> Vec<u64> fails { Wrong } {
+    c.must_step(a.len() + b.len())?
+    let both: Vec<u64> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] { both.push(a[i]) }
+        let is_first = a[i] <= b[j]
+        if b[j] <= a[i] { j += 1 }
+        if is_first { i += 1 }
+    }
+    both
+}
+
+/// The rows of the group a group belongs to.
+fn Calc.parent_rows(mut c: Calc, side: Side, group: Group, rows: [u64]) -> Vec<u64> fails { Wrong } {
+    let .Some(fields) = side.fields else { return rows.to_vec() }
+    if group.depth <= 1 { return rows.to_vec() }
+    let depth = group.depth - 1
+    c.must_step(rows.len() * depth)?
+    let wanted = c.fields_key(fields, group.sample, 0, depth)
+    [row for row in rows if c.fields_key(fields, row, 0, depth) == wanted]
+}
+
+fn Calc.all_parent_rows(mut c: Calc, side: Side, items: [Group], rows: [u64]) -> Vec<Vec<u64>> fails { Wrong } {
+    let all: Vec<Vec<u64>> = []
+    for item in items { all.push(c.parent_rows(side, item, rows)?) }
+    all
+}
+
+/// Everything PIVOTBY was asked for.
+struct Pivot {
+    own: Aggregate
+    across: Side
+    down: Side
+    whole: Whole
+    has_headers: bool
+    shows_headers: bool
+}
+
+fn Calc.pivot(mut c: Calc, args: Args) -> Pivot fails { Wrong } {
+    check_count(args, 4, 11)?
+    let row_fields = c.optional_block(args, 0)?
+    let col_fields = c.optional_block(args, 1)?
+    let values = c.block(args, 2)?
+    let count = values.rows
+    if row_fields is .None && col_fields is .None { fail Wrong { kind: .Value } }
+    if row_fields is .Some(block) && block.rows != count { fail Wrong { kind: .Value } }
+    if col_fields is .Some(block) && block.rows != count { fail Wrong { kind: .Value } }
+    let down = Side { fields: row_fields, totals: 0, order: [], most_groups: 0 }
+    let across = Side { fields: col_fields, totals: 0, order: [], most_groups: 0 }
+    let own = c.aggregate_of(args, 3, values)?
+    let (has_headers, shows_headers) = c.headers(args, 4, own.values, down.width() + across.width())?
+    down.totals = c.total_levels(args, 5, down.width(), false)?
+    across.totals = c.total_levels(args, 7, across.width(), false)?
+    down.order = c.sort_columns(args, 6, down.width(), own.width())?
+    across.order = c.sort_columns(args, 8, across.width(), own.width())?
+    let whole = c.optional_number(args, 10, 0.0)?.trunc().to_i64()
+    if whole < 0 || whole >= WHOLES.len().to_i64() { fail Wrong { kind: .Value } }
+    own.rows = c.rows_let_through(args, 9, one_if(has_headers), count)?
+    down.most_groups = MOST_BLOCK_CELLS / own.down() / (down.width() + own.width())
+    across.most_groups = MOST_BLOCK_CELLS / own.width()
+    Pivot { own, across, down, whole: WHOLES[whole.to_u64()], has_headers, shows_headers }
+}
+
+/// The rows above the values: the columns' fields, the functions' names and the headers.
+fn Calc.push_pivot_top(mut c: Calc, mut cells: Vec<bloodsheet.model.Value>, pivot: Pivot, items: [Group]) {
+    let left = pivot.down.width()
+    let width = pivot.own.width()
+    if pivot.shows_headers && pivot.across.fields is .Some(fields) {
+        c.push_empty(mut cells, left)
+        let headers = c.header_cells(fields, pivot.has_headers, "Col Field")
+        for i in 0..items.len() * width { cells.push(if i < headers.len() { headers[i] } else { c.text_value("") }) }
+    }
+    for row in 0..pivot.across.width() {
+        c.push_empty(mut cells, left)
+        for item in items {
+            c.push_field(mut cells, pivot.across, item, row)
+            c.push_empty(mut cells, width - 1)
+        }
+    }
+    if pivot.own.across() > 1 {
+        c.push_empty(mut cells, left)
+        for _ in items { c.push_function_names(mut cells, pivot.own) }
+    }
+    if pivot.shows_headers {
+        if pivot.down.fields is .Some(fields) { for header in c.header_cells(fields, pivot.has_headers, "Row Field") { cells.push(header) } }
+        for _ in items { c.push_value_headers(mut cells, pivot.own, pivot.has_headers) }
+    }
+}
+
+fn member_count(items: [Group]) -> u64 {
+    let total: u64 = 0
+    for item in items { total += item.rows.len() }
+    total
+}
+
+fn Calc.pivot_by(mut c: Calc, args: Args) -> Answer fails { Wrong } {
+    let pivot = c.pivot(args)?
+    let own = pivot.own
+    let downs = c.side_items(own, pivot.down)?
+    let acrosses = c.side_items(own, pivot.across)?
+    let top = pivot.across.width() + one_if(pivot.shows_headers && pivot.across.width() > 0) + one_if(own.across() > 1) + one_if(pivot.shows_headers)
+    let rows = downs.len() * own.down() + top
+    let cols = pivot.down.width() + acrosses.len() * own.width()
+    c.must_spend(checked_size(rows, cols)?)?
+    c.must_step(member_count(downs) * acrosses.len() + member_count(acrosses) * downs.len())?
+    let across_parents: Vec<Vec<u64>> = if pivot.whole == .ParentColumn { c.all_parent_rows(pivot.across, acrosses, own.rows)? } else { [] }
+    let down_parents: Vec<Vec<u64>> = if pivot.whole == .ParentRow { c.all_parent_rows(pivot.down, downs, own.rows)? } else { [] }
+    let cells: Vec<bloodsheet.model.Value> = []
+    c.push_pivot_top(mut cells, pivot, acrosses)
+    for i in 0..downs.len() {
+        for line in 0..own.down() {
+            for col in 0..pivot.down.width() { c.push_field(mut cells, pivot.down, downs[i], col) }
+            for j in 0..acrosses.len() {
+                let rows_here = c.rows_in_both(downs[i].rows, acrosses[j].rows)?
+                if rows_here.len() == 0 {
+                    c.push_empty(mut cells, own.width())
+                    continue
+                }
+                match pivot.whole {
+                    .Column => c.push_crossing(mut cells, own, line, rows_here, acrosses[j].rows)?
+                    .Row => c.push_crossing(mut cells, own, line, rows_here, downs[i].rows)?
+                    .All => c.push_crossing(mut cells, own, line, rows_here, own.rows)?
+                    .ParentColumn => {
+                        let whole = c.rows_in_both(downs[i].rows, across_parents[j])?
+                        c.push_crossing(mut cells, own, line, rows_here, whole)?
+                    }
+                    .ParentRow => {
+                        let whole = c.rows_in_both(down_parents[i], acrosses[j].rows)?
+                        c.push_crossing(mut cells, own, line, rows_here, whole)?
+                    }
+                }
+            }
+        }
+    }
+    block_answer(rows, cols, cells)
+}
+
+/// The values where a row and a column of the answer meet.
+fn Calc.push_crossing(mut c: Calc, mut cells: Vec<bloodsheet.model.Value>, own: Aggregate, line: u64, rows: [u64], total_rows: [u64]) fails { Wrong } {
+    if own.is_down {
+        for col in 0..own.values.cols { cells.push(c.aggregated(own, own.functions[line], rows, total_rows, col)?) }
+        return
+    }
+    for value in c.all_aggregated(own, rows, total_rows)? { cells.push(value) }
+}

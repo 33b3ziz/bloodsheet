@@ -158,6 +158,12 @@ fn Row.place(row: Row, col: u32) -> (u64, bool) {
     (low, row.cells[low].col == col)
 }
 
+/// Where the first row from `row` on is in `sheet.rows`.
+pub fn Sheet.first_row_from(sheet: Sheet, row: u32) -> u64 { sheet.row_place(row).0 }
+
+/// Where the first cell from `col` on is in `row.cells`.
+pub fn Row.first_cell_from(row: Row, col: u32) -> u64 { row.place(col).0 }
+
 pub fn Sheet.cell(sheet: Sheet, row: u32, col: u32) -> Option<Cell> {
     let (at, has_row) = sheet.row_place(row)
     if !has_row { return .None }
@@ -176,6 +182,15 @@ pub fn Sheet.set_cell(mut sheet: Sheet, row: u32, cell: Cell) {
     if !has_row { put(mut sheet.rows, at, Row { row }) }
     let (place, has_cell) = sheet.rows[at].place(cell.col)
     if has_cell { sheet.rows[at].cells[place] = cell } else { put(mut sheet.rows[at].cells, place, cell) }
+}
+
+/// Changes what a cell holds and nothing else about it. True if there was such a cell.
+pub fn Sheet.set_value(mut sheet: Sheet, row: u32, col: u32, value: Value) -> bool {
+    let (at, has_row) = sheet.row_place(row)
+    if !has_row { return false }
+    let (place, has_cell) = sheet.rows[at].place(col)
+    if has_cell { sheet.rows[at].cells[place].value = value }
+    has_cell
 }
 
 /// The style a cell that isn't there takes from its row or column.

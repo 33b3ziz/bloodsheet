@@ -1,0 +1,512 @@
+/// Works out formulas whose parts are whole blocks of values.
+namespace bloodsheet.calc
+
+/// What `place` comes to when ranges count as blocks.
+fn Calc.answer(mut c: Calc, place: u32) -> Answer {
+    c.block_depth += 1
+    let answer = c.block_answer_of(place)
+    c.block_depth -= 1
+    answer
+}
+
+fn Calc.block_answer_of(mut c: Calc, place: u32) -> Answer {
+    if is_given(place) { return one(c.given_at(place)) }
+    match c.node(place) {
+        .Range { is_cell, .. } => if is_cell { one(c.evaluate(place)) } else { c.placed_answer(place, .Ref) }
+        .Span { .. } | .Table { .. } => c.placed_answer(place, .Ref)
+        .Name { sheet, name } => c.name_answer(place, sheet, name)
+        .Constant { cols, items } => c.constant_answer(cols.to_u64(), items)
+        .Positive { of } => c.answer(of)
+        .Negative { of } => {
+            let answer = c.answer(of)
+            c.each(answer, .Negate)
+        }
+        .Percent { of } => {
+            let answer = c.answer(of)
+            c.each(answer, .Hundredth)
+        }
+        .Pair { operator, left, right } => {
+            let first = c.answer(left)
+            let second = c.answer(right)
+            c.pair_answer(operator, first, second)
+        }
+        .Call { name, function, args } => c.call_answer(place, name, function, args)
+        .Number { .. } | .Text { .. } | .Bool { .. } | .Error { .. } | .Omitted => one(c.evaluate(place))
+    }
+}
+
+/// The values of the cells `place` refers to.
+fn Calc.placed_answer(mut c: Calc, place: u32, otherwise: bloodsheet.model.ErrorKind) -> Answer {
+    match c.place_of(place) {
+        .Here { area } => c.area_answer(area)
+        .Broken { kind } => one(wrong(kind))
+        .Nowhere => one(wrong(otherwise))
+    }
+}
+
+fn Calc.name_answer(mut c: Calc, place: u32, sheet: Option<u32>, name: u32) -> Answer {
+    if c.binding(sheet, name) is .Some(at) {
+        let (rows, cols) = c.bindings[at].value.size()
+        if rows * cols > 1 && !c.spend(rows * cols) { return one(wrong(.Num)) }
+        return c.bindings[at].value.clone()
+    }
+    match c.place_of(place) {
+        .Here { area } => c.area_answer(area)
+        .Broken { kind } => one(wrong(kind))
+        .Nowhere => {
+            let word = c.script.words[name.to_u64()].clone()
+            if sheet is .None && std.text.ascii_lower_str(word).starts_with("_xleta.") { return c.function_named(word) }
+            let value = c.evaluate(place)
+            if sheet is .None && value is .Error { kind } && kind == .Name {
+                let found = c.function_named(word)
+                if found is .Function { .. } { return found }
+            }
+            one(value)
+        }
+    }
+}
+
+fn Calc.constant_answer(mut c: Calc, cols: u64, items: Args) -> Answer {
+    let cells: Vec<bloodsheet.model.Value> = []
+    if !c.spend(items.count.to_u64()) { return one(wrong(.Num)) }
+    for i in 0..items.count { cells.push(c.answer(c.arg(items, i)).first()) }
+    block_answer(items.count.to_u64() / cols, cols, cells)
+}
+
+@derive(Copy)
+enum Change {
+    Negate
+    Hundredth
+}
+
+/// Changes every value of an answer.
+fn Calc.each(mut c: Calc, move answer: Answer, change: Change) -> Answer {
+    match answer {
+        .Many { block } => {
+            if !c.spend(block.cells.len()) { return one(wrong(.Num)) }
+            let cells: Vec<bloodsheet.model.Value> = std.Vec.with_capacity(block.cells.len())
+            for value in block.cells { cells.push(c.changed(value, change)) }
+            block_answer(block.rows, block.cols, cells)
+        }
+        .One { value } => one(c.changed(value, change))
+        .Function { .. } => one(wrong(.Value))
+    }
+}
+
+fn Calc.changed(mut c: Calc, value: bloodsheet.model.Value, change: Change) -> bloodsheet.model.Value {
+    match change {
+        .Negate => c.negated(value)
+        .Hundredth => c.hundredth(value)
+    }
+}
+
+/// Applies an operator to each pair of values. A single row, column or value goes with all.
+fn Calc.pair_answer(mut c: Calc, operator: Operator, first: Answer, second: Answer) -> Answer {
+    if first is .One { value: a } && second is .One { value: b } { return one(c.combined(operator, a, b)) }
+    let (top_rows, top_cols) = first.size()
+    let (other_rows, other_cols) = second.size()
+    let rows = std.num.max(top_rows, other_rows)
+    let cols = std.num.max(top_cols, other_cols)
+    try {
+        c.must_spend(checked_size(rows, cols)?)?
+        let cells: Vec<bloodsheet.model.Value> = std.Vec.with_capacity(rows * cols)
+        for row in 0..rows { for col in 0..cols { cells.push(c.combined(operator, first.stretched(row, col), second.stretched(row, col))) } }
+        block_answer(rows, cols, cells)
+    } catch { Wrong { kind } => one(wrong(kind)) }
+}
+
+fn Calc.call_answer(mut c: Calc, place: u32, name: u32, function: Func, args: Args) -> Answer {
+    if function == .Offset || function == .Indirect { return c.placed_answer(place, .Value) }
+    if function.takes_blocks() { return try { c.run_block(function, args)? } catch { Wrong { kind } => one(wrong(kind)) } }
+    if function.repeats() || function.has_repeated_place() { return c.repeated(name, function, args) }
+    one(c.call(name, function, args))
+}
+
+/// Work on this many nodes is free for every repeat.
+const FREE_NODES: u64 = 8
+
+/// Calls a function once for each value of the blocks it is given.
+fn Calc.repeated(mut c: Calc, name: u32, function: Func, args: Args) -> Answer {
+    let is_all = function.repeats()
+    let answers: Vec<Option<Answer>> = []
+    let rows: u64 = 1
+    let cols: u64 = 1
+    let work: u64 = 0
+    for i in 0..args.count {
+        let place = c.arg(args, i)
+        if !is_all && !function.is_repeated_place(i.to_u64()) {
+            answers.push(.None)
+            work += c.script.size(place)
+            continue
+        }
+        let answer = c.answer(place)
+        let (own_rows, own_cols) = answer.size()
+        rows = std.num.max(rows, own_rows)
+        cols = std.num.max(cols, own_cols)
+        work += 1
+        answers.push(.Some(answer))
+    }
+    if rows == 1 && cols == 1 { return one(c.call(name, function, args)) }
+    let given = c.given.len()
+    let given_args = c.given_args.len()
+    let result = try {
+        let count = checked_size(rows, cols)?
+        c.must_spend(count * (if work > FREE_NODES { work - FREE_NODES } else { 1 }))?
+        let cells: Vec<bloodsheet.model.Value> = std.Vec.with_capacity(count)
+        let places: Vec<u32> = []
+        for i in 0..args.count { places.push(if answers[i.to_u64()] is .Some(_) { c.give(.Empty) } else { c.arg(args, i) }) }
+        let own_args = c.give_args(places)
+        for row in 0..rows {
+            for col in 0..cols {
+                for i in 0..answers.len() {
+                    if answers[i] is .Some(answer) { c.given[(places[i] - FIRST_GIVEN).to_u64()] = answer.stretched(row, col) }
+                }
+                cells.push(c.call(name, function, own_args))
+                c.must_go_on()?
+            }
+        }
+        block_answer(rows, cols, cells)
+    } catch { Wrong { kind } => one(wrong(kind)) }
+    c.given.truncate(given)
+    c.given_args.truncate(given_args)
+    result
+}
+
+/// Argument `i` as a block.
+fn Calc.block(mut c: Calc, args: Args, i: u32) -> Block fails { Wrong } {
+    if i >= args.count { fail Wrong { kind: .Value } }
+    block_of(c.answer(c.arg(args, i)))?
+}
+
+/// The first value of argument `i`, or none if it is empty or not there.
+fn Calc.optional(mut c: Calc, args: Args, i: u32) -> Option<bloodsheet.model.Value> fails { Wrong } {
+    if i >= args.count { return .None }
+    let value = right(c.answer(c.arg(args, i)).first())?
+    if value is .Empty { .None } else { .Some(value) }
+}
+
+fn Calc.optional_number(mut c: Calc, args: Args, i: u32, otherwise: f64) -> f64 fails { Wrong } {
+    if c.optional(args, i)? is .Some(value) { c.plain_number(value)? } else { otherwise }
+}
+
+fn Calc.optional_truth(mut c: Calc, args: Args, i: u32, otherwise: bool) -> bool fails { Wrong } {
+    if c.optional(args, i)? is .Some(value) { c.truth_of(value)? } else { otherwise }
+}
+
+/// A size or place counted from 1.
+fn place_number(value: f64) -> u64 fails { Wrong } {
+    if !(value >= 1.0) || value > MOST_BLOCK_CELLS.to_f64() { fail Wrong { kind: .Value } }
+    value.trunc().to_u64()
+}
+
+fn Calc.if_answer(mut c: Calc, args: Args) -> Answer fails { Wrong } {
+    check_count(args, 2, 3)?
+    let condition = c.answer(c.arg(args, 0))
+    if condition is .One { value } {
+        if c.truth_of(value)? { return c.answer(c.arg(args, 1)) }
+        return if args.count == 3 { c.answer(c.arg(args, 2)) } else { one(flag(false)) }
+    }
+    let block = block_of(condition)?
+    let has_true = false
+    let has_false = false
+    let picks: Vec<Option<bool>> = []
+    for value in block.cells {
+        let pick: Option<bool> = try { .Some(c.truth_of(value)?) } catch { Wrong { .. } => .None }
+        if pick is .Some(is_true) { if is_true { has_true = true } else { has_false = true } }
+        picks.push(pick)
+    }
+    let first = if has_true { c.answer(c.arg(args, 1)) } else { one(.Empty) }
+    let second = if args.count < 3 { one(flag(false)) } else if has_false { c.answer(c.arg(args, 2)) } else { one(.Empty) }
+    c.must_spend(block.cells.len())?
+    let cells: Vec<bloodsheet.model.Value> = []
+    for row in 0..block.rows {
+        for col in 0..block.cols {
+            let at = row * block.cols + col
+            cells.push(if picks[at] is .Some(is_true) { filled(if is_true { first.stretched(row, col) } else { second.stretched(row, col) }) } else { block.cells[at] })
+        }
+    }
+    block_answer(block.rows, block.cols, cells)
+}
+
+/// IFERROR, or IFNA when only missing values are caught.
+fn Calc.caught_answer(mut c: Calc, args: Args, is_any: bool) -> Answer fails { Wrong } {
+    check_count(args, 2, 2)?
+    let unsupported = c.unsupported
+    let answer = c.answer(c.arg(args, 0))
+    let has_caught = false
+    let (rows, cols) = answer.size()
+    for row in 0..rows { for col in 0..cols { if is_caught(answer.stretched(row, col), is_any) { has_caught = true } } }
+    if !has_caught && rows * cols == 1 { return answer }
+    if has_caught { c.unsupported = std.num.min(c.unsupported, unsupported) }
+    let before = c.unsupported
+    let missing = c.missing.len()
+    let spent = c.spent_errors
+    let other = c.answer(c.arg(args, 1))
+    let (other_rows, other_cols) = other.size()
+    if !has_caught && other_rows <= rows && other_cols <= cols {
+        c.unsupported = std.num.min(c.unsupported, before)
+        c.missing.truncate(missing)
+        c.spent_errors = std.num.min(c.spent_errors, spent)
+        return answer
+    }
+    let all_rows = std.num.max(rows, other_rows)
+    let all_cols = std.num.max(cols, other_cols)
+    c.must_spend(checked_size(all_rows, all_cols)?)?
+    let cells: Vec<bloodsheet.model.Value> = []
+    for row in 0..all_rows {
+        for col in 0..all_cols {
+            let value = answer.stretched(row, col)
+            cells.push(if is_caught(value, is_any) { other.stretched(row, col) } else { value })
+        }
+    }
+    block_answer(all_rows, all_cols, cells)
+}
+
+fn is_caught(value: bloodsheet.model.Value, is_any: bool) -> bool {
+    let .Error { kind } = value else { return false }
+    is_any || kind == .NotAvailable
+}
+
+fn Calc.anchor_answer(mut c: Calc, args: Args) -> Answer fails { Wrong } {
+    if args.count != 1 || is_given(c.arg(args, 0)) { fail Wrong { kind: .Ref } }
+    let .Range { sheet, range, is_cell } = c.node(c.arg(args, 0)) else { fail Wrong { kind: .Ref } }
+    if !is_cell { fail Wrong { kind: .Ref } }
+    let id = c.sheet_of(sheet) ?? fail Wrong { kind: .Ref }
+    let value = c.peek(id, range.start.row, range.start.col)
+    let filled_range = c.book.sheets[id.to_u64()].arrays.get_cloned((range.start.row, range.start.col))
+    if filled_range is .Some(own) { c.area_answer(area_of(id, own)) } else { one(value) }
+}
+
+fn Calc.bind(mut c: Calc, move binding: Binding) -> bool {
+    if c.bindings.len() >= MOST_BINDINGS { return false }
+    c.bindings.push(binding)
+    true
+}
+
+/// The name an argument is, for LET and LAMBDA.
+fn Calc.parameter(c: Calc, place: u32) -> str fails { Wrong } {
+    if is_given(place) { fail Wrong { kind: .Name } }
+    let .Name { sheet, name } = c.node(place) else { fail Wrong { kind: .Name } }
+    if sheet is .Some(_) { fail Wrong { kind: .Name } }
+    c.script.words[name.to_u64()].clone()
+}
+
+fn Calc.let_answer(mut c: Calc, args: Args) -> Answer fails { Wrong } {
+    if args.count < 3 || args.count % 2 == 0 { fail Wrong { kind: .Value } }
+    let depth = c.bindings.len()
+    let result = try {
+        let i: u32 = 0
+        while i + 1 < args.count {
+            let name = c.parameter(c.arg(args, i))?
+            let place = c.arg(args, i + 1)
+            let value = c.answer(place)
+            let area: Option<Area> = if c.is_written_range(place) { c.area_at(place) } else { .None }
+            if !c.bind(Binding { name, value, area }) { fail Wrong { kind: .Num } }
+            i += 2
+        }
+        c.answer(c.arg(args, i))
+    } catch { Wrong { kind } => one(wrong(kind)) }
+    c.bindings.truncate(depth)
+    result
+}
+
+/// Whether `place` is a range written out, rather than one that is worked out.
+fn Calc.is_written_range(c: Calc, place: u32) -> bool {
+    if is_given(place) { return false }
+    match c.node(place) {
+        .Range { .. } | .Table { .. } => true
+        _ => false
+    }
+}
+
+fn Calc.lambda_answer(mut c: Calc, args: Args) -> Answer fails { Wrong } {
+    if args.count == 0 { fail Wrong { kind: .Value } }
+    let params: Vec<str> = []
+    for i in 0..args.count - 1 { params.push(c.parameter(c.arg(args, i))?) }
+    let body = c.arg(args, args.count - 1)
+    let size = c.script.size(body) + params.len()
+    c.lambdas.push(Lambda { params, body, cost: if size > FREE_NODES { size - FREE_NODES } else { 0 } })
+    .Function { place: c.lambdas.len().to_u32() - 1 }
+}
+
+const PREFIXES: [str; 3] = ["_xleta.", "_xlfn.", "_xlws."]
+
+/// A function of the engine used as if it were a LAMBDA, like the SUM in `BYROW(A1:B2,SUM)`.
+fn Calc.function_named(mut c: Calc, name: str) -> Answer {
+    let bare = std.text.ascii_lower_str(name)
+    let is_bare = false
+    while !is_bare {
+        is_bare = true
+        for prefix in PREFIXES {
+            if bare.starts_with(prefix) {
+                bare = bare[prefix.len()..].clone()
+                is_bare = false
+            }
+        }
+    }
+    let upper = std.text.ascii_upper_str(bare)
+    let function = c.script.function(upper)
+    match function {
+        .Unknown | .Union | .Lambda | .Let | .Anchorarray | .Groupby | .Pivotby | .Byrow | .Bycol | .Map | .Reduce | .Scan | .Makearray => return one(wrong(.Name))
+        _ => {}
+    }
+    let params: Vec<str> = if function == .PercentOf { ["x", "y"] } else { ["x"] }
+    let places: Vec<u32> = []
+    for param in params { places.push(c.script.add(.Name { sheet: .None, name: c.script.word(param) })) }
+    let args = c.script.add_args(places)
+    let body = c.script.add(.Call { name: c.script.word(upper), function, args })
+    c.lambdas.push(Lambda { name: .Some(upper), params, body, cost: 0 })
+    .Function { place: c.lambdas.len().to_u32() - 1 }
+}
+
+/// The function argument `i` is.
+fn Calc.callback(mut c: Calc, args: Args, i: u32) -> u32 fails { Wrong } {
+    if i >= args.count { fail Wrong { kind: .Value } }
+    match c.answer(c.arg(args, i)) {
+        .Function { place } => {
+            if c.lambdas[place.to_u64()].members.len() > 0 { fail Wrong { kind: .Value } }
+            place
+        }
+        .One { value } => {
+            let _ = right(value)?
+            fail Wrong { kind: .Value }
+        }
+        .Many { .. } => fail Wrong { kind: .Value }
+    }
+}
+
+/// A value for a parameter, and the cells it came from if any.
+struct Passed {
+    value: Answer
+    area: Option<Area> = .None
+}
+
+fn Calc.invoke(mut c: Calc, lambda: u32, move passed: Vec<Passed>) -> Answer {
+    let at = lambda.to_u64()
+    if c.lambdas[at].members.len() > 0 || c.lambdas[at].params.len() != passed.len() { return one(wrong(.Value)) }
+    if !c.spend(c.lambdas[at].cost) || c.lambda_depth >= DEEPEST_LAMBDA { return one(wrong(.Num)) }
+    c.lambda_depth += 1
+    let depth = c.bindings.len()
+    let is_bound = true
+    let i: u64 = 0
+    for item in move passed {
+        let name = c.lambdas[at].params[i].clone()
+        if is_bound { is_bound = c.bind(Binding { name, value: item.value, area: item.area }) }
+        i += 1
+    }
+    let result = if is_bound { c.answer(c.lambdas[at].body) } else { one(wrong(.Num)) }
+    c.bindings.truncate(depth)
+    c.lambda_depth -= 1
+    result
+}
+
+/// The cells argument `i` refers to, as long as they are on the formula's own sheet.
+fn Calc.own_area(mut c: Calc, args: Args, i: u32) -> Option<Area> {
+    let area = c.bounded(c.area_at(c.arg(args, i))?)
+    if area.sheet == c.sheet { .Some(area) } else { .None }
+}
+
+fn Calc.own_area_sized(mut c: Calc, args: Args, i: u32, rows: u64, cols: u64) -> Option<Area> {
+    let area = c.own_area(args, i)?
+    if area.rows == rows && area.cols == cols { .Some(area) } else { .None }
+}
+
+fn cell_of(area: Option<Area>, row: u64, col: u64) -> Option<Area> {
+    let own = area?
+    .Some(Area { sheet: own.sheet, row: own.row + row.to_u32(), col: own.col + col.to_u32(), rows: 1, cols: 1 })
+}
+
+/// BYROW and BYCOL.
+fn Calc.by_line(mut c: Calc, args: Args, is_row: bool) -> Answer fails { Wrong } {
+    check_count(args, 2, 2)?
+    let data = c.block(args, 0)?
+    let lambda = c.callback(args, 1)?
+    let source = c.own_area(args, 0)
+    let count = if is_row { data.rows } else { data.cols }
+    c.must_spend(count)?
+    let cells: Vec<bloodsheet.model.Value> = []
+    for i in 0..count {
+        let line = c.lines(data, [i], is_row)
+        c.must_go_on()?
+        let area: Option<Area> = if source is .Some(own) {
+            .Some(if is_row { Area { row: own.row + i.to_u32(), rows: 1, ..own } } else { Area { col: own.col + i.to_u32(), cols: 1, ..own } })
+        } else { .None }
+        cells.push(c.invoke(lambda, [Passed { value: line, area }]).first())
+        c.must_go_on()?
+    }
+    if is_row { block_answer(count, 1, cells) } else { block_answer(1, count, cells) }
+}
+
+/// The rows or columns of `data` at `picks`.
+fn Calc.lines(mut c: Calc, data: Block, picks: Vec<u64>, is_row: bool) -> Answer {
+    let rows = if is_row { picks.len() } else { data.rows }
+    let cols = if is_row { data.cols } else { picks.len() }
+    if !c.spend(rows * cols) { return one(wrong(.Num)) }
+    let cells: Vec<bloodsheet.model.Value> = std.Vec.with_capacity(rows * cols)
+    for row in 0..rows { for col in 0..cols { cells.push(if is_row { data.at(picks[row], col) } else { data.at(row, picks[col]) }) } }
+    block_answer(rows, cols, cells)
+}
+
+fn Calc.map_answer(mut c: Calc, args: Args) -> Answer fails { Wrong } {
+    if args.count < 2 { fail Wrong { kind: .Value } }
+    let last = args.count - 1
+    let lambda = c.callback(args, last)?
+    let answers: Vec<Answer> = []
+    let rows: u64 = 1
+    let cols: u64 = 1
+    for i in 0..last {
+        let answer = c.answer(c.arg(args, i))
+        if answer is .One { value } { let _ = right(value)? }
+        let (own_rows, own_cols) = answer.size()
+        rows = std.num.max(rows, own_rows)
+        cols = std.num.max(cols, own_cols)
+        answers.push(answer)
+    }
+    let sources: Vec<Option<Area>> = []
+    for i in 0..last { sources.push(c.own_area_sized(args, i, rows, cols)) }
+    c.must_spend(checked_size(rows, cols)?)?
+    let cells: Vec<bloodsheet.model.Value> = []
+    for row in 0..rows {
+        for col in 0..cols {
+            let passed: Vec<Passed> = []
+            for i in 0..answers.len() { passed.push(Passed { value: one(answers[i].stretched(row, col)), area: cell_of(sources[i], row, col) }) }
+            cells.push(c.invoke(lambda, passed).first())
+            c.must_go_on()?
+        }
+    }
+    block_answer(rows, cols, cells)
+}
+
+/// REDUCE, or SCAN when every step is kept.
+fn Calc.folded(mut c: Calc, args: Args, keeps_steps: bool) -> Answer fails { Wrong } {
+    check_count(args, 3, 3)?
+    let total = c.answer(c.arg(args, 0))
+    let data = c.block(args, 1)?
+    let lambda = c.callback(args, 2)?
+    let source: Option<Area> = if keeps_steps { .None } else { c.own_area_sized(args, 1, data.rows, data.cols) }
+    if keeps_steps { c.must_spend(data.cells.len())? }
+    let steps: Vec<bloodsheet.model.Value> = []
+    for i in 0..data.cells.len() {
+        let area = cell_of(source, i / data.cols, i % data.cols)
+        total = c.invoke(lambda, [Passed { value: total }, Passed { value: one(data.cells[i]), area }])
+        if keeps_steps { steps.push(total.first()) } else if total is .One { value } { let _ = right(value)? }
+        c.must_go_on()?
+    }
+    if keeps_steps { block_answer(data.rows, data.cols, steps) } else { total }
+}
+
+fn Calc.made_array(mut c: Calc, args: Args) -> Answer fails { Wrong } {
+    check_count(args, 3, 3)?
+    let rows = place_number(c.optional_number(args, 0, 1.0)?)?
+    let cols = place_number(c.optional_number(args, 1, 1.0)?)?
+    let lambda = c.callback(args, 2)?
+    c.must_spend(checked_size(rows, cols)?)?
+    let cells: Vec<bloodsheet.model.Value> = []
+    for row in 0..rows {
+        for col in 0..cols {
+            cells.push(c.invoke(lambda, [Passed { value: one(count(row + 1)) }, Passed { value: one(count(col + 1)) }]).first())
+            c.must_go_on()?
+        }
+    }
+    block_answer(rows, cols, cells)
+}

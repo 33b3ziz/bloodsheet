@@ -1,0 +1,184 @@
+namespace bloodsheet.maths
+
+const POW_1: f64 = 5.99999999999994648725e-01
+const POW_2: f64 = 4.28571428578550184252e-01
+const POW_3: f64 = 3.33333329818377432918e-01
+const POW_4: f64 = 2.72728123808534006489e-01
+const POW_5: f64 = 2.30660745775561754067e-01
+const POW_6: f64 = 2.06975017800338417784e-01
+const LN_2: f64 = 6.93147180559945286227e-01
+const LN_2_FIRST: f64 = 6.93147182464599609375e-01
+const LN_2_REST: f64 = -1.90465429995776804525e-09
+
+/// -(1024 - log2(the largest number and half of its last digit))
+const OVERFLOW_TAIL: f64 = 8.0085662595372944372e-17
+
+/// 2 / (3 ln 2), whole and as a sum of two.
+const TWO_THIRDS_LOG: f64 = 9.61796693925975554329e-01
+const TWO_THIRDS_LOG_FIRST: f64 = 9.61796700954437255859e-01
+const TWO_THIRDS_LOG_REST: f64 = -7.02846165095275826516e-09
+const INVERSE_LN2_FIRST: f64 = 1.44269502162933349609e+00
+const INVERSE_LN2_REST: f64 = 1.92596299112661746887e-08
+const LOG_THREE_HALVES_FIRST: f64 = 5.84962487220764160156e-01
+const LOG_THREE_HALVES_REST: f64 = 1.35003920212974897128e-08
+
+/// Whether a whole number is even or odd; other numbers are neither.
+@derive(Copy)
+enum Parity {
+    Fraction
+    Odd
+    Even
+}
+
+fn parity(y: f64) -> Parity {
+    if y.abs() >= 9007199254740992.0 { return .Even }
+    if y.trunc() != y { return .Fraction }
+    if (y.to_i64() & 1) == 1 { .Odd } else { .Even }
+}
+
+pub fn pow(x: f64, y: f64) -> f64 {
+    if y == 0.0 || x == 1.0 { return 1.0 }
+    if std.f64.is_nan(x) || std.f64.is_nan(y) { return x + y }
+    let size = x.abs()
+    if std.f64.is_infinite(y) {
+        if size == 1.0 { return 1.0 }
+        return if (size > 1.0) == (y > 0.0) { std.f64.INFINITY } else { 0.0 }
+    }
+    if y == 1.0 { return x }
+    if y == -1.0 { return 1.0 / x }
+    if y == 2.0 { return x * x }
+    if y == 0.5 && !is_negative(x) { return x.sqrt() }
+    let kind = if is_negative(x) { parity(y) } else { Parity.Even }
+    if size == 0.0 || size == 1.0 || std.f64.is_infinite(size) {
+        let plain = if y < 0.0 { 1.0 / size } else { size }
+        return match kind {
+            .Fraction => if size == 1.0 { std.f64.NAN } else { plain }
+            .Odd => -plain
+            .Even => plain
+        }
+    }
+    let sign = match kind {
+        .Fraction => return std.f64.NAN
+        .Odd => -1.0
+        .Even => 1.0
+    }
+    sign * power_of_size(size, y)
+}
+
+const HUGE_WORD: u32 = 0x41e0_0000
+const BEYOND_WORD: u32 = 0x43f0_0000
+
+fn power_of_size(x: f64, y: f64) -> f64 {
+    let word = high_word(x)
+    let y_word = magnitude_word(y)
+    let is_growing = (y > 0.0) == (word >= ONE_WORD)
+    let far = if is_growing { std.f64.INFINITY } else { 0.0 }
+    let (t1, t2) = if y_word > HUGE_WORD {
+        if y_word > BEYOND_WORD || word < 0x3fef_ffff || word > ONE_WORD { return far }
+        log2_near_one(x - 1.0)
+    } else {
+        split_log2(x)
+    }
+    let y_first = upper_half(y)
+    raise_two((y - y_first) * t1 + y * t2, y_first * t1)
+}
+
+/// log2(1 + t) for a tiny t, as a sum of two.
+fn log2_near_one(t: f64) -> (f64, f64) {
+    let w = (t * t) * (0.5 - t * (0.3333333333333333333333 - t * 0.25))
+    let u = INVERSE_LN2_FIRST * t
+    let v = t * INVERSE_LN2_REST - w * INVERSE_LN2
+    let first = upper_half(u + v)
+    (first, v - (first - u))
+}
+
+const TWO_53: f64 = 9007199254740992.0
+
+/// log2(x) as a sum of two.
+fn split_log2(x: f64) -> (f64, f64) {
+    let is_tiny = high_word(x) < 0x0010_0000
+    let normal = if is_tiny { x * TWO_53 } else { x }
+    let word = high_word(normal)
+    let n = (word >> 20).to_i64() - BIAS - (if is_tiny { 53 } else { 0 })
+    let fraction = word & 0x000f_ffff
+    let one = fraction | ONE_WORD
+    let is_near_three_halves = fraction > 0x3988e && fraction < 0xbb67a
+    if fraction >= 0xbb67a {
+        n += 1
+        one -= 0x0010_0000
+    }
+    let k: u32 = if is_near_three_halves { 1 } else { 0 }
+    let near = if is_near_three_halves { 1.5 } else { 1.0 }
+    let near_log_first = if is_near_three_halves { LOG_THREE_HALVES_FIRST } else { 0.0 }
+    let near_log_rest = if is_near_three_halves { LOG_THREE_HALVES_REST } else { 0.0 }
+
+    let ax = with_high_word(normal, one)
+    let u = ax - near
+    let v = 1.0 / (ax + near)
+    let ss = u * v
+    let s_high = upper_half(ss)
+    let sum_high = with_high_word(0.0, ((one >> 1) | 0x2000_0000) + 0x0008_0000 + (k << 18))
+    let sum_low = ax - (sum_high - near)
+    let s_low = v * ((u - s_high * sum_high) - s_high * sum_low)
+    let s2 = ss * ss
+    let r = s2 * s2 * (POW_1 + s2 * (POW_2 + s2 * (POW_3 + s2 * (POW_4 + s2 * (POW_5 + s2 * POW_6)))))
+    r += s_low * (s_high + ss)
+    let high_square = s_high * s_high
+    let t_high = upper_half(3.0 + high_square + r)
+    let t_low = r - ((t_high - 3.0) - high_square)
+    let product = s_high * t_high
+    let product_rest = s_low * t_high + t_low * ss
+    let p_high = upper_half(product + product_rest)
+    let p_low = product_rest - (p_high - product)
+    let z_high = TWO_THIRDS_LOG_FIRST * p_high
+    let z_low = TWO_THIRDS_LOG_REST * p_high + p_low * TWO_THIRDS_LOG + near_log_rest
+    let t = n.to_f64()
+    let first = upper_half(((z_high + z_low) + near_log_first) + t)
+    (first, z_low - (((first - t) - near_log_first) - z_high))
+}
+
+/// 2^(low + high)
+fn raise_two(low: f64, high: f64) -> f64 {
+    let z = low + high
+    if z >= 1024.0 && (z > 1024.0 || low + OVERFLOW_TAIL > z - high) { return std.f64.INFINITY }
+    if z <= -1075.0 && (z < -1075.0 || low <= z - high) { return 0.0 }
+    let (n, left) = whole_part(z, high)
+    let t = upper_half(low + left)
+    let u = t * LN_2_FIRST
+    let v = (low - (t - left)) * LN_2 + t * LN_2_REST
+    let y = u + v
+    let w = v - (y - u)
+    let square = y * y
+    let t1 = y - exp_series(square)
+    let r = (y * t1) / (t1 - 2.0) - (w + y * w)
+    let result = 1.0 - (r - y)
+    let word = high_word(result).to_i64() + (n << 20)
+    if (word >> 20) <= 0 { scale(result, n) } else { with_high_word(result, word.to_u32()) }
+}
+
+const HALF_WORD: u32 = 0x3fe0_0000
+
+/// The whole number nearest `z`, and `high` without it.
+fn whole_part(z: f64, high: f64) -> (i64, f64) {
+    let word = magnitude_word(z)
+    if word <= HALF_WORD { return (0, high) }
+    let rounded = word + (0x0010_0000 >> ((word >> 20) - 0x3fe))
+    let places = (rounded >> 20) - 0x3ff
+    let whole = with_high_word(0.0, rounded & ~(0x000f_ffff >> places))
+    let n = whole.to_i64()
+    if z < 0.0 { (-n, high + whole) } else { (n, high - whole) }
+}
+
+/// A whole power by repeated squaring.
+pub fn powi(x: f64, n: i64) -> f64 {
+    let base = x
+    let left = n.abs()
+    let result = 1.0
+    while true {
+        if (left & 1) == 1 { result *= base }
+        left = left / 2
+        if left == 0 { break }
+        base *= base
+    }
+    if n < 0 { 1.0 / result } else { result }
+}

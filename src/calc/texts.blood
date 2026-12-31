@@ -1,0 +1,296 @@
+/// Turning text into numbers and numbers into text the way formulas do.
+namespace bloodsheet.calc
+
+const SECONDS_PER_HOUR: f64 = 3600.0
+const SECONDS_PER_MINUTE: f64 = 60.0
+
+/// Reads `12`, `1e3`, `45%`, `1 1/2` or `8:30 PM`.
+fn read_number(text: str) -> Option<f64> {
+    let own = text.trim()
+    if own.len() == 0 { return .None }
+    if bloodsheet.read.any_number(own) is .Some(value) { return if value.is_finite() { .Some(value) } else { .None } }
+    if own.byte(own.len() - 1) == '%' { return .Some(read_number(own[0..own.len() - 1].clone())? / 100.0) }
+    if mixed_fraction(own) is .Some(value) { return .Some(value) }
+    read_clock(own)
+}
+
+/// A number made of digits alone.
+fn plain_digits(text: str) -> Option<f64> {
+    if text.len() == 0 { return .None }
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { return .None } }
+    bloodsheet.read.any_number(text)
+}
+
+/// `text` before and after the first `mark`.
+fn cut(text: str, mark: str) -> Option<(str, str)> {
+    let at = text.find(mark) ?? return .None
+    .Some((text[0..at].clone(), text[at + mark.len()..].clone()))
+}
+
+fn mixed_fraction(text: str) -> Option<f64> {
+    let (first, rest) = cut(text, " ")?
+    let (top, bottom) = cut(rest.trim_start().clone(), "/")?
+    let (body, sign) = split_sign(first)
+    let whole = plain_digits(body)?
+    let above = plain_digits(top)?
+    let below = plain_digits(bottom)?
+    if below == 0.0 { return .None }
+    .Some((sign ?? 1.0) * (whole + above / below))
+}
+
+/// The rest of `text` after a sign, and the sign as 1 or -1.
+fn split_sign(text: str) -> (str, Option<f64>) {
+    if text.starts_with("-") { return (text[1..].clone(), .Some(-1.0)) }
+    if text.starts_with("+") { return (text[1..].clone(), .Some(1.0)) }
+    (text.clone(), .None)
+}
+
+@derive(Copy, Eq)
+enum HalfOfDay {
+    Morning
+    Afternoon
+    Unknown
+}
+
+/// Reads `13:45`, `1:45:30 PM` as a part of a day.
+fn read_clock(text: str) -> Option<f64> {
+    let upper = std.text.ascii_upper_str(text)
+    let half: HalfOfDay = if upper.ends_with("AM") { .Morning } else if upper.ends_with("PM") { .Afternoon } else { .Unknown }
+    let body = if half == .Unknown { text.clone() } else { text[0..text.len() - 2].trim_end().clone() }
+    let parts = body.split(":").map { part => part.trim().clone() }
+    if parts.len() < 2 || parts.len() > 3 { return .None }
+    let hour = bloodsheet.read.any_number(parts[0])?
+    let minute = bloodsheet.read.any_number(parts[1])?
+    let second: f64 = if parts.len() == 3 { bloodsheet.read.any_number(parts[2])? } else { 0.0 }
+    if !(minute >= 0.0 && minute < 60.0 && second >= 0.0 && second < 60.0) { return .None }
+    if !(hour >= 0.0) || hour != hour.trunc() || minute != minute.trunc() { return .None }
+    if half != .Unknown {
+        if hour < 1.0 || hour > 12.0 { return .None }
+        if half == .Afternoon && hour < 12.0 { hour += 12.0 }
+        if half == .Morning && hour == 12.0 { hour = 0.0 }
+    }
+    .Some((hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second) / bloodsheet.model.SECONDS_PER_DAY)
+}
+
+/// The signs of money the number formats of a workbook use.
+fn money_signs(book: bloodsheet.model.Workbook) -> Vec<str> {
+    let signs: Vec<str> = []
+    for format in book.styles.formats { add_money_signs(mut signs, format.code) }
+    for style in book.styles.cells {
+        if style.format is .Some(id) && !book.styles.has_format(id) {
+            add_money_signs(mut signs, bloodsheet.format.builtin_code(id) ?? "")
+        }
+    }
+    signs
+}
+
+fn add_money_signs(mut signs: Vec<str>, code: str) {
+    let at: u64 = 0
+    let is_quoted = false
+    while at < code.len() {
+        let byte = code.byte(at)
+        let size = std.text.decode_char(code, at).len
+        if byte == '"' { is_quoted = !is_quoted }
+        else if !is_quoted && byte == '[' {
+            let end = at
+            while end < code.len() && code.byte(end) != ']' { end += 1 }
+            let body = code[at + 1..end].clone()
+            if body.starts_with("$$") {
+                let sign = body[1..body.find("-") ?? body.len()].clone()
+                let place: u64 = 0
+                while place < sign.len() {
+                    let width = std.text.decode_char(sign, place).len
+                    add_money_sign(mut signs, sign[place..place + width].clone())
+                    place += width
+                }
+            }
+            at = end
+            size = 1
+        } else if !is_quoted && (byte == '_' || byte == '*') && at + 1 < code.len() { size = 1 + std.text.decode_char(code, at + 1).len }
+        else { add_money_sign(mut signs, code[at..at + size].clone()) }
+        at += size
+    }
+}
+
+const FIRST_MONEY_SIGN: u32 = 0x20a0
+const LAST_MONEY_SIGN: u32 = 0x20c0
+const OTHER_MONEY_SIGNS: str = "$$£¥¢৳฿៛﷼￥＄￡￦"
+
+fn add_money_sign(mut signs: Vec<str>, sign: str) {
+    let code: u32 = std.text.decode_char(sign, 0).c
+    let is_money = (code >= FIRST_MONEY_SIGN && code <= LAST_MONEY_SIGN) || OTHER_MONEY_SIGNS.contains(sign)
+    if !is_money { return }
+    for known in signs { if known == sign { return } }
+    signs.push(sign.clone())
+}
+
+/// Reads `$1,234.50`, `-5 €` or `(£3)`.
+fn read_money(text: str, signs: Vec<str>) -> Option<f64> {
+    let own = text.trim().clone()
+    let is_bracketed = own.starts_with("(")
+    if is_bracketed {
+        if !own.ends_with(")") || own.len() < 2 { return .None }
+        own = own[1..own.len() - 1].trim().clone()
+    }
+    let (body, before) = split_sign(own)
+    let after: Option<f64> = .None
+    let is_found = false
+    for sign in signs {
+        if is_found { break }
+        if body.starts_with(sign) {
+            let (rest, own_sign) = split_sign(body[sign.len()..].trim().clone())
+            body = rest
+            after = own_sign
+            is_found = true
+        }
+    }
+    if !is_found {
+        for sign in signs {
+            if !is_found && body.ends_with(sign) {
+                body = body[0..body.len() - sign.len()].trim().clone()
+                is_found = true
+            }
+        }
+    }
+    if !is_found { return .None }
+    if (is_bracketed && (before is .Some(_) || after is .Some(_))) || (before is .Some(_) && after is .Some(_)) { return .None }
+    let size = grouped_size(body)?
+    if is_bracketed { return .Some(-size) }
+    .Some((before ?? after ?? 1.0) * size)
+}
+
+/// Reads `1,234.5`, which needs both marks to count.
+fn read_grouped(text: str) -> Option<f64> {
+    if !text.contains(",") || !text.contains(".") { return .None }
+    let (body, sign) = split_sign(text)
+    .Some((sign ?? 1.0) * grouped_size(body)?)
+}
+
+const GROUP_DIGITS: u64 = 3
+
+fn grouped_size(body: str) -> Option<f64> {
+    let point = body.find(".") ?? body.len()
+    let whole = body[0..point].clone()
+    if whole.len() == 0 || point + 1 == body.len() { return .None }
+    if point < body.len() && !is_all_digits(body[point + 1..].clone()) { return .None }
+    let groups = whole.split(",").map { group => group.clone() }
+    for i in 0..groups.len() {
+        if !is_all_digits(groups[i]) { return .None }
+        if i > 0 && groups[i].len() != GROUP_DIGITS { return .None }
+    }
+    if groups.len() > 1 && groups[0].len() > GROUP_DIGITS { return .None }
+    let size = bloodsheet.read.any_number(std.text.replace(body, ",", ""))?
+    if size.is_finite() { .Some(size) } else { .None }
+}
+
+fn is_all_digits(text: str) -> bool {
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { return false } }
+    text.len() > 0
+}
+
+const PLAIN_TEXT_CHARS: u64 = 20
+const SHOWN_DECIMALS: u64 = 14
+const TWO_DIGITS: u64 = 10
+
+/// The first fifteen digits of a number without zeros at the end, and the power of ten of the first.
+struct Significant {
+    digits: str
+    exponent: i64
+    sign: str
+}
+
+fn significant(x: f64) -> Significant {
+    let text = bloodsheet.format.scientific_even(x.abs(), SHOWN_DECIMALS)
+    let split = text.find("e") ?? text.len()
+    let digits = "${text[0..1]}${text[2..split]}"
+    let last = digits.len()
+    while last > 1 && digits.byte(last - 1) == '0' { last -= 1 }
+    Significant { digits: digits[0..last].clone(), exponent: signed_whole(text[split + 1..].clone()), sign: if x < 0.0 { "-" } else { "" } }
+}
+
+/// Like `1.5E+20`.
+fn Significant.with_exponent(own: Significant) -> str {
+    let size = own.exponent.abs().to_u64()
+    let point = if own.digits.len() == 1 { "" } else { "." }
+    let mark = if own.exponent < 0 { "-" } else { "+" }
+    let pad = if size < TWO_DIGITS { "0" } else { "" }
+    "${own.sign}${own.digits[0..1]}$point${own.digits[1..]}E$mark$pad$size"
+}
+
+fn Significant.plain(own: Significant) -> str {
+    let size = own.exponent.abs().to_u64()
+    if own.exponent < 0 { return "${own.sign}0.${std.text.repeat("0", size - 1)}${own.digits}" }
+    let whole = size + 1
+    if own.digits.len() <= whole { return "${own.sign}${own.digits}${std.text.repeat("0", whole - own.digits.len())}" }
+    "${own.sign}${own.digits[0..whole]}.${own.digits[whole..]}"
+}
+
+/// `x` with up to fifteen digits that count, as text functions see it.
+fn number_text(x: f64) -> str {
+    if x == 0.0 { return "0" }
+    if !x.is_finite() { return bloodsheet.format.general(x) }
+    let own = significant(x)
+    let size = own.exponent.abs().to_u64()
+    let count = own.digits.len()
+    let plain = if own.exponent < 0 { size + 1 + count } else if count <= size + 1 { size + 1 } else { count + 1 }
+    if plain > PLAIN_TEXT_CHARS { own.with_exponent() } else { own.plain() }
+}
+
+const LEAST_PLAIN_EXPONENT: i64 = -4
+const MOST_PLAIN_EXPONENT: i64 = 14
+
+/// `x` with up to fifteen digits that count, as the parts of complex numbers are written.
+fn fifteen_digits(x: f64) -> str {
+    let own = significant(x)
+    if own.exponent < LEAST_PLAIN_EXPONENT || own.exponent > MOST_PLAIN_EXPONENT { own.with_exponent() } else { own.plain() }
+}
+
+fn signed_whole(text: str) -> i64 {
+    let (digits, sign) = split_sign(text)
+    let size = (std.text.parse_u64(digits) ?? 0).to_i64()
+    if (sign ?? 1.0) < 0.0 { -size } else { size }
+}
+
+const LARGEST_PLAIN: f64 = 1e15
+
+/// All of `n`'s digits, for telling numbers apart.
+fn exact_text(n: f64) -> str {
+    if n == n.trunc() && n.abs() < LARGEST_PLAIN { return "${n.to_i64()}" }
+    "$n"
+}
+
+/// Which of two texts comes first when signs go before digits and those before letters,
+/// without regard to case.
+fn compare_texts(a: view str, b: view str) -> std.Ordering {
+    let left = a.lower()
+    let right = b.lower()
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < left.len() && j < right.len() {
+        let x = std.text.decode_char(left, i)
+        let y = std.text.decode_char(right, j)
+        let p: u32 = x.c
+        let q: u32 = y.c
+        if p != q {
+            let first = letter_class(x.c)
+            let second = letter_class(y.c)
+            return if first < second || (first == second && p < q) { .Less } else { .Greater }
+        }
+        i += x.len
+        j += y.len
+    }
+    if j < right.len() { return .Less }
+    if i < left.len() { .Greater } else { .Equal }
+}
+
+const FIRST_NOT_ASCII: u32 = 128
+
+/// 0 for signs, 1 for digits, 2 for letters.
+fn letter_class(letter: std.text.Char) -> u32 {
+    let code: u32 = letter
+    if code < FIRST_NOT_ASCII {
+        let byte = code.to_u8()
+        return if std.text.is_ascii_alpha(byte) { 2 } else if std.text.is_ascii_digit(byte) { 1 } else { 0 }
+    }
+    if std.text.is_alphabetic(letter) { 2 } else if is_numeric(code) { 1 } else { 0 }
+}

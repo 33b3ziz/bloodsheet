@@ -28,6 +28,21 @@ pub fn first_fifteen(a: f64) -> Fifteen {
     Fifteen { mantissa, exponent }
 }
 
+/// Digits after which nothing but zeros means that a number ends there.
+const SURELY_ALL_DIGITS: u64 = 40
+
+/// `x` like `1.25e+01`. Exactly half way it goes to the even digit, where the standard library goes up.
+pub fn scientific_even(x: f64, places: u64) -> str {
+    let longer = std.text.fmt_f64_sci(x, places + 1)
+    let split = longer.find("e") ?? longer.len()
+    if split < 2 || longer.byte(split - 1) != '5' || (longer.byte(split - 2) - '0') % 2 == 1 { return std.text.fmt_f64_sci(x, places) }
+    let all = std.text.fmt_f64_sci(x, SURELY_ALL_DIGITS)
+    let end = all.find("e") ?? all.len()
+    for i in split..end { if all.byte(i) != '0' { return std.text.fmt_f64_sci(x, places) } }
+    if all.byte(split - 1) != '5' { return std.text.fmt_f64_sci(x, places) }
+    "${longer[0..split - 1]}${longer[split..]}"
+}
+
 /// The digits before the exponent as one number, and the exponent.
 fn read_scientific(text: str) -> (u64, i64) {
     let split = text.find("e") ?? text.len()
@@ -87,7 +102,7 @@ const GENERAL_DIGITS: i64 = 10
 const GENERAL_SCIENTIFIC_PLACES: u64 = 5
 
 /// Where the first digit of `a` stands: 0 for ones, 3 for thousands, -1 for tenths.
-pub fn order_of(a: f64) -> i64 { std.f64.log10(a).floor().to_i64() }
+pub fn order_of(a: f64) -> i64 { bloodsheet.maths.log10(a).floor().to_i64() }
 
 /// A number with no format of its own: up to eleven digits, or scientific when that won't do.
 pub fn general(n: f64) -> str {
@@ -122,7 +137,7 @@ pub fn ten_to(exponent: i64) -> f64 {
 
 /// `1.5E+07`, with up to `places` digits after the point.
 pub fn scientific(a: f64, places: u64) -> str {
-    let (digits, exponent) = read_scientific(std.text.fmt_f64_sci(a, KEPT_DIGITS - 1))
+    let (digits, exponent) = read_scientific(scientific_even(a, KEPT_DIGITS - 1))
     let unit = power_of_ten(KEPT_DIGITS - 1 - places)
     let kept = digits / unit
     if (digits / (unit / 10)) % 10 >= 5 { kept += 1 }

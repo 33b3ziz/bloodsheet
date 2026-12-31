@@ -1,0 +1,303 @@
+/// The rarer functions of one or two numbers, and of numbers written in other ways.
+namespace bloodsheet.calc
+
+const LARGEST_ANGLE: f64 = 134_217_728.0
+
+fn in_range(x: f64, is_fine: bool) -> f64 fails { Wrong } {
+    if !is_fine { fail Wrong { kind: .Num } }
+    x
+}
+
+/// A number whose sine and so on may be 0 to divide by only when it is 0 itself.
+fn Calc.angle(mut c: Calc, args: Args, divides_at_zero: bool) -> f64 fails { Wrong } {
+    let x = c.only_number(args)?
+    if x.abs() >= LARGEST_ANGLE { fail Wrong { kind: .Num } }
+    if divides_at_zero && x == 0.0 { fail Wrong { kind: .Div0 } }
+    x
+}
+
+fn inverse_coth(x: f64) -> f64 { std.f64.copysign(0.5, x) * bloodsheet.maths.log1p(2.0 / (x.abs() - 1.0)) }
+
+/// From here on e^x makes the other half of a hyperbolic function vanish.
+const HYPERBOLIC_TAIL: f64 = 709.0
+
+fn hyperbolic_secant(x: f64) -> f64 { if x.abs() > HYPERBOLIC_TAIL { 2.0 * bloodsheet.maths.exp(-x.abs()) } else { 1.0 / bloodsheet.maths.cosh(x) } }
+
+fn hyperbolic_cosecant(x: f64) -> f64 {
+    if x.abs() > HYPERBOLIC_TAIL { std.f64.copysign(2.0, x) * bloodsheet.maths.exp(-x.abs()) } else { 1.0 / bloodsheet.maths.sinh(x) }
+}
+
+const MOST_DIGITS: u64 = 255
+
+fn roman_digit(letter: std.text.Char) -> Option<f64> {
+    match std.text.upper_char(letter) {
+        'I' => .Some(1.0)
+        'V' => .Some(5.0)
+        'X' => .Some(10.0)
+        'L' => .Some(50.0)
+        'C' => .Some(100.0)
+        'D' => .Some(500.0)
+        'M' => .Some(1000.0)
+        _ => .None
+    }
+}
+
+fn Calc.from_roman(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 1)?
+    let raw = match right(c.value(args, 0))? {
+        .Text { id } => c.words(id).to_owned()
+        .Empty => ""
+        _ => fail Wrong { kind: .Value }
+    }
+    if std.text.char_count(raw) > MOST_DIGITS { fail Wrong { kind: .Value } }
+    let numeral = std.text.trim_matches(raw, " ")
+    let is_below = numeral.starts_with("-")
+    if is_below { numeral = numeral[1..].clone() }
+    let digits: Vec<f64> = []
+    for letter in std.text.chars(numeral) { digits.push(roman_digit(letter) ?? fail Wrong { kind: .Value }) }
+    let sum = 0.0
+    for i in 0..digits.len() { if i + 1 < digits.len() && digits[i + 1] > digits[i] { sum -= digits[i] } else { sum += digits[i] } }
+    num(if is_below && sum != 0.0 { -sum } else { sum })
+}
+
+/// A value, its letters, and how short a form has to be asked for to use them.
+const ROMAN_NUMERALS: [(u64, str, u64); 25] = [
+    (1000, "M", 0), (999, "IM", 4), (995, "VM", 3), (990, "XM", 2), (950, "LM", 1), (900, "CM", 0), (500, "D", 0)
+    (499, "ID", 4), (495, "VD", 3), (490, "XD", 2), (450, "LD", 1), (400, "CD", 0), (100, "C", 0), (99, "IC", 2)
+    (95, "VC", 1), (90, "XC", 0), (50, "L", 0), (49, "IL", 2), (45, "VL", 1), (40, "XL", 0), (10, "X", 0)
+    (9, "IX", 0), (5, "V", 0), (4, "IV", 0), (1, "I", 0)
+]
+const ROMAN_LIMIT: f64 = 4000.0
+const SHORTEST_ROMAN: f64 = 4.0
+
+fn Calc.roman_form(mut c: Calc, args: Args) -> f64 fails { Wrong } {
+    if !c.has(args, 1) { return 0.0 }
+    let value = c.value(args, 1)
+    if value is .Bool { value: is_classic } { return if is_classic { 0.0 } else { SHORTEST_ROMAN } }
+    let form = c.number_of(value)?
+    if form < 0.0 { fail Wrong { kind: .Value } }
+    form.trunc()
+}
+
+fn Calc.to_roman(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 2)?
+    let number = c.number(args, 0)?
+    let form = c.roman_form(args)?
+    if !(number >= 0.0 && number < ROMAN_LIMIT) || form > SHORTEST_ROMAN { fail Wrong { kind: .Value } }
+    let rest = number.to_u64()
+    let numeral = ""
+    for i in 0..ROMAN_NUMERALS.len() {
+        if ROMAN_NUMERALS[i].2.to_f64() > form { continue }
+        while rest >= ROMAN_NUMERALS[i].0 {
+            numeral.push(ROMAN_NUMERALS[i].1)
+            rest -= ROMAN_NUMERALS[i].0
+        }
+    }
+    c.text_value(numeral)
+}
+
+const DIGIT_LETTERS: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+/// `number` in a base from 2 to 36, with zeros in front up to `width` digits.
+fn in_base(number: u64, base: u64, width: u64) -> str {
+    let digits: Vec<u8> = []
+    let rest = number
+    while rest > 0 || digits.len() == 0 {
+        digits.push(DIGIT_LETTERS.byte(rest % base))
+        rest /= base
+    }
+    for _ in digits.len()..std.num.max(width, digits.len()) { digits.push('0') }
+    digits.reverse()
+    std.text.from_utf8_lossy(digits)
+}
+
+/// The number a digit or letter stands for in `base`.
+fn digit_in(letter: std.text.Char, base: u64) -> Option<u64> {
+    let code: u32 = letter
+    let digit: u64 = if code >= '0' && code <= '9' {
+        (code - '0').to_u64()
+    } else if code >= 'a' && code <= 'z' {
+        (code - 'a').to_u64() + 10
+    } else if code >= 'A' && code <= 'Z' {
+        (code - 'A').to_u64() + 10
+    } else {
+        return .None
+    }
+    if digit < base { .Some(digit) } else { .None }
+}
+
+const LEAST_BASE: f64 = 2.0
+const LARGEST_BASE: f64 = 36.0
+
+fn Calc.to_base(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 3)?
+    let number = c.number(args, 0)?
+    let base = c.number(args, 1)?.trunc()
+    let width = c.number_or(args, 2, 0.0)?
+    if number < 0.0 || width < 0.0 || !(number < WHOLE_LIMIT) || !(base >= LEAST_BASE && base <= LARGEST_BASE) || !(width.trunc() <= MOST_DIGITS.to_f64()) { fail Wrong { kind: .Num } }
+    c.text_value(in_base(number.to_u64(), base.to_u64(), width.to_u64()))
+}
+
+fn Calc.from_base(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let value = c.value(args, 0)
+    if value is .Bool { .. } { fail Wrong { kind: .Value } }
+    let digits = c.text_of(value)?
+    let base = c.number(args, 1)?.trunc()
+    if std.text.char_count(digits) > MOST_DIGITS { fail Wrong { kind: .Value } }
+    if !(base >= LEAST_BASE && base <= LARGEST_BASE) { fail Wrong { kind: .Num } }
+    let sum = 0.0
+    for letter in std.text.chars(digits) { sum = sum * base + (digit_in(letter, base.to_u64()) ?? fail Wrong { kind: .Num }).to_f64() }
+    num(sum)
+}
+
+/// From here on numbers have no digits behind the point.
+const ALL_WHOLE: f64 = 4_503_599_627_370_496.0
+
+fn near_whole(x: f64) -> Option<f64> {
+    let whole = std.f64.round(x)
+    if whole.abs() < ALL_WHOLE / 2.0 && (x - whole).abs() <= std.f64.EPSILON * whole.abs() { .Some(whole) } else { .None }
+}
+
+/// `x` brought up or down to a multiple of `step`, whatever its sign.
+fn to_step(x: f64, step: f64, is_up: bool) -> f64 {
+    let size = step.abs()
+    if size == 0.0 || x == 0.0 { return 0.0 }
+    let is_fraction = size.trunc() != size
+    // Steps like 0.1 are better taken as 1/10.
+    let parts: Option<f64> = if is_fraction && 1.0 / size > 1.0 && std.f64.is_finite(1.0 / size) { near_whole(1.0 / size) } else { .None }
+    let steps = if parts is .Some(count) { x * count } else { x / size }
+    if !std.f64.is_finite(steps) || steps.abs() >= ALL_WHOLE { return x }
+    if steps == 0.0 { steps = std.f64.copysign(std.f64.MIN_POSITIVE, x) }
+    else if is_fraction { steps = near_whole(steps) ?? to_fifteen(steps) }
+    let whole = if is_up { steps.ceil() } else { steps.floor() }
+    (if parts is .Some(count) { whole / count } else { whole * size }) + 0.0
+}
+
+/// CEILING.MATH and FLOOR.MATH, where a mode turns round which way numbers below 0 go.
+fn Calc.to_step_by_mode(mut c: Calc, args: Args, is_up: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 3)?
+    let x = c.number(args, 0)?
+    let step = c.number_or(args, 1, 1.0)?
+    let mode = c.number_or(args, 2, 0.0)?
+    num(to_step(x, step, is_up != (x < 0.0 && mode != 0.0)))
+}
+
+fn Calc.to_step_always(mut c: Calc, args: Args, is_up: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 2)?
+    let x = c.number(args, 0)?
+    num(to_step(x, c.number_or(args, 1, 1.0)?, is_up))
+}
+
+/// `first · (first + 1) · … ` for `steps` factors, over `steps`!.
+fn rising(first: f64, steps: f64) -> f64 fails { Wrong } {
+    let result = 1.0
+    for step in 0..steps.to_u64() {
+        let factor = first + step.to_f64()
+        let divisor = (step + 1).to_f64()
+        let product = result * factor
+        result = if std.f64.is_finite(product) { product / divisor } else { result / divisor * factor }
+        if !std.f64.is_finite(result) { fail Wrong { kind: .Num } }
+    }
+    std.f64.round(result)
+}
+
+/// COMBINA
+fn Calc.repeating_combinations(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let (number, chosen) = c.two_numbers(args)?
+    if number < 0.0 || chosen < 0.0 || number.trunc() < chosen.trunc() { fail Wrong { kind: .Num } }
+    num(rising(number.trunc(), chosen.trunc())?)
+}
+
+const LARGEST_DOUBLE_FACTORIAL: f64 = 300.0
+
+fn Calc.double_factorial(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let x = c.only_number(args)?
+    if x < 0.0 || x.trunc() > LARGEST_DOUBLE_FACTORIAL { fail Wrong { kind: .Num } }
+    let factor = x.trunc()
+    let product = 1.0
+    while factor >= 1.0 {
+        product *= factor
+        factor -= 2.0
+    }
+    num(product)
+}
+
+fn Calc.multinomial(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    if args.count == 0 || args.count.to_u64() > MOST_DIGITS { fail Wrong { kind: .Value } }
+    let sum = 0.0
+    let result = 1.0
+    for i in 0..args.count {
+        let (values, is_found) = c.argument_values(c.arg(args, i))?
+        for value in values {
+            if is_found && value is .Empty { continue }
+            if is_found && !(value is .Number { .. }) {
+                let _ = right(value)?
+                fail Wrong { kind: .Value }
+            }
+            let x = c.number_of(value)?
+            if x < 0.0 { fail Wrong { kind: .Num } }
+            let n = x.trunc()
+            if sum + n <= LARGEST_FACTORIAL { result *= rising(std.f64.max(n, sum) + 1.0, std.f64.min(n, sum))? }
+            sum += n
+        }
+    }
+    if sum > LARGEST_FACTORIAL { fail Wrong { kind: .Num } }
+    num(result)
+}
+
+const ROOT_PI: f64 = 1.772_453_850_905_516
+
+/// Adds up `term` over pairs of numbers at the same place of two blocks.
+fn Calc.sum_of_pairs(mut c: Calc, args: Args, term: (f64, f64) -> f64) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let first = c.block(args, 0)?.cells
+    let second = c.block(args, 1)?.cells
+    if first.len() != second.len() { fail Wrong { kind: .NotAvailable } }
+    let sum = 0.0
+    for i in 0..first.len() {
+        let a = right(first[i])?
+        let b = right(second[i])?
+        if a is .Number { value: x } && b is .Number { value: y } { sum += term(x, y) }
+    }
+    num(sum)
+}
+
+fn difference_of_squares(x: f64, y: f64) -> f64 { if x.abs() == y.abs() { 0.0 } else { (x - y) * (x + y) } }
+
+fn Calc.share_of(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let part = total(c.numbers_in(args, 0)?)
+    let whole = total(c.numbers_in(args, 1)?)
+    if !std.f64.is_finite(part) || !std.f64.is_finite(whole) { fail Wrong { kind: .Num } }
+    if whole == 0.0 { fail Wrong { kind: .Div0 } }
+    num(part / whole)
+}
+
+/// The day argument `i` names for DAYS360, which reads fewer ways of writing dates than others.
+fn Calc.strict_day(mut c: Calc, args: Args, i: u32) -> bloodsheet.model.Day fails { Wrong } {
+    let value = c.value(args, i)
+    if value is .Text { id } {
+        let text = c.words(id).to_owned()
+        if read_grouped(text.trim()) is .None && c.date_in(text) is .Some(day) { return needed_parts(from_workbook(day, c.book.date_system))? }
+    }
+    let day = c.plain_number(value)?
+    if day < 0.0 { fail Wrong { kind: .Num } }
+    needed_parts(from_workbook(day.to_i64(), c.book.date_system))?
+}
+
+/// Whether a day is the last of February, which had 29 days in 1900 as spreadsheets see it.
+fn is_february_done(day: bloodsheet.model.Day) -> bool { day.month == 2 && day.day == (if day.year == FIRST_YEAR { 29 } else { bloodsheet.model.days_in(day.year, 2) }) }
+
+const LONG_MONTH: i64 = 31
+const BANK_MONTH: i64 = 30
+
+fn Calc.days_360(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 3)?
+    let start = c.strict_day(args, 0)?
+    let end = c.strict_day(args, 1)?
+    let is_european = c.number_or(args, 2, 0.0)? != 0.0
+    let first = if start.day == LONG_MONTH || (!is_european && is_february_done(start)) { BANK_MONTH } else { start.day }
+    let last = if end.day == LONG_MONTH && (is_european || first == BANK_MONTH) { BANK_MONTH } else { end.day }
+    whole((end.year - start.year) * 12 * BANK_MONTH + (end.month - start.month) * BANK_MONTH + last - first)
+}

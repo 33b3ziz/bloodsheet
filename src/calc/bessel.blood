@@ -1,0 +1,335 @@
+/// The Bessel functions, which describe waves on a drum.
+namespace bloodsheet.calc
+
+const TWO_OVER_PI: f64 = 0.636_619_772_367_581_343_075_535_053_490_057_448
+const EULER_GAMMA: f64 = 0.577_215_664_901_532_860_606_512_090_082_402_431
+/// Below this a power series is best, and from the other one on a series in 1/x.
+const SERIES_BELOW: f64 = 2.0
+const HANKEL_FROM: f64 = 25.0
+const LARGEST_ORDER: f64 = 2_147_483_647.0
+const MOST_PRODUCT_ORDERS: u64 = 100_000
+/// Numbers that grow too large are divided by 2 to this power, and how often is counted.
+const RESCALE_BITS: i64 = 500
+const LARGEST_DECAY: f64 = 700.0
+const LEAST_LOG: f64 = -750.0
+/// Loops shorter than this aren't counted.
+const FREE_STEPS: u64 = 4096
+const HANKEL_TERMS: u64 = 200
+const SERIES_TERMS: u64 = 100
+const MOST_SUM_STEPS: u64 = 100_000
+const TERM_TOLERANCE: f64 = 1e-17
+const FINE_TOLERANCE: f64 = 1e-18
+const TOO_LARGE: f64 = 1e250
+const SHRINK: f64 = 1e-250
+
+/// `value` times 2 to the power of `exponent`, for numbers that may not fit in between.
+@derive(Copy)
+struct Stretched {
+    value: f64
+    exponent: i64
+}
+
+fn rescale() -> f64 { bloodsheet.maths.scale(1.0, RESCALE_BITS) }
+
+fn Stretched.plain(own: Stretched) -> f64 {
+    let value = own.value
+    let exponent = own.exponent
+    while exponent > 0 && value.is_finite() {
+        value *= rescale()
+        exponent -= RESCALE_BITS
+    }
+    while exponent < 0 && value != 0.0 {
+        value /= rescale()
+        exponent += RESCALE_BITS
+    }
+    value
+}
+
+fn Calc.must_loop(mut c: Calc, steps: u64) fails { Wrong } { if steps > FREE_STEPS { c.must_spend(steps)? } }
+
+/// The function of order `n` from those of orders 0 and 1.
+fn Calc.climb(mut c: Calc, x: f64, first: f64, second: f64, n: u64, sign: f64) -> Stretched fails { Wrong } {
+    if n == 0 { return Stretched { value: first, exponent: 0 } }
+    c.must_loop(n)?
+    let low = first
+    let high = second
+    let exponent: i64 = 0
+    for k in 1..n {
+        if !high.is_finite() { break }
+        let next = 2.0 * k.to_f64() / x * high + sign * low
+        low = high
+        high = next
+        if high.abs() > rescale() {
+            low /= rescale()
+            high /= rescale()
+            exponent += RESCALE_BITS
+        }
+    }
+    Stretched { value: high, exponent }
+}
+
+fn log_factorial_of(n: u64) -> f64 {
+    if n <= 100 {
+        let sum = 0.0
+        for k in 2..n + 1 { sum += bloodsheet.maths.ln(k.to_f64()) }
+        return sum
+    }
+    let x = n.to_f64()
+    let inverse = 1.0 / x
+    let square = inverse * inverse
+    x * bloodsheet.maths.ln(x) - x + 0.5 * bloodsheet.maths.ln(2.0 * PI * x) + inverse * (1.0 / 12.0 - square * (1.0 / 360.0 - square / 1260.0))
+}
+
+/// The series in powers of x, where terms change sign for J but not for I.
+fn Calc.power_series(mut c: Calc, x: f64, n: u64, sign: f64) -> f64 fails { Wrong } {
+    if x == 0.0 { return if n == 0 { 1.0 } else { 0.0 } }
+    c.must_loop(x.to_u64())?
+    let half = x / 2.0
+    let series = series_sum(half * half, n.to_f64(), sign)
+    if n > MOST_PRODUCT_ORDERS {
+        let lead = n.to_f64() * bloodsheet.maths.ln(half) - log_factorial_of(n)
+        let log = bloodsheet.maths.ln(series.value.abs()) + series.exponent.to_f64() * LN_2
+        return std.f64.copysign(1.0, series.value) * bloodsheet.maths.exp(lead + log)
+    }
+    c.must_loop(n)?
+    let lead = powers_over_factorial(half, n)
+    (Stretched { value: lead.value * series.value, exponent: lead.exponent + series.exponent }).plain()
+}
+
+fn series_sum(quarter: f64, order: f64, sign: f64) -> Stretched {
+    let sum = 1.0
+    let term = 1.0
+    let exponent: i64 = 0
+    let k = 0.0
+    loop {
+        let ratio = sign * quarter / ((k + 1.0) * (order + k + 1.0))
+        term *= ratio
+        sum += term
+        k += 1.0
+        if sum.abs() > rescale() {
+            sum /= rescale()
+            term /= rescale()
+            exponent += RESCALE_BITS
+        }
+        if (term.abs() < TERM_TOLERANCE * sum.abs() && ratio.abs() < 1.0) || !sum.is_finite() { return Stretched { value: sum, exponent } }
+    }
+}
+
+fn powers_over_factorial(half: f64, n: u64) -> Stretched {
+    let lead = 1.0
+    let exponent: i64 = 0
+    for k in 1..n + 1 {
+        lead *= half / k.to_f64()
+        if lead < 1.0 / rescale() {
+            lead *= rescale()
+            exponent -= RESCALE_BITS
+        } else if lead > rescale() {
+            lead /= rescale()
+            exponent += RESCALE_BITS
+        }
+    }
+    Stretched { value: lead, exponent }
+}
+
+/// J and Y of order 0 or 1 far from 0.
+fn hankel(order: u64, x: f64) -> (f64, f64) {
+    let mu = (4 * order * order).to_f64()
+    let p = 1.0
+    let q = 0.0
+    let term = 1.0
+    for k in 1..HANKEL_TERMS {
+        let odd = (2 * k - 1).to_f64()
+        let next = term * (mu - odd * odd) / (8.0 * k.to_f64() * x)
+        if k > 1 && next.abs() >= term.abs() { break }
+        term = next
+        let signed = if (k / 2) % 2 == 0 { term } else { -term }
+        if k % 2 == 1 { q += signed } else { p += signed }
+        if term.abs() < TERM_TOLERANCE { break }
+    }
+    let s = bloodsheet.maths.sin(x)
+    let co = bloodsheet.maths.cos(x)
+    let (across, along) = if order == 0 { (co + s, s - co) } else { (s - co, -(s + co)) }
+    let scale = 1.0 / (PI * x).sqrt()
+    (scale * (p * across - q * along), scale * (p * along + q * across))
+}
+
+/// An order so high that J there is nothing next to J of order `n`.
+fn first_order(n: u64, x: f64) -> u64 {
+    let top = std.num.max(n.to_f64(), x)
+    let start = (top + 20.0 + (60.0 * top).sqrt()).to_u64()
+    start + start % 2
+}
+
+/// J for numbers from 0 on.
+fn Calc.first_kind(mut c: Calc, x: f64, n: u64) -> f64 fails { Wrong } {
+    if x < SERIES_BELOW { return c.power_series(x, n, -1.0)? }
+    let order = n.to_f64()
+    if x >= HANKEL_FROM && order < x { return c.climb(x, hankel(0, x).0, hankel(1, x).0, n, -1.0)?.plain() }
+    if order > x && order * bloodsheet.maths.ln(x / 2.0) - log_factorial_of(n) < LEAST_LOG { return 0.0 }
+    let top = first_order(n, x)
+    c.must_loop(top)?
+    descend(x, n, top)
+}
+
+/// J of order `n` by going down from order `top`, where it may start as anything.
+fn descend(x: f64, n: u64, top: u64) -> f64 {
+    let wanted: f64 = 0.0
+    let sum: f64 = 0.0
+    let above: f64 = 0.0
+    let here: f64 = 1.0
+    let k = top
+    loop {
+        if k == n { wanted = here }
+        if k == 0 { return wanted / (sum + here) }
+        if k % 2 == 0 { sum += 2.0 * here }
+        let below = 2.0 * k.to_f64() / x * here - above
+        above = here
+        here = below
+        if here.abs() > TOO_LARGE {
+            here *= SHRINK
+            above *= SHRINK
+            sum *= SHRINK
+            wanted *= SHRINK
+        }
+        k -= 1
+    }
+}
+
+/// J of all orders up to `top`.
+fn first_kinds(x: f64, top: u64) -> Vec<f64> {
+    let values: Vec<f64> = std.Vec.filled(top + 1, 0.0)
+    values[top] = 1.0
+    let above = 0.0
+    let k = top
+    while k > 0 {
+        let below = 2.0 * k.to_f64() / x * values[k] - above
+        above = values[k]
+        values[k - 1] = below
+        if below.abs() > TOO_LARGE {
+            above *= SHRINK
+            for i in k - 1..values.len() { values[i] *= SHRINK }
+        }
+        k -= 1
+    }
+    let even = 0.0
+    for i in 1..top / 2 + 1 { even += values[2 * i] }
+    let sum = values[0] + 2.0 * even
+    [value / sum for value in values]
+}
+
+/// Y of orders 0 and 1.
+fn second_kinds(x: f64) -> (f64, f64) {
+    if x < SERIES_BELOW { return second_kinds_near(x) }
+    if x >= HANKEL_FROM { return (hankel(0, x).1, hankel(1, x).1) }
+    let j = first_kinds(x, first_order(1, x))
+    let log = bloodsheet.maths.ln(x / 2.0) + EULER_GAMMA
+    let even = 0.0
+    let odd = 0.0
+    for k in 1..(j.len() - 1) / 2 {
+        let sign = if k % 2 == 1 { -1.0 } else { 1.0 }
+        even += sign * j[2 * k] / k.to_f64()
+        odd += sign * (j[2 * k - 1] - j[2 * k + 1]) / k.to_f64()
+    }
+    (TWO_OVER_PI * (log * j[0] - 2.0 * even), TWO_OVER_PI * (log * j[1] + odd - j[0] / x))
+}
+
+/// The four sums the series of Y and K near 0 are made of.
+@derive(Copy)
+struct NearSums {
+    first: f64 = 0.0
+    first_harmonic: f64 = 0.0
+    second: f64 = 0.0
+    second_harmonic: f64 = 0.0
+}
+
+fn near_sums(q: f64) -> NearSums {
+    let sums = NearSums {}
+    let a = 1.0
+    let b = 1.0
+    let harmonic = 0.0
+    for i in 1..SERIES_TERMS {
+        let k = i.to_f64()
+        sums.first += a
+        sums.first_harmonic += harmonic * a
+        sums.second += b
+        sums.second_harmonic += (2.0 * (harmonic - EULER_GAMMA) + 1.0 / k) * b
+        if a.abs() < FINE_TOLERANCE && b.abs() < FINE_TOLERANCE { break }
+        harmonic += 1.0 / k
+        a *= q / (k * k)
+        b *= q / (k * (k + 1.0))
+    }
+    sums
+}
+
+fn second_kinds_near(x: f64) -> (f64, f64) {
+    let sums = near_sums(-x * x / 4.0)
+    let log = bloodsheet.maths.ln(x / 2.0)
+    let zero = TWO_OVER_PI * ((log + EULER_GAMMA) * sums.first - sums.first_harmonic)
+    (zero, -TWO_OVER_PI / x + TWO_OVER_PI * log * sums.second * x / 2.0 - x / (2.0 * PI) * sums.second_harmonic)
+}
+
+/// K of orders 0 and 1, times e to the power of x so that it isn't too small.
+fn Calc.modified_kinds(mut c: Calc, x: f64) -> (f64, f64) fails { Wrong } {
+    if x < SERIES_BELOW {
+        let sums = near_sums(x * x / 4.0)
+        let log = bloodsheet.maths.ln(x / 2.0)
+        let grow = bloodsheet.maths.exp(x)
+        let zero = sums.first_harmonic - (log + EULER_GAMMA) * sums.first
+        return (zero * grow, (1.0 / x + log * sums.second * x / 2.0 - x / 4.0 * sums.second_harmonic) * grow)
+    }
+    let h = std.num.min(0.2, 2.0 * PI / (90.0 * x).sqrt())
+    let zero = 0.5
+    let one = 0.5
+    let steps: u64 = 0
+    for j in 1..MOST_SUM_STEPS {
+        steps = j
+        let t = j.to_f64() * h
+        let half = bloodsheet.maths.sinh(t / 2.0)
+        let decay = bloodsheet.maths.exp(-2.0 * x * half * half)
+        let next = decay * bloodsheet.maths.cosh(t)
+        zero += decay
+        one += next
+        if next < FINE_TOLERANCE * one && decay < FINE_TOLERANCE * zero { break }
+    }
+    c.must_loop(steps)?
+    (h * zero, h * one)
+}
+
+/// The number and the order a Bessel function is asked for.
+fn Calc.bessel_numbers(mut c: Calc, args: Args, is_above_zero: bool) -> (f64, u64) fails { Wrong } {
+    check_count(args, 2, 2)?
+    let x = c.strict_number(args, 0)?
+    let n = c.strict_number(args, 1)?
+    must_hold(n >= 0.0 && n <= LARGEST_ORDER && (!is_above_zero || x > 0.0))?
+    (x, n.trunc().to_u64())
+}
+
+/// On the other side of 0, functions of odd orders have the other sign.
+fn mirrored(value: f64, x: f64, n: u64) -> f64 { if x < 0.0 && n % 2 == 1 { -value } else { value } }
+
+fn Calc.bessel_i(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let (x, n) = c.bessel_numbers(args, false)?
+    num(mirrored(c.power_series(x.abs(), n, 1.0)?, x, n))
+}
+
+fn Calc.bessel_j(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let (x, n) = c.bessel_numbers(args, false)?
+    num(mirrored(c.first_kind(x.abs(), n)?, x, n))
+}
+
+fn Calc.bessel_y(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let (x, n) = c.bessel_numbers(args, true)?
+    let (zero, one) = second_kinds(x)
+    num(c.climb(x, zero, one, n, -1.0)?.plain())
+}
+
+fn Calc.bessel_k(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let (x, n) = c.bessel_numbers(args, true)?
+    let decay = bloodsheet.maths.exp(-x)
+    if decay == 0.0 { return num(0.0) }
+    let (zero, one) = c.modified_kinds(x)?
+    if decay < std.f64.MIN_POSITIVE { return num(c.climb(x, zero * decay, one * decay, n, 1.0)?.plain()) }
+    let own = c.climb(x, zero, one, n, 1.0)?
+    if own.exponent == 0 && x < LARGEST_DECAY { return num(own.value * decay) }
+    num(bloodsheet.maths.exp(bloodsheet.maths.ln(own.value) + own.exponent.to_f64() * LN_2 - x))
+}

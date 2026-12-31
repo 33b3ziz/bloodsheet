@@ -1,0 +1,524 @@
+/// Functions that pick, order and rearrange the values of blocks.
+namespace bloodsheet.calc
+
+fn Calc.filter(mut c: Calc, args: Args) -> Answer fails { Wrong } {
+    check_count(args, 2, 3)?
+    let data = c.block(args, 0)?
+    let wanted = c.block(args, 1)?
+    let is_row = wanted.rows == data.rows && wanted.cols == 1
+    if !is_row && !(wanted.cols == data.cols && wanted.rows == 1) { fail Wrong { kind: .Value } }
+    let kept: Vec<u64> = []
+    for i in 0..wanted.cells.len() { if c.truth_of(wanted.cells[i])? { kept.push(i) } }
+    if kept.len() == 0 { return one(c.optional(args, 2)? ?? wrong(.Calc)) }
+    c.lines(data, kept, is_row)
+}
+
+/// Empty cells go last whichever way round values are sorted.
+fn Calc.sorting(c: Calc, a: bloodsheet.model.Value, b: bloodsheet.model.Value, is_down: bool) -> std.Ordering {
+    if a is .Empty { return if b is .Empty { .Equal } else { .Greater } }
+    if b is .Empty { return .Less }
+    let order = c.compare(a, b)
+    if is_down { order.reverse() } else { order }
+}
+
+fn Calc.spend_sorting(mut c: Calc, count: u64, keys: u64) fails { Wrong } {
+    let depth: u64 = 0
+    let left = count
+    while left > 0 {
+        depth += 1
+        left /= 2
+    }
+    c.must_step(count * depth * keys)?
+}
+
+fn upto(count: u64) -> Vec<u64> {
+    let places: Vec<u64> = std.Vec.with_capacity(count)
+    for i in 0..count { places.push(i) }
+    places
+}
+
+/// What lines are sorted by, one value for each.
+struct SortKey {
+    values: Vec<bloodsheet.model.Value>
+    is_down: bool
+}
+
+/// The places of `count` lines in the order of `keys`.
+fn Calc.sorted_places(mut c: Calc, count: u64, keys: Vec<SortKey>) -> Vec<u64> fails { Wrong } {
+    c.spend_sorting(count, keys.len())?
+    let places = upto(count)
+    std.slice.sort_by(mut places, { a, b => c.line_order(keys, a, b) })
+    places
+}
+
+fn Calc.line_order(c: Calc, keys: Vec<SortKey>, a: u64, b: u64) -> std.Ordering {
+    for key in keys {
+        let order = c.sorting(key.values[a], key.values[b], key.is_down)
+        if !(order is .Equal) { return order }
+    }
+    .Equal
+}
+
+fn Calc.sort(mut c: Calc, args: Args) -> Answer fails { Wrong } {
+    check_count(args, 1, 4)?
+    let data = c.block(args, 0)?
+    let key = place_number(c.optional_number(args, 1, 1.0)?)?
+    let is_down = c.optional_number(args, 2, 1.0)? < 0.0
+    let is_col = c.optional_truth(args, 3, false)?
+    if key > (if is_col { data.rows } else { data.cols }) { fail Wrong { kind: .Value } }
+    let count = if is_col { data.cols } else { data.rows }
+    let values: Vec<bloodsheet.model.Value> = []
+    for i in 0..count { values.push(if is_col { data.at(key - 1, i) } else { data.at(i, key - 1) }) }
+    let places = c.sorted_places(count, [SortKey { values, is_down }])?
+    c.lines(data, places, !is_col)
+}
+
+fn Calc.sort_by(mut c: Calc, args: Args) -> Answer fails { Wrong } {
+    if args.count < 2 { fail Wrong { kind: .Value } }
+    let data = c.block(args, 0)?
+    let keys: Vec<SortKey> = []
+    let i: u32 = 1
+    while i < args.count {
+        let by = c.block(args, i)?
+        if by.rows != data.rows || by.cols != 1 { fail Wrong { kind: .Value } }
+        keys.push(SortKey { values: by.cells, is_down: c.optional_number(args, i + 1, 1.0)? < 0.0 })
+        i += 2
+    }
+    let places = c.sorted_places(data.rows, keys)?
+    c.lines(data, places, true)
+}
+
+/// WRAPROWS and WRAPCOLS.
+fn Calc.wrapped(mut c: Calc, args: Args, is_row: bool) -> Answer fails { Wrong } {
+    check_count(args, 2, 3)?
+    let data = c.block(args, 0)?
+    if !data.is_line() { fail Wrong { kind: .Value } }
+    let width = place_number(c.optional_number(args, 1, 0.0)?)?
+    let pad = c.optional(args, 2)? ?? wrong(.NotAvailable)
+    let groups = (data.cells.len() + width - 1) / width
+    let rows = if is_row { groups } else { width }
+    let cols = if is_row { width } else { groups }
+    c.must_spend(checked_size(rows, cols)?)?
+    let cells: Vec<bloodsheet.model.Value> = []
+    for row in 0..rows {
+        for col in 0..cols {
+            let at = if is_row { row * width + col } else { col * width + row }
+            cells.push(if at < data.cells.len() { data.cells[at] } else { pad })
+        }
+    }
+    block_answer(rows, cols, cells)
+}
+
+const KEY_END: str = "\u{1f}"
+
+/// Something that is the same for lines whose values count as the same.
+fn Calc.identity(c: Calc, data: Block, line: u64, is_row: bool) -> str {
+    let key = ""
+    for i in 0..(if is_row { data.cols } else { data.rows }) {
+        match if is_row { data.at(line, i) } else { data.at(i, line) } {
+            .Empty => key.push("n:0")
+            .Number { value } => key.push("n:${exact_text(value + 0.0)}")
+            .Text { id } => key.push("t:${c.words(id).lower()}")
+            .Bool { value } => key.push(if value { "b:1" } else { "b:0" })
+            .Error { kind } => key.push("e:${kind.text()}")
+        }
+        key.push(KEY_END)
+    }
+    key
+}
+
+fn Calc.unique(mut c: Calc, args: Args) -> Answer fails { Wrong } {
+    check_count(args, 1, 3)?
+    let data = c.block(args, 0)?
+    let is_col = c.optional_truth(args, 1, false)?
+    let is_once = c.optional_truth(args, 2, false)?
+    let firsts: Vec<u64> = []
+    let times: Vec<u64> = []
+    let seen: std.Map<str, u64> = std.Map.new()
+    for i in 0..(if is_col { data.cols } else { data.rows }) {
+        let key = c.identity(data, i, !is_col)
+        if seen.lookup_str(key) is .Some(at) { times[at] += 1 } else {
+            let _ = seen.put(key, firsts.len())
+            firsts.push(i)
+            times.push(1)
+        }
+    }
+    let kept: Vec<u64> = []
+    for i in 0..firsts.len() { if !is_once || times[i] == 1 { kept.push(firsts[i]) } }
+    if kept.len() == 0 { fail Wrong { kind: .NotAvailable } }
+    c.lines(data, kept, !is_col)
+}
+
+fn Calc.sequence(mut c: Calc, args: Args) -> Answer fails { Wrong } {
+    check_count(args, 1, 4)?
+    let rows = place_number(c.optional_number(args, 0, 1.0)?)?
+    let cols = place_number(c.optional_number(args, 1, 1.0)?)?
+    let start = c.optional_number(args, 2, 1.0)?
+    let step = c.optional_number(args, 3, 1.0)?
+    c.must_spend(checked_size(rows, cols)?)?
+    let cells: Vec<bloodsheet.model.Value> = std.Vec.with_capacity(rows * cols)
+    for i in 0..rows * cols { cells.push(num(start + step * i.to_f64())) }
+    block_answer(rows, cols, cells)
+}
+
+/// CHOOSEROWS and CHOOSECOLS.
+fn Calc.chosen_lines(mut c: Calc, args: Args, is_row: bool) -> Answer fails { Wrong } {
+    if args.count < 2 { fail Wrong { kind: .Value } }
+    let data = c.block(args, 0)?
+    let limit = (if is_row { data.rows } else { data.cols }).to_f64()
+    let picks: Vec<u64> = []
+    for i in 1..args.count {
+        for value in c.block(args, i)?.cells {
+            let place = c.plain_number(value)?.trunc()
+            let at = if place < 0.0 { limit + place } else { place - 1.0 }
+            if !(at >= 0.0) || at >= limit { fail Wrong { kind: .Value } }
+            picks.push(at.to_u64())
+        }
+    }
+    c.lines(data, picks, is_row)
+}
+
+/// HSTACK, or VSTACK when blocks go below each other.
+fn Calc.stacked(mut c: Calc, args: Args, is_down: bool) -> Answer fails { Wrong } {
+    if args.count == 0 { fail Wrong { kind: .Value } }
+    let blocks: Vec<Block> = []
+    let functions: Vec<u32> = []
+    for i in 0..args.count {
+        match c.answer(c.arg(args, i)) {
+            .Function { place } => c.add_members(mut functions, place, is_down)?
+            .One { value } => blocks.push(Block { rows: 1, cols: 1, cells: [right(value)?] })
+            .Many { block } => blocks.push(block)
+        }
+        if functions.len() > 0 && blocks.len() > 0 { fail Wrong { kind: .Value } }
+    }
+    if functions.len() == 1 { return .Function { place: functions[0] } }
+    if functions.len() > 1 {
+        c.lambdas.push(Lambda { params: [], body: 0, cost: 0, members: functions, is_upright: is_down })
+        return .Function { place: c.lambdas.len().to_u32() - 1 }
+    }
+    c.stacked_blocks(blocks, is_down)?
+}
+
+/// Adds the functions behind `place` to `functions`.
+fn Calc.add_members(c: Calc, mut functions: Vec<u32>, place: u32, is_down: bool) fails { Wrong } {
+    let lambda = c.lambdas[place.to_u64()]
+    if lambda.members.len() == 0 {
+        functions.push(place)
+        return
+    }
+    if lambda.is_upright != is_down { fail Wrong { kind: .Value } }
+    for member in lambda.members { functions.push(member) }
+}
+
+fn Calc.stacked_blocks(mut c: Calc, blocks: Vec<Block>, is_down: bool) -> Answer fails { Wrong } {
+    let rows: u64 = 0
+    let cols: u64 = 0
+    for block in blocks {
+        rows = if is_down { rows + block.rows } else { std.num.max(rows, block.rows) }
+        cols = if is_down { std.num.max(cols, block.cols) } else { cols + block.cols }
+    }
+    c.must_spend(checked_size(rows, cols)?)?
+    let cells: Vec<bloodsheet.model.Value> = std.Vec.with_capacity(rows * cols)
+    if is_down {
+        for block in blocks { for row in 0..block.rows { for col in 0..cols { cells.push(block.at(row, col)) } } }
+    } else {
+        for row in 0..rows { for block in blocks { for col in 0..block.cols { cells.push(block.at(row, col)) } } }
+    }
+    block_answer(rows, cols, cells)
+}
+
+const SKIPS_EMPTY: i64 = 1
+const SKIPS_ERRORS: i64 = 2
+const SKIPS_BOTH: i64 = 3
+
+/// TOROW and TOCOL.
+fn Calc.flattened(mut c: Calc, args: Args, is_row: bool) -> Answer fails { Wrong } {
+    check_count(args, 1, 3)?
+    let data = c.block(args, 0)?
+    let skipped = c.optional_number(args, 1, 0.0)?.trunc().to_i64()
+    if skipped < 0 || skipped > SKIPS_BOTH { fail Wrong { kind: .Value } }
+    let is_down = c.optional_truth(args, 2, false)?
+    let skips_empty = skipped == SKIPS_EMPTY || skipped == SKIPS_BOTH
+    let skips_errors = skipped == SKIPS_ERRORS || skipped == SKIPS_BOTH
+    let cells: Vec<bloodsheet.model.Value> = []
+    for i in 0..data.cells.len() {
+        let value = if is_down { data.at(i % data.rows, i / data.rows) } else { data.cells[i] }
+        if (skips_empty && value is .Empty) || (skips_errors && is_wrong(value)) { continue }
+        cells.push(value)
+    }
+    let count = cells.len()
+    if count == 0 { fail Wrong { kind: .NotAvailable } }
+    c.must_spend(count)?
+    if is_row { block_answer(1, count, cells) } else { block_answer(count, 1, cells) }
+}
+
+fn Calc.optional_size(mut c: Calc, args: Args, i: u32, otherwise: u64) -> u64 fails { Wrong } {
+    if c.optional(args, i)? is .Some(value) { place_number(c.plain_number(value)?)? } else { otherwise }
+}
+
+fn Calc.expanded(mut c: Calc, args: Args) -> Answer fails { Wrong } {
+    check_count(args, 2, 4)?
+    let data = c.block(args, 0)?
+    let rows = c.optional_size(args, 1, data.rows)?
+    let cols = c.optional_size(args, 2, data.cols)?
+    if rows < data.rows || cols < data.cols { fail Wrong { kind: .Value } }
+    let pad = c.optional(args, 3)? ?? wrong(.NotAvailable)
+    c.must_spend(checked_size(rows, cols)?)?
+    let cells: Vec<bloodsheet.model.Value> = []
+    for row in 0..rows { for col in 0..cols { cells.push(if row < data.rows && col < data.cols { data.at(row, col) } else { pad }) } }
+    block_answer(rows, cols, cells)
+}
+
+/// TAKE, or DROP when the named lines are the ones to leave out.
+fn Calc.sliced(mut c: Calc, args: Args, is_dropping: bool) -> Answer fails { Wrong } {
+    check_count(args, 2, 3)?
+    let data = c.block(args, 0)?
+    let (top, bottom) = c.sliced_span(args, 1, data.rows, is_dropping)?
+    let (left, end) = c.sliced_span(args, 2, data.cols, is_dropping)?
+    if top >= bottom || left >= end { fail Wrong { kind: .Value } }
+    c.must_spend((bottom - top) * (end - left))?
+    let cells: Vec<bloodsheet.model.Value> = []
+    for row in top..bottom { for col in left..end { cells.push(data.at(row, col)) } }
+    block_answer(bottom - top, end - left, cells)
+}
+
+/// The first line kept and the one after the last.
+fn Calc.sliced_span(mut c: Calc, args: Args, i: u32, length: u64, is_dropping: bool) -> (u64, u64) fails { Wrong } {
+    let .Some(value) = c.optional(args, i)? else { return (0, length) }
+    let given = c.plain_number(value)?.trunc()
+    if given.abs() > length.to_f64() { return if is_dropping { (0, 0) } else { (0, length) } }
+    let size = given.abs().to_u64()
+    let is_from_end = given < 0.0
+    if is_dropping { return if is_from_end { (0, length - size) } else { (size, length) } }
+    if is_from_end { (length - size, length) } else { (0, size) }
+}
+
+fn Calc.transposed(mut c: Calc, args: Args) -> Answer fails { Wrong } {
+    check_count(args, 1, 1)?
+    let data = c.block(args, 0)?
+    c.must_spend(data.cells.len())?
+    let cells: Vec<bloodsheet.model.Value> = std.Vec.with_capacity(data.cells.len())
+    for col in 0..data.cols { for row in 0..data.rows { cells.push(data.at(row, col)) } }
+    block_answer(data.cols, data.rows, cells)
+}
+
+/// ROWS and COLUMNS.
+fn Calc.dimension(mut c: Calc, args: Args, is_row: bool) -> Answer fails { Wrong } {
+    if args.count == 1 && c.area_at(c.arg(args, 0)) is .Some(area) { return one(count(if is_row { area.rows } else { area.cols })) }
+    let data = c.block(args, 0)?
+    one(count(if is_row { data.rows } else { data.cols }))
+}
+
+/// ROW and COLUMN for all lines of a range.
+fn Calc.line_numbers(mut c: Calc, args: Args, is_row: bool) -> Answer fails { Wrong } {
+    if args.count == 1 && c.area_at(c.arg(args, 0)) is .Some(whole_area) {
+        let area = c.bounded(whole_area)
+        let size = if is_row { area.rows } else { area.cols }
+        if size > 1 {
+            c.must_spend(size)?
+            let first = (if is_row { area.row } else { area.col }).to_u64()
+            let cells: Vec<bloodsheet.model.Value> = []
+            for i in 0..size { cells.push(count(first + i + 1)) }
+            return if is_row { block_answer(size, 1, cells) } else { block_answer(1, size, cells) }
+        }
+    }
+    one(c.line_number(args, is_row)?)
+}
+
+/// The number of the row or column a reference starts at, or the formula's own.
+fn Calc.line_number(mut c: Calc, args: Args, is_row: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 0, 1)?
+    if args.count == 0 {
+        let here = c.at ?? fail Wrong { kind: .Value }
+        return count((if is_row { here.row } else { here.col }).to_u64() + 1)
+    }
+    let area = c.area_at(c.arg(args, 0)) ?? fail Wrong { kind: .Value }
+    count((if is_row { area.row } else { area.col }).to_u64() + 1)
+}
+
+/// How many rows or columns a reference has.
+fn Calc.line_count(mut c: Calc, args: Args, is_row: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 1)?
+    let area = c.area(args, 0)?
+    count(if is_row { area.rows } else { area.cols })
+}
+
+/// Whether an argument is a reference to cells and not a name bound by LET.
+fn Calc.is_reference(mut c: Calc, place: u32) -> bool {
+    if !is_given(place) && c.node(place) is .Name { sheet, name } && c.binding(sheet, name) is .Some(_) { return false }
+    c.area_at(place) is .Some(_)
+}
+
+/// INDEX over blocks, and whether the answer still refers to cells.
+fn Calc.index_answer(mut c: Calc, args: Args) -> (Answer, bool) fails { Wrong } {
+    check_count(args, 2, 3)?
+    let rows = c.answer(c.arg(args, 1))
+    let cols = if args.count == 3 { c.answer(c.arg(args, 2)) } else { one(.Empty) }
+    let has_cols = !(cols is .One { value } && value is .Empty)
+    let is_place = c.is_reference(c.arg(args, 0))
+    if !is_place && (rows is .Many { .. } || cols is .Many { .. }) { return (c.index_each(args, rows, cols, has_cols)?, false) }
+    let row = rows.first()
+    let col = cols.first()
+    if is_place && !is_zero(row) && !(args.count == 3 && is_zero(col)) {
+        let given = c.given.len()
+        let given_args = c.given_args.len()
+        let places: Vec<u32> = [c.arg(args, 0), c.give(row)]
+        if args.count == 3 { places.push(c.give(col)) }
+        let own = c.give_args(places)
+        let value = try { c.index_value(own)? } catch { Wrong { kind } => wrong(kind) }
+        c.given.truncate(given)
+        c.given_args.truncate(given_args)
+        return (one(value), is_place)
+    }
+    (c.index_lines(args, row, col)?, is_place)
+}
+
+fn is_zero(value: bloodsheet.model.Value) -> bool {
+    match value {
+        .Empty => true
+        .Number { value: own } => own == 0.0
+        _ => false
+    }
+}
+
+/// INDEX where 0 stands for all rows or all columns.
+fn Calc.index_lines(mut c: Calc, args: Args, row_value: bloodsheet.model.Value, col_value: bloodsheet.model.Value) -> Answer fails { Wrong } {
+    let data = c.block(args, 0)?
+    let row = c.plain_number(right(row_value)?)?.trunc()
+    let col = c.plain_number(right(col_value)?)?.trunc()
+    if args.count == 2 && data.rows == 1 && data.cols > 1 {
+        col = row
+        row = 0.0
+    }
+    if row < 0.0 || col < 0.0 { fail Wrong { kind: .Value } }
+    if row > data.rows.to_f64() || col > data.cols.to_f64() { fail Wrong { kind: .Ref } }
+    let at_row = row.to_u64()
+    let at_col = col.to_u64()
+    if at_row == 0 && at_col == 0 { return .Many { block: data } }
+    if at_row == 0 { return c.lines(data, [at_col - 1], false) }
+    if at_col == 0 { return c.lines(data, [at_row - 1], true) }
+    one(data.at(at_row - 1, at_col - 1))
+}
+
+fn Calc.index_each(mut c: Calc, args: Args, rows: Answer, cols: Answer, has_cols: bool) -> Answer fails { Wrong } {
+    let data = c.block(args, 0)?
+    let (row_rows, row_cols) = rows.size()
+    let (col_rows, col_cols) = cols.size()
+    let out_rows = std.num.max(row_rows, col_rows)
+    let out_cols = std.num.max(row_cols, col_cols)
+    c.must_spend(checked_size(out_rows, out_cols)?)?
+    let cells: Vec<bloodsheet.model.Value> = []
+    for row in 0..out_rows {
+        for col in 0..out_cols {
+            let second: Option<bloodsheet.model.Value> = if has_cols { .Some(cols.stretched(row, col)) } else { .None }
+            cells.push(try { c.picked(data, rows.stretched(row, col), second)? } catch { Wrong { kind } => wrong(kind) })
+        }
+    }
+    block_answer(out_rows, out_cols, cells)
+}
+
+fn Calc.picked(c: Calc, data: Block, row_value: bloodsheet.model.Value, col_value: Option<bloodsheet.model.Value>) -> bloodsheet.model.Value fails { Wrong } {
+    let row = c.plain_number(row_value)?.trunc()
+    let col: f64 = 1.0
+    if col_value is .Some(value) { col = c.plain_number(value)?.trunc() } else if data.rows == 1 && data.cols > 1 {
+        col = row
+        row = 1.0
+    }
+    if !(row >= 1.0 && col >= 1.0) || row > data.rows.to_f64() || col > data.cols.to_f64() { fail Wrong { kind: .Ref } }
+    data.at(row.to_u64() - 1, col.to_u64() - 1)
+}
+
+/// INDEX for a single cell of a reference.
+fn Calc.index_value(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 3)?
+    let area = c.area(args, 0)?
+    let row = c.whole_lifted(args, 1)?
+    let col: i64 = 1
+    if args.count == 3 { col = c.whole_lifted(args, 2)? } else if area.rows == 1 {
+        col = row
+        row = 1
+    } else if area.cols != 1 { fail Wrong { kind: .Ref } }
+    if row == 0 && area.rows == 1 { row = 1 }
+    if col == 0 && area.cols == 1 { col = 1 }
+    if row < 0 || col < 0 { fail Wrong { kind: .Value } }
+    if row < 1 || col < 1 || row > area.rows.to_i64() || col > area.cols.to_i64() { fail Wrong { kind: .Ref } }
+    c.read(area.sheet, area.row + (row - 1).to_u32(), area.col + (col - 1).to_u32())
+}
+
+/// Whether leading and trailing empty lines go.
+@derive(Copy)
+struct Trims {
+    start: bool
+    end: bool
+}
+
+const TRIMS_START: i64 = 1
+const TRIMS_END: i64 = 2
+const TRIMS_BOTH: i64 = 3
+
+fn Calc.trims(mut c: Calc, function: Func, args: Args, i: u32) -> Trims fails { Wrong } {
+    if function != .Trimrange {
+        check_count(args, 1, 1)?
+        return Trims { start: function != .TroTrailing, end: function != .TroLeading }
+    }
+    check_count(args, 1, 3)?
+    let mode = c.optional_number(args, i, TRIMS_BOTH.to_f64())?.trunc()
+    if !(mode >= 0.0) || mode > TRIMS_BOTH.to_f64() { fail Wrong { kind: .Value } }
+    let bits = mode.to_i64()
+    Trims { start: bits & TRIMS_START != 0, end: bits & TRIMS_END != 0 }
+}
+
+/// The area without the empty rows and columns around it.
+fn Calc.trimmed_area(mut c: Calc, function: Func, args: Args, area: Area) -> Area fails { Wrong } {
+    let down = c.trims(function, args, 1)?
+    let across = c.trims(function, args, 2)?
+    if !down.start && !down.end && !across.start && !across.end { return area }
+    let (used_rows, used_cols) = c.used[area.sheet.to_u64()]
+    if used_rows <= area.row || used_cols <= area.col { fail Wrong { kind: .Ref } }
+    let seen = area
+    seen.rows = std.num.min(area.rows, (used_rows - area.row).to_u64())
+    seen.cols = std.num.min(area.cols, (used_cols - area.col).to_u64())
+    let block = Block { rows: seen.rows, cols: seen.cols, cells: c.area_values(seen)? }
+    let (top, bottom, left, end) = block.trimmed(down, across, area.rows, area.cols)?
+    Area { sheet: area.sheet, row: area.row + top.to_u32(), col: area.col + left.to_u32(), rows: bottom - top, cols: end - left }
+}
+
+/// The rows and columns left once empty ones around the values are gone: first row, row after the
+/// last, and the same for columns. `rows` and `cols` say how far the whole reaches.
+fn Block.trimmed(block: Block, down: Trims, across: Trims, rows: u64, cols: u64) -> (u64, u64, u64, u64) fails { Wrong } {
+    let top = block.rows
+    let bottom: u64 = 0
+    let left = block.cols
+    let end: u64 = 0
+    for row in 0..block.rows {
+        for col in 0..block.cols {
+            if block.cells[row * block.cols + col] is .Empty { continue }
+            top = std.num.min(top, row)
+            bottom = std.num.max(bottom, row + 1)
+            left = std.num.min(left, col)
+            end = std.num.max(end, col + 1)
+        }
+    }
+    if bottom == 0 { fail Wrong { kind: .Ref } }
+    (if down.start { top } else { 0 }, if down.end { bottom } else { rows }, if across.start { left } else { 0 }, if across.end { end } else { cols })
+}
+
+fn Calc.trimmed(mut c: Calc, function: Func, args: Args) -> Answer fails { Wrong } {
+    if args.count == 0 { fail Wrong { kind: .Value } }
+    match c.place_of(c.arg(args, 0)) {
+        .Broken { kind } => fail Wrong { kind }
+        .Here { area } => {
+            let kept = c.trimmed_area(function, args, area)?
+            return c.area_answer(kept)
+        }
+        .Nowhere => {}
+    }
+    let down = c.trims(function, args, 1)?
+    let across = c.trims(function, args, 2)?
+    let block = c.block(args, 0)?
+    if !down.start && !down.end && !across.start && !across.end { return .Many { block } }
+    let (top, bottom, left, end) = block.trimmed(down, across, block.rows, block.cols)?
+    let cells: Vec<bloodsheet.model.Value> = []
+    for row in top..bottom { for col in left..end { cells.push(block.at(row, col)) } }
+    block_answer(bottom - top, end - left, cells)
+}

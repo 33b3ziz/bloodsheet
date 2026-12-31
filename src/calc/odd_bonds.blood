@@ -1,0 +1,261 @@
+/// Bonds whose first or last period is longer or shorter than the others, French write-offs, and old currencies.
+namespace bloodsheet.calc
+
+/// A bond with an odd first period, as ODDFPRICE and ODDFYIELD are given it.
+@derive(Copy)
+struct OddFirst {
+    flows: Flows
+    payments: i64
+    rate: f64
+    quote: f64
+    redemption: f64
+}
+
+/// The days that matter for an odd first period.
+@derive(Copy)
+struct FirstPeriod {
+    sold: i64
+    end: i64
+    issued: i64
+    first: i64
+    payments: i64
+    way: DayCount
+}
+
+fn Calc.odd_first(mut c: Calc, args: Args) -> OddFirst fails { Wrong } {
+    check_count(args, 8, 9)?
+    let (sold, end, issued) = c.three_numbers(args)?
+    let first = c.number(args, 3)?
+    let rate = c.number(args, 4)?
+    let quote = c.number(args, 5)?
+    let redemption = c.number(args, 6)?
+    let payments = c.number(args, 7)?
+    let basis = c.number_or(args, 8, 0.0)?
+    let days = FirstPeriod { sold: c.trade_day(sold)?, end: c.trade_day(end)?, issued: c.trade_day(issued)?, first: c.trade_day(first)?, payments: payments_a_year(payments)?, way: day_count_numbered(basis)? }
+    must_hold(days.end > days.first && days.first > days.sold && days.sold > days.issued)?
+    must_hold(rate >= 0.0 && redemption > 0.0)?
+    OddFirst { flows: c.odd_first_flows(days)?, payments: days.payments, rate, quote, redemption }
+}
+
+fn Calc.odd_first_flows(mut c: Calc, days: FirstPeriod) -> Flows fails { Wrong } {
+    let regular = sale_period(days.first, days.end, days.payments).remaining.to_f64()
+    let paid = PaymentDays { anchor: days.first, payments: days.payments, is_month_end: is_month_end(days.end) }
+    let start = paid.day(1)
+    if days.issued >= start {
+        let length = days.way.period(start, days.first, days.payments)
+        return Flows {
+            lead: days.way.between(days.sold, days.first) / length
+            first: days.way.between(days.issued, days.first) / length
+            regular
+            held: days.way.between(days.issued, days.sold) / length
+        }
+    }
+    let counted = 0.0
+    let held = 0.0
+    let back: i64 = 1
+    while paid.day(back - 1) > days.issued {
+        c.must_spend(1)?
+        let period = paid.stretch(back)
+        counted += paid.share(period, days.issued, period.end, days.way)
+        held += paid.share(period, days.issued, days.sold, days.way)
+        back += 1
+    }
+    let sale = paid.last_until(days.sold)
+    let period = paid.stretch(sale)
+    let length = days.way.period(period.start, period.end, days.payments)
+    let left = if days.way.has_months_of_30() { length - days.way.between(period.start, days.sold) } else { days.way.between(days.sold, period.end) }
+    Flows { lead: (sale - 1).to_f64() + left / length, first: counted, regular, held }
+}
+
+/// ODDFPRICE.
+fn Calc.odd_first_price(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let odd = c.odd_first(args)?
+    must_hold(odd.quote >= 0.0)?
+    num(c.worth_at(odd.flows, odd.rate, odd.quote, odd.redemption, odd.payments)?)
+}
+
+/// ODDFYIELD.
+fn Calc.odd_first_yield(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let odd = c.odd_first(args)?
+    must_hold(odd.quote > 0.0)?
+    num(c.yield_at(odd.flows, odd.rate, odd.quote, odd.redemption, odd.payments)?)
+}
+
+/// A bond sold in its odd last period, with parts of a period counted in whole ones.
+@derive(Copy)
+struct OddLast {
+    counted: f64 = 0.0
+    held: f64 = 0.0
+    left: f64 = 0.0
+    payments: f64
+    /// What is paid for a whole period.
+    cash: f64
+    quote: f64
+    redemption: f64
+}
+
+fn Calc.odd_last(mut c: Calc, args: Args) -> OddLast fails { Wrong } {
+    check_count(args, 7, 8)?
+    let (sold, end, paid) = c.three_numbers(args)?
+    let rate = c.number(args, 3)?
+    let quote = c.number(args, 4)?
+    let redemption = c.number(args, 5)?
+    let given_payments = c.number(args, 6)?
+    let basis = c.number_or(args, 7, 0.0)?
+    let sale = c.trade_day(sold)?
+    let last = c.trade_day(end)?
+    let start = c.trade_day(paid)?
+    let payments = payments_a_year(given_payments)?
+    let way = day_count_numbered(basis)?
+    must_hold(last > sale && sale > start && rate >= 0.0 && redemption > 0.0)?
+    let days = PaymentDays { anchor: start, payments, is_month_end: is_month_end(start) }
+    let odd = OddLast { payments: payments.to_f64(), cash: FACE_VALUE * rate / payments.to_f64(), quote, redemption }
+    let back: i64 = 0
+    while days.day(back) < last {
+        c.must_spend(1)?
+        let period = days.stretch(back)
+        odd.counted += days.share(period, period.start, last, way)
+        odd.held += days.share(period, period.start, sale, way)
+        odd.left += days.share(period, sale, last, way)
+        back -= 1
+    }
+    odd
+}
+
+/// ODDLPRICE.
+fn Calc.odd_last_price(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let odd = c.odd_last(args)?
+    must_hold(odd.quote >= 0.0)?
+    num((odd.redemption + odd.counted * odd.cash) / (1.0 + odd.left * odd.quote / odd.payments) - odd.held * odd.cash)
+}
+
+/// ODDLYIELD.
+fn Calc.odd_last_yield(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let odd = c.odd_last(args)?
+    must_hold(odd.quote > 0.0)?
+    let paid = odd.quote + odd.held * odd.cash
+    num((odd.redemption + odd.counted * odd.cash - paid) / paid * odd.payments / odd.left)
+}
+
+// French write-offs
+
+/// Something bought during a year, written off at `rate` a year.
+@derive(Copy)
+struct Asset {
+    cost: f64
+    salvage: f64
+    /// The part of the first year it was there.
+    first_share: f64
+    period: u64
+    rate: f64
+}
+
+fn Calc.asset(mut c: Calc, args: Args) -> Asset fails { Wrong } {
+    check_count(args, 6, 7)?
+    let (cost, purchased, first) = c.three_numbers(args)?
+    let salvage = c.number(args, 3)?
+    let period = c.number(args, 4)?
+    let rate = c.number(args, 5)?
+    let basis = c.number_or(args, 6, 0.0)?
+    let start = c.trade_day(purchased)?
+    let end = c.trade_day(first)?
+    let way = day_count_numbered(basis)?
+    must_hold(way != .ActualOf360 && start <= end && rate > 0.0 && cost >= 0.0 && salvage >= 0.0 && salvage <= cost && period >= 0.0)?
+    Asset { cost, salvage, first_share: way.years(start, end)?, period: period.trunc().to_u64(), rate }
+}
+
+/// AMORLINC.
+fn Calc.french_even(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let asset = c.asset(args)?
+    let yearly = asset.cost * asset.rate
+    let all = asset.cost - asset.salvage
+    let first = std.num.min(asset.first_share * asset.rate * asset.cost, all)
+    let whole_years = ((all - first) / yearly).trunc()
+    let period = asset.period.to_f64()
+    if period == 0.0 { return num(first) }
+    if period <= whole_years { return num(yearly) }
+    num(if period == whole_years + 1.0 { all - yearly * whole_years - first } else { 0.0 })
+}
+
+/// How much faster things that last longer are written off at first.
+fn french_factor(life: f64) -> f64 fails { Wrong } {
+    let is_missing = (life > 0.0 && life < 1.0) || (life > 1.0 && life < 2.0) || (life > 2.0 && life < 3.0) || (life > 4.0 && life < 5.0)
+    must_hold(!is_missing)?
+    if life < 3.0 { 1.0 } else if life <= 4.0 { 1.5 } else if life <= 6.0 { 2.0 } else { 2.5 }
+}
+
+/// AMORDEGRC.
+fn Calc.french_declining(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let asset = c.asset(args)?
+    let rate = asset.rate * french_factor(1.0 / asset.rate)?
+    let all = asset.cost - asset.salvage
+    let amount = std.f64.round(asset.first_share * rate * asset.cost)
+    if amount >= all { return num(if asset.period == 0 { all } else { 0.0 }) }
+    let value = asset.cost - amount
+    let rest = value - asset.salvage
+    for i in 0..asset.period {
+        c.must_spend(1)?
+        amount = std.f64.round(rate * value)
+        if amount == 0.0 { return num(0.0) }
+        rest -= amount
+        if rest < 0.0 { return num(if asset.period - i <= 1 { std.f64.round(value * 0.5) } else { 0.0 }) }
+        value -= amount
+    }
+    num(amount)
+}
+
+// Currencies that became the euro
+
+struct Currency {
+    code: str
+    /// How much of it one euro was.
+    rate: f64
+    digits: i64
+}
+
+const EURO: str = "EUR"
+const FEWEST_BETWEEN_DIGITS: f64 = 3.0
+const MOST_BETWEEN_DIGITS: f64 = 15.0
+const LARGEST_EXACT: f64 = 9_007_199_254_740_992.0
+
+fn currency_named(code: str) -> Currency fails { Wrong } {
+    let upper = std.text.ascii_upper_str(code)
+    let (rate, digits): (f64, i64) = match upper {
+        "BEF" | "LUF" => (40.3399, 0)
+        "DEM" => (1.95583, 2)
+        "ESP" => (166.386, 0)
+        "FRF" => (6.55957, 2)
+        "IEP" => (0.787564, 2)
+        "ITL" => (1936.27, 0)
+        "NLG" => (2.20371, 2)
+        "ATS" => (13.7603, 2)
+        "PTE" => (200.482, 0)
+        "FIM" => (5.94573, 2)
+        "GRD" => (340.75, 0)
+        "SIT" => (239.64, 2)
+        "EUR" => (1.0, 2)
+        _ => fail Wrong { kind: .Value }
+    }
+    Currency { code: upper, rate, digits }
+}
+
+fn rounded_money(amount: f64, digits: i64) -> f64 {
+    let scaled = amount * bloodsheet.maths.powi(10.0, digits)
+    if scaled.abs() < LARGEST_EXACT { round_plain(amount, digits) } else { amount }
+}
+
+/// EUROCONVERT.
+fn Calc.euro_convert(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 5)?
+    let amount = c.number(args, 0)?
+    let from = currency_named(c.text(args, 1)?)?
+    let to = currency_named(c.text(args, 2)?)?
+    let is_exact = if c.has(args, 3) { c.truth(args, 3)? } else { false }
+    let has_digits = c.has(args, 4)
+    let digits = if has_digits { c.number(args, 4)?.trunc() } else { MOST_BETWEEN_DIGITS }
+    if digits < FEWEST_BETWEEN_DIGITS { fail Wrong { kind: .Value } }
+    if from.code == to.code { return num(amount) }
+    let euros = if from.code == EURO { amount } else { amount / from.rate }
+    if has_digits && from.code != EURO { euros = rounded_money(euros, std.num.min(digits, MOST_BETWEEN_DIGITS).to_i64()) }
+    num(if is_exact { euros * to.rate } else { rounded_money(euros * to.rate, to.digits) })
+}

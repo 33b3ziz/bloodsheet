@@ -1,0 +1,173 @@
+/// SUM and the other functions that go over all numbers they are given.
+namespace bloodsheet.calc
+
+/// Takes the number out of a value found in a cell or a block.
+fn add_found(mut numbers: Vec<f64>, value: bloodsheet.model.Value) fails { Wrong } {
+    match value {
+        .Number { value: own } => numbers.push(own)
+        .Error { kind } => fail Wrong { kind }
+        _ => {}
+    }
+}
+
+/// Takes the number out of a value given by itself.
+fn Calc.add_given(mut c: Calc, mut numbers: Vec<f64>, value: bloodsheet.model.Value) fails { Wrong } {
+    match value {
+        .Number { value: own } => numbers.push(own)
+        .Bool { value: own } => numbers.push(if own { 1.0 } else { 0.0 })
+        .Text { id } => numbers.push(c.text_number(c.words(id).to_owned()) ?? fail Wrong { kind: .Value })
+        .Error { kind } => fail Wrong { kind }
+        .Empty => {}
+    }
+}
+
+/// All numbers among the arguments.
+fn Calc.numbers(mut c: Calc, args: Args) -> Vec<f64> fails { Wrong } {
+    let numbers: Vec<f64> = []
+    for i in 0..args.count { c.add_numbers(mut numbers, c.arg(args, i))? }
+    numbers
+}
+
+/// All numbers of argument `i`.
+fn Calc.numbers_in(mut c: Calc, args: Args, i: u32) -> Vec<f64> fails { Wrong } {
+    let numbers: Vec<f64> = []
+    c.add_numbers(mut numbers, c.arg(args, i))?
+    numbers
+}
+
+fn Calc.add_numbers(mut c: Calc, mut numbers: Vec<f64>, place: u32) fails { Wrong } {
+    if c.all_areas(place)? is .Some(areas) {
+        for area in areas {
+            let walk = c.walk(area)?
+            while walk.next(mut c) is .Some(found) { add_found(mut numbers, found.value)? }
+        }
+        return
+    }
+    match c.answer(place) {
+        .Many { block } => { for value in block.cells { add_found(mut numbers, value)? } }
+        .One { value } => c.add_given(mut numbers, value)?
+        .Function { .. } => fail Wrong { kind: .Value }
+    }
+}
+
+/// All numbers with true and false as 1 and 0 wherever they are, and texts in cells as 0.
+fn Calc.numbers_of_any_kind(mut c: Calc, args: Args) -> Vec<f64> fails { Wrong } {
+    let numbers: Vec<f64> = []
+    for i in 0..args.count {
+        let (values, is_found) = c.argument_values(c.arg(args, i))?
+        for value in values { if is_found && value is .Text { .. } { numbers.push(0.0) } else { c.add_given(mut numbers, value)? } }
+    }
+    numbers
+}
+
+/// Every value of an argument, and whether they come from cells or a block.
+fn Calc.argument_values(mut c: Calc, place: u32) -> (Vec<bloodsheet.model.Value>, bool) fails { Wrong } {
+    if c.all_areas(place)? is .Some(areas) {
+        let values: Vec<bloodsheet.model.Value> = []
+        for area in areas { for value in c.area_values(area)? { values.push(value) } }
+        return (values, true)
+    }
+    let answer = c.answer(place)
+    let is_block = answer is .Many { .. }
+    (any_block(answer).cells, is_block)
+}
+
+fn total(numbers: Vec<f64>) -> f64 {
+    let sum: f64 = -0.0
+    for x in numbers { sum += x }
+    sum
+}
+
+/// What a function that boils numbers down to one does with them.
+@derive(Copy, Eq)
+enum Total {
+    Sum
+    Product
+    Average
+    Least
+    Most
+    Count
+}
+
+fn reduced(kind: Total, numbers: Vec<f64>) -> bloodsheet.model.Value {
+    match kind {
+        .Sum => num(total(numbers))
+        .Average => if numbers.len() == 0 { wrong(.Div0) } else { num(total(numbers) / numbers.len().to_f64()) }
+        .Count => count(numbers.len())
+        .Product => {
+            if numbers.len() == 0 { return count(0) }
+            let product: f64 = 1.0
+            for x in numbers { product *= x }
+            num(product)
+        }
+        .Least | .Most => {
+            if numbers.len() == 0 { return count(0) }
+            let best = numbers[0]
+            for x in numbers { best = if kind == .Least { std.f64.min(best, x) } else { std.f64.max(best, x) } }
+            num(best)
+        }
+    }
+}
+
+/// SUM and the like where only single values and ranges are given.
+fn Calc.total_of(mut c: Calc, args: Args, kind: Total) -> bloodsheet.model.Value fails { Wrong } {
+    reduced(kind, c.numbers(args)?)
+}
+
+/// The same where any argument may be a block.
+fn Calc.block_total(mut c: Calc, args: Args, kind: Total) -> bloodsheet.model.Value fails { Wrong } {
+    let answers: Vec<Answer> = []
+    let has_block = false
+    for i in 0..args.count {
+        let answer = c.answer(c.arg(args, i))
+        if answer is .Many { .. } { has_block = true }
+        answers.push(answer)
+    }
+    if !has_block { return if kind == .Count { c.count_numbers(args)? } else { c.total_of(args, kind)? } }
+    let numbers: Vec<f64> = []
+    for i in 0..answers.len() {
+        match answers[i] {
+            .Many { block } => { for value in block.cells { if kind != .Count || !is_wrong(value) { add_found(mut numbers, value)? } } }
+            .Function { .. } => fail Wrong { kind: .Value }
+            .One { value } => {
+                if c.area_at(c.arg(args, i.to_u32())) is .Some(_) { if kind != .Count || !is_wrong(value) { add_found(mut numbers, value)? } }
+                else if value is .Empty { numbers.push(0.0) }
+                else { c.add_given(mut numbers, value)? }
+            }
+        }
+    }
+    reduced(kind, numbers)
+}
+
+/// COUNT. Errors and texts that aren't numbers don't count.
+fn Calc.count_numbers(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let found: u64 = 0
+    for i in 0..args.count { found += c.countable(c.arg(args, i))? }
+    count(found)
+}
+
+/// How many values of an argument COUNT counts.
+fn Calc.countable(mut c: Calc, place: u32) -> u64 fails { Wrong } {
+    let found: u64 = 0
+    let (values, is_found) = c.argument_values(place)?
+    for value in values {
+        let is_counted = match value {
+            .Number { .. } => true
+            .Bool { .. } => !is_found
+            .Text { id } => !is_found && c.text_number(c.words(id).to_owned()) is .Some(_)
+            .Empty | .Error { .. } => false
+        }
+        if is_counted { found += 1 }
+    }
+    found
+}
+
+/// COUNTA.
+fn Calc.count_filled(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let found: u64 = 0
+    for i in 0..args.count {
+        let (values, _) = c.argument_values(c.arg(args, i))?
+        for value in values { if !(value is .Empty) { found += 1 } }
+    }
+    count(found)
+}

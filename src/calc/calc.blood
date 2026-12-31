@@ -1,0 +1,401 @@
+/// Everything needed while the formulas of a workbook are worked out.
+namespace bloodsheet.calc
+
+/// Cells one formula may read, and bytes of text it may make, before it is given up.
+const MOST_READS: u64 = 1_100_000
+const MOST_TEXT: u64 = 67_108_864
+/// The same for a whole workbook.
+const MOST_READS_IN_ALL: u64 = 1_000_000_000
+const DEEPEST_LAMBDA: u64 = 64
+const MOST_BINDINGS: u64 = 1_024
+const DEEPEST_NAME: u64 = 256
+
+/// Texts made while a formula is worked out are kept apart from the workbook's own and
+/// numbered from here.
+const FIRST_NEW_TEXT: u32 = 0x8000_0000
+
+/// A name given to a value by LET or LAMBDA.
+struct Binding {
+    name: str
+    value: Answer
+    /// The cells the value came from.
+    area: Option<Area> = .None
+}
+
+struct Lambda {
+    /// The function of the engine this stands for, when it is one.
+    name: Option<str> = .None
+    params: Vec<str>
+    body: u32
+    cost: u64
+    /// Several functions side by side, as GROUPBY takes them.
+    members: Vec<u32> = []
+    is_upright: bool = false
+}
+
+/// How far one formula cell has got.
+@derive(Copy, Eq)
+enum Progress {
+    Waiting
+    Running
+    Done
+}
+
+struct FormulaCell {
+    sheet: u32
+    row: u32
+    col: u32
+    root: Option<u32>
+    progress: Progress = .Waiting
+    /// Functions its value depends on that nobody can work out here. The cell keeps the value
+    /// it came with.
+    missing: Vec<str> = []
+}
+
+@derive(Copy)
+struct Fill {
+    formula: u32
+    area: Area
+}
+
+/// The formulas in one column of a sheet, from top to bottom.
+struct FormulaColumn {
+    col: u32
+    rows: Vec<u32> = []
+    formulas: Vec<u32> = []
+    /// For each of them, somewhere at or before the next one that isn't done.
+    next: Vec<u32> = []
+}
+
+/// The value of a defined name worked out for the formula at hand.
+struct NameValue {
+    name: u64
+    sheet: u32
+    crosses: bool
+    value: bloodsheet.model.Value
+    unsupported: u64
+    missing: Vec<str>
+}
+
+pub struct Calc {
+    book: bloodsheet.model.Workbook
+    script: Script = Script {}
+    cells: Vec<FormulaCell> = []
+    names: std.Map<str, u64> = std.Map.new()
+    sheets: std.Map<str, u32> = std.Map.new()
+    money: Vec<str> = []
+    now: Option<f64> = .None
+    seed: Option<u32> = .None
+    /// How many rows and columns of each sheet are in use.
+    used: Vec<(u32, u32)> = []
+    /// The array formula that fills each cell of its range, by sheet and place.
+    filled_by: std.Map<u64, u32> = std.Map.new()
+    /// The ranges array formulas fill, by sheet.
+    fills: Vec<Vec<Fill>> = []
+    columns: Vec<Vec<FormulaColumn>> = []
+    /// Whether some cell kept the value it came with for want of a function.
+    has_missing: bool = false
+    /// Cells filled by array formulas that nobody expected them to fill.
+    moved: Vec<Area> = []
+
+    // The rest is about the formula at hand.
+    sheet: u32 = 0
+    at: Option<bloodsheet.model.CellRef> = .None
+    current: u32 = 0
+    /// Above 0 while whole blocks are asked for, so that ranges aren't narrowed to one cell.
+    block_depth: u64 = 0
+    /// A formula cell that has to be worked out first.
+    waits_for: Option<u32> = .None
+    random: Option<u64> = .None
+    reads_left: u64 = MOST_READS
+    all_reads_left: u64 = MOST_READS_IN_ALL
+    text_left: u64 = MOST_TEXT
+    is_spent: bool = false
+    spent_errors: u64 = 0
+    unsupported: u64 = 0
+    missing: Vec<str> = []
+    uses_other_book: bool = false
+    new_texts: Vec<str> = []
+    given: Vec<bloodsheet.model.Value> = []
+    given_args: Vec<u32> = []
+    bindings: Vec<Binding> = []
+    lambdas: Vec<Lambda> = []
+    lambda_depth: u64 = 0
+    open_names: Vec<(u64, u32)> = []
+    name_values: Vec<NameValue> = []
+    /// Formats TEXT has been given, by their codes.
+    formats: std.Map<str, bloodsheet.format.Format> = std.Map.new()
+}
+
+/// Forgets everything about the last formula.
+fn Calc.restart(mut c: Calc, sheet: u32, at: bloodsheet.model.CellRef) {
+    c.sheet = sheet
+    c.at = .Some(at)
+    c.block_depth = 0
+    c.waits_for = .None
+    c.random = .None
+    c.reads_left = MOST_READS
+    c.text_left = MOST_TEXT
+    c.is_spent = false
+    c.spent_errors = 0
+    c.unsupported = 0
+    c.missing.clear()
+    c.uses_other_book = false
+    c.new_texts.clear()
+    c.given.clear()
+    c.given_args.clear()
+    c.bindings.clear()
+    c.lambdas.clear()
+    c.lambda_depth = 0
+    c.open_names.clear()
+    c.name_values.clear()
+}
+
+fn Calc.note_spent(mut c: Calc) {
+    c.is_spent = true
+    c.spent_errors += 1
+}
+
+/// Counts `cells` more reads. False when there have been too many.
+fn Calc.spend(mut c: Calc, cells: u64) -> bool {
+    if cells > c.reads_left || cells > c.all_reads_left {
+        c.note_spent()
+        return false
+    }
+    c.reads_left -= cells
+    c.all_reads_left -= cells
+    true
+}
+
+fn Calc.must_spend(mut c: Calc, cells: u64) fails { Wrong } { if !c.spend(cells) { fail Wrong { kind: .Num } } }
+
+const STEPS_PER_READ: u64 = 16
+
+/// Counts work that is cheaper than reading cells.
+fn Calc.must_step(mut c: Calc, steps: u64) fails { Wrong } { c.must_spend(steps / STEPS_PER_READ)? }
+
+fn Calc.must_go_on(mut c: Calc) fails { Wrong } {
+    if c.is_spent {
+        c.note_spent()
+        fail Wrong { kind: .Num }
+    }
+}
+
+fn Calc.spend_text(mut c: Calc, bytes: u64) -> bool {
+    if bytes > c.text_left {
+        c.note_spent()
+        return false
+    }
+    c.text_left -= bytes
+    true
+}
+
+/// `text` as the value of a cell.
+fn Calc.text_value(mut c: Calc, move text: str) -> bloodsheet.model.Value {
+    if text.len() > LONGEST_CELL_TEXT && std.text.char_count(text) > LONGEST_CELL_TEXT { return wrong(.Value) }
+    if !c.spend_text(text.len()) { return wrong(.Num) }
+    c.new_texts.push(text)
+    .Text { id: FIRST_NEW_TEXT + c.new_texts.len().to_u32() - 1 }
+}
+
+fn Calc.words(c: Calc, id: u32) -> view str {
+    if id >= FIRST_NEW_TEXT { c.new_texts[(id - FIRST_NEW_TEXT).to_u64()] } else { c.book.texts[id.to_u64()] }
+}
+
+/// The node or given value at place `i` among `args`.
+fn Calc.arg(c: Calc, args: Args, i: u32) -> u32 {
+    if args.first >= FIRST_GIVEN { c.given_args[(args.first - FIRST_GIVEN + i).to_u64()] } else { c.script.args[(args.first + i).to_u64()] }
+}
+
+fn Calc.node(c: Calc, place: u32) -> Node { c.script.nodes[place.to_u64()] }
+
+/// The given value `place` stands for.
+fn Calc.given_at(c: Calc, place: u32) -> bloodsheet.model.Value { c.given[(place - FIRST_GIVEN).to_u64()] }
+
+fn is_given(place: u32) -> bool { place >= FIRST_GIVEN }
+
+/// Puts a value where an argument is expected.
+fn Calc.give(mut c: Calc, value: bloodsheet.model.Value) -> u32 {
+    c.given.push(value)
+    FIRST_GIVEN + c.given.len().to_u32() - 1
+}
+
+/// Arguments put together while a formula is worked out.
+fn Calc.give_args(mut c: Calc, places: Vec<u32>) -> Args {
+    let first = FIRST_GIVEN + c.given_args.len().to_u32()
+    for place in places { c.given_args.push(place) }
+    Args { first, count: places.len().to_u32() }
+}
+
+/// Whether an argument was left out between commas.
+fn Calc.is_omitted(c: Calc, args: Args, i: u32) -> bool {
+    let place = c.arg(args, i)
+    if is_given(place) { return c.given_at(place) is .Empty }
+    c.node(place) is .Omitted
+}
+
+/// Whether there is an argument `i` that isn't left out.
+fn Calc.has(c: Calc, args: Args, i: u32) -> bool { i < args.count && !c.is_omitted(args, i) }
+
+const PLACE_BITS: u32 = 14
+
+/// A cell's place on its sheet as one number.
+fn place_key(sheet: u32, row: u32, col: u32) -> u64 { (sheet.to_u64() << 40) | (row.to_u64() << PLACE_BITS) | col.to_u64() }
+
+/// Marks the formula behind a cell as one to wait for, unless it is done.
+fn Calc.check_done(mut c: Calc, formula: u32) {
+    let cell = c.cells[formula.to_u64()]
+    if cell.progress != .Done {
+        if c.waits_for is .None {
+            c.waits_for = .Some(formula)
+            // Nothing worked out from here on counts, so it may as well end soon.
+            c.reads_left = 0
+        }
+        return
+    }
+    if cell.missing.len() > 0 && formula != c.current { c.note_missing(formula) }
+}
+
+fn Calc.note_missing(mut c: Calc, formula: u32) {
+    for name in c.cells[formula.to_u64()].missing { add_name(mut c.missing, name.clone()) }
+}
+
+fn add_name(mut names: Vec<str>, move name: str) {
+    for known in names { if known == name { return } }
+    names.push(name)
+}
+
+/// The value of a cell, without counting it as read.
+fn Calc.peek(mut c: Calc, sheet: u32, row: u32, col: u32) -> bloodsheet.model.Value {
+    let found = c.book.sheets[sheet.to_u64()].cell(row, col)
+    if found is .Some(cell) && cell.formula is .Some(formula) { c.check_done(formula) }
+    else if c.filled_by.len() > 0 && c.filled_by.get_cloned(place_key(sheet, row, col)) is .Some(formula) && formula != c.current { c.check_done(formula) }
+    if found is .Some(cell) { cell.value } else { .Empty }
+}
+
+/// The value of a cell.
+fn Calc.read(mut c: Calc, sheet: u32, row: u32, col: u32) -> bloodsheet.model.Value {
+    if !c.spend(1) { return wrong(.Num) }
+    c.peek(sheet, row, col)
+}
+
+/// Whole columns and rows only reach as far as the sheet is used.
+fn Calc.bounded(c: Calc, area: Area) -> Area {
+    let (rows, cols) = c.used[area.sheet.to_u64()]
+    let own = area
+    if own.rows >= bloodsheet.model.MAX_ROWS.to_u64() { own.rows = left_after(rows, own.row) }
+    if own.cols >= bloodsheet.model.MAX_COLS.to_u64() { own.cols = left_after(cols, own.col) }
+    own
+}
+
+fn left_after(count: u32, start: u32) -> u64 { if count > start + 1 { (count - start).to_u64() } else { 1 } }
+
+/// Goes over the cells of an area that are there, row by row.
+@derive(Copy)
+struct Walk {
+    area: Area
+    at: u64 = 0
+    end: u64 = 0
+    cell: u64 = 0
+    is_in_row: bool = false
+}
+
+/// Starts at the top of `area`, having counted all its cells as read.
+fn Calc.walk(mut c: Calc, area: Area) -> Walk fails { Wrong } {
+    let own = c.bounded(area)
+    c.must_spend(own.count())?
+    let sheet = c.book.sheets[own.sheet.to_u64()]
+    let start = sheet.first_row_from(own.row)
+    c.wait_for_fills(own)
+    Walk { area: own, at: start, end: sheet.rows.len() }
+}
+
+/// Cells an array formula is going to fill may not be there yet.
+fn Calc.wait_for_fills(mut c: Calc, area: Area) {
+    if c.filled_by.len() == 0 { return }
+    for formula in c.array_cells(area) { if formula != c.current { c.check_done(formula) } }
+}
+
+/// The array formulas that fill some of an area.
+fn Calc.array_cells(c: Calc, area: Area) -> Vec<u32> {
+    let formulas: Vec<u32> = []
+    for fill in c.fills[area.sheet.to_u64()] { if fill.area.overlaps(area) { formulas.push(fill.formula) } }
+    formulas
+}
+
+/// Where a cell is within the area, and what it holds.
+@derive(Copy)
+struct Found {
+    row: u64
+    col: u64
+    value: bloodsheet.model.Value
+    formula: Option<u32>
+}
+
+fn Walk.next(mut w: Walk, mut c: Calc) -> Option<Found> {
+    let last_row = w.area.last_row()
+    let last_col = w.area.last_col()
+    while w.at < w.end {
+        let row = c.book.sheets[w.area.sheet.to_u64()].rows[w.at]
+        if row.row > last_row { return .None }
+        if !w.is_in_row {
+            w.cell = row.first_cell_from(w.area.col)
+            w.is_in_row = true
+        }
+        if w.cell < row.cells.len() && row.cells[w.cell].col <= last_col {
+            let cell = row.cells[w.cell]
+            let place = (row.row - w.area.row).to_u64()
+            w.cell += 1
+            if cell.formula is .Some(formula) { c.check_done(formula) }
+            if cell.value is .Empty { continue }
+            return .Some(Found { row: place, col: (cell.col - w.area.col).to_u64(), value: cell.value, formula: cell.formula })
+        }
+        w.is_in_row = false
+        w.at += 1
+    }
+    .None
+}
+
+/// All the cells of an area, with empty ones where there are none.
+fn Calc.area_values(mut c: Calc, area: Area) -> Vec<bloodsheet.model.Value> fails { Wrong } {
+    let walk = c.walk(area)?
+    let cols = walk.area.cols
+    let values = std.Vec.filled(walk.area.count(), bloodsheet.model.Value.Empty)
+    while walk.next(mut c) is .Some(found) { values[found.row * cols + found.col] = found.value }
+    values
+}
+
+fn Calc.area_answer(mut c: Calc, area: Area) -> Answer {
+    let own = c.bounded(area)
+    try {
+        let _ = checked_size(own.rows, own.cols)?
+        block_answer(own.rows, own.cols, c.area_values(own)?)
+    } catch { Wrong { kind } => one(wrong(kind)) }
+}
+
+const RANDOM_STEP: u64 = 0x9E37_79B9_7F4A_7C15
+const RANDOM_FIRST: u64 = 0xBF58_476D_1CE4_E5B9
+const RANDOM_SECOND: u64 = 0x94D0_49BB_1331_11EB
+const FRACTION_BITS: u32 = 11
+const FRACTION_END: f64 = 9_007_199_254_740_992.0
+
+fn mixed_bits(state: u64) -> u64 {
+    let z = state
+    z = (z ^ (z >> 30)).wrapping_mul(RANDOM_FIRST)
+    z = (z ^ (z >> 27)).wrapping_mul(RANDOM_SECOND)
+    z ^ (z >> 31)
+}
+
+/// A number from 0 up to but not including 1.
+fn Calc.next_random(mut c: Calc) -> f64 {
+    let seed = (c.random ?? c.cell_seed()).wrapping_add(RANDOM_STEP)
+    c.random = .Some(seed)
+    (mixed_bits(seed) >> FRACTION_BITS).to_f64() / FRACTION_END
+}
+
+/// Each cell draws its own numbers from the workbook's seed.
+fn Calc.cell_seed(c: Calc) -> u64 {
+    let at = c.at ?? bloodsheet.model.CellRef { row: 0, col: 0 }
+    let first = mixed_bits((((c.seed ?? 0).to_u64() << 32) | c.sheet.to_u64()).wrapping_add(RANDOM_STEP))
+    mixed_bits((first ^ ((at.row.to_u64() << 32) | at.col.to_u64())).wrapping_add(RANDOM_STEP))
+}

@@ -1,0 +1,302 @@
+/// Arithmetic, trigonometry and units.
+namespace bloodsheet.calc
+
+const PI: f64 = 3.141592653589793
+
+/// The number a function with a single argument is given.
+fn Calc.only_number(mut c: Calc, args: Args) -> f64 fails { Wrong } {
+    check_count(args, 1, 1)?
+    c.number(args, 0)?
+}
+
+/// Two numbers, for a function that takes just those.
+fn Calc.two_numbers(mut c: Calc, args: Args) -> (f64, f64) fails { Wrong } {
+    check_count(args, 2, 2)?
+    let first = c.number(args, 0)?
+    (first, c.number(args, 1)?)
+}
+
+fn sign_of(x: f64) -> f64 { if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 } }
+
+fn Calc.square_root(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let x = c.only_number(args)?
+    if x < 0.0 { wrong(.Num) } else { num(x.sqrt()) }
+}
+
+fn Calc.positive_number(mut c: Calc, args: Args) -> f64 fails { Wrong } {
+    let x = c.only_number(args)?
+    if x <= 0.0 { fail Wrong { kind: .Num } }
+    x
+}
+
+fn Calc.log(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 2)?
+    let base = if args.count == 2 { c.number(args, 1)? } else { 10.0 }
+    let x = c.number(args, 0)?
+    if x <= 0.0 || base <= 0.0 || base == 1.0 { fail Wrong { kind: .Num } }
+    num(bloodsheet.maths.ln(x) / bloodsheet.maths.ln(base))
+}
+
+fn Calc.power(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let (base, exponent) = c.two_numbers(args)?
+    raised(base, exponent)
+}
+
+const LARGEST_QUOTIENT: f64 = 1_125_900_000_000.0
+
+fn Calc.modulo(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let (n, d) = c.two_numbers(args)?
+    if d == 0.0 { fail Wrong { kind: .Div0 } }
+    if (n / d).abs() >= LARGEST_QUOTIENT { fail Wrong { kind: .Num } }
+    num(n - d * (n / d).floor())
+}
+
+fn Calc.quotient(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let (n, d) = c.two_numbers(args)?
+    if d == 0.0 { fail Wrong { kind: .Div0 } }
+    num((n / d).trunc())
+}
+
+fn Calc.angle_of(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let (x, y) = c.two_numbers(args)?
+    if x == 0.0 && y == 0.0 { fail Wrong { kind: .Div0 } }
+    num(bloodsheet.maths.atan2(y, x))
+}
+
+fn Calc.random_between(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let (bottom, top) = c.two_numbers(args)?
+    if bottom > top { fail Wrong { kind: .Num } }
+    let least = bottom.ceil()
+    let most = top.floor()
+    if most < least { return num(least) }
+    num(least + std.f64.min((c.next_random() * (most - least + 1.0)).floor(), most - least))
+}
+
+const WHOLE_LIMIT: f64 = 9_007_199_254_740_992.0
+
+/// Whole numbers of 0 or more, for GCD and LCM.
+fn Calc.whole_numbers(mut c: Calc, args: Args) -> Vec<u64> fails { Wrong } {
+    if args.count == 0 { fail Wrong { kind: .Value } }
+    let numbers: Vec<u64> = []
+    for i in 0..args.count {
+        let (values, is_found) = c.argument_values(c.arg(args, i))?
+        for value in values {
+            let x: f64 = match value {
+                .Number { value } => value
+                .Empty => 0.0
+                .Error { kind } => fail Wrong { kind }
+                .Bool { .. } => fail Wrong { kind: .Value }
+                .Text { .. } => {
+                    if is_found { fail Wrong { kind: .Value } }
+                    c.number_of(value)?
+                }
+            }
+            if !(x >= 0.0 && x < WHOLE_LIMIT) { fail Wrong { kind: .Num } }
+            numbers.push(x.trunc().to_u64())
+        }
+    }
+    numbers
+}
+
+fn common_divisor(a: u64, b: u64) -> u64 {
+    let left = a
+    let right_side = b
+    while right_side != 0 {
+        let rest = left % right_side
+        left = right_side
+        right_side = rest
+    }
+    left
+}
+
+fn Calc.greatest_divisor(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let divisor: u64 = 0
+    for number in c.whole_numbers(args)? { divisor = common_divisor(divisor, number) }
+    count(divisor)
+}
+
+fn Calc.least_multiple(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let numbers = c.whole_numbers(args)?
+    if numbers.len() == 0 || numbers.contains(0) { return count(0) }
+    let multiple: u64 = 1
+    for number in numbers {
+        let factor = multiple / common_divisor(multiple, number)
+        if factor.to_f64() * number.to_f64() >= WHOLE_LIMIT { fail Wrong { kind: .Num } }
+        multiple = factor * number
+    }
+    count(multiple)
+}
+
+const LARGEST_FACTORIAL: f64 = 170.0
+
+fn Calc.factorial_of(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let x = c.only_number(args)?
+    if x < 0.0 || x.trunc() > LARGEST_FACTORIAL { fail Wrong { kind: .Num } }
+    num(factorial(x.to_u64()))
+}
+
+fn Calc.combinations(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let (n, k) = c.two_numbers(args)?
+    if n < 0.0 || k < 0.0 || n.trunc() < k.trunc() { fail Wrong { kind: .Num } }
+    num(choose_count(n.trunc(), k.trunc())?)
+}
+
+/// How many ways there are to pick `k` of `n` things.
+fn choose_count(n: f64, k: f64) -> f64 fails { Wrong } {
+    let picks = std.f64.min(k, n - k)
+    let result: f64 = 1.0
+    let i: f64 = 1.0
+    while i <= picks {
+        let factor = n - picks + i
+        let product = result * factor
+        if product < WHOLE_LIMIT { result = std.f64.round(product / i) } else { result = if product.is_finite() { product / i } else { result / i * factor } }
+        if !result.is_finite() { fail Wrong { kind: .Num } }
+        i += 1.0
+    }
+    std.f64.round(result)
+}
+
+fn sum_of_squares(numbers: Vec<f64>) -> f64 {
+    let sum: f64 = -0.0
+    for x in numbers { sum += x * x }
+    sum
+}
+
+/// Numbers of a range that may hold nothing else, for SERIESSUM.
+fn Calc.strict_numbers(mut c: Calc, place: u32) -> Vec<f64> fails { Wrong } {
+    let numbers: Vec<f64> = []
+    let is_area = c.area_at(place) is .Some(_)
+    let values: Vec<bloodsheet.model.Value> = if c.area_at(place) is .Some(area) { c.area_values(area)? } else { [c.evaluate(place)] }
+    for value in values {
+        match value {
+            .Number { value } => numbers.push(value)
+            .Error { kind } => fail Wrong { kind }
+            .Empty => { if !is_area { fail Wrong { kind: .Value } } }
+            .Text { .. } | .Bool { .. } => fail Wrong { kind: .Value }
+        }
+    }
+    numbers
+}
+
+fn Calc.number_but_truth(mut c: Calc, args: Args, i: u32) -> f64 fails { Wrong } {
+    let value = c.value(args, i)
+    if value is .Bool { .. } { fail Wrong { kind: .Value } }
+    c.number_of(value)?
+}
+
+fn Calc.series_sum(mut c: Calc, args: Args, takes_constants: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 4, 4)?
+    let x = c.number_but_truth(args, 0)?
+    let first = c.number_but_truth(args, 1)?
+    let step = c.number_but_truth(args, 2)?
+    let sum: f64 = 0.0
+    let factors = if takes_constants && c.node(c.arg(args, 3)) is .Constant { .. } { c.constant_numbers(c.arg(args, 3))? } else { c.strict_numbers(c.arg(args, 3))? }
+    for i in 0..factors.len() {
+        let power = first + i.to_f64() * step
+        if x == 0.0 && power == 0.0 { fail Wrong { kind: .Num } }
+        sum += factors[i] * bloodsheet.maths.pow(x, power)
+    }
+    num(sum)
+}
+
+@derive(Copy, Eq)
+enum Measure {
+    Length
+    Weight
+    Time
+    Volume
+    Temperature
+}
+
+/// What a unit measures and how many basic units it is.
+const UNITS: [(str, Measure, f64); 40] = [
+    ("m", Measure.Length, 1.0)
+    ("mi", Measure.Length, 1609.344)
+    ("Nmi", Measure.Length, 1852.0)
+    ("in", Measure.Length, 0.0254)
+    ("ft", Measure.Length, 0.3048)
+    ("yd", Measure.Length, 0.9144)
+    ("ang", Measure.Length, 1e-10)
+    ("Pica", Measure.Length, 0.00035277777777777776)
+    ("Picapt", Measure.Length, 0.00035277777777777776)
+    ("pica", Measure.Length, 0.004233333333333333)
+    ("g", Measure.Weight, 1.0)
+    ("sg", Measure.Weight, 14593.903)
+    ("lbm", Measure.Weight, 453.59237)
+    ("u", Measure.Weight, 1.660538782e-24)
+    ("ozm", Measure.Weight, 28.349523125)
+    ("sec", Measure.Time, 1.0)
+    ("s", Measure.Time, 1.0)
+    ("mn", Measure.Time, 60.0)
+    ("min", Measure.Time, 60.0)
+    ("hr", Measure.Time, 3600.0)
+    ("day", Measure.Time, 86400.0)
+    ("d", Measure.Time, 86400.0)
+    ("yr", Measure.Time, 31557600.0)
+    ("l", Measure.Volume, 1.0)
+    ("L", Measure.Volume, 1.0)
+    ("lt", Measure.Volume, 1.0)
+    ("tsp", Measure.Volume, 0.00492892159375)
+    ("tbs", Measure.Volume, 0.01478676478125)
+    ("oz", Measure.Volume, 0.0295735295625)
+    ("cup", Measure.Volume, 0.2365882365)
+    ("pt", Measure.Volume, 0.473176473)
+    ("us_pt", Measure.Volume, 0.473176473)
+    ("qt", Measure.Volume, 0.946352946)
+    ("gal", Measure.Volume, 3.785411784)
+    ("C", Measure.Temperature, 1.0)
+    ("cel", Measure.Temperature, 1.0)
+    ("F", Measure.Temperature, 1.0)
+    ("fah", Measure.Temperature, 1.0)
+    ("K", Measure.Temperature, 1.0)
+    ("kel", Measure.Temperature, 1.0)
+]
+
+const UNIT_PREFIXES: str = "YZEPTGMkhedcmunpfazy"
+const UNIT_SCALES: [f64; 20] = [1e24, 1e21, 1e18, 1e15, 1e12, 1e9, 1e6, 1e3, 1e2, 1e1, 1e-1, 1e-2, 1e-3, 1e-6, 1e-9, 1e-12, 1e-15, 1e-18, 1e-21, 1e-24]
+
+fn plain_unit(name: str) -> Option<(Measure, f64)> {
+    for (known, measure, scale) in UNITS { if known == name { return .Some((measure, scale)) } }
+    .None
+}
+
+fn unit_of(name: str) -> Option<(Measure, f64)> {
+    if plain_unit(name) is .Some(unit) { return .Some(unit) }
+    if name.len() < 2 || !std.text.is_ascii_alpha(name.byte(0)) { return .None }
+    let rest = name[1..].clone()
+    let (measure, scale) = plain_unit(rest)?
+    if measure == .Temperature || rest == "Picapt" { return .None }
+    let place = UNIT_PREFIXES.find(name[0..1].clone()) ?? return .None
+    .Some((measure, scale * UNIT_SCALES[place]))
+}
+
+const FREEZING_FAHRENHEIT: f64 = 32.0
+const FREEZING_KELVIN: f64 = 273.15
+
+fn to_celsius(unit: str, degrees: f64) -> f64 {
+    match unit {
+        "F" | "fah" => (degrees - FREEZING_FAHRENHEIT) * 5.0 / 9.0
+        "K" | "kel" => degrees - FREEZING_KELVIN
+        _ => degrees
+    }
+}
+
+fn from_celsius(unit: str, degrees: f64) -> f64 {
+    match unit {
+        "F" | "fah" => degrees * 9.0 / 5.0 + FREEZING_FAHRENHEIT
+        "K" | "kel" => degrees + FREEZING_KELVIN
+        _ => degrees
+    }
+}
+
+fn Calc.convert(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 3)?
+    let value = c.number(args, 0)?
+    let from = c.text(args, 1)?
+    let to = c.text(args, 2)?
+    let (measure, from_scale) = unit_of(from) ?? fail Wrong { kind: .NotAvailable }
+    let (other, to_scale) = unit_of(to) ?? fail Wrong { kind: .NotAvailable }
+    if measure != other { fail Wrong { kind: .NotAvailable } }
+    if measure == .Temperature { return num(from_celsius(to, to_celsius(from, value))) }
+    num(value * from_scale / to_scale)
+}
