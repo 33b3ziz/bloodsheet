@@ -28,7 +28,7 @@ const imports = {
 export function font_preflight(bytes) {
   const size = Math.max(bytes.length, 1)
   const start = engine.blood_alloc(size, ALIGNMENT) >>> 0
-  if (start === 0) throw new RangeError('out of memory')
+  if (start === 0) throw new WebAssembly.RuntimeError('out of memory')
   new Uint8Array(engine.memory.buffer, start, bytes.length).set(bytes)
   engine.bloodsheet_needed_fonts(start, bytes.length)
   engine.blood_free(start, size)

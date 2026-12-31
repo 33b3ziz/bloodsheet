@@ -1,11 +1,9 @@
 # Bloodsheet
 
 An engine for Excel workbooks (`.xlsx`), written in [Blood](https://github.com/anomalyco/blood). It is a port of
-[`@betteroffice/xlsx`](https://github.com/openooxml/betteroffice) and is meant to end up with the
-same features and the same API.
-
-**This is unfinished.** So far it opens workbooks, calculates
-their formulas, changes cells and how they look, and saves them.
+[`@betteroffice/xlsx`](https://github.com/openooxml/betteroffice) 0.8.1 with the same features and
+the same API: it opens workbooks, calculates their formulas, draws them, changes them, alone or
+together with others, and saves them.
 
 | Part | State |
 | --- | --- |
@@ -34,7 +32,10 @@ their formulas, changes cells and how they look, and saves them.
 | Working together on one workbook, over updates that Yjs and the original understand | done, every byte checked against the original |
 | Shared documents that earlier releases of the original wrote | done, tried with those of 0.0.8 to 0.8.0 |
 | WebAssembly build with the original's JavaScript calls | works, checked with the original's own tests |
-| The JavaScript package around it | not started |
+| The JavaScript package around it | done: the original's own TypeScript around this engine, see [below](#the-package) |
+
+Not ported is what the original has in its Rust code but not in its package: dividing sheets into
+printed pages with their headers and footers, and drawing PNG files without a browser.
 
 ## Building
 
@@ -68,6 +69,17 @@ build/bloodsheet cells book.xlsx      # keeps the results in the file, unless so
 build/bloodsheet looks book.xlsx      # styles, merges, names and so on, as JSON
 build/bloodsheet edit book.xlsx steps.json changed.xlsx
 build/bloodsheet api book.xlsx calls.json   # answers the original's JSON calls
+```
+
+## The package
+
+`npm/build.mjs` makes a package that takes the place of `@betteroffice/xlsx`. It fetches the
+original's TypeScript in the state this engine is checked against, puts both WebAssembly modules
+into it, and builds it as the original does. The package isn't published.
+
+```sh
+node npm/build.mjs        # after the two WebAssembly builds above; makes build/package
+npm install ./build/package
 ```
 
 ## Checking against the original
@@ -119,8 +131,9 @@ GENERATED=THEIRS WASM=bloodsheet.wasm node parity/shared.mjs /tmp/ours 1 25 /tmp
 # Documents of an earlier release, installed anywhere with npm
 GENERATED=THEIRS WASM=bloodsheet.wasm node parity/older.mjs /tmp/ours OLD/node_modules/@betteroffice/xlsx/dist /tmp/books/*.xlsx
 
-# How long both take
+# How long both take: this program against the original, then package against package, with memory
 node parity/speed.mjs build/bloodsheet /tmp/speed 20000
+node parity/benchmark.mjs build/package/dist $REFERENCE/node_modules/@betteroffice/xlsx/dist /tmp/speed/*.xlsx
 ```
 
 ### Where it differs on purpose

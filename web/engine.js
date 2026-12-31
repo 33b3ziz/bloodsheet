@@ -93,8 +93,9 @@ function lend(buffers, use) {
     for (const bytes of buffers) {
       const start = engine.blood_alloc(Math.max(bytes.length, 1), ALIGNMENT) >>> 0
       if (start === 0) {
-        lastFailedSize = bytes.length
-        throw new RangeError('out of memory')
+        lastFailedSize = Math.max(bytes.length, UNKNOWN_SIZE)
+        // The package tells failures of the engine from refusals by this kind of error.
+        throw new WebAssembly.RuntimeError('out of memory')
       }
       places.push(start, bytes.length)
       new Uint8Array(engine.memory.buffer, start, bytes.length).set(bytes)
