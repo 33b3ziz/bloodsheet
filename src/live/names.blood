@@ -27,6 +27,12 @@ const STYLES: str = "styles"
 
 /// The layout everyone starts with, before it is raised to the one that is used.
 const FIRST_LAYOUT: f64 = 6.0
+const FIRST_LAYOUT_NUMBER: u32 = 6
+/// The oldest layout that can still be read, and those that brought frozen panes, links and charts.
+const OLDEST_LAYOUT: u32 = 3
+const PANES_LAYOUT: u32 = 4
+const LINKS_LAYOUT: u32 = 5
+const CHARTS_LAYOUT: u32 = 6
 const USUAL_LAYOUT: f64 = 7.0
 /// The layout of workbooks with codes of their own for built-in number formats.
 const FORMATS_LAYOUT: f64 = 8.0

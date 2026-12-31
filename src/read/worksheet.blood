@@ -39,6 +39,7 @@ struct OpenCell {
 }
 
 struct SheetReader {
+    eyes: Eyes
     sheet: bloodsheet.model.Sheet
     /// The row read last, if any, and the column the next cell without an address goes to.
     row: Option<u32> = .None
@@ -63,8 +64,8 @@ struct SheetReader {
 }
 
 /// Reads a sheet into `book`, whose shared strings and styles are already there.
-fn read_worksheet(part: [u8], move name: str, relations: std.BTreeMap<str, Relation>, mut book: bloodsheet.model.Workbook) -> bloodsheet.model.Sheet fails { BadWorkbook } {
-    let s = SheetReader { sheet: bloodsheet.model.Sheet { name } }
+fn read_worksheet(part: [u8], move name: str, relations: std.BTreeMap<str, Relation>, eyes: Eyes, mut book: bloodsheet.model.Workbook) -> bloodsheet.model.Sheet fails { BadWorkbook } {
+    let s = SheetReader { eyes, sheet: bloodsheet.model.Sheet { name } }
     let shared_texts = book.texts.len()
     let r = Reader.over(part)
     loop {
@@ -95,7 +96,7 @@ fn SheetReader.start_row(mut s: SheetReader, r: Reader) fails { BadWorkbook } {
     s.col = 0
     if r.flag("customFormat", false) { s.sheet.row_styles.insert(row, r.whole("s") ?? 0) }
     let height: Option<f64> = if r.number("ht") is .Some(own) { .Some(std.f64.min(own, TALLEST_ROW)) } else { .None }
-    if r.flag("hidden", false) {
+    if r.flag("hidden", false) && !s.eyes.has_old_sizes {
         s.sheet.row_heights.insert(row, 0.0)
         if height is .Some(own) && own > 0.0 { s.sheet.hidden_row_heights.insert(row, own) }
     } else if height is .Some(own) { s.sheet.row_heights.insert(row, own) }
@@ -168,7 +169,7 @@ fn within(size: Option<f64>, most: f64) -> Option<f64> {
 }
 
 fn SheetReader.read_column(mut s: SheetReader, r: Reader) fails { BadWorkbook } {
-    let is_hidden = r.flag("hidden", false)
+    let is_hidden = r.flag("hidden", false) && !s.eyes.has_old_sizes
     let width = r.number("width")
     let first = std.num.clamp(r.whole("min") ?? 1, 1, bloodsheet.model.MAX_COLS)
     let last = std.num.clamp(r.whole("max") ?? first, first, bloodsheet.model.MAX_COLS)
@@ -177,7 +178,7 @@ fn SheetReader.read_column(mut s: SheetReader, r: Reader) fails { BadWorkbook } 
         s.sheet.col_styles.push(bloodsheet.model.ColumnStyle { first: first - 1, last: last - 1, style })
     }
     if width is .None && !is_hidden { return }
-    let own = std.f64.clamp(width ?? 0.0, 0.0, WIDEST_COLUMN)
+    let own = if s.eyes.has_old_sizes { width ?? 0.0 } else { std.f64.clamp(width ?? 0.0, 0.0, WIDEST_COLUMN) }
     for col in first - 1..last {
         s.sheet.col_widths.insert(col, if is_hidden { 0.0 } else { own })
         if is_hidden && own > 0.0 { s.sheet.hidden_col_widths.insert(col, own) } else { let _ = s.sheet.hidden_col_widths.remove(col) }

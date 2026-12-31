@@ -226,12 +226,11 @@ fn last_place<T>(list: Vec<T>) -> Option<u32> { .Some(list.len().to_u32() - 1) }
 /// Cells without a style take that of their row or column, unless they are given the first one.
 fn pinned(inherited: Option<u32>) -> Option<u32> { if (inherited ?? 0) != 0 { .Some(0) } else { .None } }
 
-const FIRST_OWN_FORMAT: u32 = 164
 
 /// The number of a format code, after adding it if the workbook doesn't have it.
 fn format_place(mut styles: bloodsheet.model.Styles, code: str) -> u32 {
-    for format in styles.formats { if format.id >= FIRST_OWN_FORMAT && format.code == code && styles.own_code(format.id) == .Some(code.clone()) { return format.id } }
-    let next = FIRST_OWN_FORMAT
+    for format in styles.formats { if format.id >= bloodsheet.model.FIRST_OWN_FORMAT && format.code == code && styles.own_code(format.id) == .Some(code.clone()) { return format.id } }
+    let next = bloodsheet.model.FIRST_OWN_FORMAT
     while styles.has_format(next) { next += 1 }
     styles.formats.push(bloodsheet.model.NumberFormat { id: next, code: code.clone() })
     next

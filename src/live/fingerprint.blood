@@ -1,13 +1,10 @@
 /// What tells whether two people opened the same workbook.
 namespace bloodsheet.live
 
-const FACETS: str = "xf-facets"
-const PATTERNS: str = "-pattern-fills"
-const DEFAULTS: str = "-style-defaults"
-const DOMAIN: str = "betteroffice-xlsx-yrs-v7-"
+const DOMAIN: str = "betteroffice-xlsx-yrs-v"
+const DOMAIN_NOW: u32 = 7
 /// What a workbook with codes of its own for built-in number formats is hashed under once more.
 const FORMATS_DOMAIN: str = "betteroffice-xlsx-yrs-v8-number-formats"
-const FIRST_OWN_FORMAT: u32 = 164
 /// The largest number JavaScript can tell from the next.
 pub const LARGEST_CLIENT: u64 = 9_007_199_254_740_991
 const CLIENT_BYTES: u64 = 8
@@ -102,7 +99,7 @@ fn Hasher.pane(mut h: Hasher, pane: Option<bloodsheet.model.FrozenPane>) {
 
 /// Rows and columns with styles of their own, if any sheet has some.
 @derive(Copy)
-struct Defaults { has_cols: bool, has_rows: bool }
+struct Defaults { has_cols: bool = false, has_rows: bool = false }
 
 fn Defaults.of(book: bloodsheet.model.Workbook) -> Defaults {
     let found = Defaults { has_cols: false, has_rows: false }
@@ -113,7 +110,38 @@ fn Defaults.of(book: bloodsheet.model.Workbook) -> Defaults {
     found
 }
 
-fn Hasher.sheet(mut h: Hasher, sheet: bloodsheet.model.Sheet, book: bloodsheet.model.Workbook, defaults: Defaults) {
+/// What of the styles goes into a fingerprint, which its text starts with.
+@derive(Copy, Eq)
+struct Reading {
+    /// Everything a style can say.
+    has_facets: bool = false
+    /// Patterns and newer lines, as opposed to what they were taken for before.
+    has_patterns: bool = false
+    /// Styles of rows and columns.
+    has_defaults: bool = false
+}
+
+fn Reading.name(reading: Reading) -> str {
+    let parts: Vec<str> = []
+    if reading.has_facets { parts.push("xf-facets") }
+    if reading.has_patterns { parts.push("pattern-fills") }
+    if reading.has_defaults { parts.push("style-defaults") }
+    std.text.join(parts, "-")
+}
+
+fn Reading.tag(reading: Reading) -> str { if reading == (Reading {}) { "" } else { "${reading.name()}:" } }
+
+/// What a fingerprint is made from.
+struct Recipe {
+    /// The start of what is hashed, and that of the text.
+    domain: str
+    tag: str
+    layout: u32 = FIRST_LAYOUT_NUMBER
+    has_names: bool = true
+    defaults: Defaults = Defaults {}
+}
+
+fn Hasher.sheet(mut h: Hasher, sheet: bloodsheet.model.Sheet, book: bloodsheet.model.Workbook, recipe: Recipe) {
     h.text(sheet.name)
     h.cells(sheet, book)
     h.long(sheet.merges.len())
@@ -123,24 +151,26 @@ fn Hasher.sheet(mut h: Hasher, sheet: bloodsheet.model.Sheet, book: bloodsheet.m
     }
     h.sizes(sheet.col_widths)
     h.sizes(sheet.row_heights)
-    h.pane(sheet.frozen)
-    h.text(links_json(sheet.hyperlinks))
-    h.text(charts_json(sheet.charts))
-    if defaults.has_cols { h.text(column_styles_json(sheet.col_styles)) }
-    if defaults.has_rows { h.text(row_styles_json(sheet.row_styles)) }
+    if recipe.layout >= PANES_LAYOUT { h.pane(sheet.frozen) }
+    if recipe.layout >= LINKS_LAYOUT { h.text(links_json(sheet.hyperlinks)) }
+    if recipe.layout >= CHARTS_LAYOUT { h.text(charts_json(sheet.charts)) }
+    if recipe.defaults.has_cols { h.text(column_styles_json(sheet.col_styles)) }
+    if recipe.defaults.has_rows { h.text(row_styles_json(sheet.row_styles)) }
 }
 
-fn frame_json(book: bloodsheet.model.Workbook) -> str {
+fn frame_json(book: bloodsheet.model.Workbook, styles: bloodsheet.model.Styles, has_names: bool) -> str {
     let json = bloodsheet.api.JsonWriter {}
     json.open('[')
     json.text(if book.date_system == .From1904 { "V1904" } else { "V1900" })
-    json.open('[')
-    for name in book.names { put_name(mut json, name) }
-    json.close(']')
+    if has_names {
+        json.open('[')
+        for name in book.names { put_name(mut json, name) }
+        json.close(']')
+    }
     json.open('[')
     for i in 0..book.shared_texts { json.text(book.texts[i]) }
     json.close(']')
-    put_styles(mut json, book.styles)
+    put_styles(mut json, styles)
     json.close(']')
     json.text_of()
 }
@@ -162,15 +192,14 @@ fn has_newer_looks(styles: bloodsheet.model.Styles) -> bool {
 
 /// Whether the workbook has codes of its own for built-in number formats.
 fn redefines_formats(styles: bloodsheet.model.Styles) -> bool {
-    for format in styles.formats { if format.id > 0 && format.id < FIRST_OWN_FORMAT { return true } }
+    for format in styles.formats { if format.id > 0 && format.id < bloodsheet.model.FIRST_OWN_FORMAT { return true } }
     false
 }
 
 fn finished(tag: str, digest: [u8; 32]) -> Fingerprint {
     let client: u64 = 0
     for i in 0..CLIENT_BYTES { client = (client << 8) | digest[i].to_u64() }
-    client = client & LARGEST_CLIENT
-    Fingerprint { text: "$tag${hex_of(digest)}", client: if client == 0 { 1 } else { client } }
+    Fingerprint { text: "$tag${hex_of(digest)}", client: std.num.max(client & LARGEST_CLIENT, 1) }
 }
 
 fn hex_of(digest: [u8; 32]) -> str {
@@ -182,17 +211,33 @@ fn hex_of(digest: [u8; 32]) -> str {
 /// The name shared documents have for `text`.
 fn digest_text(text: str) -> str { hex_of(std.crypto.sha256(text)) }
 
+/// The fingerprint of a workbook with `styles` made in one of the ways there have been.
+fn fingerprint_by(recipe: Recipe, book: bloodsheet.model.Workbook, styles: bloodsheet.model.Styles) -> Fingerprint {
+    let h = Hasher {}
+    h.raw(recipe.domain)
+    if !book.has_full_precision { h.raw("fullPrecision=0") }
+    h.text(frame_json(book, styles, recipe.has_names))
+    h.long(book.sheets.len())
+    for sheet in book.sheets { h.sheet(sheet, book, recipe) }
+    h.flush()
+    finished(recipe.tag, h.sha.finish())
+}
+
+/// How a workbook as it was read from its file is known if its formats are the usual ones.
+fn plain_fingerprint(book: bloodsheet.model.Workbook) -> Fingerprint {
+    let defaults = Defaults.of(book)
+    let reading = Reading { has_facets: true, has_patterns: has_newer_looks(book.styles), has_defaults: defaults.has_cols || defaults.has_rows }
+    fingerprint_by(Recipe { domain: "$DOMAIN$DOMAIN_NOW-${reading.name()}", tag: reading.tag(), defaults }, book, book.styles)
+}
+
 /// The fingerprint of a workbook as it was read from its file.
 pub fn fingerprint(book: bloodsheet.model.Workbook) -> Fingerprint {
-    let defaults = Defaults.of(book)
-    let reading = "$FACETS${if has_newer_looks(book.styles) { PATTERNS } else { "" }}${if defaults.has_cols || defaults.has_rows { DEFAULTS } else { "" }}"
-    let h = Hasher {}
-    h.raw("$DOMAIN$reading")
-    if !book.has_full_precision { h.raw("fullPrecision=0") }
-    h.text(frame_json(book))
-    h.long(book.sheets.len())
-    for sheet in book.sheets { h.sheet(sheet, book, defaults) }
-    h.flush()
-    let own = finished("$reading:", h.sha.finish())
-    if redefines_formats(book.styles) { finished("$reading:", std.crypto.sha256("$FORMATS_DOMAIN${own.text}")) } else { own }
+    let own = plain_fingerprint(book)
+    if !redefines_formats(book.styles) { return own }
+    finished(own.tag(), std.crypto.sha256("$FORMATS_DOMAIN${own.text}"))
 }
+
+/// What the text of a fingerprint starts with.
+fn Fingerprint.tag(own: Fingerprint) -> str { tag_of(own.text) }
+
+fn tag_of(text: str) -> str { text[0..(std.text.rfind(text, ":") ?? return "") + 1].clone() }

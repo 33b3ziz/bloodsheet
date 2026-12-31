@@ -74,7 +74,7 @@ const TOP: u64 = 2
 /// The font of the style called Normal, if it is one with rules of its own.
 fn Package.printed_family(p: Package) -> Option<str> fails { BadWorkbook } {
     let relations = p.relations(WORKBOOK_PART)?
-    let styles = Tree.of(p.related(relations, "styles", "xl/styles.xml")?.view_of())?
+    let styles = Tree.of(p.related(relations, "styles", STYLES_PART)?.view_of())?
     let normal = styles.usual_style() ?? return .None
     let format = styles.listed(ROOT, "cellStyleXfs", "xf", styles.whole_at(normal, "xfId") ?? return .None) ?? return .None
     let font = styles.listed(ROOT, "fonts", "font", styles.whole_at(format, "fontId") ?? return .None) ?? return .None
@@ -89,7 +89,7 @@ fn Package.printed_family(p: Package) -> Option<str> fails { BadWorkbook } {
         "minor" => "minorFont"
         _ => return .None
     }
-    let theme = Tree.of(p.related(relations, "theme", "xl/theme/theme1.xml")?.view_of())?
+    let theme = Tree.of(p.related(relations, "theme", THEME_PART)?.view_of())?
     let at = ROOT
     for name in ["themeElements", "fontScheme", group, "latin"] { at = theme.child_of(at, DRAWING_SPACES, name) ?? return .None }
     if theme.attribute(at, "typeface") == .Some(family.clone()) { .Some(family) } else { .None }

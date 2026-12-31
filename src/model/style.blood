@@ -339,7 +339,12 @@ pub struct Styles {
     pub changes: Vec<StyleChange> = []
     /// Those of `changes` whose pattern has two colors, so that there isn't just one to fill with.
     pub patterned_changes: std.Map<u32, bool> = std.Map.new()
+    /// Whether formats that every workbook has stay what they usually are, whatever this one says.
+    pub keeps_usual_formats: bool = false
 }
+
+/// Formats of a workbook start here. Those before are the same everywhere.
+pub const FIRST_OWN_FORMAT: u32 = 164
 
 /// The style a cell names, if the workbook has it.
 pub fn Styles.style(styles: Styles, id: Option<u32>) -> Option<view CellStyle> {
@@ -382,7 +387,7 @@ pub const GENERAL: u32 = 0
 
 /// The workbook's own code for a number format. Without one, the format is a built-in one.
 pub fn Styles.own_code(styles: Styles, id: u32) -> Option<str> {
-    if id == GENERAL { return .None }
+    if id == GENERAL || (styles.keeps_usual_formats && id < FIRST_OWN_FORMAT) { return .None }
     for format in styles.formats { if format.id == id { return .Some(format.code.clone()) } }
     .None
 }

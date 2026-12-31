@@ -188,7 +188,7 @@ fn Session.step_together(mut s: Session, direction: Direction) -> bool fails { b
     } }
     let .Some(touched) = stepped else { s.replica = .Some(r); return false }
     let changed = Changed {}
-    s.adopt(r, before, touched, .Here, mut changed)?
+    s.adopt(r, before, .Some(touched), .Here, mut changed)?
     s.report.changed = changed.list()
     true
 }

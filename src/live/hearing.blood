@@ -153,18 +153,22 @@ fn Replica.follow_order(mut r: Replica, before: Replica, replaced: std.BTreeMap<
     from
 }
 
+/// Notes which part of a sheet `key` is about, and tells whether it is one that can change.
+fn note_known_part(mut own: ReachedParts, key: str, sheet: str) -> bool fails { BadShare } {
+    if key.starts_with(MERGE_KEY) { own.merges = true; return true }
+    if key.starts_with(LINK_KEY) { own.links = true; return true }
+    if key.starts_with(RULE_KEY) { own.rules = true; return true }
+    if key == FROZEN { own.pane = true; return true }
+    if key == FILTER { own.filter = true; return true }
+    if key == CHARTS { own.charts = true; return true }
+    for name in FIXED_PARTS { if name == key { return false } }
+    fail bad_state("sheet $sheet keys do not match the schema")
+}
+
 /// Notes which part of a sheet is different. Some never are.
 fn Replica.note_part(r: Replica, before: Replica, mut own: ReachedParts, key: str) fails { BadShare } {
-    if key.starts_with(MERGE_KEY) { own.merges = true; return }
-    if key.starts_with(LINK_KEY) { own.links = true; return }
-    if key.starts_with(RULE_KEY) { own.rules = true; return }
-    if key == FROZEN { own.pane = true; return }
-    if key == FILTER { own.filter = true; return }
-    if key == CHARTS { own.charts = true; return }
     let sheet = r.keys[own.sheet.to_u64()]
-    let is_fixed = false
-    for name in FIXED_PARTS { if name == key { is_fixed = true } }
-    if !is_fixed { fail bad_state("sheet $sheet keys do not match the schema") }
+    if note_known_part(mut own, key, sheet)? { return }
     let (now, then) = (r.doc.get(r.map_of(sheet), key), before.doc.get(before.map_of(sheet), key))
     // Someone may say that there are no rules where nothing was said about it.
     if key == RULES && is_same_value(now, .Value(.Text("[]"))) && then is .Nothing { return }

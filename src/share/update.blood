@@ -76,6 +76,9 @@ pub enum Source {
 @derive(Copy)
 struct Counts { blocks: u64 = 0, spans: u64 = 0, most: u64 }
 
+/// Whose changes are in an update.
+pub fn Update.changers(u: Update) -> Vec<u64> { [own.client for own in u.clients if own.blocks.len() > 0] }
+
 /// Adds the changes in `bytes` to an update.
 pub fn Update.read(mut u: Update, bytes: [u8], source: Source) fails { BadUpdate } {
     let most = if source == .Anyone { MOST_VALUES } else { bytes.len() }

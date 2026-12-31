@@ -59,6 +59,8 @@ pub struct Replica {
     news: Option<News> = .None
     /// Whether the workbook has changed without the document being told.
     pub is_behind: bool = false
+    /// Who started the document.
+    seed: u64
 }
 
 /// Who started the document counts as nobody that takes part.
@@ -70,12 +72,17 @@ pub fn Replica.start(book: bloodsheet.model.Workbook, client: u64, sharing: Shar
     if start.client == client { fail BadShare { reason: "collaboration client ID $client conflicts with the workbook bootstrap ID", kind: .Edit } }
     let doc = seeded(book, start)
     doc.client = client
-    doc.drops_strays = true
-    let r = Replica { doc, sharing, base: [bare(sheet) for sheet in book.sheets], base_names: book.names.clone(), keys: [sheet_key(i) for i in 0..book.sheets.len()] }
-    r.doc.track([r.root(SHEETS), r.root(ORDER), r.doc.root_or_new(NAMES, .Map)])
+    let r = Replica { doc, sharing, seed: start.client, base: [bare(sheet) for sheet in book.sheets], base_names: book.names.clone(), keys: [sheet_key(i) for i in 0..book.sheets.len()] }
+    r.watch()
     r.note_styles(book.styles)
     r.told_styles = r.style_keys.len()
     r
+}
+
+/// Has the document note what people can take back.
+fn Replica.watch(mut r: Replica) {
+    r.doc.drops_strays = true
+    r.doc.track([r.root(SHEETS), r.root(ORDER), r.doc.root_or_new(NAMES, .Map)])
 }
 
 /// A sheet with only what is compared with later on.

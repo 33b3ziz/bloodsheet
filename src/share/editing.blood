@@ -84,6 +84,14 @@ fn Doc.put(mut d: Doc, map: u32, key: str, block: Block) {
     let _ = d.integrate(Block { parent: map, slot, left, origin: d.last_id_of(left), ..block })
 }
 
+/// Who was the first to put something into a map for `key`.
+pub fn Doc.first_writer(d: Doc, map: u32, key: str) -> Option<u64> {
+    let at = d.head(map, key)
+    if at == NONE { return .None }
+    while d.block(at).left != NONE { at = d.block(at).left }
+    .Some(d.peers[d.block(at).id.peer.to_u64()].client)
+}
+
 /// Puts a value into a map, even if the map has the same one already.
 pub fn Doc.set(mut d: Doc, map: u32, key: str, value: Any) { d.put(map, key, d.values_block([value.clone()])) }
 

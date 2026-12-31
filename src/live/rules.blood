@@ -78,7 +78,7 @@ fn Replica.first_rules(r: Replica, key: str) -> Vec<bloodsheet.model.Conditional
     first
 }
 
-const STRUCTURE_CHANGED: str = "remote update changes the frozen workbook structure"
+pub const STRUCTURE_CHANGED: str = "remote update changes the frozen workbook structure"
 
 /// The rules of a sheet: what is left of the first ones, and then the added ones.
 pub fn Replica.rules(r: Replica, key: str, mut styles: bloodsheet.model.Styles) -> Vec<bloodsheet.model.ConditionalFormat> fails { BadShare } {

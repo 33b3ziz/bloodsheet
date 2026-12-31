@@ -32,6 +32,7 @@ their formulas, changes cells and how they look, and saves them.
 | Fonts of font packs | done, all of the original's packs come out byte for byte |
 | Font preflight: which fonts a workbook needs before it is opened | done, as a WebAssembly module of its own |
 | Working together on one workbook, over updates that Yjs and the original understand | done, every byte checked against the original |
+| Shared documents that earlier releases of the original wrote | done, tried with those of 0.0.8 to 0.8.0 |
 | WebAssembly build with the original's JavaScript calls | works, checked with the original's own tests |
 | The JavaScript package around it | not started |
 
@@ -54,6 +55,7 @@ blood test src/font_tests.blood
 blood test src/preflight_tests.blood
 blood test src/share_tests.blood
 blood test src/together_tests.blood
+blood test src/older_tests.blood
 blood build src/main.blood -o build/bloodsheet --release
 
 # For browsers and Node, next to web/engine.js. This takes a clang that knows wasm32, and wasm-ld.
@@ -114,6 +116,9 @@ node parity/named-shapes.mjs build/bloodsheet /tmp/shapes rightArrow star5 cloud
 cp web/engine.js build/bloodsheet.wasm /tmp/ours
 GENERATED=THEIRS WASM=bloodsheet.wasm node parity/shared.mjs /tmp/ours 1 25 /tmp/books/*.xlsx
 
+# Documents of an earlier release, installed anywhere with npm
+GENERATED=THEIRS WASM=bloodsheet.wasm node parity/older.mjs /tmp/ours OLD/node_modules/@betteroffice/xlsx/dist /tmp/books/*.xlsx
+
 # How long both take
 node parity/speed.mjs build/bloodsheet /tmp/speed 20000
 ```
@@ -129,6 +134,9 @@ node parity/speed.mjs build/bloodsheet /tmp/speed 20000
 - RAND and the like draw other numbers.
 - Shared workbooks don't collect one more unused style in the shared document each time a plain cell
   is read, as they do in the original. Everyone still sees the same.
+- When a workbook takes over a shared document, results under an array formula that has no room
+  (`#SPILL!`) stay hidden, as they were when it was opened. The original shows what the file had
+  there, and counts with it.
 - Conditional formats with TODAY are drawn from the start, not only after the first change.
 - Formulas keep the spaces and quotes people typed when their references move. The original writes
   them anew.

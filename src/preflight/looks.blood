@@ -4,7 +4,6 @@ namespace bloodsheet.preflight
 const MOST_LOOKS: u64 = 4096
 const USUAL_FAMILY: str = "Calibri"
 /// Number formats from here on are the workbook's own.
-const FIRST_OWN_FORMAT: u64 = 164
 const HIDING_FORMAT: str = ";;;"
 
 struct Lettering {
@@ -92,6 +91,6 @@ fn Looks.usual_family(looks: Looks) -> str {
 
 /// The workbook's own number format of a look.
 fn Looks.own_format(looks: Looks, look: u64) -> Option<str> {
-    if look >= looks.cells.len() || looks.cells[look].format < FIRST_OWN_FORMAT { return .None }
+    if look >= looks.cells.len() || looks.cells[look].format < bloodsheet.model.FIRST_OWN_FORMAT.to_u64() { return .None }
     looks.formats.get_cloned(looks.cells[look].format)
 }
