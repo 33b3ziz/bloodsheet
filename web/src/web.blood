@@ -6,10 +6,15 @@ extern service Page {
     /// Hands over an answer, whose `kind` is one of `Answer`.
     fn give(kind: u32, bytes: [u8]) = "bloodsheet_give"
     fn milliseconds() -> f64 = "bloodsheet_milliseconds"
+    fn still_working() = "bloodsheet_still_working"
 }
 
 layer PageWatch: bloodsheet.api.Stopwatch needs { Page } {
     fn milliseconds() -> f64 { Page.milliseconds() }
+}
+
+layer PagePatience: bloodsheet.model.Patience needs { Page } {
+    fn still_working() { Page.still_working() }
 }
 
 /// What an answer is, as JavaScript is told.
@@ -62,7 +67,7 @@ pub fn open(file: [u8], how: u32, about: [u8], now: f64, chance: u32) -> u64 nee
             context: bloodsheet.api.read_context(texts[1])?
             id: texts[0].clone()
         }
-        .Some(bloodsheet.api.Document.open(file.to_vec(), opening, bloodsheet.api.Moment { now, chance: .Some(chance) })?)
+        provide { PagePatience } { .Some(bloodsheet.api.Document.open(file.to_vec(), opening, bloodsheet.api.Moment { now, chance: .Some(chance) })?) }
         }
     } catch {
         bloodsheet.read.BadWorkbook { reason } => {
@@ -82,7 +87,7 @@ pub fn open(file: [u8], how: u32, about: [u8], now: f64, chance: u32) -> u64 nee
 @export("bloodsheet_open_shared")
 pub fn open_shared(file: [u8], id: [u8], client: f64, now: f64, chance: u32) -> u64 needs { Page } {
     let opened: Option<bloodsheet.api.Document> = try {
-        .Some(bloodsheet.api.Document.open_shared(file.to_vec(), client.to_u64(), std.text.from_utf8_lossy(id), bloodsheet.api.Moment { now, chance: .Some(chance) })?)
+        provide { PagePatience } { .Some(bloodsheet.api.Document.open_shared(file.to_vec(), client.to_u64(), std.text.from_utf8_lossy(id), bloodsheet.api.Moment { now, chance: .Some(chance) })?) }
     } catch {
         bloodsheet.read.BadWorkbook { reason } => {
             tell(.Refusal, reason)
@@ -127,7 +132,7 @@ pub fn call(document: u64, call: [u8], attached: [u8], now: f64, chance: u32) ne
             "mediaBytes" => Page.give(Answer.Bytes.number(), book.media(own.args[0])?.view_of())
             "applyUpdateJson" => tell(.Text, book.apply_update(attached, bloodsheet.api.Moment { now, chance: .Some(chance) })?)
             name if bloodsheet.api.is_about_sharing(name) => Page.give(Answer.Bytes.number(), book.share(name, attached)?.view_of())
-            _ => { provide { PageWatch } { tell(.Text, book.timed_call(own, bloodsheet.api.Moment { now, chance: .Some(chance) })?) } }
+            _ => { provide { PageWatch, PagePatience } { tell(.Text, book.timed_call(own, bloodsheet.api.Moment { now, chance: .Some(chance) })?) } }
         }
     } catch { bloodsheet.api.BadRequest { reason } => tell(.Refusal, reason) }
     let _ = std.hot.try_box_put(document, book)

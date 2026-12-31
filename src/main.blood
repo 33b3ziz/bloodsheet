@@ -69,14 +69,15 @@ fn this_moment() -> bloodsheet.api.Moment needs { std.sys.Clock } fails { std.sy
 /// The answer to each of `calls` on a line of its own. `context` may set the time.
 fn answers(file: Vec<u8>, calls: str, context: str, recalculation: bloodsheet.api.Recalculation) -> str needs { std.sys.Clock } fails { bloodsheet.read.BadWorkbook, bloodsheet.api.BadRequest, std.sys.IoError } {
     let opening = bloodsheet.api.Opening { recalculation, context: bloodsheet.api.read_context(context)?, id: "0" }
-    let document = bloodsheet.api.Document.open(file.clone(), opening, this_moment()?)?
+    let moment = this_moment()?
+    let document = provide { bloodsheet.model.Patience.Alone } { bloodsheet.api.Document.open(file.clone(), opening, moment)? }
     let list = try { std.json.Value.parse(calls)? } catch { std.json.Bad => { fail bloodsheet.api.BadRequest { reason: "The calls aren't JSON" } } }
     let lines = ""
     for i in 0..list.len() {
         let .Some(items) = list.at_view(i) else { break }
         let moment = this_moment()?
         let call = bloodsheet.api.Call.of(for_version(items.to_owned(), document.version()))
-        let answer = try { provide { Watch } { document.timed_call(call, moment)? } } catch { bloodsheet.api.BadRequest { reason } => std.json.encode(Failure { error: reason }) }
+        let answer = try { provide { Watch, bloodsheet.model.Patience.Alone } { document.timed_call(call, moment)? } } catch { bloodsheet.api.BadRequest { reason } => std.json.encode(Failure { error: reason }) }
         lines.push(answer)
         lines.push("\n")
     }

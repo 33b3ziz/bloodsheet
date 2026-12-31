@@ -17,9 +17,12 @@ pub struct CalcOptions {
 }
 
 /// Works out every formula of a workbook.
-pub fn calculate(move book: bloodsheet.model.Workbook, options: CalcOptions) -> Calculated {
+pub fn calculate(move book: bloodsheet.model.Workbook, options: CalcOptions) -> Calculated { provide { bloodsheet.model.Patience.Alone } { calculate_awaited(book, options) } }
+
+/// The same while someone waits for it.
+pub fn calculate_awaited(move book: bloodsheet.model.Workbook, options: CalcOptions) -> Calculated needs { bloodsheet.model.Patience } {
     let engine = Engine {}
-    let report = engine.calculate(mut book, options)
+    let report = engine.calculate_awaited(mut book, options)
     Calculated { book, report, engine }
 }
 

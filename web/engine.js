@@ -48,6 +48,7 @@ const imports = {
       answers.push({ kind, value: kind === TEXT || kind === REFUSAL ? decoder.decode(bytes) : bytes.slice() })
     },
     bloodsheet_milliseconds: () => performance.now(),
+    bloodsheet_still_working: () => globalThis.__betterofficeEngineProgress?.(),
   },
 }
 

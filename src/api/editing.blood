@@ -156,7 +156,7 @@ fn Document.set_active_sheet(mut d: Document, sheet: u32) -> str fails { BadRequ
     "null"
 }
 
-fn Document.recalculate(mut d: Document) -> str {
+fn Document.recalculate(mut d: Document) -> str needs { bloodsheet.model.Patience } {
     d.session.recalculate()
     d.note_changes()
     d.calculation_status()

@@ -6,8 +6,12 @@ pub service Stopwatch {
     fn milliseconds() -> f64
 }
 
-/// The same as `Document.call`, with the calls that are timed.
-pub fn Document.timed_call(mut d: Document, call: Call, moment: Moment) -> str needs { Stopwatch } fails { BadRequest } {
+/// The same as `Document.call`, with the calls that are timed, and signs of life from the longest one.
+pub fn Document.timed_call(mut d: Document, call: Call, moment: Moment) -> str needs { Stopwatch, bloodsheet.model.Patience } fails { BadRequest } {
+    if call.name == "recalculateJson" {
+        d.ready(moment)
+        return d.recalculate()
+    }
     if call.name != "displayListProfiledJson" && call.name != "editCellProfiledJson" && call.name != "applyOpsProfiledJson" { return d.call(call, moment)? }
     d.ready(moment)
     try { if call.name == "displayListProfiledJson" { d.timed_drawing(call)? } else { d.timed_edits(call)? } } catch { BadRequest { reason, is_malformed } => { fail explained(call.name, reason, is_malformed) } }

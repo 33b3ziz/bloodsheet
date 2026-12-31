@@ -127,11 +127,11 @@ pub fn Session.painted(mut s: Session, sheet: u32, window: bloodsheet.layout.Win
 
 /// Works everything out anew because someone asked for it. That counts as a change if anything
 /// came out differently.
-pub fn Session.recalculate(mut s: Session) {
+pub fn Session.recalculate(mut s: Session) needs { bloodsheet.model.Patience } {
     let fills_gaps = !s.is_touched && s.book.uncached.len() > 0
     let before = s.report.troubles()
     s.is_touched = true
-    s.calculate()
+    s.report = s.engine.calculate_awaited(mut s.book, s.calculation)
     if s.report.changed.len() > 0 || fills_gaps || s.report.troubles() != before { s.changes += 1 }
 }
 

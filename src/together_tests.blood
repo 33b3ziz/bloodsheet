@@ -5,7 +5,8 @@ const SHARED_ID: str = "shared"
 
 /// One of the copies of the chart workbook, for whom the others call `client`.
 fn shared_copy_for(client: u64) -> bloodsheet.api.Document fails { zip.Error, bloodsheet.api.BadRequest, bloodsheet.read.BadWorkbook, std.json.Bad } {
-    let document = bloodsheet.api.Document.open_shared(chart_document()?.session.source.clone(), client, SHARED_ID, SOME_MOMENT)?
+    let file = chart_document()?.session.source.clone()
+    let document = provide { bloodsheet.model.Patience.Alone } { bloodsheet.api.Document.open_shared(file, client, SHARED_ID, SOME_MOMENT)? }
     let _ = answer(mut document, "[\"startUpdateObservation\"]")?
     document
 }

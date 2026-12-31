@@ -211,7 +211,7 @@ fn Document.answer(mut d: Document, call: Call) -> str fails { BadRequest } {
         "startUpdateObservation" => d.observe_updates()?
         "clearUpdateObservation" => d.ignore_updates()
         "setActiveSheet" => d.set_active_sheet(call.whole(1)?)?
-        "recalculateJson" => d.recalculate()
+        "recalculateJson" => { provide { bloodsheet.model.Patience.Alone } { d.recalculate() } }
         "setCalculationContextJson" => {
             let context = read_context(call.text(1)?)?
             if context is .Some(_) && d.session.is_shared() { fail BadRequest { reason: "calculation context is unavailable for collaborative workbooks" } }
