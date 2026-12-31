@@ -185,6 +185,7 @@ fn Follower.rename_operand(mut f: Follower, mut out: Vec<u8>, operand: [u8], fro
         let .Some(sheet) = sheet_in(parts[i]) else { out.push_bytes(parts[i]); continue }
         let .Some(name) = renamed_sheet(sheet, from, to) else { out.push_bytes(parts[i]); continue }
         f.has_change = true
+        out.push_bytes(parts[i][0..after_space(parts[i], 0)])
         out.push_bytes(name)
         out.push_bytes(parts[i][start - 1..])
     }

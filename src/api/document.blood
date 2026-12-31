@@ -8,16 +8,27 @@ struct LaidOut {
 
 pub struct Document {
     session: bloodsheet.edit.Session
+    /// The moment and the random numbers to calculate with, if they are given.
+    context: Option<bloodsheet.calc.CalcOptions> = .None
     display: Display = Display {}
     /// How sheets that were asked about are laid out.
     laid_out: Vec<LaidOut> = []
     /// Tells this document from all others.
     id: str
-    /// How often it was changed.
-    changes: u64 = 0
 }
 
 pub fn Document.start(move session: bloodsheet.edit.Session, move id: str) -> Document { Document { session, id } }
+
+/// Reads what to calculate with, or nothing if that is up to the clock.
+pub fn read_context(source: str) -> Option<bloodsheet.calc.CalcOptions> fails { BadRequest } {
+    let json = try { std.json.Value.parse(source)? } catch { std.json.Bad => { fail bad("the calculation context isn't JSON") } }
+    if json.is_null() { return .None }
+    let now = number_if(json, "nowSerial") ?? fail bad("no nowSerial")
+    if !now.is_finite() { fail BadRequest { reason: "nowSerial must be finite" } }
+    .Some(bloodsheet.calc.CalcOptions { now: .Some(now), seed: .Some(whole_field(json, "randSeed")?), waits: false })
+}
+
+pub fn Document.set_context(mut d: Document, context: Option<bloodsheet.calc.CalcOptions>) { d.context = context }
 
 /// One call: its name, followed by its arguments.
 pub struct Call {
@@ -40,14 +51,20 @@ fn Call.whole(call: Call, place: u64) -> u32 fails { BadRequest } {
 
 const LARGEST_WHOLE: u64 = 0xffff_ffff
 
+fn Call.text(call: Call, place: u64) -> str fails { BadRequest } {
+    let .Some(value) = call.items.at_view(place) else { fail bad("an argument is missing") }
+    value.as_str() ?? fail bad("an argument isn't a text")
+}
+
 /// An argument that is JSON itself.
 fn Call.json(call: Call, place: u64) -> std.json.Value fails { BadRequest } {
-    let .Some(value) = call.items.at_view(place) else { fail bad("an argument is missing") }
-    let source = value.as_str() ?? fail bad("an argument isn't a text")
+    let source = call.text(place)?
     try { std.json.Value.parse(source)? } catch { std.json.Bad => { fail bad("an argument isn't JSON") } }
 }
 
-pub fn Document.call(mut d: Document, call: Call) -> str fails { BadRequest } {
+/// Answers a call that is made at `now`, in days counted from 1900.
+pub fn Document.call(mut d: Document, call: Call, now: f64) -> str fails { BadRequest } {
+    d.session.calculation = d.context ?? bloodsheet.calc.CalcOptions { now: .Some(now), waits: false }
     match call.name() {
         "sheetInfoJson" => d.sheet_info(d.session.book.active_sheet)?
         "sheetInfoForJson" => d.sheet_info(call.whole(1)?)?
@@ -68,12 +85,28 @@ pub fn Document.call(mut d: Document, call: Call) -> str fails { BadRequest } {
         "calculationStatusJson" => d.calculation_status()
         "readCellsJson" => d.read_cells(call.json(1)?)?
         "findTextJson" => d.find_text(call.json(1)?)?
+        "editCellJson" => d.edit_cell(call.json(1)?)?
+        "editCellsJson" => d.edit_cells(call.json(1)?)?
+        "applyOpsJson" => d.apply_edits(call.json(1)?)?
+        "fillRangeJson" => d.fill_range(call.json(1)?)?
+        "moveRangeJson" => d.move_range(call.json(1)?)?
+        "patchRangeStyleJson" => d.patch_style(call.json(1)?)?
+        "setRangeNumberFormatJson" => d.set_number_format(call.json(1)?)?
+        "undoJson" => d.undo()
+        "redoJson" => d.redo()
+        "setActiveSheet" => d.set_active_sheet(call.whole(1)?)?
+        "recalculateJson" => d.recalculate()
+        "setCalculationContextJson" => {
+            d.set_context(read_context(call.text(1)?)?)
+            "null"
+        }
+        "translateFormulasJson" => translate_formulas(call.json(1)?)?
         "documentVersion" => "\"${d.version()}\""
         name => fail bad("there is no call $name")
     }
 }
 
-pub fn Document.version(d: Document) -> str { "${d.id}-${d.changes}" }
+pub fn Document.version(d: Document) -> str { "${d.id}-${d.session.changes}" }
 
 fn Document.shadowed(d: Document) -> bloodsheet.formula.ShadowedFunctions { bloodsheet.formula.ShadowedFunctions.of(d.session.book.names) }
 
@@ -98,6 +131,7 @@ fn check_place(at: bloodsheet.model.CellRef) fails { BadRequest } {
 
 const MOST_RANGE_CELLS: u64 = 100_000
 
+/// A range that can be read at once.
 fn check_range(range: bloodsheet.model.CellRange) fails { BadRequest } {
     let rows = range.end.row - range.start.row + 1
     let cols = range.end.col - range.start.col + 1
@@ -107,8 +141,10 @@ fn check_range(range: bloodsheet.model.CellRange) fails { BadRequest } {
 fn place_field(json: std.json.Value) -> bloodsheet.model.CellRef fails { BadRequest } { bloodsheet.model.CellRef { row: whole_field(json, "row")?, col: whole_field(json, "col")? } }
 
 /// A range in A1 notation, in whatever case.
-fn typed_range(json: std.json.Value) -> bloodsheet.model.CellRange fails { BadRequest } {
-    let text = std.text.ascii_upper_str(text_field(json, "range")?)
+fn typed_range(json: std.json.Value) -> bloodsheet.model.CellRange fails { BadRequest } { typed_range_at(json, "range")? }
+
+fn typed_range_at(json: std.json.Value, key: str) -> bloodsheet.model.CellRange fails { BadRequest } {
+    let text = std.text.ascii_upper_str(text_field(json, key)?)
     try { bloodsheet.model.CellRange.parse(text)? } catch { problem => { fail BadRequest { reason: "bad range: ${problem.reason()}" } } }
 }
 

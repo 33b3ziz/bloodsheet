@@ -78,14 +78,7 @@ fn Document.sheet_with_id(d: Document, id: str) -> Option<u32> {
     .None
 }
 
-fn no_such_sheet(id: str) -> Refusal { refuse("missing-target", "no sheet has the id ${quoted(id)}") }
-
-/// Text in quotes, as messages show it.
-fn quoted(text: str) -> str {
-    let json = JsonWriter {}
-    json.text(text)
-    json.text_of()
-}
+fn no_such_sheet(id: str) -> Refusal { refuse("missing-target", "no sheet has the id ${bloodsheet.model.quoted(id)}") }
 
 fn Document.find(d: Document, target: Target) -> Found fails { Refusal } {
     let .Some(sheet) = d.sheet_with_id(target.sheet_id) else { fail Refusal { target: .Some(target.clone()), ..no_such_sheet(target.sheet_id) } }
@@ -112,7 +105,7 @@ fn range_at(place: TargetPlace) -> bloodsheet.model.CellRange fails { BadRequest
     bloodsheet.model.CellRange { start, end }
 }
 
-fn no_range(text: str) -> BadRequest { BadRequest { reason: "${quoted(text)} is not a cell or rectangular range; sheet-qualified, union, whole-row, whole-column and named references are not accepted" } }
+fn no_range(text: str) -> BadRequest { BadRequest { reason: "${bloodsheet.model.quoted(text)} is not a cell or rectangular range; sheet-qualified, union, whole-row, whole-column and named references are not accepted" } }
 
 fn plain_cell(text: str) -> Option<bloodsheet.model.CellRef> {
     try {

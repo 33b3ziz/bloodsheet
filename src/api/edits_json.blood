@@ -65,9 +65,7 @@ pub fn read_steps(source: str) -> Vec<Step> fails { BadRequest } {
         let .Some(item) = json.at_view(i) else { break }
         if item.as_str() is .Some(word) { steps.push(if word == "redo" { .Redo } else { .Undo }); continue }
         if item.get_view("ops") is .Some(list) {
-            let edits: Vec<bloodsheet.edit.Edit> = []
-            for j in 0..list.len() { if list.at_view(j) is .Some(own) { edits.push(read_edit(own)?) } }
-            steps.push(.Edits { edits })
+            steps.push(.Edits { edits: read_edits(list)? })
             continue
         }
         let .Some(list) = item.get_view("inputs") else { fail bad("a step without ops or inputs") }
@@ -79,6 +77,12 @@ pub fn read_steps(source: str) -> Vec<Step> fails { BadRequest } {
         steps.push(.Entries { sheet: whole_field(item, "sheet")?, entries })
     }
     steps
+}
+
+fn read_edits(list: std.json.Value) -> Vec<bloodsheet.edit.Edit> fails { BadRequest } {
+    let edits: Vec<bloodsheet.edit.Edit> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(own) { edits.push(read_edit(own)?) } }
+    edits
 }
 
 fn read_edit(json: std.json.Value) -> bloodsheet.edit.Edit fails { BadRequest } {
@@ -111,6 +115,8 @@ fn read_edit(json: std.json.Value) -> bloodsheet.edit.Edit fails { BadRequest } 
         "deleteRows" => read_shift(json, true, false)?
         "insertCols" => read_shift(json, false, true)?
         "deleteCols" => read_shift(json, false, false)?
+        "moveRows" | "moveCols" => fail BadRequest { reason: "cannot move sheet ${whole_field(json, "sheet")?} tracks: moving rows or columns is not supported yet" }
+        "setRowsVisibility" | "setColsVisibility" => fail BadRequest { reason: "cannot hide or unhide sheet ${whole_field(json, "sheet")?} tracks: hiding or unhiding rows or columns is not supported yet" }
         kind => fail bad("nothing is known about $kind")
     }
 }

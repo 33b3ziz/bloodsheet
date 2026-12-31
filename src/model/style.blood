@@ -358,7 +358,7 @@ const NOWHERE: u32 = 4_294_967_295
 
 /// The number format a cell with this style is shown with. 0 is General.
 pub fn Styles.format_id(styles: Styles, style: Option<u32>) -> u32 {
-    let .Some(own) = styles.style(style) else { return GENERAL }
+    let .Some(own) = styles.style(.Some(style ?? 0)) else { return GENERAL }
     own.format ?? GENERAL
 }
 

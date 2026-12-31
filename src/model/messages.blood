@@ -1,0 +1,9 @@
+/// Pieces of messages.
+namespace bloodsheet.model
+
+/// Text in quotes.
+pub fn quoted(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2)
+    std.json.push_str(mut out, text)
+    std.bytes.Bytes.into_str_lossy(out)
+}

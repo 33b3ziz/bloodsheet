@@ -1,0 +1,68 @@
+/// Characters that files can't hold.
+namespace bloodsheet.formula
+
+/// Why a formula can't be stored.
+pub struct Unstorable {
+    pub reason: str
+}
+
+/// What `CHAR` can make.
+const LAST_CHAR_CODE: u32 = 0xff
+const LONGEST_STORED: u64 = 8_192
+
+fn can_store(letter: u32) -> bool { letter == '\t' || letter == '\n' || letter == '\r' || (letter >= ' ' && letter != 0xfffe && letter != 0xffff) }
+
+fn first_unstorable(text: str) -> Option<u32> {
+    for letter in std.text.chars(text) { if !can_store(letter) { return .Some(letter) } }
+    .None
+}
+
+const HEX_DIGITS: str = "0123456789ABCDEF"
+const CODE_DIGITS: u32 = 4
+
+/// How messages name a character. Those that can't be stored have no more than four digits.
+fn code_point(letter: u32) -> str {
+    let digits = ""
+    for i in 0..CODE_DIGITS { let digit = ((letter >> (4 * (CODE_DIGITS - 1 - i))) & 0xf).to_u64(); digits.push(HEX_DIGITS[digit..digit + 1]) }
+    "U+$digits"
+}
+
+/// `formula` with characters in its texts that files can't hold written as `CHAR(…)`.
+pub fn storable_formula(formula: str) -> str fails { Unstorable } {
+    if first_unstorable(formula) is .None { return formula.clone() }
+    let out = ""
+    let braces: u64 = 0
+    for token in tokens_of(formula) {
+        let text = formula[token.start..token.end].clone()
+        if token.kind == .OpenBrace { braces += 1 }
+        if token.kind == .CloseBrace && braces > 0 { braces -= 1 }
+        let .Some(letter) = first_unstorable(text) else { out.push(text); continue }
+        if !text.starts_with("\"") { fail Unstorable { reason: "formula contains ${code_point(letter)} outside a text literal, which a workbook file cannot store" } }
+        if braces > 0 { fail Unstorable { reason: "formula contains ${code_point(letter)} inside an array constant, which a workbook file cannot store" } }
+        out.push(joined_text(text[1..text.len() - 1].clone())?)
+    }
+    if std.text.char_count(out) > LONGEST_STORED { fail Unstorable { reason: "formula with its control characters written as CHAR exceeds Excel's $LONGEST_STORED-character limit" } }
+    out
+}
+
+fn byte_count(letter: u32) -> u64 { if letter < 0x80 { 1 } else if letter < 0x800 { 2 } else if letter < 0x1_0000 { 3 } else { 4 } }
+
+/// What is between the quotes of a text, as texts and characters joined by `&`.
+fn joined_text(body: str) -> str fails { Unstorable } {
+    let pieces: Vec<str> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    for letter in std.text.chars(body) {
+        let end = at + byte_count(letter)
+        if !can_store(letter) {
+            if letter == 0 || letter > LAST_CHAR_CODE { fail Unstorable { reason: "formula contains ${code_point(letter)}, which a workbook file cannot store and CHAR cannot produce" } }
+            if at > start { pieces.push("\"${body[start..at]}\"") }
+            let code: u32 = letter
+            pieces.push("CHAR($code)")
+            start = end
+        }
+        at = end
+    }
+    if at > start { pieces.push("\"${body[start..at]}\"") }
+    "(${std.text.join(pieces, "&")})"
+}

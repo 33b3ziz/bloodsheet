@@ -30,14 +30,14 @@ fn number_at(book: bloodsheet.model.Workbook, row: u32, col: u32) -> f64 {
 
 test "formulas follow what is typed" {
     let session = small_session()?
-    session.enter(0, [entry(0, 0, "7"), entry(1, 0, "=B1+1")])?
+    session.enter(0, [entry(0, 0, "7"), entry(1, 0, "=B1+1")], .Respected)?
     assert number_at(session.book, 0, 1) == 14.0
     assert number_at(session.book, 1, 0) == 15.0
 }
 
 test "typed text is understood the way people mean it" {
     let session = small_session()?
-    session.enter(0, [entry(2, 0, "12.5%"), entry(3, 0, "(1,234)"), entry(4, 0, "3/4/2024"), entry(5, 0, "6:00 PM"), entry(6, 0, "'5")])?
+    session.enter(0, [entry(2, 0, "12.5%"), entry(3, 0, "(1,234)"), entry(4, 0, "3/4/2024"), entry(5, 0, "6:00 PM"), entry(6, 0, "'5")], .Respected)?
     assert number_at(session.book, 2, 0) == 0.125
     assert number_at(session.book, 3, 0) == -1234.0
     assert number_at(session.book, 4, 0) == 45_355.0
@@ -48,7 +48,7 @@ test "typed text is understood the way people mean it" {
 
 test "changes are taken back and made again" {
     let session = small_session()?
-    session.enter(0, [entry(0, 0, "7")])?
+    session.enter(0, [entry(0, 0, "7")], .Respected)?
     assert session.undo()
     assert number_at(session.book, 0, 1) == 10.0
     assert session.redo()
@@ -58,7 +58,7 @@ test "changes are taken back and made again" {
 
 test "typing what is there already is no change" {
     let session = small_session()?
-    session.enter(0, [entry(0, 0, "5"), entry(0, 1, "=A1*2")])?
+    session.enter(0, [entry(0, 0, "5"), entry(0, 1, "=A1*2")], .Respected)?
     assert !session.can_undo()
 }
 
@@ -79,7 +79,7 @@ test "a workbook nothing changed about is saved byte for byte" {
 
 test "saving keeps what it doesn't know" {
     let session = small_session()?
-    session.enter(0, [entry(0, 0, "7"), entry(4, 2, "a<b")])?
+    session.enter(0, [entry(0, 0, "7"), entry(4, 2, "a<b")], .Respected)?
     let saved = session.save()?
     let sheet = std.text.from_utf8_lossy(bloodsheet.read.Package.open(saved.view_of())?.bytes(3)?.view_of())
     assert sheet.contains("<unknown note=\"kept\"/>")
@@ -94,7 +94,7 @@ test "saving keeps what it doesn't know" {
 test "new sheets come with everything a file needs for them" {
     let session = small_session()?
     session.apply([.AddSheet { index: 1, name: "More" }])?
-    session.enter(1, [entry(0, 0, "=Data!B1")])?
+    session.enter(1, [entry(0, 0, "=Data!B1")], .Respected)?
     let again = bloodsheet.read.read_workbook(session.save()?.view_of())?
     assert again.sheets.len() == 2
     assert again.sheets[1].name == "More"
@@ -177,7 +177,7 @@ test "filling repeats cells and moves their formulas along" {
     let session = small_session()?
     session.apply([.Fill { sheet: 0, source: cells_from((0, 0), (0, 1)), target: cells_from((0, 0), (3, 1)) }])?
     assert number_at(session.book, 3, 0) == 5.0
-    session.enter(0, [entry(3, 0, "8")])?
+    session.enter(0, [entry(3, 0, "8")], .Respected)?
     assert number_at(session.book, 3, 1) == 16.0
 }
 
@@ -186,13 +186,13 @@ test "references follow cells that are moved" {
     session.apply([.MoveCells { sheet: 0, source: cells_from((0, 0), (0, 0)), target: bloodsheet.model.CellRef { row: 4, col: 4 } }])?
     assert number_at(session.book, 4, 4) == 5.0
     assert number_at(session.book, 0, 1) == 10.0
-    session.enter(0, [entry(4, 4, "6")])?
+    session.enter(0, [entry(4, 4, "6")], .Respected)?
     assert number_at(session.book, 0, 1) == 12.0
 }
 
 test "new tables, filters and rules are there after saving" {
     let session = small_session()?
-    session.enter(0, [entry(2, 0, "Name"), entry(3, 0, "a"), entry(2, 1, "name"), entry(3, 1, "1")])?
+    session.enter(0, [entry(2, 0, "Name"), entry(3, 0, "a"), entry(2, 1, "name"), entry(3, 1, "1")], .Respected)?
     let table = bloodsheet.edit.NewTable { range: cells_from((2, 0), (3, 1)), name: "People", style: .Some("TableStyleMedium2"), has_header: true, has_totals: false }
     let rule = bloodsheet.edit.NewRule { range: cells_from((0, 0), (9, 0)), kind: "cellIs", operator: .Some("greaterThan"), formulas: ["=3"], look: bloodsheet.edit.RuleLook { fill: .Some(0xff0000) } }
     session.apply([.AddTable { sheet: 0, table }, .AddRule { sheet: 0, rule }, .SetFilter { sheet: 0, range: .Some(cells_from((6, 0), (8, 1))) }])?
@@ -208,11 +208,11 @@ test "new tables, filters and rules are there after saving" {
 
 test "a table's header names its column everywhere" {
     let session = small_session()?
-    session.enter(0, [entry(2, 0, "Price"), entry(3, 0, "4")])?
+    session.enter(0, [entry(2, 0, "Price"), entry(3, 0, "4")], .Respected)?
     let table = bloodsheet.edit.NewTable { range: cells_from((2, 0), (3, 0)), name: "Sales", style: .None, has_header: true, has_totals: false }
     session.apply([.AddTable { sheet: 0, table }])?
-    session.enter(0, [entry(5, 0, "=SUM(Sales[Price])")])?
-    session.enter(0, [entry(2, 0, "Net")])?
+    session.enter(0, [entry(5, 0, "=SUM(Sales[Price])")], .Respected)?
+    session.enter(0, [entry(2, 0, "Net")], .Respected)?
     assert number_at(session.book, 5, 0) == 4.0
     let again = bloodsheet.read.read_workbook(session.save()?.view_of())?
     assert again.tables[0].columns == ["Net"]
@@ -220,7 +220,7 @@ test "a table's header names its column everywhere" {
 
 test "array formulas keep what they fill when a look is taken back" {
     let session = small_session()?
-    session.enter(0, [entry(7, 2, "1")])?
+    session.enter(0, [entry(7, 2, "1")], .Respected)?
     session.book.sheets[0].arrays.insert((0, 1), cells_from((0, 1), (0, 1)))
     session.book.formulas[0] = "1:1"
     session.apply([.SetColumnWidth { sheet: 0, col: 5, width: .Some(9.0) }])?
@@ -230,4 +230,48 @@ test "array formulas keep what they fill when a look is taken back" {
     assert filled is .Some(_)
     let .Some(cell) = session.book.sheets[0].cell(0, 1) else { fail std.NotFound {} }
     assert cell.value != .Error { kind: .Spill }
+}
+
+test "a protected sheet can only be changed where it isn't locked" {
+    let session = small_session()?
+    session.book.sheets[0].facts.allowed = .Some([])
+    let is_refused = try { session.enter(0, [entry(0, 0, "7")], .Respected)?; false } catch { bloodsheet.edit.BadEdit { reason } => reason == "A1 is locked on protected sheet \"Data\"" }
+    assert is_refused
+    session.enter(0, [entry(0, 0, "7")], .Ignored)?
+    assert number_at(session.book, 0, 1) == 14.0
+}
+
+test "repeating a formula counts as a change when its value is another cell's" {
+    let session = small_session()?
+    session.enter(0, [entry(1, 0, "8"), entry(1, 1, "=A2*2")], .Respected)?
+    let source = bloodsheet.model.CellRange.parse("B1")?
+    let changes = session.changes
+    session.apply([.Fill { sheet: 0, source, target: bloodsheet.model.CellRange.parse("B1:B2")? }])?
+    assert session.changes == changes + 1
+    assert number_at(session.book, 1, 1) == 16.0
+}
+
+test "taking back a change of cells leaves the sheet that is looked at" {
+    let session = small_session()?
+    session.apply([.AddSheet { index: 1, name: "More" }])?
+    session.apply([.ShiftCells { sheet: 0, shift: bloodsheet.model.Shift { is_row: true, at: 0, count: 1, is_insert: true } }])?
+    session.book.active_sheet = 1
+    assert session.undo()
+    assert session.book.active_sheet == 1
+}
+
+test "a removed sheet is looked at again once it is back" {
+    let session = small_session()?
+    session.apply([.AddSheet { index: 1, name: "More" }])?
+    session.book.active_sheet = 1
+    session.apply([.RemoveSheet { index: 1 }])?
+    assert session.book.active_sheet == 0
+    assert session.undo()
+    assert session.book.active_sheet == 1
+    assert session.redo()
+    assert session.book.active_sheet == 0
+}
+
+test "characters no file can hold are written as calls" {
+    assert bloodsheet.formula.storable_formula("\"a\u{1}b\"")? == "(\"a\"&CHAR(1)&\"b\")"
 }

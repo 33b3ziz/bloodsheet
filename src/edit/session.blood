@@ -10,6 +10,8 @@ pub struct BadEdit {
 pub struct Entry {
     pub at: bloodsheet.model.CellRef
     pub text: str
+    /// Whether a formula in it comes from another cell and is taken as it is.
+    pub is_copied: bool = false
 }
 
 /// What a cell is given without going through what a person would type.
@@ -69,20 +71,19 @@ pub struct Session {
     pub calculation: bloodsheet.calc.CalcOptions
     /// What came of the last calculation.
     pub report: bloodsheet.calc.Report = bloodsheet.calc.Report {}
+    engine: bloodsheet.calc.Engine = bloodsheet.calc.Engine {}
+    /// How often the workbook was changed.
+    pub changes: u64 = 0
     undo_steps: Vec<Vec<Restore>> = []
     redo_steps: Vec<Vec<Restore>> = []
 }
 
-pub fn Session.start(move opened: bloodsheet.calc.Calculated, move source: Vec<u8>, calculation: bloodsheet.calc.CalcOptions) -> Session { Session { book: opened.book, report: opened.report, source, calculation } }
+pub fn Session.start(move opened: bloodsheet.calc.Calculated, move source: Vec<u8>, calculation: bloodsheet.calc.CalcOptions) -> Session { Session { book: opened.book, report: opened.report, engine: opened.engine, source, calculation } }
 
 pub fn Session.save(s: Session) -> Vec<u8> fails { bloodsheet.read.BadWorkbook, bloodsheet.write.CantSave } { bloodsheet.write.save_workbook(s.source.view_of(), s.book)? }
 
-fn Session.calculate(mut s: Session) {
-    let book = std.mem.replace(mut s.book, bloodsheet.model.Workbook {})
-    let done = bloodsheet.calc.calculate(book, s.calculation)
-    s.book = done.book
-    s.report = done.report
-}
+/// Works everything out again, for when a change may have reached any formula.
+pub fn Session.calculate(mut s: Session) { s.report = s.engine.calculate(mut s.book, s.calculation) }
 
 pub fn Session.undo_depth(s: Session) -> u64 { s.undo_steps.len() }
 
@@ -94,50 +95,95 @@ pub fn Session.can_redo(s: Session) -> bool { s.redo_steps.len() > 0 }
 
 /// Makes all of `edits`, or none if one of them can't be made. They are taken back together.
 pub fn Session.apply(mut s: Session, edits: Vec<Edit>) fails { BadEdit } {
+    let ends = s.used_ends()
     let steps: Vec<Restore> = []
     try { for edit in edits { s.make(edit, mut steps)? } } catch { BadEdit { reason } => {
         let _ = s.put_back(steps)
         fail BadEdit { reason }
     } }
-    s.commit(steps)
+    if !s.record(steps) { return }
+    s.catch_up_with(false, ends)
 }
 
 /// Types text into cells of a sheet.
-pub fn Session.enter(mut s: Session, sheet: u32, entries: Vec<Entry>) fails { BadEdit } {
-    s.check_sheet(sheet)?
+pub fn Session.enter(mut s: Session, sheet: u32, entries: Vec<Entry>, protection: Protection) fails { BadEdit } {
+    if entries.len() == 0 { return }
+    s.check_worksheet(sheet)?
     for entry in entries { check_cell(entry.at)? }
+    if protection == .Respected { for entry in entries { s.check_unlocked(sheet, entry.at)? } }
     let steps: Vec<Restore> = []
     try { for entry in entries { s.enter_one(sheet, entry, mut steps)? } } catch { BadEdit { reason } => {
         let _ = s.put_back(steps)
         fail BadEdit { reason }
     } }
-    s.commit(steps)
+    if s.record(steps) { s.follow_entries() }
 }
 
-fn Session.commit(mut s: Session, move steps: Vec<Restore>) {
-    let has_change = false
-    // What a step says about other sheets only holds while they are where they were.
-    for step in steps { if step.moves_sheets() { has_change = true } }
-    if !has_change { for step in steps { if s.changes_something(step) { has_change = true } } }
-    if !has_change { return }
+/// Keeps what takes a change back, unless nothing changed.
+fn Session.record(mut s: Session, move steps: Vec<Restore>) -> bool {
+    if !s.has_change(steps) {
+        let _ = s.put_back(steps)
+        return false
+    }
     s.undo_steps.push(steps)
     s.redo_steps.clear()
-    s.calculate()
+    s.changes += 1
+    true
+}
+
+/// Whether taking `steps` back would make a difference.
+fn Session.has_change(s: Session, steps: Vec<Restore>) -> bool {
+    for step in steps {
+        // What a step says about other sheets only holds while they are where they were.
+        if step.moves_sheets() { return true }
+        // What came after this one was made to what it leads back to.
+        if step is .Structure { layout } { return !s.is_same_layout(layout) }
+        if s.changes_something(step) { return true }
+    }
+    false
+}
+
+fn Session.is_same_layout(s: Session, layout: Layout) -> bool {
+    if layout.names != s.book.names || layout.tables != s.book.tables || layout.sheets.len() != s.book.sheets.len() { return false }
+    for i in 0..layout.sheets.len() {
+        let old = layout.sheets[i]
+        let new = s.book.sheets[i]
+        if old.name != new.name || !is_same_frame(old, new) || old.arrays.entries_cloned() != new.arrays.entries_cloned() || old.col_styles != new.col_styles || old.row_styles.entries_cloned() != new.row_styles.entries_cloned() { return false }
+        if !s.are_same_cells(old, new) { return false }
+    }
+    true
+}
+
+fn Session.are_same_cells(s: Session, a: bloodsheet.model.Sheet, b: bloodsheet.model.Sheet) -> bool {
+    if a.rows.len() != b.rows.len() { return false }
+    for i in 0..a.rows.len() {
+        if a.rows[i].row != b.rows[i].row || a.rows[i].cells.len() != b.rows[i].cells.len() { return false }
+        for j in 0..a.rows[i].cells.len() {
+            let old = a.rows[i].cells[j]
+            let new = b.rows[i].cells[j]
+            if old.col != new.col || old.style != new.style || !s.is_same_content(old, new) { return false }
+        }
+    }
+    true
 }
 
 /// Takes the last change back. False if there is none.
 pub fn Session.undo(mut s: Session) -> bool {
     let steps = s.undo_steps.pop() ?? return false
+    let ends = s.used_ends()
     s.redo_steps.push(s.put_back(steps))
-    s.calculate()
+    s.changes += 1
+    s.catch_up_with(true, ends)
     true
 }
 
 /// Makes the change again that was taken back last.
 pub fn Session.redo(mut s: Session) -> bool {
     let steps = s.redo_steps.pop() ?? return false
+    let ends = s.used_ends()
     s.undo_steps.push(s.put_back(steps))
-    s.calculate()
+    s.changes += 1
+    s.catch_up_with(false, ends)
     true
 }
 
@@ -174,7 +220,11 @@ fn Session.put_one_back(mut s: Session, move step: Restore) -> Restore {
             s.book.tables = tables
             .TakeSheet { index }
         }
-        .Structure { layout } => .Structure { layout: s.swap_layout(layout) }
+        .Structure { layout } => {
+            let old = s.swap_layout(layout)
+            s.carry_values(old)
+            .Structure { layout: old }
+        }
         .MoveSheet { from, to } => {
             s.move_sheet(from, to)
             .MoveSheet { from: to, to: from }
@@ -195,7 +245,7 @@ fn frame_of(sheet: bloodsheet.model.Sheet) -> bloodsheet.model.Sheet {
 
 fn Restore.moves_sheets(step: Restore) -> bool {
     match step {
-        .TakeSheet { .. } | .GiveSheet { .. } | .Structure { .. } => true
+        .TakeSheet { .. } | .GiveSheet { .. } => true
         .MoveSheet { from, to } => from != to
         _ => false
     }
@@ -208,19 +258,31 @@ fn Session.changes_something(s: Session, step: Restore) -> bool {
         .Frame { sheet, frame } => !is_same_frame(frame, s.book.sheets[sheet.to_u64()])
         .Names { names } => names != s.book.names
         .Tables { tables } => tables != s.book.tables
-        .MoveSheet { .. } | .TakeSheet { .. } | .GiveSheet { .. } | .Structure { .. } => step.moves_sheets()
+        .Structure { layout } => !s.is_same_layout(layout)
+        .MoveSheet { .. } | .TakeSheet { .. } | .GiveSheet { .. } => step.moves_sheets()
     }
 }
 
-/// Formulas aren't worked out yet, so what they come to doesn't count.
 fn Session.is_same_cell(s: Session, a: Option<bloodsheet.model.Cell>, b: Option<bloodsheet.model.Cell>) -> bool {
     let .Some(first) = a else { return b is .None }
     let .Some(second) = b else { return false }
-    if first.style != second.style { return false }
-    if first.formula is .Some(x) && second.formula is .Some(y) { return s.book.formulas[x.to_u64()] == s.book.formulas[y.to_u64()] }
-    if first.formula is .Some(_) || second.formula is .Some(_) { return false }
-    if first.value is .Text { id: x } && second.value is .Text { id: y } { return s.book.texts[x.to_u64()] == s.book.texts[y.to_u64()] }
-    first.value == second.value
+    first.style == second.style && s.is_same_content(first, second)
+}
+
+/// A formula that isn't worked out yet is the same whatever it came to before.
+fn Session.is_same_content(s: Session, before: bloodsheet.model.Cell, now: bloodsheet.model.Cell) -> bool {
+    if before.formula is .Some(x) && now.formula is .Some(y) {
+        if s.book.formulas[x.to_u64()] != s.book.formulas[y.to_u64()] { return false }
+        if now.value is .Empty { return true }
+        return s.is_same_value(before.value, now.value)
+    }
+    if before.formula is .Some(_) || now.formula is .Some(_) { return false }
+    s.is_same_value(before.value, now.value)
+}
+
+fn Session.is_same_value(s: Session, a: bloodsheet.model.Value, b: bloodsheet.model.Value) -> bool {
+    if a is .Text { id: x } && b is .Text { id: y } { return s.book.texts[x.to_u64()] == s.book.texts[y.to_u64()] }
+    a == b
 }
 
 fn is_same_frame(a: bloodsheet.model.Sheet, b: bloodsheet.model.Sheet) -> bool {

@@ -30,6 +30,7 @@ pub struct Report {
 pub struct Calculated {
     pub book: bloodsheet.model.Workbook
     pub report: Report = Report {}
+    pub engine: Engine = Engine {}
 }
 
 pub fn CellPlace.comes_before(a: CellPlace, b: CellPlace) -> bool {
@@ -54,6 +55,7 @@ fn Calc.finished_report(mut c: Calc) -> Report {
         if !cell.is_kept { continue }
         kept.push(KeptCell { place: CellPlace { sheet: cell.sheet, row: cell.row, col: cell.col }, functions: cell.missing.clone() })
     }
+    std.slice.sort_by(mut kept, { a, b => compare_places(a.place, b.place) })
     let report = std.mem.replace(mut c.report, Report {})
     Report { changed: in_order(report.changed), circles: in_order(report.circles), limited: in_order(report.limited), kept, is_exhausted: c.all_reads_left == 0 }
 }

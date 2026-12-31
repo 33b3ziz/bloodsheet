@@ -1,0 +1,173 @@
+/// Works a workbook out again after changes, doing no more than they ask for.
+namespace bloodsheet.calc
+
+/// What is known about a workbook's formulas from one calculation to the next.
+pub struct Engine {
+    calc: Calc = Calc {}
+    network: Network = Network {}
+    /// Whether the network still tells what the formulas refer to.
+    is_current: bool = false
+    /// Formulas that took the place of others only because cells they refer to moved.
+    followed: Vec<(u32, u32)> = []
+}
+
+/// Has to be called when anything but the cells changed: names, tables, sheets, or where things are.
+pub fn Engine.forget(mut e: Engine) {
+    e.is_current = false
+    e.calc.script = Script {}
+}
+
+/// Has to be called when a cell got another formula, or lost the one it had.
+pub fn Engine.note_new_formulas(mut e: Engine) { e.is_current = false }
+
+/// Tells that formula `new` is formula `old`, spelled for where its cells are now.
+pub fn Engine.note_followed(mut e: Engine, old: u32, new: u32) { e.followed.push((old, new)) }
+
+/// Whether formulas have to be worked out because the workbook's formats have other currency
+/// signs in them than last time.
+pub fn Engine.has_new_money(e: Engine, book: bloodsheet.model.Workbook) -> bool { e.calc.cells.len() > 0 && money_signs(book) != e.calc.money }
+
+/// Works out every formula.
+pub fn Engine.calculate(mut e: Engine, mut book: bloodsheet.model.Workbook, options: CalcOptions) -> Report {
+    e.begin(mut book, options)
+    for i in 0..e.calc.cells.len() {
+        e.calc.cells[i].missing.clear()
+        e.calc.cells[i].is_kept = false
+    }
+    let pass = Pass {}
+    e.run(mut pass, std.Vec.filled(e.network.readers.nodes(), true))
+    e.finish(mut book)
+}
+
+/// Works out the formulas that depend on the cells in `touched`, and those that may come to
+/// something else each time.
+pub fn Engine.follow(mut e: Engine, mut book: bloodsheet.model.Workbook, touched: Vec<CellPlace>, options: CalcOptions) -> Report {
+    let filled_before = e.filled_from(touched)
+    let had_money = e.calc.money.clone()
+    e.begin(mut book, options)
+    let pass = Pass {}
+    let is_open = if e.calc.money != had_money && had_money.len() > 0 { std.Vec.filled(e.network.readers.nodes(), true) } else { e.reached_from(touched, filled_before) }
+    e.open_kept(mut pass, mut is_open)
+    e.run(mut pass, is_open)
+    e.finish(mut book)
+}
+
+/// The cells that array formulas in `touched` filled last time.
+fn Engine.filled_from(e: Engine, touched: Vec<CellPlace>) -> Vec<Area> {
+    let areas: Vec<Area> = []
+    for fills in e.calc.fills { for fill in fills { for place in touched { if fill.area.sheet == place.sheet && fill.area.row == place.row && fill.area.col == place.col { areas.push(fill.area) } } } }
+    areas
+}
+
+fn Engine.begin(mut e: Engine, mut book: bloodsheet.model.Workbook, options: CalcOptions) {
+    e.calc.book = std.mem.replace(mut book, bloodsheet.model.Workbook {})
+    e.calc.now = options.now
+    e.calc.seed = options.seed
+    e.calc.waits = options.waits
+    if !e.is_current { e.connect() }
+    e.calc.refresh()
+}
+
+fn Engine.finish(mut e: Engine, mut book: bloodsheet.model.Workbook) -> Report {
+    let report = e.calc.finished_report()
+    book = std.mem.replace(mut e.calc.book, bloodsheet.model.Workbook {})
+    report
+}
+
+/// Finds out anew what all formulas refer to. What is known about their values stays.
+fn Engine.connect(mut e: Engine) {
+    let old = std.mem.replace(mut e.calc, Calc {})
+    let c = Calc { book: old.book, now: old.now, seed: old.seed, waits: old.waits, groups: old.groups, script: if old.script.is_overgrown(old.placed.len()) { Script {} } else { old.script } }
+    c.prepare()
+    for i in 0..std.num.min(old.cells.len(), c.cells.len()) { c.cells[i].inherit(old.cells[i]) }
+    for (from, to) in e.followed { if from.to_u64() < old.cells.len() { c.cells[to.to_u64()].inherit(old.cells[from.to_u64()]) } }
+    e.followed.clear()
+    c.used = [used_size(sheet) for sheet in c.book.sheets]
+    c.note_fills()
+    e.network = c.network()
+    e.calc = c
+    e.is_current = true
+}
+
+/// Formulas that nothing uses any more stay among the nodes until there are too many.
+const MOST_STALE_FORMULAS: u64 = 1_000
+
+fn Script.is_overgrown(script: Script, formulas: u64) -> bool { script.formulas.len() > 2 * formulas + MOST_STALE_FORMULAS }
+
+fn FormulaCell.inherit(mut cell: FormulaCell, old: FormulaCell) {
+    cell.missing = old.missing.clone()
+    cell.is_kept = old.is_kept
+    cell.answer = old.answer
+}
+
+/// Gets ready for another round of calculation.
+fn Calc.refresh(mut c: Calc) {
+    c.money = money_signs(c.book)
+    c.used = [used_size(sheet) for sheet in c.book.sheets]
+    c.memory = Memory {}
+    c.all_moved.clear()
+    c.early.clear()
+    c.report = Report {}
+    c.remembers = true
+    c.all_reads_left = MOST_READS_IN_ALL
+    for formula in c.placed {
+        let i = formula.to_u64()
+        c.cells[i].progress = .Done
+        c.cells[i].before = .None
+        c.cells[i].is_answered = if c.cells[i].answer is .Some(value) { c.is_same(value, c.own_value(formula)) } else { false }
+    }
+}
+
+/// The nodes that depend on cells in `touched` or `filled`, and on formulas that are ever new.
+fn Engine.reached_from(mut e: Engine, touched: Vec<CellPlace>, filled: Vec<Area>) -> Vec<bool> {
+    let start: Vec<u32> = [node.to_u32() for node in 0..e.network.formulas.len() if e.calc.cells[e.network.formulas[node].to_u64()].is_loose]
+    let columns: Vec<MovedColumn> = []
+    for place in touched {
+        note_moved(mut columns, place)
+        if e.calc.book.sheets[place.sheet.to_u64()].cell(place.row, place.col) is .Some(cell) && cell.formula is .Some(formula) && e.network.nodes[formula.to_u64()] != NO_NODE { start.push(e.network.nodes[formula.to_u64()]) }
+    }
+    sort_columns(mut columns)
+    for read in e.network.areas { if has_moved(columns, read.area) || overlaps_any(filled, read.area) { start.push(read.reader) } }
+    let is_open = e.network.reach_of(start)
+    for node in start { is_open[node.to_u64()] = true }
+    is_open
+}
+
+fn overlaps_any(areas: Vec<Area>, wanted: Area) -> bool {
+    for area in areas { if area.sheet == wanted.sheet && area.overlaps(wanted) { return true } }
+    false
+}
+
+/// Formulas that kept their values for want of a function pass that on to those that are worked
+/// out now. Array formulas among them get another try.
+fn Engine.open_kept(mut e: Engine, mut pass: Pass, mut is_open: Vec<bool>) {
+    let arrays: Vec<u32> = []
+    for node in 0..e.network.formulas.len() {
+        let formula = e.network.formulas[node]
+        let cell = e.calc.cells[formula.to_u64()]
+        if is_open[node] || !cell.is_kept || cell.missing.len() == 0 { continue }
+        if cell.authored is .Some(_) { arrays.push(node.to_u32()); continue }
+        let names = cell.missing.clone()
+        for reader in e.network.readers_of(node.to_u32()) { pass.taint(e.network.formulas[reader.to_u64()], names, false) }
+    }
+    for node in arrays { is_open[node.to_u64()] = true }
+}
+
+/// Array formulas may fill cells others have already looked at. How often those are done over.
+const MOST_ROUNDS: u64 = 4
+
+/// Works out the open formulas, and then those that saw something that has changed since.
+fn Engine.run(mut e: Engine, mut pass: Pass, move first_open: Vec<bool>) {
+    let is_open = first_open
+    for _ in 0..MOST_ROUNDS {
+        for node in 0..e.network.formulas.len() { if is_open[node] { e.calc.cells[e.network.formulas[node].to_u64()].progress = .Waiting } }
+        e.calc.note_fills()
+        e.calc.note_open()
+        for step in e.network.steps(is_open) {
+            if step.is_circle { e.calc.settle_circle(mut pass, e.network, step.members) }
+            else if e.calc.cells[step.members[0].to_u64()].progress != .Done { e.calc.settle(mut pass, e.network, step.members[0]) }
+        }
+        if e.calc.moved.len() == 0 && pass.again.len() == 0 { break }
+        is_open = e.calc.stale(mut pass, e.network)
+    }
+}

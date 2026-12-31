@@ -239,6 +239,9 @@ pub fn Sheet.inherited_style(sheet: Sheet, row: u32, col: u32) -> Option<u32> {
     .None
 }
 
+/// The style a cell is shown in.
+pub fn Sheet.effective_style(sheet: Sheet, row: u32, col: u32) -> Option<u32> { if sheet.cell(row, col) is .Some(cell) { cell.style } else { sheet.inherited_style(row, col) } }
+
 /// Whether a row is hidden. Sheets can hide every row that nothing is said about.
 pub fn Sheet.hides_row(sheet: Sheet, row: u32) -> bool {
     if sheet.row_heights.get_cloned(row) is .Some(height) { return height <= 0.0 }
@@ -251,8 +254,13 @@ pub fn Sheet.hides_col(sheet: Sheet, col: u32) -> bool { (sheet.col_widths.get_c
 pub fn Sheet.used_range(sheet: Sheet) -> Option<CellRange> {
     let used: Option<CellRange> = .None
     for row in sheet.rows {
-        if row.cells.len() == 0 { continue }
-        let own = CellRange { start: CellRef { row: row.row, col: row.cells[0].col }, end: CellRef { row: row.row, col: row.cells[row.cells.len() - 1].col } }
+        // A result that got smaller leaves blank cells behind.
+        let first: u64 = 0
+        while first < row.cells.len() && row.cells[first].is_blank() { first += 1 }
+        if first == row.cells.len() { continue }
+        let last = row.cells.len() - 1
+        while row.cells[last].is_blank() { last -= 1 }
+        let own = CellRange { start: CellRef { row: row.row, col: row.cells[first].col }, end: CellRef { row: row.row, col: row.cells[last].col } }
         used = .Some(own.with(used))
     }
     for link in sheet.hyperlinks { used = .Some(link.range.with(used)) }

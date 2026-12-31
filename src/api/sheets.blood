@@ -44,11 +44,13 @@ fn scrolled(sizes: bloodsheet.layout.Sizes, index: u32, frozen: u32) -> f32 { st
 
 fn Document.sheet_info(mut d: Document, sheet: u32) -> str fails { BadRequest } {
     let _ = d.sheet_at(sheet)?
-    let place = d.lay_out(sheet)
+    let content = d.content(sheet)
     let json = JsonWriter {}
-    json.sheet_info(d.session.book, sheet, content_of(d.session.book.sheets[sheet.to_u64()], d.laid_out[place].grid))
+    json.sheet_info(d.session.book, sheet, content)
     json.text_of()
 }
+
+fn Document.content(mut d: Document, sheet: u32) -> Content { content_of(d.session.book.sheets[sheet.to_u64()], d.laid_out[d.lay_out(sheet)].grid) }
 
 fn JsonWriter.sheet_info(mut json: JsonWriter, book: bloodsheet.model.Workbook, sheet: u32, content: Content) {
     let own = book.sheets[sheet.to_u64()]

@@ -16,32 +16,14 @@ pub struct CalcOptions {
     pub waits: bool = true
 }
 
-/// Array formulas may fill cells others have already looked at. How often those are done over.
-const MOST_ROUNDS: u64 = 4
-
 /// Works out every formula of a workbook.
 pub fn calculate(move book: bloodsheet.model.Workbook, options: CalcOptions) -> Calculated {
-    if book.formulas.len() == 0 { return Calculated { book } }
-    let c = Calc { book, now: options.now, seed: options.seed, waits: options.waits }
-    c.prepare()
-    c.note_fills()
-    let network = c.network()
-    let pass = Pass {}
-    let is_open = std.Vec.filled(network.formulas.len(), true)
-    for _ in 0..MOST_ROUNDS {
-        c.note_fills()
-        c.note_open()
-        for step in network.steps(is_open) { if step.is_circle { c.settle_circle(mut pass, network, step.members) } else if c.cells[step.members[0].to_u64()].progress != .Done { c.settle(mut pass, network, step.members[0]) } }
-        if c.moved.len() == 0 && pass.again.len() == 0 { break }
-        is_open = c.stale(mut pass, network)
-        for i in 0..is_open.len() { if is_open[i] { c.cells[network.formulas[i].to_u64()].progress = .Waiting } }
-    }
-    let report = c.finished_report()
-    Calculated { book: c.book, report }
+    let engine = Engine {}
+    let report = engine.calculate(mut book, options)
+    Calculated { book, report, engine }
 }
 
 fn Calc.prepare(mut c: Calc) {
-    c.money = money_signs(c.book)
     for i in 0..c.book.names.len() {
         let sheet = if c.book.names[i].sheet is .Some(own) { "$own" } else { EVERYWHERE }
         let key = name_key(sheet, c.book.names[i].name)
@@ -49,17 +31,15 @@ fn Calc.prepare(mut c: Calc) {
     }
     for sheet in c.book.sheets { let _ = c.script.sheets.put(sheet.name.lower(), true) }
     for name in c.book.names { let _ = c.script.names.put(name.name.lower(), true) }
-    for i in 0..c.book.formulas.len() {
-        let source = c.book.formulas[i].clone()
-        c.cells.push(FormulaCell { sheet: 0, row: 0, col: 0, root: c.script.read(std.text.strip_prefix(source, "=") ?? source) })
-    }
+    for _ in 0..c.book.formulas.len() { c.cells.push(FormulaCell {}) }
     for sheet in 0..c.book.sheets.len() {
         let _ = c.sheets.put(c.book.sheets[sheet].name.lower(), sheet.to_u32())
-        c.used.push(used_size(c.book.sheets[sheet]))
         c.columns.push([])
         for row in c.book.sheets[sheet].rows {
             for cell in row.cells {
                 let .Some(formula) = cell.formula else { continue }
+                let source = c.book.formulas[formula.to_u64()].clone()
+                c.cells[formula.to_u64()].root = c.script.read(std.text.strip_prefix(source, "=") ?? source)
                 c.cells[formula.to_u64()].sheet = sheet.to_u32()
                 c.cells[formula.to_u64()].row = row.row
                 c.cells[formula.to_u64()].col = cell.col

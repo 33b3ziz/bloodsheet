@@ -1,4 +1,5 @@
-// Random calls of the API that read a workbook.
+// Random calls of the API.
+import { INPUTS, a1 as rangeName, changeMaker } from './random-edits.mjs'
 import { letters } from './random.mjs'
 
 const MOST_ROWS = 1_048_576
@@ -13,6 +14,8 @@ class CallMaker {
   constructor(random, book) {
     this.random = random
     this.sheets = book.sheetCount()
+    this.names = JSON.parse(book.sheetInfoJson()).sheetNames
+    this.changes = changeMaker(random, { only: process.env.CHANGES?.split(',') })
     this.words = ['a', 'e', '1', '0', '.', 'er', 'TRUE', '#', ' ']
   }
 
@@ -87,6 +90,50 @@ class CallMaker {
     return args
   }
 
+  /** Changes made with calls of their own are left out: they can't be among others. */
+  change() {
+    for (;;) {
+      const own = this.changes.change(this.sheets, this.names)
+      if (own.type !== 'fillRange' && own.type !== 'moveRange') return own
+    }
+  }
+
+  typed() {
+    const own = { ...this.place(), input: this.random.pick(INPUTS) }
+    return this.happens(0.3) ? { ...own, copyFrom: this.place() } : own
+  }
+
+  protection() {
+    return this.happens(0.3) ? { protectedSheets: this.random.pick(['refuse', 'allow', 'maybe']) } : {}
+  }
+
+  some(most, make) {
+    return Array.from({ length: 1 + this.random.whole(most) }, make)
+  }
+
+  edit() {
+    const json = JSON.stringify
+    const makers = {
+      editCellJson: () => [json({ ...this.located(), input: this.random.pick(INPUTS), ...this.protection() })],
+      editCellsJson: () => [json({ sheet: this.sheet(), edits: this.some(4, () => this.typed()), ...this.protection() })],
+      applyOpsJson: () => [json({ ops: this.some(2, () => this.change()) })],
+      fillRangeJson: () => {
+        const { start, end } = this.changes.range(2)
+        return [json({ sheet: this.sheet(), source: rangeName({ start, end }), destination: rangeName({ start, end: { row: end.row + this.random.whole(5), col: end.col + this.random.whole(3) } }) })]
+      },
+      moveRangeJson: () => [json({ sheet: this.sheet(), source: this.range(), destination: a1(this.changes.at()) })],
+      patchRangeStyleJson: () => [json({ sheet: this.sheet(), range: this.range(), patch: this.changes.patch(), ...this.protection() })],
+      setRangeNumberFormatJson: () => [json({ sheet: this.sheet(), range: this.range(), format: this.changes.format(), ...this.protection() })],
+      undoJson: () => [],
+      redoJson: () => [],
+      setActiveSheet: () => [this.random.whole(this.sheets)],
+      recalculateJson: () => [],
+      translateFormulasJson: () => [json(this.some(3, () => ({ formula: this.random.pick(INPUTS).replace(/^=/, ''), from: this.place(), to: this.place() })))],
+    }
+    const name = this.random.pick(Object.keys(makers))
+    return [name, ...makers[name]()]
+  }
+
   call() {
     const json = JSON.stringify
     const makers = {
@@ -115,7 +162,8 @@ class CallMaker {
   }
 }
 
-export function readingCalls(random, book, count) {
+/** Calls of which `editShare` of all change the workbook. */
+export function randomCalls(random, book, count, editShare) {
   const maker = new CallMaker(random, book)
-  return Array.from({ length: count }, () => maker.call())
+  return Array.from({ length: count }, () => (random.random() < editShare ? maker.edit() : maker.call()))
 }

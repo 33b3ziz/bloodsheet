@@ -227,7 +227,7 @@ fn builtin_place(mut styles: bloodsheet.model.Styles, id: u32) -> u32 {
 }
 
 pub fn code_of(styles: bloodsheet.model.Styles, style: Option<u32>) -> str {
-    let id = styles.format_id(.Some(style ?? 0))
+    let id = styles.format_id(style)
     styles.own_code(id) ?? bloodsheet.format.builtin_code(id) ?? "General"
 }
 
@@ -235,11 +235,13 @@ fn style_with_format(mut styles: bloodsheet.model.Styles, style: Option<u32>, ch
     add_first_styles(mut styles)
     let own = styles.own_style(.Some(style ?? 0))
     let code = code_of(styles, style)
+    let known = styles.format_id(style)
     let id = match choice {
         .Builtin { id } => builtin_place(mut styles, id)
         .Own { code: wanted } => format_place(mut styles, wanted)
-        .MoreDecimals | .FewerDecimals => if shows_time(code) { styles.format_id(.Some(style ?? 0)) } else { format_place(mut styles, with_decimals(code, choice is .MoreDecimals)) }
+        .MoreDecimals | .FewerDecimals => if shows_time(code) { known } else { format_place(mut styles, with_decimals(code, choice is .MoreDecimals)) }
     }
+    if id == known { return style ?? 0 }
     own.format = if id == bloodsheet.model.GENERAL { .None } else { .Some(id) }
     style_place(mut styles.cells, own)
 }

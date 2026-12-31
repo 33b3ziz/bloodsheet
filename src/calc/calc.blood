@@ -42,10 +42,10 @@ enum Progress {
 }
 
 struct FormulaCell {
-    sheet: u32
-    row: u32
-    col: u32
-    root: Option<u32>
+    sheet: u32 = 0
+    row: u32 = 0
+    col: u32 = 0
+    root: Option<u32> = .None
     /// The range an array formula was entered for.
     authored: Option<bloodsheet.model.CellRange> = .None
     progress: Progress = .Waiting
@@ -54,6 +54,8 @@ struct FormulaCell {
     missing: Vec<str> = []
     /// Whether it got a value all the same.
     is_answered: bool = false
+    /// The value it got that way.
+    answer: Option<bloodsheet.model.Value> = .None
     /// The group of formulas depending on each other it was last worked out with.
     group: u32 = NO_GROUP
     /// Whether what it refers to can only be told by working it out.
@@ -102,7 +104,7 @@ struct NameValue {
 }
 
 pub struct Calc {
-    book: bloodsheet.model.Workbook
+    book: bloodsheet.model.Workbook = bloodsheet.model.Workbook {}
     script: Script = Script {}
     cells: Vec<FormulaCell> = []
     names: std.Map<str, u64> = std.Map.new()
@@ -147,6 +149,9 @@ pub struct Calc {
     spent_errors: u64 = 0
     unsupported: u64 = 0
     missing: Vec<str> = []
+    /// The same behind values it read that were worked out all the same.
+    heard: Vec<str> = []
+    early: std.Map<u32, Vec<EarlyRead>> = std.Map.new()
     uses_other_book: bool = false
     new_texts: Vec<str> = []
     given: Vec<bloodsheet.model.Value> = []
@@ -173,6 +178,7 @@ fn Calc.restart(mut c: Calc, sheet: u32, at: bloodsheet.model.CellRef) {
     c.spent_errors = 0
     c.unsupported = 0
     c.missing.clear()
+    c.heard.clear()
     c.uses_other_book = false
     c.new_texts.clear()
     c.given.clear()
@@ -279,16 +285,34 @@ fn place_key(sheet: u32, row: u32, col: u32) -> u64 { (sheet.to_u64() << 40) | (
 fn Calc.check_done(mut c: Calc, formula: u32) {
     let cell = c.cells[formula.to_u64()]
     if cell.progress != .Done {
-        if c.awaits(formula) && c.waits_for is .None {
-            c.waits_for = .Some(formula)
-            // Nothing worked out from here on counts, so it may as well end soon.
-            c.reads_left = 0
+        if c.awaits(formula) {
+            if c.waits_for is .None {
+                c.waits_for = .Some(formula)
+                // Nothing worked out from here on counts, so it may as well end soon.
+                c.reads_left = 0
+            }
+            return
         }
-        return
+        c.note_early(formula)
     }
     // Formulas that depend on this one for sure hear of it anyway.
-    if cell.missing.len() == 0 || cell.is_answered || formula == c.current || !c.cells[c.current.to_u64()].is_loose { return }
-    for name in c.cells[formula.to_u64()].missing { add_name(mut c.missing, name.clone()) }
+    if cell.missing.len() == 0 || formula == c.current || !c.cells[c.current.to_u64()].is_loose { return }
+    for name in c.cells[formula.to_u64()].missing { if cell.is_answered { add_name(mut c.heard, name.clone()) } else { add_name(mut c.missing, name.clone()) } }
+}
+
+/// A formula that read another one before that was worked out.
+struct EarlyRead {
+    reader: u32
+    /// The unknown functions the other one depended on as far as was known.
+    missing: Vec<str>
+}
+
+fn Calc.note_early(mut c: Calc, formula: u32) {
+    if formula == c.current || !c.cells[c.current.to_u64()].is_loose { return }
+    let reads = c.early.get_cloned(formula) ?? []
+    for read in reads { if read.reader == c.current { return } }
+    reads.push(EarlyRead { reader: c.current, missing: c.cells[formula.to_u64()].missing.clone() })
+    let _ = c.early.put(formula, reads)
 }
 
 fn add_name(mut names: Vec<str>, move name: str) {

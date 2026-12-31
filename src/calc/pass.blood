@@ -80,6 +80,7 @@ fn Calc.close_circle(mut c: Calc, mut pass: Pass, network: Network, circle: [u32
             c.cells[formula.to_u64()].missing = []
             c.cells[formula.to_u64()].is_answered = false
             c.cells[formula.to_u64()].is_kept = false
+            c.release_early(mut pass, formula)
         }
         c.finish(formula)
     }
@@ -93,6 +94,7 @@ fn Calc.write(mut c: Calc, mut pass: Pass, network: Network, formula: u32, move 
     let keeps = is_repeated || (has_names(gap) && !(are_unheard_of(gap ?? []) && is_unsaved))
     if is_repeated && gap is .None { gap = .Some([]) }
     if pass.answered.get_view(formula) is .Some(names) { note_names(mut gap, names) }
+    if worked.heard.len() > 0 { note_names(mut gap, worked.heard) }
     let answer: Option<Answer> = if keeps { .None } else { worked.answer }
     let is_answered = !(answer is .None) && has_names(gap)
     if answer is .None && !(gap is .None) { c.restore(formula) }
@@ -109,6 +111,15 @@ fn Calc.write(mut c: Calc, mut pass: Pass, network: Network, formula: u32, move 
     c.cells[formula.to_u64()].is_kept = gap is .Some(_)
     c.cells[formula.to_u64()].missing = gap ?? []
     c.cells[formula.to_u64()].is_answered = is_answered
+    c.cells[formula.to_u64()].answer = if is_answered { .Some(c.own_value(formula)) } else { .None }
+    c.release_early(mut pass, formula)
+}
+
+/// Has formulas done over that read this one when it seemed to depend on other unknown functions.
+fn Calc.release_early(mut c: Calc, mut pass: Pass, formula: u32) {
+    if !c.early.contains(formula) { return }
+    for read in c.early.get_cloned(formula) ?? [] { if read.missing != c.cells[formula.to_u64()].missing { pass.again.push(read.reader) } }
+    let _ = c.early.remove(formula)
 }
 
 fn Calc.own_value(c: Calc, formula: u32) -> bloodsheet.model.Value {
@@ -156,8 +167,8 @@ fn Calc.restore(mut c: Calc, formula: u32) {
 /// The formulas that depend on what changed after they were worked out.
 fn Calc.stale(mut c: Calc, mut pass: Pass, network: Network) -> Vec<bool> {
     let columns: Vec<MovedColumn> = []
-    for moved in c.moved { note_moved(mut columns, moved) }
-    for i in 0..columns.len() { std.slice.sort_by(mut columns[i].rows, { a, b => compare_counts(a.to_u64(), b.to_u64()) }) }
+    for moved in c.moved { note_moved(mut columns, CellPlace { sheet: moved.sheet, row: moved.row, col: moved.col }) }
+    sort_columns(mut columns)
     let start: Vec<u32> = []
     for read in network.areas { if has_moved(columns, read.area) { start.push(read.reader) } }
     let first = start.clone()
@@ -176,7 +187,9 @@ struct MovedColumn {
     rows: Vec<u32>
 }
 
-fn note_moved(mut columns: Vec<MovedColumn>, moved: Moved) {
+fn sort_columns(mut columns: Vec<MovedColumn>) { for i in 0..columns.len() { std.slice.sort_by(mut columns[i].rows, { a, b => compare_counts(a.to_u64(), b.to_u64()) }) } }
+
+fn note_moved(mut columns: Vec<MovedColumn>, moved: CellPlace) {
     for i in 0..columns.len() {
         if columns[i].sheet == moved.sheet && columns[i].col == moved.col {
             columns[i].rows.push(moved.row)

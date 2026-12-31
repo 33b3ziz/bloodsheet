@@ -14,6 +14,7 @@ their formulas, changes cells and how they look, and saves them.
 | Styles, themes, palettes, merges, names, conditional formats, frozen panes, filters | read, checked against the original |
 | Links, tables, column and row sizes | read, checked against the original |
 | The API's reading calls: cells, selections, searches, layout, status | done, checked against the original |
+| The API's editing calls: typing, changes in batches, filling, moving, formats, undo | done, checked against the original |
 | Charts, pictures, page setup | not started |
 | Calculating formulas | done, checked against the original |
 | Typing into cells, styles, number formats, sizes, hiding, merges, links, names, frozen panes, new and moved sheets, undo | done, checked against the original |
@@ -69,6 +70,7 @@ STRUCTURE=6 node parity/edits.mjs build/bloodsheet 1 6 /tmp/plain/*.xlsx
 
 # The calls of the API
 node parity/calls.mjs build/bloodsheet 1 100 /tmp/books/*.xlsx
+EDITS=0.5 node parity/calls.mjs build/bloodsheet 1 40 /tmp/books/*.xlsx  # half of them change something
 
 # How long both take
 node parity/speed.mjs build/bloodsheet /tmp/speed 20000
@@ -83,6 +85,10 @@ node parity/speed.mjs build/bloodsheet /tmp/speed 20000
 - Places past 4,294,967,295 are out of reach here. The original starts over at 0 there, so that
   `INDEX(A1:C3,4294967297,1)` gives it the first row.
 - RAND and the like draw other numbers.
+- Formulas keep the spaces and quotes people typed when their references move. The original writes
+  them anew.
+- More can be filled and moved. The original refuses to when anything it can't adjust is on the
+  sheet, such as a drop-down list or a defined name, even if that isn't affected.
 - Conditional formats and page breaks move along with rows and columns. The original leaves them
   where they were. It also refuses to insert or delete rows when any formula names a table, `A1#`
   or a range across sheets, and loses array formulas when a deletion is taken back.

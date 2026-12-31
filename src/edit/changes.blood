@@ -7,10 +7,11 @@ const LONGEST_TEXT: u64 = 32_767
 const LONGEST_FORMULA: u64 = 8_192
 const LONGEST_SHEET_NAME: u64 = 31
 const USUAL_HEIGHT: f64 = 15.0
+const HEADER_FORMULA: str = "table header edit is unsupported: formulas are not supported in Excel table headers"
 
-fn Session.check_sheet(s: Session, sheet: u32) fails { BadEdit } { if sheet.to_u64() >= s.book.sheets.len() { fail BadEdit { reason: "sheet $sheet not found" } } }
+fn Session.check_sheet(s: Session, sheet: u32) fails { BadEdit } { if sheet.to_u64() >= s.book.sheets.len() { fail BadEdit { reason: "sheet $sheet out of range" } } }
 
-fn check_cell(at: bloodsheet.model.CellRef) fails { BadEdit } { if at.row >= bloodsheet.model.MAX_ROWS || at.col >= bloodsheet.model.MAX_COLS { fail BadEdit { reason: "cell ${at.a1()} is out of range" } } }
+fn check_cell(at: bloodsheet.model.CellRef) fails { BadEdit } { if at.row >= bloodsheet.model.MAX_ROWS || at.col >= bloodsheet.model.MAX_COLS { fail BadEdit { reason: "cell row ${at.row.to_u64() + 1}, column ${at.col.to_u64() + 1} is out of range" } } }
 
 fn check_size(size: Option<f64>, most: f64, what: str) fails { BadEdit } { if size is .Some(own) && !(own >= 0.0 && own <= most) { fail BadEdit { reason: "$what must be between 0 and $most" } } }
 
@@ -23,6 +24,7 @@ fn plain_range(range: bloodsheet.model.CellRange) -> bloodsheet.model.CellRange 
 }
 
 fn Session.make(mut s: Session, edit: Edit, mut steps: Vec<Restore>) fails { BadEdit } {
+    s.check_allowed(edit)?
     match edit {
         .SetCell { sheet, at, content, formula, style } => {
             s.check_sheet(sheet)?
@@ -30,46 +32,52 @@ fn Session.make(mut s: Session, edit: Edit, mut steps: Vec<Restore>) fails { Bad
             s.set_cell(sheet, at, content, formula, style, mut steps)?
         }
         .SetColumnWidth { sheet, col, width } => {
+            let own = s.frame_beside(sheet, col, bloodsheet.model.MAX_COLS, "column", mut steps)?
             check_size(width, WIDEST_COLUMN, "column width")?
-            let own = s.frame(sheet, col < bloodsheet.model.MAX_COLS, mut steps)?
             resize(mut s.book.sheets[own].col_widths, mut s.book.sheets[own].hidden_col_widths, col, width)
         }
         .SetRowHeight { sheet, row, height } => {
+            let own = s.frame_beside(sheet, row, bloodsheet.model.MAX_ROWS, "row", mut steps)?
             check_size(height, TALLEST_ROW, "row height")?
-            let own = s.frame(sheet, row < bloodsheet.model.MAX_ROWS, mut steps)?
             resize(mut s.book.sheets[own].row_heights, mut s.book.sheets[own].hidden_row_heights, row, height)
         }
         .HideColumn { sheet, col, is_hidden } => {
-            let own = s.frame(sheet, col < bloodsheet.model.MAX_COLS, mut steps)?
+            let own = s.frame_beside(sheet, col, bloodsheet.model.MAX_COLS, "column", mut steps)?
             hide(mut s.book.sheets[own].col_widths, mut s.book.sheets[own].hidden_col_widths, col, is_hidden)
         }
         .HideRow { sheet, row, is_hidden } => {
-            let own = s.frame(sheet, row < bloodsheet.model.MAX_ROWS, mut steps)?
+            let own = s.frame_beside(sheet, row, bloodsheet.model.MAX_ROWS, "row", mut steps)?
             s.hide_row(own, row, is_hidden)
         }
         .Freeze { sheet, pane } => {
-            let own = s.frame(sheet, true, mut steps)?
+            let own = s.frame(sheet, mut steps)?
+            check_pane(pane)?
             s.book.sheets[own].frozen = pane
         }
         .SetLink { sheet, link } => {
-            let own = s.frame(sheet, true, mut steps)?
+            let own = s.frame(sheet, mut steps)?
+            check_link(link)?
             set_link(mut s.book.sheets[own].hyperlinks, link)
         }
         .RemoveLink { sheet, range } => {
-            let own = s.frame(sheet, true, mut steps)?
+            let own = s.frame(sheet, mut steps)?
             let wanted = plain_range(range)
+            check_range(wanted)?
             s.book.sheets[own].hyperlinks = s.book.sheets[own].hyperlinks.filter { link => link.range != wanted }.map { link => link.clone() }
         }
         .Merge { sheet, range } => {
-            let own = s.frame(sheet, true, mut steps)?
+            let own = s.frame(sheet, mut steps)?
             let wanted = plain_range(range)
+            check_range(wanted)?
+            if wanted.start == wanted.end { fail BadEdit { reason: "merged range must contain at least two cells" } }
             let kept: Vec<bloodsheet.model.CellRange> = [merged for merged in s.book.sheets[own].merges if !merged.overlaps(wanted)]
             kept.push(wanted)
             s.book.sheets[own].merges = kept
         }
         .Unmerge { sheet, range } => {
-            let own = s.frame(sheet, true, mut steps)?
+            let own = s.frame(sheet, mut steps)?
             let wanted = plain_range(range)
+            check_range(wanted)?
             let kept: Vec<bloodsheet.model.CellRange> = [merged for merged in s.book.sheets[own].merges if merged != wanted]
             s.book.sheets[own].merges = kept
         }
@@ -83,9 +91,9 @@ fn Session.make(mut s: Session, edit: Edit, mut steps: Vec<Restore>) fails { Bad
         }
         .AddSheet { index, name } => {
             s.check_sheet_name(name)?
-            let place = std.num.min(index, s.book.sheets.len().to_u32())
-            s.give_sheet(place, bloodsheet.model.Sheet { name: name.clone() })
-            steps.push(.TakeSheet { index: place })
+            if index.to_u64() > s.book.sheets.len() { fail BadEdit { reason: "sheet index $index out of range" } }
+            s.give_sheet(index, bloodsheet.model.Sheet { name: name.clone() })
+            steps.push(.TakeSheet { index })
         }
         .RemoveSheet { index } => s.remove_sheet(index, mut steps)?
         .RenameSheet { sheet, name } => s.rename_sheet(sheet, name, mut steps)?
@@ -106,11 +114,16 @@ fn Session.make(mut s: Session, edit: Edit, mut steps: Vec<Restore>) fails { Bad
 }
 
 /// Notes everything about a sheet apart from its cells, before some of it is changed.
-fn Session.frame(mut s: Session, sheet: u32, is_inside: bool, mut steps: Vec<Restore>) -> u64 fails { BadEdit } {
+fn Session.frame(mut s: Session, sheet: u32, mut steps: Vec<Restore>) -> u64 fails { BadEdit } {
     s.check_sheet(sheet)?
-    if !is_inside { fail BadEdit { reason: "the row or column is out of range" } }
     steps.push(.Frame { sheet, frame: frame_of(s.book.sheets[sheet.to_u64()]) })
     sheet.to_u64()
+}
+
+/// The same for a change to row or column `at`, which has to come before `limit`.
+fn Session.frame_beside(mut s: Session, sheet: u32, at: u32, limit: u32, track: str, mut steps: Vec<Restore>) -> u64 fails { BadEdit } {
+    if at >= limit { fail BadEdit { reason: "$track ${at.to_u64() + 1} is out of range" } }
+    s.frame(sheet, mut steps)?
 }
 
 /// Gives a row or column a size, or takes the one it has away. Hidden ones remember theirs.
@@ -145,6 +158,24 @@ fn Session.hide_row(mut s: Session, sheet: u64, row: u32, is_hidden: bool) {
     s.book.sheets[sheet].row_heights.insert(row, if (format.row_height ?? 0.0) > 0.0 { format.row_height ?? USUAL_HEIGHT } else { USUAL_HEIGHT })
 }
 
+fn check_pane(pane: Option<bloodsheet.model.FrozenPane>) fails { BadEdit } {
+    let .Some(own) = pane else { return }
+    let is_inside = own.rows <= bloodsheet.model.MAX_ROWS && own.cols <= bloodsheet.model.MAX_COLS && own.top_left.row < bloodsheet.model.MAX_ROWS && own.top_left.col < bloodsheet.model.MAX_COLS
+    if !is_inside { fail BadEdit { reason: "freeze pane is out of range" } }
+}
+
+const LONGEST_LINK_FIELD: u64 = 32_767
+
+fn check_link(link: bloodsheet.model.Hyperlink) fails { BadEdit } {
+    check_range(link.range)?
+    if (link.target ?? "") == "" && (link.location ?? "") == "" { fail BadEdit { reason: "hyperlink must have a destination" } }
+    for field in [link.target.clone(), link.location.clone(), link.tooltip.clone(), link.display.clone()] {
+        let .Some(own) = field else { continue }
+        if own.len() > LONGEST_LINK_FIELD { fail BadEdit { reason: "hyperlink field exceeds its length limit" } }
+        if own == "" { fail BadEdit { reason: "hyperlink field must not be empty" } }
+    }
+}
+
 /// Links can't overlap. A new one for the very same cells takes the place of the old one.
 fn set_link(mut links: Vec<bloodsheet.model.Hyperlink>, link: bloodsheet.model.Hyperlink) {
     let own = link.clone()
@@ -167,7 +198,7 @@ fn Session.change_looks(mut s: Session, sheet: u32, range: bloodsheet.model.Cell
         for col in range.start.col..=range.end.col {
             let at = bloodsheet.model.CellRef { row, col }
             let own = s.book.sheets[sheet.to_u64()].cell(row, col)
-            let old = if own is .Some(cell) { cell.style } else { s.book.sheets[sheet.to_u64()].inherited_style(row, col) }
+            let old = s.book.sheets[sheet.to_u64()].effective_style(row, col)
             let new = match change {
                 .Look { patch } => {
                     let look = look_of(s.book.styles, .Some(old ?? 0))
@@ -204,6 +235,28 @@ fn Session.add_formula(mut s: Session, formula: str) -> u32 {
 
 fn check_text(text: str) fails { BadEdit } { if text.len() > LONGEST_TEXT && std.text.char_count(text) > LONGEST_TEXT { fail BadEdit { reason: "cell text exceeds Excel's length limit" } } }
 
+/// A typed formula that means what the one there does leaves it as it is written.
+fn Session.introduced_formula(mut s: Session, sheet: u32, at: bloodsheet.model.CellRef, formula: str) -> u32 fails { BadEdit } {
+    if s.kept_formula(sheet, at, formula) is .Some(id) { return id }
+    let own = try { bloodsheet.formula.storable_formula(formula)? } catch { bloodsheet.formula.Unstorable { reason } => { fail BadEdit { reason } } }
+    check_formula(own)?
+    s.add_formula(own)
+}
+
+/// The formula of a cell if a file would hold the same one after `formula` is typed there.
+fn Session.kept_formula(s: Session, sheet: u32, at: bloodsheet.model.CellRef, formula: str) -> Option<u32> {
+    let cell = s.book.sheets[sheet.to_u64()].cell(at.row, at.col)?
+    let id = cell.formula?
+    if is_stored_alike(formula, s.book.formulas[id.to_u64()], s.book.names, .Some(sheet)) { .Some(id) } else { .None }
+}
+
+/// Whether a file would hold `known` for `formula` too.
+fn is_stored_alike(formula: str, known: str, names: Vec<bloodsheet.model.DefinedName>, sheet: Option<u32>) -> bool {
+    if formula == known { return true }
+    let stored = bloodsheet.formula.stored_formula(formula, bloodsheet.formula.ShadowedFunctions.of(names), sheet)
+    stored == known || known == "=$stored"
+}
+
 fn check_formula(formula: str) fails { BadEdit } { if formula.len() > LONGEST_FORMULA { fail BadEdit { reason: "formula exceeds the length limit" } } }
 
 fn Session.set_cell(mut s: Session, sheet: u32, at: bloodsheet.model.CellRef, content: Content, formula: Option<str>, style: Option<u32>, mut steps: Vec<Restore>) fails { BadEdit } {
@@ -218,12 +271,12 @@ fn Session.set_cell(mut s: Session, sheet: u32, at: bloodsheet.model.CellRef, co
         .Error { kind } => .Error { kind }
     }
     if s.header_at(sheet, at) is .Some(header) {
-        if formula is .Some(_) { fail BadEdit { reason: "formulas are not supported in table headers" } }
+        if formula is .Some(_) { fail BadEdit { reason: HEADER_FORMULA } }
         s.write_header(sheet, at, header, s.header_text(value), style, mut steps)?
         return
     }
     let cell = bloodsheet.model.Cell { col: at.col, style, value }
-    if formula is .Some(own) { check_formula(own)?; cell.formula = .Some(s.add_formula(own)) }
+    if formula is .Some(own) { cell.formula = .Some(s.introduced_formula(sheet, at, own)?) }
     steps.push(s.swap_cell(sheet, at.row, at.col, .Some(cell)))
 }
 
@@ -242,9 +295,9 @@ fn Session.header_text(s: Session, value: bloodsheet.model.Value) -> str {
 fn Session.enter_one(mut s: Session, sheet: u32, entry: Entry, mut steps: Vec<Restore>) fails { BadEdit } {
     let at = entry.at
     let own = s.book.sheets[sheet.to_u64()].cell(at.row, at.col)
-    let looks = if own is .Some(cell) { cell.style } else { s.book.sheets[sheet.to_u64()].inherited_style(at.row, at.col) }
+    let looks = s.book.sheets[sheet.to_u64()].effective_style(at.row, at.col)
     if s.header_at(sheet, at) is .Some(header) {
-        if entry.text.starts_with("=") { fail BadEdit { reason: "formulas are not supported in table headers" } }
+        if entry.text.starts_with("=") { fail BadEdit { reason: HEADER_FORMULA } }
         s.write_header(sheet, at, header, std.text.strip_prefix(entry.text, "'") ?? entry.text, s.kept_style(sheet, at, false), mut steps)?
         return
     }
@@ -257,7 +310,7 @@ fn Session.enter_one(mut s: Session, sheet: u32, entry: Entry, mut steps: Vec<Re
         .Number { number } => { cell.value = .Number { value: number.value }; format = number.format }
         .Formula { text } => {
             check_formula(text)?
-            if bloodsheet.calc.is_formula(text) { cell.formula = .Some(s.add_formula(text)) } else { check_text(entry.text)?; cell.value = s.add_text(entry.text) }
+            if bloodsheet.calc.is_formula(text) { cell.formula = .Some(if entry.is_copied { s.add_formula(text) } else { s.introduced_formula(sheet, at, text)? }) } else { check_text(entry.text)?; cell.value = s.add_text(entry.text) }
         }
     }
     if format is .Some(id) { cell.style = .Some(style_with_format(mut s.book.styles, looks, .Builtin { id })) }
@@ -278,7 +331,7 @@ fn Session.set_name(mut s: Session, name: str, formula: str, sheet: Option<u32>,
     if formula.len() == 0 || formula.starts_with("=") || !bloodsheet.calc.is_formula(formula) { fail BadEdit { reason: "invalid defined name formula" } }
     steps.push(.Names { names: s.book.names.clone() })
     if place is .Some(at) {
-        s.book.names[at].formula = formula.clone()
+        if !is_stored_alike(formula, s.book.names[at].formula, s.book.names, sheet) { s.book.names[at].formula = formula.clone() }
         if is_hidden is .Some(own) { s.book.names[at].is_hidden = own }
     } else { s.book.names.push(bloodsheet.model.DefinedName { name: name.clone(), formula: formula.clone(), sheet, is_hidden: is_hidden ?? false }) }
 }
@@ -322,8 +375,8 @@ const FORBIDDEN_IN_SHEET_NAMES: str = "[]:*?/\\"
 fn Session.check_sheet_name(s: Session, name: str) fails { BadEdit } {
     let is_fine = name.trim().len() > 0 && std.text.char_count(name) <= LONGEST_SHEET_NAME && !name.starts_with("'") && !name.ends_with("'")
     for i in 0..FORBIDDEN_IN_SHEET_NAMES.len() { if name.contains(FORBIDDEN_IN_SHEET_NAMES[i..i + 1]) { is_fine = false } }
-    if !is_fine { fail BadEdit { reason: "invalid sheet name" } }
-    for sheet in s.book.sheets { if sheet.name.lower() == name.lower() { fail BadEdit { reason: "there is already a sheet named $name" } } }
+    if !is_fine { fail BadEdit { reason: "invalid sheet name: ${bloodsheet.model.quoted(name)}" } }
+    for sheet in s.book.sheets { if sheet.name.lower() == name.lower() { fail BadEdit { reason: "duplicate sheet name: $name" } } }
 }
 
 /// Puts a sheet in, and moves everything on that names sheets by their number.

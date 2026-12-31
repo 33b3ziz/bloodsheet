@@ -11,12 +11,20 @@ struct Worked {
     range: Option<bloodsheet.model.CellRange> = .None
     /// The functions nobody knows that got in the way, if anything did.
     gap: Option<Vec<str>> = .None
+    /// Those behind cells it read that got a value all the same.
+    heard: Vec<str> = []
     /// Whether it took more work than is allowed.
     is_spent: bool = false
 }
 
 /// Works out `formula`, which gets nowhere when it has to wait for another one.
 fn Calc.worked_out(mut c: Calc, formula: u32) -> Worked {
+    let worked = c.outcome_of(formula)
+    worked.heard = std.mem.replace(mut c.heard, [])
+    worked
+}
+
+fn Calc.outcome_of(mut c: Calc, formula: u32) -> Worked {
     let cell = c.cells[formula.to_u64()]
     let sheet = cell.sheet
     let at = bloodsheet.model.CellRef { row: cell.row, col: cell.col }

@@ -350,8 +350,10 @@ fn RowFitter.fitted_rows(f: RowFitter, book: bloodsheet.model.Workbook, sheet: b
             if lower is .Some(_) && f.of_style(.Some(cell.style ?? 0)).points > f.font.points && !sheet.hides_row(row.row) { has_taller_font = true }
             if spans_rows == .Some(true) { continue }
             height = taller(height, own.height)
-            if !own.wraps || spans_rows is .Some(_) { continue }
-            if cell.value is .Text { id } { height = taller(height, f.text_height(book, cell, own, id, cols.size(cell.col))) }
+            // Text without a format breaks into lines as the first one says.
+            let shown = if cell.style is .None { f.of_style(.Some(0)) } else { own }
+            if !shown.wraps || spans_rows is .Some(_) { continue }
+            if cell.value is .Text { id } { height = taller(height, f.text_height(book, cell, shown, id, cols.size(cell.col))) }
         }
         if height is .Some(known) { fitted.insert(row.row, known) }
     }

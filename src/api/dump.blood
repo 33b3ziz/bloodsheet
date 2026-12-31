@@ -128,7 +128,8 @@ fn JsonWriter.rule(mut json: JsonWriter, ranges: str, rule: bloodsheet.model.Con
     for formula in formulas { json.text(formula) }
     json.close(']')
     json.key("priority"); json.whole(rule.priority)
-    if rule.change is .Some(id) { json.key("dxfId"); json.whole(id) }
+    // Rules made here have looks of their own, which aren't in the file yet.
+    if rule.change is .Some(id) && rule.source != "" { json.key("dxfId"); json.whole(id) }
     json.key("format"); json.change(styles, rule.change)
     json.key("editable"); json.flag(rule.kind == "cellIs" || rule.kind == "expression")
     json.close('}')

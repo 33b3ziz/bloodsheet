@@ -25,11 +25,11 @@ struct ReadArea {
 
 struct Network {
     /// The formulas by where they are. Nodes from here on are stretches of a column.
-    formulas: Vec<u32>
+    formulas: Vec<u32> = []
     /// The node of each formula.
-    nodes: Vec<u32>
+    nodes: Vec<u32> = []
     /// Whether a formula refers to its own cell.
-    reads_itself: Vec<bool>
+    reads_itself: Vec<bool> = []
     areas: Vec<ReadArea> = []
     reads: Links = Links { starts: [0], ends: [] }
     readers: Links = Links { starts: [0], ends: [] }
@@ -165,7 +165,7 @@ fn Network.is_formula(network: Network, node: u32) -> bool { node.to_u64() < net
 /// The nodes that depend on `start`, however far removed. A node is only among them itself when
 /// something in `start` leads to it.
 fn Network.reach_of(network: Network, start: Vec<u32>) -> Vec<bool> {
-    let is_reached = std.Vec.filled(network.formulas.len(), false)
+    let is_reached = std.Vec.filled(network.readers.nodes(), false)
     let is_seen = std.Vec.filled(network.readers.nodes(), false)
     let open = start.clone()
     loop {
@@ -174,7 +174,7 @@ fn Network.reach_of(network: Network, start: Vec<u32>) -> Vec<bool> {
         is_seen[at.to_u64()] = true
         for i in network.readers.starts[at.to_u64()]..network.readers.starts[at.to_u64() + 1] {
             let reader = network.readers.ends[i.to_u64()]
-            if network.is_formula(reader) { is_reached[reader.to_u64()] = true }
+            is_reached[reader.to_u64()] = true
             open.push(reader)
         }
     }
@@ -210,7 +210,7 @@ fn Network.groups(network: Network, is_open: [bool]) -> Groups {
     let visits: Vec<Visit> = []
     let next: u32 = NOT_SEEN
     for root in 0..count {
-        if seen[root] != NOT_SEEN || !network.is_open(is_open, root.to_u32()) { continue }
+        if seen[root] != NOT_SEEN || !is_open[root] { continue }
         visits.push(Visit { node: root.to_u32(), at: network.reads.starts[root] })
         while visits.len() > 0 {
             let top = visits.len() - 1
@@ -225,7 +225,7 @@ fn Network.groups(network: Network, is_open: [bool]) -> Groups {
             if visits[top].at < network.reads.starts[node + 1] {
                 let target = network.reads.ends[visits[top].at.to_u64()]
                 visits[top].at += 1
-                if !network.is_open(is_open, target) { continue }
+                if !is_open[target.to_u64()] { continue }
                 if seen[target.to_u64()] == NOT_SEEN { visits.push(Visit { node: target, at: network.reads.starts[target.to_u64()] }) }
                 else if is_waiting[target.to_u64()] { lowest[node] = std.num.min(lowest[node], seen[target.to_u64()]) }
                 continue
@@ -249,8 +249,6 @@ fn Network.groups(network: Network, is_open: [bool]) -> Groups {
     }
     groups
 }
-
-fn Network.is_open(network: Network, is_open: [bool], node: u32) -> bool { !network.is_formula(node) || is_open[node.to_u64()] }
 
 fn Groups.count(groups: Groups) -> u64 { groups.starts.len() - 1 }
 
