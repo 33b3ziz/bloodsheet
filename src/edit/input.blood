@@ -27,7 +27,9 @@ const DATE: u32 = 14
 const DATE_AND_TIME: u32 = 22
 
 /// `code` is the format the cell has, and `now` the moment it is, for dates without a year.
-fn read_typed(text: str, code: str, system: bloodsheet.model.DateSystem, now: Option<f64>) -> Typed {
+fn read_typed(text: str, code: str, system: bloodsheet.model.DateSystem, now: Option<f64>) -> Typed { read_typed_in(bloodsheet.format.Locale {}, text, code, system, now) }
+
+fn read_typed_in(locale: bloodsheet.format.Locale, text: str, code: str, system: bloodsheet.model.DateSystem, now: Option<f64>) -> Typed {
     if text.len() == 0 { return .Nothing }
     let is_quoted = text.starts_with("'")
     let plain = if is_quoted { text[1..].clone() } else { text.clone() }
@@ -35,58 +37,74 @@ fn read_typed(text: str, code: str, system: bloodsheet.model.DateSystem, now: Op
     if text.starts_with("=") { return .Formula { text: text[1..].clone() } }
     let lower = std.text.ascii_lower_str(text)
     if lower == "true" || lower == "false" { return .Bool { value: lower == "true" } }
-    if plain_number(text) is .Some(value) { return .Number { number: TypedNumber { value } } }
+    if plain_number(text, locale) is .Some(value) { return .Number { number: TypedNumber { value } } }
     let trimmed = text.trim().clone()
-    let number = negative_in_brackets(trimmed) ?? marked_number(trimmed) ?? moment(trimmed, code, system, now) ?? return .Text { text: plain }
+    let number = negative_in_brackets(trimmed, locale) ?? marked_number(trimmed, locale) ?? moment(trimmed, code, system, now, locale) ?? return .Text { text: plain }
     .Number { number: if is_general(code) { number } else { TypedNumber { value: number.value } } }
 }
 
 fn is_general(code: str) -> bool { std.text.ascii_lower_str(code) == "general" }
 
-fn plain_number(text: str) -> Option<f64> {
-    let own = text.trim()
+fn plain_number(text: str, locale: bloodsheet.format.Locale) -> Option<f64> {
+    let own = text.trim().clone()
     if own.len() == 0 { return .None }
+    if locale.decimal != "." {
+        if own.contains(".") { return .None }
+        own = own.replace(locale.decimal, ".")
+    }
     let value = try { std.num.parse_f64(own)? } catch { std.Malformed => return .None }
     if value.is_finite() { .Some(value) } else { .None }
 }
 
 /// `(12.5)` is how accountants write -12.5.
-fn negative_in_brackets(text: str) -> Option<TypedNumber> {
+fn negative_in_brackets(text: str, locale: bloodsheet.format.Locale) -> Option<TypedNumber> {
     if text.len() < 2 || !text.starts_with("(") || !text.ends_with(")") { return .None }
     let inner = text[1..text.len() - 1].trim().clone()
     let amount = if inner.starts_with("$$") { inner[1..].trim().clone() } else { inner.clone() }
     if amount.starts_with("+") || amount.starts_with("-") { return .None }
-    if plain_number(inner) is .Some(value) { return .Some(TypedNumber { value: -value }) }
-    let number = marked_number(inner)?
+    if plain_number(inner, locale) is .Some(value) { return .Some(TypedNumber { value: -value }) }
+    let number = marked_number(inner, locale)?
     .Some(TypedNumber { value: -number.value, format: number.format })
 }
 
 /// A number with thousands apart, a dollar sign or a percent sign.
-fn marked_number(text: str) -> Option<TypedNumber> {
+fn marked_number(text: str, locale: bloodsheet.format.Locale) -> Option<TypedNumber> {
     if text.ends_with("%") {
         let body = text[0..text.len() - 1].clone()
-        let value = amount_in(body)? / 100.0
-        return .Some(TypedNumber { value, format: .Some(if body.contains(".") { PERCENT } else { WHOLE_PERCENT }) })
+        if !locale.has_usual_marks() { body = std.text.trim_end(body) }
+        let value = amount_in(body, locale)? / 100.0
+        return .Some(TypedNumber { value, format: .Some(if body.contains(locale.decimal) { PERCENT } else { WHOLE_PERCENT }) })
     }
-    if text.starts_with("$$") { return .Some(TypedNumber { value: amount_in(text[1..].clone())?, format: .Some(DOLLARS) }) }
-    if text.starts_with("-$$") { return .Some(TypedNumber { value: amount_in("-${text[2..]}")?, format: .Some(DOLLARS) }) }
-    .Some(TypedNumber { value: grouped_number(text)?, format: .Some(if text.contains(".") { GROUPED_DECIMAL } else { GROUPED }) })
+    if text.starts_with("$$") { return .Some(TypedNumber { value: amount_in(text[1..].clone(), locale)?, format: .Some(DOLLARS) }) }
+    if text.starts_with("-$$") { return .Some(TypedNumber { value: amount_in("-${text[2..]}", locale)?, format: .Some(DOLLARS) }) }
+    .Some(TypedNumber { value: grouped_number(text, locale)?, format: .Some(if text.contains(locale.decimal) { GROUPED_DECIMAL } else { GROUPED }) })
 }
 
-fn amount_in(text: str) -> Option<f64> { if plain_number(text) is .Some(value) { .Some(value) } else { grouped_number(text) } }
+fn amount_in(text: str, locale: bloodsheet.format.Locale) -> Option<f64> { if plain_number(text, locale) is .Some(value) { .Some(value) } else { grouped_number(text, locale) } }
 
 const GROUP_LENGTH: u64 = 3
 
 /// Reads `1,234.5`, where there has to be at least one comma.
-fn grouped_number(text: str) -> Option<f64> {
-    let unsigned = if text.starts_with("+") || text.starts_with("-") { text[1..].clone() } else { text.clone() }
-    let dot = unsigned.find(".") ?? unsigned.len()
-    if dot < unsigned.len() && !are_digits(unsigned[dot + 1..].clone()) { return .None }
-    let whole = unsigned[0..dot].clone()
-    let groups: Vec<str> = [group.clone() for group in whole.split(",")]
+fn grouped_number(text: str, locale: bloodsheet.format.Locale) -> Option<f64> {
+    let has_sign = text.starts_with("+") || text.starts_with("-")
+    let unsigned = if has_sign { text[1..].clone() } else { text.clone() }
+    let point = unsigned.find(locale.decimal) ?? unsigned.len()
+    let part = if point < unsigned.len() { unsigned[point + locale.decimal.len()..].clone() } else { "0" }
+    if !are_digits(part) { return .None }
+    let groups = parted_by(unsigned[0..point].clone(), locale.group)
     if groups.len() < 2 || groups[0].len() > GROUP_LENGTH { return .None }
+    if !locale.has_usual_marks() && groups[0].starts_with("0") { return .None }
     for i in 0..groups.len() { if !are_digits(groups[i]) || (i > 0 && groups[i].len() != GROUP_LENGTH) { return .None } }
-    plain_number(text.replace(",", ""))
+    plain_number("${if text.starts_with("-") { "-" } else { "" }}${std.text.join(groups, "")}.$part", bloodsheet.format.Locale {})
+}
+
+/// Marks that people don't tell apart when they type.
+const ALIKE_MARKS: [[str; 2]; 2] = [["'", "\u{2019}"], ["\u{a0}", "\u{202f}"]]
+
+fn parted_by(text: str, mark: str) -> Vec<str> {
+    let own = text.clone()
+    for alike in ALIKE_MARKS { if mark == alike[0] || mark == alike[1] { own = own.replace(alike[0], mark).replace(alike[1], mark) } }
+    [part.clone() for part in own.split(mark)]
 }
 
 fn are_digits(text: str) -> bool {
@@ -95,7 +113,7 @@ fn are_digits(text: str) -> bool {
 }
 
 /// A date, a time, or a date and a time after it.
-fn moment(text: str, code: str, system: bloodsheet.model.DateSystem, now: Option<f64>) -> Option<TypedNumber> {
+fn moment(text: str, code: str, system: bloodsheet.model.DateSystem, now: Option<f64>, locale: bloodsheet.format.Locale) -> Option<TypedNumber> {
     let date = text.clone()
     let clock: Option<TypedNumber> = .None
     if text.contains(":") {
@@ -105,6 +123,10 @@ fn moment(text: str, code: str, system: bloodsheet.model.DateSystem, now: Option
         date = text[0..start].trim().clone()
     }
     if date.len() == 0 { return clock }
+    if locale.dates is .Some(dates) {
+        let day = bloodsheet.calc.entered_local_date(date, dates, system, now)?
+        return .Some(if clock is .Some(time) { TypedNumber { value: day + time.value, format: .Some(DATE_AND_TIME) } } else { TypedNumber { value: day, format: .Some(DATE) } })
+    }
     let has_marks = date.contains("-") || date.contains(".") || date.contains(" ")
     let puts_day_first = is_day_first(code, has_marks)
     if !looks_like_date(date, puts_day_first) { return .None }

@@ -66,9 +66,9 @@ fn ratio_of(size: f64, fraction: Fraction) -> Option<Ratio> {
     .Some(Ratio { whole, ..ratio })
 }
 
-fn show_fraction(pieces: [Piece], size: f64, fraction: Fraction) -> Shown {
-    let .Some(ratio) = ratio_of(size, fraction) else { return Shown { text: general(size) } }
-    let shown = show_decimal(pieces[0..fraction.numerator], ratio.whole.to_f64(), false)
+fn show_fraction(pieces: [Piece], size: f64, fraction: Fraction, locale: Locale) -> Shown {
+    let .Some(ratio) = ratio_of(size, fraction) else { return Shown { text: locale.with_decimal(general(size)) } }
+    let shown = show_decimal(pieces[0..fraction.numerator], ratio.whole.to_f64(), false, locale)
     shown.ratio(ratio, fraction, digit_kinds(pieces[fraction.numerator..fraction.slash]), digit_kinds(pieces[fraction.slash + 1..fraction.end]))
     for piece in pieces[fraction.end..] { if piece is .Percent { shown.add("%") } else { shown.fixed(piece) } }
     shown
@@ -85,7 +85,7 @@ fn Shown.ratio(mut s: Shown, ratio: Ratio, fraction: Fraction, over: [u8], under
         for _ in 0..if fraction.fixed > 0 { bottom.len() } else { under.len() } { s.gap("0") }
         return
     }
-    s.digits(fill_whole(over, "${ratio.numerator}", false))
+    s.digits(fill_whole(over, "${ratio.numerator}", false), Locale {})
     s.add("/")
     s.add(bottom)
     if fraction.fixed > 0 { return }

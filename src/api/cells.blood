@@ -1,8 +1,8 @@
 /// Calls about what is in cells.
 namespace bloodsheet.api
 
-fn JsonWriter.cell_input(mut json: JsonWriter, book: bloodsheet.model.Workbook, shadowed: bloodsheet.formula.ShadowedFunctions, sheet: u32, at: bloodsheet.model.CellRef) {
-    let shown = bloodsheet.edit.shown_input(book, shadowed, sheet, at)
+fn JsonWriter.cell_input(mut json: JsonWriter, book: bloodsheet.model.Workbook, shadowed: bloodsheet.formula.ShadowedFunctions, sheet: u32, at: bloodsheet.model.CellRef, locale: Option<bloodsheet.format.Locale>) {
+    let shown = bloodsheet.edit.shown_input_in(locale, book, shadowed, sheet, at)
     json.open('{')
     json.key("a1"); json.text(bloodsheet.model.CellRef { row: at.row, col: at.col }.a1())
     json.key("input"); json.text(shown.text)
@@ -24,7 +24,7 @@ fn Document.cell(d: Document, args: std.json.Value) -> str fails { BadRequest } 
     check_place(at)?
     let _ = d.sheet_at(sheet)?
     let json = JsonWriter {}
-    json.cell_input(d.session.book, d.shadowed(), sheet, at)
+    json.cell_input(d.session.book, d.shadowed(), sheet, at, .None)
     json.text_of()
 }
 
@@ -33,6 +33,7 @@ fn Document.range_cells(d: Document, args: std.json.Value) -> str fails { BadReq
     let sheet = whole_field(args, "sheet")?
     let _ = d.sheet_at(sheet)?
     check_range(range)?
+    let locale: Option<bloodsheet.format.Locale> = if field_if(args, FORMAT_CONVENTIONS) is .Some(_) { .Some(read_locale(args)?) } else { .None }
     let shadowed = d.shadowed()
     let json = JsonWriter {}
     json.open('{')
@@ -40,7 +41,7 @@ fn Document.range_cells(d: Document, args: std.json.Value) -> str fails { BadReq
     json.open('[')
     for row in range.start.row..=range.end.row {
         json.open('[')
-        for col in range.start.col..=range.end.col { json.cell_input(d.session.book, shadowed, sheet, bloodsheet.model.CellRef { row, col }) }
+        for col in range.start.col..=range.end.col { json.cell_input(d.session.book, shadowed, sheet, bloodsheet.model.CellRef { row, col }, locale) }
         json.close(']')
     }
     json.close(']')

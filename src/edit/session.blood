@@ -154,13 +154,16 @@ pub fn Session.apply_under(mut s: Session, edits: Vec<Edit>, protection: Protect
 }
 
 /// Types text into cells of a sheet.
-pub fn Session.enter(mut s: Session, sheet: u32, entries: Vec<Entry>, protection: Protection) fails { BadEdit } {
+pub fn Session.enter(mut s: Session, sheet: u32, entries: Vec<Entry>, protection: Protection) fails { BadEdit } { s.enter_in(bloodsheet.format.Locale {}, sheet, entries, protection)? }
+
+/// Types text the way people of a country do.
+pub fn Session.enter_in(mut s: Session, locale: bloodsheet.format.Locale, sheet: u32, entries: Vec<Entry>, protection: Protection) fails { BadEdit } {
     if entries.len() == 0 { return }
     s.check_worksheet(sheet)?
     for entry in entries { check_cell(entry.at)? }
     if protection == .Respected { for entry in entries { s.check_unlocked(sheet, entry.at)? } }
     let steps: Vec<Restore> = []
-    try { for entry in entries { s.enter_one(sheet, entry, mut steps)? } } catch { BadEdit { reason } => {
+    try { for entry in entries { s.enter_one(sheet, entry, locale, mut steps)? } } catch { BadEdit { reason } => {
         let _ = s.put_back(steps)
         fail BadEdit { reason }
     } }

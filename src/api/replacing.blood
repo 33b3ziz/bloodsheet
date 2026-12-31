@@ -185,7 +185,7 @@ fn Document.plan_replace(mut d: Document, mut planner: Planner, own: Replacement
         planner.note_text(utf16_length(input), target)?
         let is_header = d.session.is_header(found.sheet, at)
         if !is_header && d.session.is_broken_formula(found.sheet, at, input) { stats.refuse(at, "$where_it_is: the new formula $input does not parse"); continue }
-        let typed = try { d.session.typed_cell(found.sheet, bloodsheet.edit.Entry { at, text: input })? } catch { bloodsheet.edit.BadEdit { reason } => {
+        let typed = try { d.session.typed_cell(found.sheet, bloodsheet.edit.Entry { at, text: input }, bloodsheet.format.Locale {})? } catch { bloodsheet.edit.BadEdit { reason } => {
             if is_header { fail refused_step(target, "invalid-step", reason) }
             stats.refuse(at, "$where_it_is: $reason")
             continue

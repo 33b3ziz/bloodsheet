@@ -82,7 +82,7 @@ fn Session.suggest_one(mut s: Session, wanted: Suggestion, mut steps: Vec<Restor
     s.check_unlocked(wanted.sheet, wanted.at)?
     let format: Option<Edit> = if wanted.format is .Some(choice) { .Some(.ChangeFormat { sheet: wanted.sheet, range: bloodsheet.model.CellRange { start: wanted.at, end: wanted.at }, choice: choice.clone() }) } else { .None }
     if format is .Some(edit) { s.check_allowed(edit)? }
-    s.enter_one(wanted.sheet, Entry { at: wanted.at, text: wanted.text.clone() }, mut steps)?
+    s.enter_one(wanted.sheet, Entry { at: wanted.at, text: wanted.text.clone() }, bloodsheet.format.Locale {}, mut steps)?
     if format is .Some(edit) { s.make(edit, mut steps)? }
 }
 

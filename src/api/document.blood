@@ -11,6 +11,8 @@ pub struct Document {
     /// The moment and the random numbers to calculate with, if they are given.
     context: Option<bloodsheet.calc.CalcOptions> = .None
     display: bloodsheet.format.Display = bloodsheet.format.Display {}
+    /// The same for the last locale that something was drawn for.
+    local_display: bloodsheet.format.Display = bloodsheet.format.Display {}
     /// How sheets that were asked about are laid out.
     laid_out: Vec<LaidOut> = []
     charts: bloodsheet.draw.ChartKeeper = bloodsheet.draw.ChartKeeper {}

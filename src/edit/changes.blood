@@ -371,13 +371,13 @@ fn Session.header_text(s: Session, value: bloodsheet.model.Value) -> str {
 }
 
 /// Types `entry` into its cell.
-fn Session.enter_one(mut s: Session, sheet: u32, entry: Entry, mut steps: Vec<Restore>) fails { BadEdit } {
-    let cell = s.typed_cell(sheet, entry)?
+fn Session.enter_one(mut s: Session, sheet: u32, entry: Entry, locale: bloodsheet.format.Locale, mut steps: Vec<Restore>) fails { BadEdit } {
+    let cell = s.typed_cell(sheet, entry, locale)?
     s.put(sheet, entry.at, cell, mut steps)?
 }
 
 /// What typing `entry` gives. What it means depends on the format the cell has.
-pub fn Session.typed_cell(mut s: Session, sheet: u32, entry: Entry) -> NewCell fails { BadEdit } {
+pub fn Session.typed_cell(mut s: Session, sheet: u32, entry: Entry, locale: bloodsheet.format.Locale) -> NewCell fails { BadEdit } {
     let at = entry.at
     let looks = s.book.sheets[sheet.to_u64()].effective_style(at.row, at.col)
     if s.header_at(sheet, at) is .Some(header) {
@@ -386,7 +386,7 @@ pub fn Session.typed_cell(mut s: Session, sheet: u32, entry: Entry) -> NewCell f
     }
     let cell = bloodsheet.model.Cell { col: at.col, style: s.kept_style(sheet, at, entry.text.len() == 0) }
     let format: Option<u32> = .None
-    match read_typed(entry.text, typing_code(s.book.styles, looks), s.book.date_system, s.calculation.now) {
+    match read_typed_in(locale, entry.text, typing_code(s.book.styles, looks), s.book.date_system, s.calculation.now) {
         .Nothing => ()
         .Text { text } => { check_text(text)?; cell.value = s.add_text(text) }
         .Bool { value } => { cell.value = .Bool { value } }

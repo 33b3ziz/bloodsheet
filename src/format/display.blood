@@ -4,6 +4,7 @@ namespace bloodsheet.format
 pub struct Display {
     /// By the number format's id.
     formats: std.Map<u32, Format> = std.Map.new()
+    pub locale: Locale = Locale {}
 }
 
 pub fn Display.text(mut display: Display, book: bloodsheet.model.Workbook, cell: bloodsheet.model.Cell) -> str { display.shown(book, cell.value, book.styles.format_id(cell.style)).text }
@@ -16,7 +17,7 @@ pub fn Display.shown(mut display: Display, book: bloodsheet.model.Workbook, valu
         .Error { kind } => Shown { text: kind.text() }
         .Number { value: number } => {
             let at = display.format(book.styles, format)
-            display.formats.values_view()[at].show_number(number, book.date_system)
+            display.formats.values_view()[at].show_number_in(display.locale, number, book.date_system)
         }
         .Text { id } => {
             let at = display.format(book.styles, format)
@@ -41,7 +42,8 @@ pub fn Display.is_general(mut display: Display, styles: bloodsheet.model.Styles,
 /// Where a format is in `formats`.
 fn Display.format(mut display: Display, styles: bloodsheet.model.Styles, id: u32) -> u64 {
     if display.formats.index_of_opt(id) is .Some(at) { return at }
-    display.formats.put(id, Format.parse(code_of(styles, id)))
+    let local: Option<str> = if display.locale.dates is .Some(dates) { dates.code_of_builtin(id) } else { .None }
+    display.formats.put(id, Format.parse(if styles.own_code(id) is .Some(own) { own } else { local ?? code_of(styles, id) }))
 }
 
 /// Whether a value looks different from what its format asks for.

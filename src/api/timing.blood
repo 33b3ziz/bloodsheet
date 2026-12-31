@@ -37,8 +37,8 @@ fn Document.timed_edits(mut d: Document, call: Call) -> str needs { Stopwatch } 
     let checked = Stopwatch.milliseconds()
     let edited: Vec<bloodsheet.calc.CellPlace> = []
     try { match work {
-        .Typing { sheet, entry, protection } => {
-            d.session.enter(sheet, [entry.clone()], protection)?
+        .Typing { sheet, locale, entry, protection } => {
+            d.session.enter_in(locale, sheet, [entry.clone()], protection)?
             edited.push(bloodsheet.calc.CellPlace { sheet, row: entry.at.row, col: entry.at.col })
         }
         .Changes { edits } => d.session.apply(edits)?
@@ -60,10 +60,10 @@ fn Document.timed_edits(mut d: Document, call: Call) -> str needs { Stopwatch } 
 }
 
 enum ReadWork {
-    Typing { sheet: u32, entry: bloodsheet.edit.Entry, protection: bloodsheet.edit.Protection }
+    Typing { sheet: u32, locale: bloodsheet.format.Locale, entry: bloodsheet.edit.Entry, protection: bloodsheet.edit.Protection }
     Changes { edits: Vec<bloodsheet.edit.Edit> }
 }
 
 fn read_typed_work(args: std.json.Value) -> ReadWork fails { BadRequest } {
-    .Typing { sheet: whole_field(args, "sheet")?, entry: bloodsheet.edit.Entry { at: place_field(args)?, text: text_field(args, "input")? }, protection: protection_field(args)? }
+    .Typing { sheet: whole_field(args, "sheet")?, locale: read_locale(args)?, entry: bloodsheet.edit.Entry { at: place_field(args)?, text: text_field(args, "input")? }, protection: protection_field(args)? }
 }

@@ -38,8 +38,8 @@ fn is_among(places: Vec<bloodsheet.calc.CellPlace>, wanted: bloodsheet.calc.Cell
 }
 
 fn Document.edit_cell(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
-    let .Typing { sheet, entry, protection } = read_typed_work(args)? else { fail bad("missing field `input`") }
-    d.type_in(sheet, [entry], protection)?
+    let .Typing { sheet, locale, entry, protection } = read_typed_work(args)? else { fail bad("missing field `input`") }
+    d.type_in(locale, sheet, [entry], protection)?
 }
 
 fn Document.edit_cells(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
@@ -47,7 +47,7 @@ fn Document.edit_cells(mut d: Document, args: std.json.Value) -> str fails { Bad
     let protection = protection_field(args)?
     let entries: Vec<bloodsheet.edit.Entry> = []
     for i in 0..list.len() { if list.at_view(i) is .Some(item) { entries.push(read_entry(item)?) } }
-    d.type_in(whole_field(args, "sheet")?, entries, protection)?
+    d.type_in(bloodsheet.format.Locale {}, whole_field(args, "sheet")?, entries, protection)?
 }
 
 /// Text for a cell. A formula copied from another cell moves along.
@@ -69,9 +69,9 @@ fn translated(formula: str, from: bloodsheet.model.CellRef, to: bloodsheet.model
 
 const LONGEST_TRANSLATED: u64 = 8_192
 
-fn Document.type_in(mut d: Document, sheet: u32, entries: Vec<bloodsheet.edit.Entry>, protection: bloodsheet.edit.Protection) -> str fails { BadRequest } {
+fn Document.type_in(mut d: Document, locale: bloodsheet.format.Locale, sheet: u32, entries: Vec<bloodsheet.edit.Entry>, protection: bloodsheet.edit.Protection) -> str fails { BadRequest } {
     let before = d.session.changes
-    try { d.session.enter(sheet, entries, protection)? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_edit(reason) } }
+    try { d.session.enter_in(locale, sheet, entries, protection)? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_edit(reason) } }
     d.outcome(before, [bloodsheet.calc.CellPlace { sheet, row: entry.at.row, col: entry.at.col } for entry in entries])
 }
 

@@ -59,3 +59,20 @@ test "formulas may name other workbooks by their numbers" {
     for formula in ["[1]Sheet1!B2*2", "[2]!Rate", "SUM([1]Prices!$$B$$2:$$B$$4)", "'[1]Other sheet'!C3", "[1]!Table1[Amount]"] { assert bloodsheet.calc.is_formula(formula) }
     for formula in ["[1]", "[1]Sheet1", "[x]Sheet1!A1", "[1]Sheet1!A1 +"] { assert !bloodsheet.calc.is_formula(formula) }
 }
+
+const GERMAN: str = "'formatConventions':{'decimal':',','group':'.','dates':{'language':'de','shortDate':'dd.mm.yyyy','longDate':'dddd, d. mmmm yyyy','time':'hh:mm:ss'}}"
+
+test "numbers and dates are read and shown the way of a country" {
+    let document = chart_document()?
+    let _ = proposal_answer(mut document, "editCellJson", "{'sheet':0,'row':6,'col':0,'input':'1.234,5',$GERMAN}")?
+    let _ = proposal_answer(mut document, "editCellJson", "{'sheet':0,'row':7,'col':0,'input':'3.2.2024',$GERMAN}")?
+    assert proposal_answer(mut document, "cellJson", "{'sheet':0,'row':6,'col':0}")?.contains("\"input\":\"1234.5\"")
+    let local = proposal_answer(mut document, "rangeCellsJson", "{'sheet':0,'range':'A7:A8',$GERMAN}")?
+    assert local.contains("\"input\":\"1234,5\"")
+    assert local.contains("\"input\":\"03.02.2024\"")
+    let drawing = proposal_answer(mut document, "displayListJson", "{'x':0,'y':0,'width':600,'height':400,$GERMAN}")?
+    assert drawing.contains("1.234,50")
+    assert drawing.contains("03.02.2024")
+    assert drawing.ends_with("\"numberDecimal\":\",\"}")
+    assert proposal_answer(mut document, "displayListJson", "{'x':0,'y':0,'width':600,'height':400}")?.contains("1,234.50")
+}

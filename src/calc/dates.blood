@@ -294,7 +294,11 @@ pub fn entered_date(text: str, puts_day_first: bool, system: bloodsheet.model.Da
     let written: Option<Written> = if fields.len() == 3 { three_fields(fields[0], fields[1], fields[2]) } else {
         .Some(Written { year: .None, month: small_number(fields[0])?, day: small_number(fields[1])? })
     }
-    let date = written?
+    written?.day_number_in(system, now)
+}
+
+/// The day of a date in a workbook, in the year of `now` if it has none.
+fn Written.day_number_in(date: Written, system: bloodsheet.model.DateSystem, now: Option<f64>) -> Option<f64> {
     let year = if date.year is .Some(own) { own } else { day_parts(day_of(now?))?.year }
     if year < FIRST_YEAR || year > LAST_YEAR || date.month < 1 || date.month > MONTHS || date.day < 1 { return .None }
     let is_phantom = year == FIRST_YEAR && date.month == 2 && date.day == 29

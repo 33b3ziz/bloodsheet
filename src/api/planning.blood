@@ -308,7 +308,7 @@ fn Document.plan_inputs(mut d: Document, inputs: Vec<Vec<str>>, origin: Option<C
             let at = found.at(i, j)
             let entry = bloodsheet.edit.Entry { at, text: inputs[i][j].clone() }
             if from is .Some(own) && entry.text.starts_with("=") { entry = bloodsheet.edit.Entry { at, text: "=${shifted_source(entry.text[1..].clone(), own, found, at, target)?}", is_copied: true } }
-            let new = try { d.session.typed_cell(found.sheet, entry)? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_step(target, "invalid-step", cell_problem("input", at, d.session.is_header(found.sheet, at), reason)) } }
+            let new = try { d.session.typed_cell(found.sheet, entry, bloodsheet.format.Locale {})? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_step(target, "invalid-step", cell_problem("input", at, d.session.is_header(found.sheet, at), reason)) } }
             if d.session.is_new(found.sheet, at, new) { cells.push((at, new)) }
         }
     }

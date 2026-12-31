@@ -51,10 +51,51 @@ fn moment_of(serial: f64, system: bloodsheet.model.DateSystem, places: u64) -> O
 /// Keeps the count of days within what a whole number holds.
 const LONGEST_DAYS: f64 = 1.0e13
 
-fn show_date(section: Section, serial: f64, system: bloodsheet.model.DateSystem) -> Shown {
+/// What a section shows that leaves it to the computer how dates or times look. Gaps and fills
+/// stay around it.
+fn show_system_date(section: Section, serial: f64, system: bloodsheet.model.DateSystem, locale: Locale) -> Option<Shown> {
+    let .Some(dates) = locale.dates else { return .None }
+    let code = dates.system_code(section)?
+    let body = show_date(first_section(code), serial, system, locale, .ByDay)
+    let shown = Shown {}
+    for i in 0..section.pieces.len() {
+        if i == section.locale_at { shown.append(body) }
+        match section.pieces[i] {
+            .Gap(like) => shown.gap(like)
+            .Fill(with) => shown.fill(with)
+            _ => ()
+        }
+    }
+    if section.locale_at >= section.pieces.len() { shown.append(body) }
+    .Some(shown)
+}
+
+/// How the pieces of a date are written.
+struct Wording {
+    has_names: bool
+    slash: str
+    has_half_days: bool
+    /// Whether months go by the name they have next to a day.
+    is_by_day: bool
+}
+
+/// Whether a month goes by its name alone or by the one it has next to a day.
+@derive(Copy, Eq)
+enum MonthUse {
+    Alone
+    ByDay
+}
+
+fn show_date(section: Section, serial: f64, system: bloodsheet.model.DateSystem, locale: Locale, use: MonthUse) -> Shown {
     let pieces = section.pieces.view_of()
     let .Some(moment) = moment_of(serial, system, std.num.min(second_places(pieces), MOST_SECOND_PLACES)) else { return Shown { text: NO_DATE } }
-    let has_half_days = has_piece(pieces, { piece => piece is .HalfDay { .. } })
+    let wording = Wording {
+        has_names: locale.has_names_for(section)
+        slash: "/"
+        has_half_days: has_piece(pieces, { piece => piece is .HalfDay { .. } })
+        is_by_day: use == .ByDay
+    }
+    if locale.dates is .Some(dates) && has_piece(pieces, { piece => piece is .Slash }) { wording.slash = dates.separator() }
     let shown = Shown {}
     let at: u64 = 0
     while at < pieces.len() {
@@ -62,7 +103,7 @@ fn show_date(section: Section, serial: f64, system: bloodsheet.model.DateSystem)
         if pieces[at] is .Dot && count > 0 {
             shown.second_part(moment, count)
             at += count
-        } else { shown.moment(pieces, at, moment, has_half_days) }
+        } else { shown.moment(pieces, at, moment, locale, wording) }
         at += 1
     }
     shown
@@ -87,17 +128,17 @@ fn Shown.second_part(mut s: Shown, moment: Moment, count: u64) {
     if count > known.len() { s.add(std.text.repeat("0", count - known.len())) }
 }
 
-fn Shown.moment(mut s: Shown, pieces: [Piece], at: u64, moment: Moment, has_half_days: bool) {
+fn Shown.moment(mut s: Shown, pieces: [Piece], at: u64, moment: Moment, locale: Locale, wording: Wording) {
     match pieces[at] {
         .Year(count) => s.add(if count <= 2 { padded(bloodsheet.model.floor_mod(moment.day.year, 100), 2) } else { padded(moment.day.year, 4) })
-        .Month(count) => { if is_minute(pieces, at) { s.add(one_or_two(moment.minute, count)) } else { s.add(month_text(moment.day.month, count)) } }
-        .Day(count) => s.add(day_text(moment.day, count))
-        .Hour(count) => s.add(one_or_two(if has_half_days { (moment.hour + NOON - 1) % NOON + 1 } else { moment.hour }, count))
+        .Month(count) => { if is_minute(pieces, at) { s.add(one_or_two(moment.minute, count)) } else { s.add(locale.month_text(moment.day.month, count, wording)) } }
+        .Day(count) => s.add(locale.day_text(moment.day, count, wording))
+        .Hour(count) => s.add(one_or_two(if wording.has_half_days { (moment.hour + NOON - 1) % NOON + 1 } else { moment.hour }, count))
         .Second(count) => s.add(one_or_two(moment.second, count))
         .Elapsed { unit, count } => s.add(padded(if unit == 'h' { moment.elapsed / SECONDS_PER_HOUR } else if unit == 'm' { moment.elapsed / 60 } else { moment.elapsed }, count))
         .HalfDay { morning, afternoon } => s.add(if moment.hour < NOON { morning } else { afternoon })
         .Dot => s.add(".")
-        .Slash => s.add("/")
+        .Slash => s.add(wording.slash)
         .Comma => s.add(",")
         _ => s.fixed(pieces[at])
     }
@@ -137,21 +178,32 @@ fn is_minute(pieces: [Piece], at: u64) -> bool {
     false
 }
 
-fn month_text(month: i64, count: u64) -> str {
-    let name: str = MONTHS[(std.num.clamp(month, 1, 12) - 1).to_u64()].clone()
+/// A name out of a list there may be.
+fn listed(names: Option<Vec<str>>, at: u64) -> Option<str> { if names is .Some(own) { .Some(own[at].clone()) } else { .None } }
+
+fn Locale.month_text(l: Locale, month: i64, count: u64, wording: Wording) -> str {
+    let at = (std.num.clamp(month, 1, 12) - 1).to_u64()
+    if count <= 2 { return one_or_two(month, count) }
+    let own: Option<str> = .None
+    if wording.has_names && l.dates is .Some(dates) {
+        if count == 3 { own = listed(dates.short_months, at) } else {
+            if wording.is_by_day { own = listed(dates.months_by_day, at) }
+            if own is .None { own = listed(dates.months, at) }
+        }
+    }
     match count {
-        1 | 2 => one_or_two(month, count)
-        3 => name[0..SHORT_NAME].clone()
-        4 => name
-        _ => name[0..1].clone()
+        3 => own ?? MONTHS[at][0..SHORT_NAME].clone()
+        4 => own ?? MONTHS[at].clone()
+        _ => {
+            let name = own ?? MONTHS[at].clone()
+            if name.is_empty() { "" } else { name[0..char_len(name, 0)].clone() }
+        }
     }
 }
 
-fn day_text(day: bloodsheet.model.Day, count: u64) -> str {
-    let name: str = WEEKDAYS[day.weekday()].clone()
-    match count {
-        1 | 2 => one_or_two(day.day, count)
-        3 => name[0..SHORT_NAME].clone()
-        _ => name
-    }
+fn Locale.day_text(l: Locale, day: bloodsheet.model.Day, count: u64, wording: Wording) -> str {
+    if count <= 2 { return one_or_two(day.day, count) }
+    let own: Option<str> = .None
+    if wording.has_names && l.dates is .Some(dates) { own = listed(if count == 3 { dates.short_weekdays } else { dates.weekdays }, day.weekday()) }
+    if count == 3 { own ?? WEEKDAYS[day.weekday()][0..SHORT_NAME].clone() } else { own ?? WEEKDAYS[day.weekday()].clone() }
 }
