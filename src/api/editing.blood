@@ -30,6 +30,11 @@ fn Document.outcome(mut d: Document, changes_before: u64, edited: Vec<bloodsheet
 fn Document.outcome_facts(mut d: Document, changes_before: u64, edited: Vec<bloodsheet.calc.CellPlace>, mut json: JsonWriter) {
     let was_applied = d.session.changes != changes_before
     if was_applied { d.note_changes() }
+    d.outcome_told(was_applied, edited, mut json)
+}
+
+/// The same once the document knows of the change.
+fn Document.outcome_told(mut d: Document, was_applied: bool, edited: Vec<bloodsheet.calc.CellPlace>, mut json: JsonWriter) {
     let content = d.content(d.session.book.active_sheet)
     json.key("applied"); json.flag(was_applied)
     json.key("sheetInfo"); json.sheet_info(d.session.book, d.session.book.active_sheet, content)
@@ -78,7 +83,20 @@ fn Document.type_in(mut d: Document, locale: bloodsheet.format.Locale, sheet: u3
     d.check_protection(protection)?
     let before = d.session.changes
     try { d.session.enter_in(locale, sheet, entries, protection)? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_edit(reason) } }
-    d.outcome(before, [bloodsheet.calc.CellPlace { sheet, row: entry.at.row, col: entry.at.col } for entry in entries])
+    let was_applied = d.session.changes != before
+    if was_applied { d.note_typing() }
+    let json = JsonWriter {}
+    json.open('{')
+    d.outcome_told(was_applied, [bloodsheet.calc.CellPlace { sheet, row: entry.at.row, col: entry.at.col } for entry in entries], mut json)
+    json.close('}')
+    json.text_of()
+}
+
+/// Typing mostly leaves the sheets laid out as they were.
+fn Document.note_typing(mut d: Document) {
+    let .Some(typed) = d.session.typed_places() else { d.note_changes(); return }
+    for place in d.session.report.changed { typed.push(place) }
+    d.note_new_contents(typed)
 }
 
 fn Document.make(mut d: Document, edits: Vec<bloodsheet.edit.Edit>) -> str fails { BadRequest } {

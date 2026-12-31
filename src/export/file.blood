@@ -30,11 +30,25 @@ fn SourceFile.part(file: SourceFile, mut known: KnownHashes, part: str, path: Ve
         let .Some(package) = file.package else { return .None }
         let place = package.find(part)?
         let bytes = try { package.bytes(place)? } catch { bloodsheet.read.BadWorkbook { reason: _ } => return .None }
-        let own = std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+        let own = hash_of(bytes)
         let _ = known.hashes.put(part.clone(), own.clone())
         own
     }
     .Some(SourcePart { part: part.clone(), hash, path: path.clone() })
+}
+
+/// How much is hashed at a time. In WebAssembly a function only gets fast once it is called again.
+const HASHED_AT_ONCE: u64 = 16_384
+
+fn hash_of(bytes: [u8]) -> str {
+    let hash = std.crypto.Sha256.new()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + HASHED_AT_ONCE, bytes.len())
+        hash.update(bytes[at..end])
+        at = end
+    }
+    std.enc.hex_str(hash.finish())
 }
 
 fn SourceFile.inventory(file: SourceFile, path: str) -> bloodsheet.read.SheetInventory {

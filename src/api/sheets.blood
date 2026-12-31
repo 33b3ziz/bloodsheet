@@ -14,8 +14,9 @@ struct Content {
     scroll_y: f32 = 0.0
 }
 
-fn content_of(sheet: bloodsheet.model.Sheet, grid: bloodsheet.layout.Grid) -> Content {
-    let used = sheet.used_range()
+fn content_of(sheet: bloodsheet.model.Sheet, laid: LaidOut) -> Content {
+    let grid = laid.grid
+    let used = laid.used
     let rows = std.num.min(if used is .Some(range) { range.end.row + 2 } else { BLANK_ROWS }, bloodsheet.model.MAX_ROWS)
     let cols = std.num.min(if used is .Some(range) { range.end.col + 2 } else { BLANK_COLS }, bloodsheet.model.MAX_COLS)
     let own = Content { width: 0.0, height: 0.0 }
@@ -50,7 +51,7 @@ fn Document.sheet_info(mut d: Document, sheet: u32) -> str fails { BadRequest } 
     json.text_of()
 }
 
-fn Document.content(mut d: Document, sheet: u32) -> Content { content_of(d.session.book.sheets[sheet.to_u64()], d.laid_out[d.lay_out(sheet)].grid) }
+fn Document.content(mut d: Document, sheet: u32) -> Content { content_of(d.session.book.sheets[sheet.to_u64()], d.laid_out[d.lay_out(sheet)]) }
 
 fn JsonWriter.sheet_info(mut json: JsonWriter, book: bloodsheet.model.Workbook, sheet: u32, content: Content) {
     let own = book.sheets[sheet.to_u64()]

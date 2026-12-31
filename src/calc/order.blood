@@ -41,22 +41,29 @@ fn Calc.prepare(mut c: Calc) {
         for row in c.book.sheets[sheet].rows {
             for cell in row.cells {
                 let .Some(formula) = cell.formula else { continue }
-                let source = c.book.formulas[formula.to_u64()].clone()
-                c.cells[formula.to_u64()].root = c.script.read(std.text.strip_prefix(source, "=") ?? source)
-                c.cells[formula.to_u64()].sheet = sheet.to_u32()
-                c.cells[formula.to_u64()].row = row.row
-                c.cells[formula.to_u64()].col = cell.col
-                c.cells[formula.to_u64()].authored = c.book.sheets[sheet].arrays.get_cloned((row.row, cell.col))
-                if c.cells[formula.to_u64()].root is .None {
-                    // What can't be read keeps its value, and nothing has to wait for it.
-                    c.cells[formula.to_u64()].progress = .Done
-                    continue
-                }
-                note_formula(mut c.columns[sheet], row.row, cell.col, formula)
-                c.placed.push(formula)
+                if c.place_formula(NewFormula { sheet: sheet.to_u32(), row: row.row, col: cell.col, formula }) { c.placed.push(formula) }
             }
         }
     }
+}
+
+/// Reads the formula of a cell and notes where it is. False if it can't be read.
+fn Calc.place_formula(mut c: Calc, new: NewFormula) -> bool {
+    let id = new.formula.to_u64()
+    let source = c.book.formulas[id].clone()
+    c.cells[id].root = c.script.read(std.text.strip_prefix(source, "=") ?? source)
+    c.cells[id].sheet = new.sheet
+    c.cells[id].row = new.row
+    c.cells[id].col = new.col
+    c.cells[id].authored = c.book.sheets[new.sheet.to_u64()].arrays.get_cloned((new.row, new.col))
+    if c.cells[id].root is .None {
+        // What can't be read keeps its value, and nothing has to wait for it.
+        c.cells[id].progress = .Done
+        return false
+    }
+    c.cells[id].is_placed = true
+    note_formula(mut c.columns[new.sheet.to_u64()], new)
+    true
 }
 
 /// How many rows and columns of a sheet anything is in.
@@ -90,17 +97,19 @@ fn column_from(columns: Vec<FormulaColumn>, col: u32) -> u64 {
     low
 }
 
-fn note_formula(mut columns: Vec<FormulaColumn>, row: u32, col: u32, formula: u32) {
-    let at = column_from(columns, col)
-    if at == columns.len() || columns[at].col != col { columns.insert(at, FormulaColumn { col }) ?? () }
-    columns[at].rows.push(row)
-    columns[at].formulas.push(formula)
+fn note_formula(mut columns: Vec<FormulaColumn>, new: NewFormula) {
+    let at = column_from(columns, new.col)
+    if at == columns.len() || columns[at].col != new.col { columns.insert(at, FormulaColumn { col: new.col }) ?? () }
+    let place = columns[at].first_from(new.row)
+    columns[at].rows.insert(place, new.row) ?? ()
+    columns[at].formulas.insert(place, new.formula) ?? ()
 }
 
 /// Where the first formula from `row` on is.
 fn FormulaColumn.first_from(column: FormulaColumn, row: u32) -> u64 {
     let low: u64 = 0
     let high = column.rows.len()
+    if high == 0 || column.rows[high - 1] < row { return high }
     while low < high {
         let middle = (low + high) / 2
         if column.rows[middle] < row { low = middle + 1 } else { high = middle }

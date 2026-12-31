@@ -107,6 +107,11 @@ pub fn CellRange.contains(range: CellRange, at: CellRef) -> bool {
     range.start.row <= at.row && at.row <= range.end.row && range.start.col <= at.col && at.col <= range.end.col
 }
 
+/// Whether a cell is on the outermost rows or columns of a range.
+pub fn CellRange.has_at_edge(range: CellRange, at: CellRef) -> bool {
+    range.contains(at) && (at.row == range.start.row || at.row == range.end.row || at.col == range.start.col || at.col == range.end.col)
+}
+
 pub fn CellRange.overlaps(a: CellRange, b: CellRange) -> bool {
     a.start.row <= b.end.row && b.start.row <= a.end.row && a.start.col <= b.end.col && b.start.col <= a.end.col
 }

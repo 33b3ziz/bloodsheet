@@ -74,24 +74,37 @@ fn Session.catch_up_with(mut s: Session, was_undone: bool, ends: Vec<Option<bloo
         effect = effect.or(s.effect_of(step))
         if effect == .None && s.changes_extent(step) && ends != s.used_ends() { effect = .Values }
     }
-    s.note_effect(effect)
+    s.note_effect(effect, last)
     if effect != .None || s.engine.has_new_money(s.book) { s.calculate() } else { s.report.changed.clear() }
 }
 
-fn Session.note_effect(mut s: Session, effect: Effect) {
-    if effect == .Formulas { s.engine.note_new_formulas() }
+/// Tells the engine what `steps`, the way back from the last change, mean for it.
+fn Session.note_effect(mut s: Session, effect: Effect, steps: Vec<Restore>) {
+    if effect == .Formulas { for step in steps { if step is .Cell { sheet, row, col, .. } { s.engine.note_new_formula(bloodsheet.calc.CellPlace { sheet, row, col }) } } }
     if effect == .References { s.engine.forget() }
+}
+
+/// The cells that were just typed into, if everything else is as it was.
+pub fn Session.typed_places(s: Session) -> Option<Vec<bloodsheet.calc.CellPlace>> {
+    if s.undo_steps.len() == 0 { return .None }
+    let places: Vec<bloodsheet.calc.CellPlace> = []
+    for step in s.undo_steps[s.undo_steps.len() - 1] {
+        let .Cell { sheet, row, col, .. } = step else { return .None }
+        places.push(bloodsheet.calc.CellPlace { sheet, row, col })
+    }
+    .Some(places)
 }
 
 /// Works out what depends on the cells of the last change.
 fn Session.follow_entries(mut s: Session) {
     let effect = Effect.None
     let touched: Vec<bloodsheet.calc.CellPlace> = []
-    for step in s.undo_steps[s.undo_steps.len() - 1] {
+    let last = s.undo_steps[s.undo_steps.len() - 1]
+    for step in last {
         let own = s.effect_of(step)
         effect = effect.or(own)
         if own != .None && step is .Cell { sheet, row, col, .. } { touched.push(bloodsheet.calc.CellPlace { sheet, row, col }) }
     }
-    s.note_effect(effect)
+    s.note_effect(effect, last)
     if effect == .References { s.calculate() } else { s.report = s.engine.follow(mut s.book, touched, s.calculation) }
 }

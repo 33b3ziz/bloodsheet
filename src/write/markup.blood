@@ -216,6 +216,23 @@ struct Outline {
 }
 
 fn Outline.of(move part: Vec<u8>) -> Outline fails { bloodsheet.read.BadWorkbook } {
+    let .Some((start, end)) = rows_span(part) else { return outline_of(part)? }
+    // The rows of a sheet are most of it, and they don't matter here.
+    let rest: Vec<u8> = part[0..start].to_vec()
+    rest.push_bytes(part[end..])
+    let outline = outline_of(rest)?
+    let gap = end - start
+    if outline.root_close >= start { outline.root_close += gap }
+    for child in mut outline.children {
+        if child.start >= start { child.start += gap; child.inner += gap }
+        if child.close >= start { child.close += gap }
+        if child.end >= start { child.end += gap }
+    }
+    outline.part = part
+    outline
+}
+
+fn outline_of(move part: Vec<u8>) -> Outline fails { bloodsheet.read.BadWorkbook } {
     let r = bloodsheet.read.Reader.over(part.view_of())
     let outline = Outline { part: [], prefix: "", root_end: 0, root_close: 0, is_root_empty: false, children: [] }
     loop {

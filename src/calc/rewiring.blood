@@ -1,0 +1,202 @@
+/// Takes new formulas into the network without looking at all the others again.
+///
+/// What comes out has the same formulas depend on each other as a network made from nothing.
+/// Only stretches of columns that got formulas since aren't gathered up, so once that makes for
+/// too many connections, a new network has to be made after all.
+namespace bloodsheet.calc
+
+/// How many cells can get other formulas at a time.
+const MOST_NEW_FORMULAS: u64 = 256
+/// How many formulas a new one can refer to one by one.
+const MOST_SINGLE_LINKS: u64 = 256
+/// How many connections there can be more than double of what they were.
+const SPARE_LINKS: u64 = 1_000
+
+/// Cells whose formulas aren't the ones the network knows.
+struct Changes {
+    /// The formulas that went, by number.
+    is_gone: Vec<bool>
+    added: Vec<NewFormula> = []
+    had_arrays: bool = false
+}
+
+@derive(Copy, Eq)
+struct NewFormula {
+    sheet: u32
+    row: u32
+    col: u32
+    formula: u32
+}
+
+/// Whether the network could be changed to tell what the formulas refer to now.
+fn Engine.rewire(mut e: Engine) -> bool {
+    if !e.is_wired || e.followed.len() > 0 || e.suspects.len() > MOST_NEW_FORMULAS || e.calc.columns.len() != e.calc.book.sheets.len() || e.calc.script.is_overgrown(e.calc.placed.len()) { return false }
+    let changes = e.calc.changes(e.suspects)
+    if changes.had_arrays { return false }
+    for i in 0..changes.is_gone.len() { if changes.is_gone[i] { e.calc.cells[i] = e.calc.cells[i].forgotten() } }
+    e.calc.displace(changes.is_gone)
+    while e.calc.cells.len() < e.calc.book.formulas.len() { e.calc.cells.push(FormulaCell {}) }
+    let is_new = std.Vec.filled(e.calc.cells.len(), false)
+    for added in changes.added {
+        if !e.calc.place_formula(added) { continue }
+        is_new[added.formula.to_u64()] = true
+        let at = e.calc.place_in_order(added)
+        e.calc.placed.insert(at, added.formula) ?? return false
+    }
+    e.calc.note_fills()
+    if !is_same_fills(e.calc.fills, e.network.fills) { return false }
+    let .Some(network) = e.calc.rewired(e.network, changes.is_gone, is_new) else { return false }
+    e.network = network
+    e.is_current = true
+    e.suspects.clear()
+    true
+}
+
+/// A formula that is in no cell, with what is remembered about it should it come back.
+fn FormulaCell.forgotten(cell: FormulaCell) -> FormulaCell {
+    let blank = FormulaCell {}
+    blank.inherit(cell)
+    blank
+}
+
+/// Finds out which of the cells in `suspects` have other formulas than last time.
+fn Calc.changes(c: Calc, suspects: Vec<CellPlace>) -> Changes {
+    let changes = Changes { is_gone: std.Vec.filled(c.cells.len(), false) }
+    for place in suspects {
+        let sheet = c.book.sheets[place.sheet.to_u64()]
+        let now: Option<u32> = if sheet.cell(place.row, place.col) is .Some(cell) { cell.formula } else { .None }
+        let before = c.formula_at(place)
+        if before is .Some(old) {
+            changes.had_arrays = changes.had_arrays || !(c.cells[old.to_u64()].authored is .None)
+            if before == now { continue }
+            changes.is_gone[old.to_u64()] = true
+        }
+        let .Some(formula) = now else { continue }
+        changes.had_arrays = changes.had_arrays || sheet.arrays.contains((place.row, place.col))
+        let new = NewFormula { sheet: place.sheet, row: place.row, col: place.col, formula }
+        if !changes.added.contains(new) { changes.added.push(new) }
+    }
+    changes
+}
+
+/// The formula that was in a cell when the network was made.
+fn Calc.formula_at(c: Calc, place: CellPlace) -> Option<u32> {
+    let columns = c.columns[place.sheet.to_u64()]
+    let at = column_from(columns, place.col)
+    if at == columns.len() || columns[at].col != place.col { return .None }
+    let row = columns[at].first_from(place.row)
+    if row < columns[at].rows.len() && columns[at].rows[row] == place.row { .Some(columns[at].formulas[row]) } else { .None }
+}
+
+/// Takes formulas out of all lists by where they are.
+fn Calc.displace(mut c: Calc, is_gone: [bool]) {
+    c.placed = [formula for formula in c.placed if !is_gone[formula.to_u64()]]
+    for sheet in 0..c.columns.len() {
+        for k in 0..c.columns[sheet].len() {
+            if !holds_any(c.columns[sheet][k].formulas, is_gone) { continue }
+            let column = FormulaColumn { col: c.columns[sheet][k].col }
+            for i in 0..c.columns[sheet][k].formulas.len() {
+                let formula = c.columns[sheet][k].formulas[i]
+                if is_gone[formula.to_u64()] { continue }
+                column.rows.push(c.columns[sheet][k].rows[i])
+                column.formulas.push(formula)
+            }
+            c.columns[sheet][k] = column
+        }
+        c.columns[sheet].retain({ column => column.formulas.len() > 0 })
+    }
+}
+
+fn holds_any(formulas: [u32], is_wanted: [bool]) -> bool {
+    for formula in formulas { if is_wanted[formula.to_u64()] { return true } }
+    false
+}
+
+/// Where a formula belongs among those of all sheets.
+fn Calc.place_in_order(c: Calc, added: NewFormula) -> u64 {
+    let place = place_key(added.sheet, added.row, added.col)
+    let low: u64 = 0
+    let high = c.placed.len()
+    while low < high {
+        let middle = (low + high) / 2
+        let cell = c.cells[c.placed[middle].to_u64()]
+        if place_key(cell.sheet, cell.row, cell.col) < place { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+fn is_same_fills(a: Vec<Vec<Fill>>, b: Vec<Vec<Fill>>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].len() != b[i].len() { return false }
+        for k in 0..a[i].len() { if a[i][k] != b[i][k] { return false } }
+    }
+    true
+}
+
+/// `old` with the formulas that are new, and without those that are gone.
+fn Calc.rewired(mut c: Calc, old: Network, is_gone: [bool], is_new: [bool]) -> Option<Network> {
+    let network = Network { formulas: c.placed.clone(), nodes: std.Vec.filled(c.cells.len(), NO_NODE), reads_itself: [], fills: old.fills.clone(), links_at_first: old.links_at_first }
+    for i in 0..network.formulas.len() { network.nodes[network.formulas[i].to_u64()] = i.to_u32() }
+    let weaving = Weaving { reads_itself: std.Vec.filled(network.formulas.len(), false), count: (network.formulas.len() + old.reads.nodes() - old.formulas.len()).to_u32(), trees: [] }
+    let nodes = network.renumbered(old, is_gone)
+    old.keep_links(mut weaving, nodes)
+    let added: Vec<u32> = [node.to_u32() for node in 0..network.formulas.len() if is_new[network.formulas[node].to_u64()]]
+    let fresh: Vec<ReadArea> = []
+    for reader in added { if !c.link_new(mut weaving, mut fresh, network, reader) { return .None } }
+    let next: u64 = 0
+    for read in old.areas {
+        let reader = nodes[read.reader.to_u64()]
+        if reader == NO_NODE { continue }
+        for node in added { if c.is_in(network.formulas[node.to_u64()], read.area) { weaving.link(reader, node) } }
+        while next < fresh.len() && fresh[next].reader < reader {
+            network.areas.push(fresh[next])
+            next += 1
+        }
+        network.areas.push(ReadArea { reader, area: read.area })
+    }
+    for i in next..fresh.len() { network.areas.push(fresh[i]) }
+    if weaving.links.len() > 2 * network.links_at_first + SPARE_LINKS { return .None }
+    network.tie(weaving)
+    .Some(network)
+}
+
+/// The numbers that the nodes of `old` have now.
+fn Network.renumbered(network: Network, old: Network, is_gone: [bool]) -> Vec<u32> {
+    let nodes: Vec<u32> = [if is_gone[formula.to_u64()] { NO_NODE } else { network.nodes[formula.to_u64()] } for formula in old.formulas]
+    for i in 0..old.reads.nodes() - old.formulas.len() { nodes.push((network.formulas.len() + i).to_u32()) }
+    nodes
+}
+
+/// Takes over the connections between nodes that are still there.
+fn Network.keep_links(old: Network, mut w: Weaving, nodes: [u32]) {
+    for i in 0..old.formulas.len() { if nodes[i] != NO_NODE { w.reads_itself[nodes[i].to_u64()] = old.reads_itself[i] } }
+    w.links.reserve(old.reads.ends.len())
+    for i in 0..nodes.len() {
+        if nodes[i] == NO_NODE { continue }
+        for k in old.reads.starts[i]..old.reads.starts[i + 1] {
+            let to = nodes[old.reads.ends[k.to_u64()].to_u64()]
+            if to != NO_NODE { w.links.push(Link { from: nodes[i], to }) }
+        }
+    }
+}
+
+/// Connects a new formula to all it refers to, unless that is too much.
+fn Calc.link_new(mut c: Calc, mut w: Weaving, mut areas: Vec<ReadArea>, network: Network, reader: u32) -> bool {
+    let formula = network.formulas[reader.to_u64()]
+    let reached = c.references(formula)
+    c.cells[formula.to_u64()].is_loose = reached.is_loose
+    for area in reached.areas {
+        areas.push(ReadArea { reader, area })
+        let sources = c.formulas_in(area)
+        if sources.len() > MOST_SINGLE_LINKS { return false }
+        for source in sources { w.link(reader, network.nodes[source.to_u64()]) }
+        c.link_fills(mut w, network, reader, area)
+    }
+    true
+}
+
+fn Calc.is_in(c: Calc, formula: u32, area: Area) -> bool {
+    let cell = c.cells[formula.to_u64()]
+    cell.sheet == area.sheet && area.holds(cell.row, cell.col)
+}

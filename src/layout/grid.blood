@@ -287,8 +287,30 @@ pub fn usual_family(styles: bloodsheet.model.Styles) -> str {
 }
 
 /// How a sheet is laid out on the screen.
-pub fn screen_grid(book: bloodsheet.model.Workbook, sheet: u32) -> Grid {
+pub fn screen_grid(book: bloodsheet.model.Workbook, sheet: u32) -> Grid { grid_on_screen(book, book.sheets[sheet.to_u64()]) }
+
+/// Whether the layout of a sheet is right after cells in `rows` have changed, and nothing else.
+pub fn Grid.still_fits(grid: Grid, book: bloodsheet.model.Workbook, sheet: u32, rows: std.Set<u32>) -> bool {
     let own = book.sheets[sheet.to_u64()]
+    // Then how high a row is depends on what is in the others.
+    if has_odd_height(own.format) { return false }
+    let part = bloodsheet.model.Sheet { name: "", format: own.format, col_widths: own.col_widths.clone(), merges: [merge for merge in own.merges if rows.contains(merge.start.row)] }
+    let wanted: Vec<u32> = [row for row in rows.items_view()]
+    std.slice.sort(mut wanted)
+    for row in wanted {
+        let at = own.first_row_from(row)
+        if at < own.rows.len() && own.rows[at].row == row { part.rows.push(own.rows[at].clone()) }
+        if own.row_heights.get_cloned(row) is .Some(height) { part.row_heights.insert(row, height) }
+        if own.row_styles.get_cloned(row) is .Some(style) { part.row_styles.insert(row, style) }
+    }
+    let now = grid_on_screen(book, part)
+    for row in wanted { if now.rows.size(row) != grid.rows.size(row) { return false } }
+    true
+}
+
+fn has_odd_height(format: bloodsheet.model.SheetFormat) -> bool { format.row_height is .Some(height) && !(height > 0.0 && height <= HIGHEST_ROW) }
+
+fn grid_on_screen(book: bloodsheet.model.Workbook, own: bloodsheet.model.Sheet) -> Grid {
     let font = usual_font(book.styles)
     let scale = screen_scale(font)
     grid_of(book, own, GridInput { usual_col: scale.usual_pixels(own.format), usual_row: usual_height(own), scale, fit: .Screen }, font, .None)
@@ -317,7 +339,7 @@ fn grid_of(book: bloodsheet.model.Workbook, sheet: bloodsheet.model.Sheet, input
     let family: Option<str> = if rules is .Some(own) { .Some(own.family.clone()) } else { .None }
     let (usual, lower) = input.fit.usual(sheet, input.usual_row, font, family)
     let scale = height_scale(sheet, font, input.fit)
-    let is_open = input.fit == .Screen && sheet.format.row_height is .Some(height) && !(height > 0.0 && height <= HIGHEST_ROW)
+    let is_open = input.fit == .Screen && has_odd_height(sheet.format)
     let floor = if is_open { std.f64.NEG_INFINITY } else { lower ?? usual }
     let fitter = RowFitter.of(book.styles, input.fit, font, floor)
     let (usual_row, fitted) = fitter.fitted_rows(book, sheet, cols, usual, lower)

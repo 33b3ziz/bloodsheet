@@ -185,12 +185,20 @@ pub struct Workbook {
     pub moves: Vec<MoveRecord> = []
 }
 
+/// Between which places `wanted` has to be among `count` rising numbers from `first` to `last`.
+/// Without gaps that is one place.
+fn closest(wanted: u32, first: u32, last: u32, count: u64) -> (u64, u64) {
+    let after = (last - wanted).to_u64()
+    let low = if count - 1 > after { count - 1 - after } else { 0 }
+    (low, std.num.min((wanted - first).to_u64(), count - 1))
+}
+
 /// Where a row is in `sheet.rows`, or where it would go.
 fn Sheet.row_place(sheet: Sheet, row: u32) -> (u64, bool) {
     let count = sheet.rows.len()
     if count == 0 || sheet.rows[count - 1].row < row { return (count, false) }
-    let low: u64 = 0
-    let high = count
+    if row <= sheet.rows[0].row { return (0, sheet.rows[0].row == row) }
+    let (low, high) = closest(row, sheet.rows[0].row, sheet.rows[count - 1].row, count)
     while low < high {
         let middle = (low + high) / 2
         if sheet.rows[middle].row < row { low = middle + 1 } else { high = middle }
@@ -201,8 +209,8 @@ fn Sheet.row_place(sheet: Sheet, row: u32) -> (u64, bool) {
 fn Row.place(row: Row, col: u32) -> (u64, bool) {
     let count = row.cells.len()
     if count == 0 || row.cells[count - 1].col < col { return (count, false) }
-    let low: u64 = 0
-    let high = count
+    if col <= row.cells[0].col { return (0, row.cells[0].col == col) }
+    let (low, high) = closest(col, row.cells[0].col, row.cells[count - 1].col, count)
     while low < high {
         let middle = (low + high) / 2
         if row.cells[middle].col < col { low = middle + 1 } else { high = middle }

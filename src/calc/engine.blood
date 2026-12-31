@@ -7,6 +7,10 @@ pub struct Engine {
     network: Network = Network {}
     /// Whether the network still tells what the formulas refer to.
     is_current: bool = false
+    /// Whether it does so but for formulas that cells got or lost.
+    is_wired: bool = false
+    /// The cells that may have got or lost formulas since.
+    suspects: Vec<CellPlace> = []
     /// Formulas that took the place of others only because cells they refer to moved.
     followed: Vec<(u32, u32)> = []
     painter: Painter = Painter {}
@@ -15,11 +19,15 @@ pub struct Engine {
 /// Has to be called when anything but the cells changed: names, tables, sheets, or where things are.
 pub fn Engine.forget(mut e: Engine) {
     e.is_current = false
+    e.is_wired = false
     e.calc.script = Script {}
 }
 
 /// Has to be called when a cell got another formula, or lost the one it had.
-pub fn Engine.note_new_formulas(mut e: Engine) { e.is_current = false }
+pub fn Engine.note_new_formula(mut e: Engine, place: CellPlace) {
+    e.is_current = false
+    if e.is_wired { e.suspects.push(place) }
+}
 
 /// Tells that formula `new` is formula `old`, spelled for where its cells are now.
 pub fn Engine.note_followed(mut e: Engine, old: u32, new: u32) { e.followed.push((old, new)) }
@@ -75,7 +83,7 @@ fn Engine.begin(mut e: Engine, mut book: bloodsheet.model.Workbook, options: Cal
     e.calc.now = options.now
     e.calc.seed = options.seed
     e.calc.waits = options.waits
-    if !e.is_current { e.connect() }
+    if !e.is_current && !e.rewire() { e.connect() }
     e.calc.refresh()
 }
 
@@ -98,6 +106,8 @@ fn Engine.connect(mut e: Engine) {
     e.network = c.network()
     e.calc = c
     e.is_current = true
+    e.is_wired = true
+    e.suspects.clear()
 }
 
 /// Formulas that nothing uses any more stay among the nodes until there are too many.

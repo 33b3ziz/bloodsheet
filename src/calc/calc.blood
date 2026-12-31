@@ -42,6 +42,8 @@ enum Progress {
 }
 
 struct FormulaCell {
+    /// Whether it is a cell's formula, and can be read.
+    is_placed: bool = false
     sheet: u32 = 0
     row: u32 = 0
     col: u32 = 0
@@ -68,7 +70,7 @@ struct FormulaCell {
 
 const NO_GROUP: u32 = 0
 
-@derive(Copy)
+@derive(Copy, Eq)
 struct Fill {
     formula: u32
     area: Area

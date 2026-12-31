@@ -33,6 +33,10 @@ struct Network {
     areas: Vec<ReadArea> = []
     reads: Links = Links { starts: [0], ends: [] }
     readers: Links = Links { starts: [0], ends: [] }
+    /// The cells that array formulas filled when it was made.
+    fills: Vec<Vec<Fill>> = []
+    /// How many connections there were then.
+    links_at_first: u64 = 0
 }
 
 fn Links.over(nodes: u64, links: Vec<Link>, is_reversed: bool) -> Links {
@@ -78,11 +82,18 @@ fn Calc.network(mut c: Calc) -> Network {
             c.link_area(mut weaving, network, reader, area)
         }
     }
+    network.fills = c.fills.clone()
+    network.links_at_first = weaving.links.len()
+    network.tie(weaving)
+    network
+}
+
+/// Puts in the finished connections.
+fn Network.tie(mut network: Network, move weaving: Weaving) {
     let count = weaving.count.to_u64()
     network.reads = Links.over(count, weaving.links, false)
     network.readers = Links.over(count, weaving.links, true)
     network.reads_itself = weaving.reads_itself
-    network
 }
 
 const NO_NODE: u32 = 0xffff_ffff
@@ -100,6 +111,11 @@ fn Calc.link_area(c: Calc, mut w: Weaving, network: Network, reader: u32, area: 
         else if end > first { c.link_stretch(mut w, network, reader, sheet, at, first, end) }
         at += 1
     }
+    c.link_fills(mut w, network, reader, area)
+}
+
+/// Connects a reader to the array formulas that fill cells it refers to.
+fn Calc.link_fills(c: Calc, mut w: Weaving, network: Network, reader: u32, area: Area) {
     for formula in c.array_cells(area) {
         let source = network.nodes[formula.to_u64()]
         if source != reader { w.link(reader, source) }

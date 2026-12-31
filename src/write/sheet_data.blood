@@ -26,6 +26,8 @@ struct SourceRow {
     is_empty: bool
     has_address: bool
     cells: Vec<SourceCell> = []
+    /// Whether `cells` has them all.
+    has_cells: bool = true
     /// Whether its cells are in order, and nothing but cells is in it.
     is_plain: bool = true
 }
@@ -35,30 +37,43 @@ struct SourceRows {
     is_plain: bool = true
 }
 
-const ROW_DEPTH: u64 = 3
-const CELL_DEPTH: u64 = 4
+/// Rows and cells are so many tags further in than what is around the rows.
+const ROW_DEPTH: u64 = 1
+const CELL_DEPTH: u64 = 2
+/// `<sheetData>` is in the root.
+const ROWS_DEPTH: u64 = 2
 
 /// Finds the rows and cells of a sheet's part.
 fn SourceRows.of(part: [u8]) -> SourceRows fails { bloodsheet.read.BadWorkbook } {
+    if plain_rows(part) is .Some(rows) { return rows }
     let r = bloodsheet.read.Reader.over(part)
     let source = SourceRows {}
-    let is_inside = false
-    let is_done = false
+    loop {
+        let event = r.next()?
+        if event == .Done { return source }
+        if event == .Open && r.depth == ROWS_DEPTH && r.is("sheetData") { break }
+    }
+    source.gather(mut r, ROWS_DEPTH)?
+    source
+}
+
+/// Reads rows until something `outside` tags deep closes, or to the end.
+fn SourceRows.gather(mut source: SourceRows, mut r: bloodsheet.read.Reader, outside: u64) fails { bloodsheet.read.BadWorkbook } {
+    if r.is_empty_tag { return }
     loop {
         match r.next()? {
             .Open => {
-                if r.depth == 2 { is_inside = !is_done && r.is("sheetData") }
-                else if is_inside && r.depth == ROW_DEPTH { source.start_row(r) }
-                else if is_inside && r.depth == CELL_DEPTH { source.start_cell(r) }
-                else if is_inside && r.is("f") && r.depth == CELL_DEPTH + 1 { source.note_formula(r) }
-                else if is_inside && r.is("AlternateContent") { source.note_odd() }
+                if r.depth == outside + ROW_DEPTH { source.start_row(r) }
+                else if r.depth == outside + CELL_DEPTH { source.start_cell(r) }
+                else if r.is("f") && r.depth == outside + CELL_DEPTH + 1 { source.note_formula(r) }
+                else if r.is("AlternateContent") { source.note_odd() }
             }
             .Close => {
-                if is_inside { source.close(r) }
-                if is_inside && r.depth == 1 { is_inside = false; is_done = true }
+                if r.depth < outside { return }
+                source.close(r, r.depth - outside)
             }
             .Text => ()
-            .Done => return source
+            .Done => return
         }
     }
 }
@@ -93,14 +108,15 @@ fn SourceRows.note_formula(mut source: SourceRows, r: bloodsheet.read.Reader) {
 /// Content that comes with a fallback is only read, never written, so its row is written anew.
 fn SourceRows.note_odd(mut source: SourceRows) { if source.rows.len() > 0 { source.rows[source.rows.len() - 1].is_plain = false } }
 
-fn SourceRows.close(mut source: SourceRows, r: bloodsheet.read.Reader) {
+/// Notes where something ended that was `depth` further in than what is around the rows.
+fn SourceRows.close(mut source: SourceRows, r: bloodsheet.read.Reader, depth: u64) {
     let (_, end) = r.span()
     if source.rows.len() == 0 { return }
     let row = source.rows.len() - 1
     let count = source.rows[row].cells.len()
-    if r.depth + 1 == ROW_DEPTH { source.rows[row].end = end }
-    else if r.depth + 1 == CELL_DEPTH && count > 0 { source.rows[row].cells[count - 1].end = end }
-    else if r.depth == CELL_DEPTH && count > 0 && r.is("f") {
+    if depth + 1 == ROW_DEPTH { source.rows[row].end = end }
+    else if depth + 1 == CELL_DEPTH && count > 0 { source.rows[row].cells[count - 1].end = end }
+    else if depth == CELL_DEPTH && count > 0 && r.is("f") {
         if source.rows[row].cells[count - 1].formula is .Some(own) { source.rows[row].cells[count - 1].formula = .Some((own.0, end)) }
     }
 }
@@ -193,12 +209,18 @@ fn has_changed_rows(before: bloodsheet.model.Workbook, after: bloodsheet.model.W
 
 /// Every row that has to be in the file, from top to bottom.
 fn rows_to_write(source: SourceRows, sheet: bloodsheet.model.Sheet, trail: Trail) -> Vec<u32> {
-    let rows: std.BTreeMap<u32, bool> = std.BTreeMap.new()
-    if source.is_plain { for own in source.rows { if trail.index(own.row, true) is .Some(row) { rows.insert(row, true) } } }
-    for own in sheet.rows { rows.insert(own.row, true) }
-    for (row, _) in sheet.row_heights.entries_cloned() { rows.insert(row, true) }
-    for (row, _) in sheet.row_styles.entries_cloned() { rows.insert(row, true) }
-    [entry.0 for entry in rows.entries_cloned()]
+    let rows: Vec<u32> = [own.row for own in sheet.rows]
+    if source.is_plain { for own in source.rows { if trail.index(own.row, true) is .Some(row) { rows.push(row) } } }
+    for row in sheet.row_heights.keys_cloned() { rows.push(row) }
+    for row in sheet.row_styles.keys_cloned() { rows.push(row) }
+    std.slice.sort(mut rows)
+    let last: Option<u32> = .None
+    let once: Vec<u32> = []
+    for row in rows {
+        if last != .Some(row) { once.push(row) }
+        last = .Some(row)
+    }
+    once
 }
 
 /// `<sheetData>` with everything that changed written anew.
@@ -249,7 +271,8 @@ fn RowWriter.row(mut w: RowWriter, part: [u8], source: SourceRows, place: Option
         w.m.close("row")
         return
     }
-    let own = source.rows[own_place]
+    if w.is_untouched(source.rows[own_place], row, look, before, after, pair, trail) { w.m.raw(part[source.rows[own_place].start..source.rows[own_place].end]); return }
+    let own = source.rows[own_place].with_cells(part) ?? source.rows[own_place].clone()
     let patches: Vec<Patch> = if look == row_look(before.sheets[pair.before], own.row) { [] } else { row_patches(look) }
     if !own.has_address || own.row != row { patches.push(Patch { name: "r", value: .Some("${row + 1}") }) }
     // Which columns the row spans is only a hint, and may be wrong from here on.
@@ -262,6 +285,24 @@ fn RowWriter.row(mut w: RowWriter, part: [u8], source: SourceRows, place: Option
     } else { w.m.raw(tag.view_of()) }
     if own.is_plain { w.cells_beside(part, own, row, cells, before, after, pair, trail) } else { for cell in cells { w.cell(after, pair, row, cell) } }
     w.m.close("row")
+}
+
+/// Whether nothing about a row of the file is different.
+fn RowWriter.is_untouched(w: RowWriter, own: SourceRow, row: u32, look: RowLook, before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook, pair: SheetPair, trail: Trail) -> bool {
+    let old = before.sheets[pair.before]
+    let new = after.sheets[pair.after]
+    if trail.shifts.len() > 0 || !own.is_plain || !own.has_address || own.row != row || look != row_look(old, row) { return false }
+    for cell in own.cells { if w.is_broken(cell) { return false } }
+    let (i, j) = (old.first_row_from(row), new.first_row_from(row))
+    let has_old = i < old.rows.len() && old.rows[i].row == row
+    if has_old != (j < new.rows.len() && new.rows[j].row == row) { return false }
+    if !has_old { return true }
+    if old.rows[i].cells.len() != new.rows[j].cells.len() { return false }
+    for k in 0..old.rows[i].cells.len() {
+        let (a, b) = (old.rows[i].cells[k], new.rows[j].cells[k])
+        if a.col != b.col || !same_cell(before, .Some(a), after, .Some(b)) || old.arrays.get_cloned((row, a.col)) != new.arrays.get_cloned((row, a.col)) { return false }
+    }
+    true
 }
 
 /// Whether a row has cells left or right of those in the file.
