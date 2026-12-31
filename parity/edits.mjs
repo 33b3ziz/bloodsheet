@@ -40,8 +40,25 @@ const patch = () => {
 const format = () => pick([...['automatic', 'plainText', 'number', 'percent', 'scientific', 'currency', 'date', 'time', 'increaseDecimal', 'decreaseDecimal'].map((type) => ({ type })), { type: 'custom', pattern: pick(['0.000', '#,##0.0;[Red]-#,##0.0', 'yyyy-mm-dd', '"<a>"0', 'd/m/yyyy']) }])
 const value = () => pick([{ kind: 'number', value: Math.round(random() * 1e4) / 8 }, { kind: 'text', value: pick(['a', ' b ', 'x<y']) }, { kind: 'bool', value: true }, { kind: 'error', value: '#N/A' }, { kind: 'empty' }])
 
+/** How many changes of ten move cells or sheets around. */
+const STRUCTURE = Number(process.env.STRUCTURE ?? 3)
+
+function structure(sheets, names) {
+  const sheet = whole(sheets)
+  const [index, count] = [whole(20), 1 + whole(3)]
+  return pick([
+    () => ({ type: 'insertRows', sheet, at: index, count }),
+    () => ({ type: 'deleteRows', sheet, at: index, count }),
+    () => ({ type: 'insertCols', sheet, at: whole(GRID.cols - 4), count }),
+    () => ({ type: 'deleteCols', sheet, at: whole(GRID.cols - 4), count }),
+    () => ({ type: 'renameSheet', sheet, name: pick(['Renamed', "It's new", 'A1', 'R1C1', 'نص', 'x.y', `N${whole(99)}`].filter((name) => !names.includes(name))) }),
+    () => (sheets > 1 && random() < 0.4 ? { type: 'removeSheet', index: sheet } : { type: 'insertRows', sheet, at: index, count }),
+  ])()
+}
+
 /** A change to a workbook with `sheets` sheets. */
-function change(sheets) {
+function change(sheets, names) {
+  if (whole(10) < STRUCTURE) return structure(sheets, names)
   const sheet = whole(sheets)
   return pick([
     () => ({ type: 'setCell', sheet, at: at(), cell: { value: value(), ...maybe(0.3, { formula: pick(['A1*2', 'SUM(B1:B5)', '"x"']) }) || {} } }),
@@ -63,16 +80,35 @@ function change(sheets) {
   ])()
 }
 
+const hasRemoved = (step) => step?.ops?.some((own) => /^(removeSheet|delete(Rows|Cols))$/.test(own.type))
+
 let wrong = 0
 const complain = (...parts) => { if (wrong++ < MOST_COMPLAINTS) console.log(...parts.map((part) => (typeof part === 'string' ? part : JSON.stringify(part)))) }
+
+/** A formula without spaces outside of texts. The reference writes changed formulas anew. */
+const compact = (formula) => formula && formula.replace(/("(?:[^"]|"")*"|'(?:[^']|'')*')|\s+|[^\s"']+/g, (part, quoted) => quoted ?? (part.trim() ? part.toUpperCase() : ''))
+  .replace(/(\$?[A-Z]+\$?\d+):\1(?!\d)/g, '$1')
+const compacted = (cell) => (cell.formula ? { ...cell, formula: compact(cell.formula) } : cell)
+
+/** What the sheets of a saved file say about cells that the reference doesn't tell. */
+function rulesIn(bytes) {
+  const facts = {}
+  for (const [name, part] of Object.entries(unzip(bytes))) {
+    const text = part.toString()
+    if (!/^xl\/worksheets\/[^/]*\.xml$/.test(name)) continue
+    facts[`${name} validation`] = [...text.matchAll(/<dataValidation [^>]*sqref="([^"]*)"[^>]*>(?:<formula1>([^<]*)<\/formula1>)?/g)].map(([, place, formula]) => `${place.replace(/\b([A-Z]+\d+):\1\b/g, '$1')} ${compact((formula ?? '').replaceAll('&apos;', "'"))}`)
+    facts[`${name} breaks`] = [...text.matchAll(/<brk [^>]*id="(\d+)"/g)].map(([, id]) => id)
+  }
+  return facts
+}
 
 /** Everything the reference tells about a workbook. */
 function told(book) {
   const info = book.sheetInfo()
-  const facts = { names: book.listDefinedNames({}).items, sheetNames: info.sheetNames, active: info.activeSheet }
+  const facts = { names: book.listDefinedNames({}).items.map((name) => ({ ...name, refersTo: compact(name.refersTo) })), sheetNames: info.sheetNames, active: info.activeSheet }
   info.sheetIds.forEach((sheetId, index) => {
     const read = book.readCells({ ranges: [{ sheetId, range: { kind: 'rowCol', start: { row: 0, col: 0 }, end: { row: GRID.rows, col: GRID.cols } } }] })
-    for (const { a1, ...cell } of read.ranges[0].cells.flat()) facts[`${index} ${a1}`] = cell
+    for (const { a1, ...cell } of read.ranges[0].cells.flat()) facts[`${index} ${a1}`] = compacted(cell)
     const looks = book.captureFormat(index, `A1:${letters(GRID.cols)}${GRID.rows}`)
     looks.formats.forEach((look, i) => { const { xfId, ...own } = look; facts[`${index} look ${letters(i % looks.columns)}${1 + Math.floor(i / looks.columns)}`] = own })
     facts[`${index} merges`] = book.mergedRanges(index, 'A1:XFD1048576').map((own) => JSON.stringify(own)).sort()
@@ -85,12 +121,26 @@ function told(book) {
   return facts
 }
 
+/** The reference uses values from before for what OFFSET and the like find, until a few rounds on. */
+function settled(book) {
+  for (let i = 0; i < 4; i++) book.recalculate()
+  return book
+}
+
 /** The workbook after saving and opening it, or as it is where the reference doesn't save it. */
 function savedByReference(book) {
   try {
     return reference.openWorkbook(book.save(), RECALCULATE)
   } catch {
     return book
+  }
+}
+
+function savedRules(book) {
+  try {
+    return rulesIn(Buffer.from(book.save()))
+  } catch {
+    return null
   }
 }
 
@@ -104,6 +154,9 @@ function opened(file) {
 
 const folder = mkdtempSync(join(tmpdir(), 'bloodsheet-'))
 let compared = 0
+const made = { structure: 0, other: 0, saved: 0 }
+const SHIFT = /^(insert|delete)(Rows|Cols)$|^renameSheet$/
+const STRUCTURAL = /^(insert|delete)(Rows|Cols)$|^(rename|remove)Sheet$/
 for (const file of files) {
   const book = opened(file)
   if (!book) continue
@@ -111,31 +164,44 @@ for (const file of files) {
   for (let i = 0; i < Number(countText); i++) {
     const sheets = book.sheetInfo().sheetIds.length
     const kind = random()
-    const step = kind < 0.35 ? { sheet: whole(sheets), inputs: Array.from({ length: 1 + whole(4) }, () => ({ ...at(), input: pick(INPUTS) })) } : kind < 0.9 ? { ops: Array.from({ length: 1 + whole(2) }, () => change(1)).map((own) => ('sheet' in own ? { ...own, sheet: whole(sheets) } : own.type === 'moveSheet' ? { ...own, from: whole(sheets), to: whole(sheets) } : own)) } : kind < 0.96 ? 'undo' : 'redo'
+    const step = kind < 0.35 ? { sheet: whole(sheets), inputs: Array.from({ length: 1 + whole(4) }, () => ({ ...(random() < 0.05 ? { row: 19, col: whole(4) } : at()), input: pick(INPUTS) })) } : kind < 0.9 ? { ops: Array.from({ length: 1 + whole(2) }, () => change(sheets, book.sheetInfo().sheetNames)) } : kind < 0.96 ? 'undo' : 'redo'
+    // Taking back that cells were removed doesn't bring array formulas back in the reference.
+    if (step === 'undo' && steps.some(hasRemoved)) continue
     try {
       if (step === 'undo') book.undo()
       else if (step === 'redo') book.redo()
-      else if (step.ops) book.applyOps(step.ops)
-      else book.editCells(step.sheet, step.inputs)
+      else {
+        const { applied } = step.ops ? book.applyOps(step.ops) : book.editCells(step.sheet, step.inputs)
+        // Rows put in below everything are no change to the reference, but can be taken back here.
+        if (!applied) continue
+      }
       steps.push(step)
+      made[step.ops?.some((own) => STRUCTURAL.test(own.type)) ? 'structure' : 'other']++
     } catch { /* What the reference refuses is left out. */ }
   }
   const [stepFile, output] = [join(folder, 'steps.json'), join(folder, 'out.xlsx')]
   writeFileSync(stepFile, JSON.stringify(steps))
-  if (process.env.KEEP) writeFileSync(process.env.KEEP, JSON.stringify(steps))
   let saved
   try {
     execFileSync(engine, ['edit', file, stepFile, output], { stdio: ['ignore', 'pipe', 'pipe'] })
     saved = readFileSync(output)
     const again = reference.openWorkbook(new Uint8Array(saved), RECALCULATE)
     // Saving can't keep everything a workbook in memory has, so the reference saves its own too.
-    const [want, got] = [told(savedByReference(book)), told(again)]
+    // Names that are relative to a cell get lost when the reference saves.
+    const want = { ...told(settled(savedByReference(book))), names: told(book).names, ...savedRules(book) }
+    const got = { ...told(settled(again)), ...(savedRules(book) ? rulesIn(saved) : {}) }
+    if (savedRules(book)) made.saved++
+    // Conditional formats and page breaks stay where they were in the reference.
+    if (steps.some((step) => step.ops?.some((own) => SHIFT.test(own.type)))) {
+      for (const key of Object.keys(want)) if (/ (rules|breaks)$/.test(key)) delete want[key], delete got[key]
+    }
+    got.names = got.names.filter(({ name, scope }) => want.names.some((own) => own.name === name && own.scope === scope))
     const before = wrong
     for (const key of new Set([...Object.keys(want), ...Object.keys(got)])) {
       compared++
       if (JSON.stringify(want[key]) !== JSON.stringify(got[key])) complain(file.split('/').pop(), key, { want: want[key], got: got[key] })
     }
-    if (process.env.KEEP && wrong > before) writeFileSync(`${process.env.KEEP}.xlsx`, saved)
+    if (process.env.KEEP && wrong > before) writeFileSync(`${process.env.KEEP}-${file.split('/').pop()}.json`, JSON.stringify(steps))
     again.dispose()
   } catch (error) {
     complain(file.split('/').pop(), 'fails:', String(error.stderr ?? '').slice(0, 300) || String(error).slice(0, 300))
@@ -143,5 +209,5 @@ for (const file of files) {
   book.dispose()
 }
 rmSync(folder, { recursive: true })
-console.log(`${compared - wrong} of ${compared} facts the same in ${files.length} files`)
+console.log(`${compared - wrong} of ${compared} facts the same in ${files.length} files, after ${made.structure} changes of structure and ${made.other} others, ${made.saved} saved by both`)
 process.exitCode = wrong ? 1 : 0

@@ -1,0 +1,258 @@
+/// Has what a file holds around the cells follow when rows, columns and sheets move: rules,
+/// comments, drawings, tables and charts.
+namespace bloodsheet.write
+
+/// What happened since the file was read, as seen from one of its sheets, or from none.
+struct Trail {
+    moves: Vec<bloodsheet.model.MoveRecord>
+    origin: Option<u32>
+    shifts: Vec<bloodsheet.model.Shift>
+}
+
+fn trail_of(moves: Vec<bloodsheet.model.MoveRecord>, sheet: Option<u32>) -> Trail {
+    let shifts: Vec<bloodsheet.model.Shift> = []
+    for own in moves { if own.change is .Shifted { origin, shift, .. } && sheet is .Some(_) && origin == sheet { shifts.push(shift) } }
+    Trail { moves: moves.clone(), origin: sheet, shifts }
+}
+
+fn Trail.index(trail: Trail, index: u32, is_row: bool) -> Option<u32> {
+    let own = index
+    for shift in trail.shifts { if shift.is_row == is_row { own = shift.index(own)? } }
+    .Some(own)
+}
+
+fn Trail.range(trail: Trail, range: bloodsheet.model.CellRange) -> Option<bloodsheet.model.CellRange> {
+    let own = range
+    for shift in trail.shifts { own = shift.range(own)? }
+    .Some(own)
+}
+
+fn Trail.ranges(trail: Trail, ranges: str) -> str {
+    let own = ranges.clone()
+    for shift in trail.shifts { own = bloodsheet.edit.shifted_ranges(own, shift) }
+    own
+}
+
+fn Trail.formula(trail: Trail, formula: str) -> str {
+    let own = formula.clone()
+    for record in trail.moves {
+        let owner: Option<str> = .None
+        for i in 0..record.sheets.len() { if trail.origin is .Some(_) && record.origins[i] == trail.origin { owner = .Some(record.sheets[i].clone()) } }
+        if bloodsheet.formula.followed(own, record.change, owner, record.sheets) is .Some(new) { own = new }
+    }
+    own
+}
+
+/// What a sheet is called now that was called `name` in the file. None if it is gone.
+fn Trail.sheet_name(trail: Trail, name: str) -> Option<str> {
+    let own = name.clone()
+    for record in trail.moves {
+        match record.change {
+            .Renamed { from, to } => { if own.lower() == from.lower() { own = to.clone() } }
+            .Removed { sheet, .. } => { if own.lower() == sheet.lower() { return .None } }
+            .Shifted { .. } | .ColumnRenamed { .. } => ()
+        }
+    }
+    .Some(own)
+}
+
+const FORMULA_TAGS: [str; 7] = ["f", "formula", "formula1", "formula2", "calculatedColumnFormula", "totalsRowFormula", "FmlaRange"]
+
+fn is_formula_tag(r: bloodsheet.read.Reader) -> bool {
+    for name in FORMULA_TAGS { if r.is(name) { return true } }
+    false
+}
+
+/// Goes over a part and collects what is written in its place.
+struct Copier {
+    out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+    /// Up to where the part has been dealt with.
+    at: u64 = 0
+    has_change: bool = false
+}
+
+/// Writes `content` in place of what is from `start` to `end`.
+fn Copier.replace(mut c: Copier, part: [u8], start: u64, end: u64, content: [u8]) {
+    c.out.push_bytes(part[c.at..start])
+    c.out.push_bytes(content)
+    c.at = end
+    c.has_change = true
+}
+
+fn Copier.finish(move c: Copier, part: [u8]) -> Option<Vec<u8>> {
+    if !c.has_change { return .None }
+    c.out.push_bytes(part[c.at..])
+    .Some(std.bytes.Bytes.into_vec(c.out))
+}
+
+fn escaped(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16)
+    push_escaped(mut out, text)
+    std.bytes.Bytes.into_vec(out)
+}
+
+/// A part, or a piece of one, whose `ref`, `sqref` and formulas follow the trail. What is about
+/// nothing any more is left out. None if nothing changes.
+fn followed_part(part: [u8], trail: Trail) -> Option<Vec<u8>> fails { bloodsheet.read.BadWorkbook } {
+    let r = bloodsheet.read.Reader.over(part)
+    let c = Copier {}
+    loop {
+        match r.next()? {
+            .Open => {
+                let (start, end) = r.span()
+                if is_formula_tag(r) || r.is("sqref") {
+                    if r.is_empty_tag { continue }
+                    let is_range = r.is("sqref")
+                    let text = r.inner_text()?
+                    let new = if is_range { trail.ranges(text) } else { trail.formula(text) }
+                    if new != text { c.replace(part, end, r.span().0, escaped(new).view_of()) }
+                    continue
+                }
+                let patches = trail.patches(r)?
+                let .Some(own) = patches else {
+                    let depth = r.depth
+                    while r.depth >= depth { if r.next()? == .Done { break } }
+                    c.replace(part, start, r.span().1, "")
+                    continue
+                }
+                if own.len() > 0 { c.replace(part, start, end, patched_tag(part[start..end], own).view_of()) }
+            }
+            .Done => return c.finish(part)
+            _ => ()
+        }
+    }
+}
+
+/// How the attributes of the tag just read change. None if there is nothing left it is about.
+fn Trail.patches(trail: Trail, r: bloodsheet.read.Reader) -> Option<Vec<Patch>> fails { bloodsheet.read.BadWorkbook } {
+    let patches: Vec<Patch> = []
+    if r.is("worksheetSource") { return .Some(trail.source_patches(r)?) }
+    for name in ["ref", "sqref"] {
+        let .Some(ranges) = r.attribute(name)? else { continue }
+        let new = trail.ranges(ranges)
+        if new == "" && ranges != "" { return .None }
+        if new != ranges { patches.push(Patch { name: name.clone(), value: .Some(new) }) }
+    }
+    if r.is("cfvo") && r.attribute_or("type", "")? == "formula" && r.attribute("val")? is .Some(formula) {
+        let new = trail.formula(formula)
+        if new != formula { patches.push(Patch { name: "val", value: .Some(new) }) }
+    }
+    .Some(patches)
+}
+
+/// A pivot table can take its data from any sheet, which it calls by name.
+fn Trail.source_patches(trail: Trail, r: bloodsheet.read.Reader) -> Vec<Patch> fails { bloodsheet.read.BadWorkbook } {
+    let .Some(name) = r.attribute("sheet")? else { return [] }
+    let patches: Vec<Patch> = []
+    if trail.sheet_name(name) is .Some(new) && new != name { patches.push(Patch { name: "sheet", value: .Some(new) }) }
+    let .Some(range) = r.attribute("ref")? else { return patches }
+    let formula = "${bloodsheet.formula.quoted_sheet(name)}!$range"
+    let new = trail.formula(formula)
+    let mark = std.text.rfind(new, "!") ?? return patches
+    if new != formula && !new.ends_with("#REF!") { patches.push(Patch { name: "ref", value: .Some(new[mark + 1..].clone()) }) }
+    patches
+}
+
+/// Page breaks stand after a row or column.
+fn followed_breaks(part: [u8], trail: Trail, is_row: bool) -> Option<Vec<u8>> fails { bloodsheet.read.BadWorkbook } {
+    let r = bloodsheet.read.Reader.over(part)
+    let c = Copier {}
+    loop {
+        let event = r.next()?
+        if event == .Done { return c.finish(part) }
+        if event != .Open || !r.is("brk") { continue }
+        let .Some(id) = r.whole("id") else { continue }
+        let (start, end) = r.span()
+        let new = if id > 0 { (trail.index(id - 1, is_row) ?? continue) + 1 } else { id }
+        if new != id { c.replace(part, start, end, patched_tag(part[start..end], [Patch { name: "id", value: .Some("$new") }]).view_of()) }
+    }
+}
+
+/// How far into a row or column a corner of a drawing is, and which one.
+@derive(Copy)
+struct Corner {
+    index: u32
+    has_moved_in: bool = false
+}
+
+/// Where a corner of a drawing goes. In place of a deleted row or column it sticks to the next.
+fn Trail.corner(trail: Trail, index: u32, is_row: bool) -> Corner {
+    let own = Corner { index }
+    for shift in trail.shifts {
+        if shift.is_row != is_row { continue }
+        if shift.index(own.index) is .Some(new) { own.index = new } else { own = Corner { index: shift.at, has_moved_in: true } }
+    }
+    own
+}
+
+/// Drawings move and stretch with the cells they stand on, unless they are told not to.
+fn followed_drawing(part: [u8], trail: Trail) -> Option<Vec<u8>> fails { bloodsheet.read.BadWorkbook } {
+    if trail.shifts.len() == 0 { return .None }
+    let r = bloodsheet.read.Reader.over(part)
+    let c = Copier {}
+    let is_fixed = false
+    let keeps_size = false
+    // How far the first corner went, for drawings that keep their size.
+    let gone: [i64; 2] = [0, 0]
+    let is_end = false
+    let corner = Corner { index: 0 }
+    loop {
+        match r.next()? {
+            .Open => {
+                if r.depth == 2 {
+                    let way = r.attribute_or("editAs", "twoCell")?
+                    is_fixed = way == "absolute"
+                    keeps_size = way == "oneCell"
+                }
+                if r.depth == 3 { is_end = r.is("to") }
+                let is_corner = r.depth == 4 && !is_fixed && (r.is("col") || r.is("row") || r.is("colOff") || r.is("rowOff"))
+                if !is_corner || r.is_empty_tag { continue }
+                let is_row = r.is("row") || r.is("rowOff")
+                let is_offset = r.is("colOff") || r.is("rowOff")
+                let (_, start) = r.span()
+                let text = r.inner_text()?.trim().clone()
+                let (end, _) = r.span()
+                if is_offset {
+                    if corner.has_moved_in && text != "0" { c.replace(part, start, end, "0") }
+                    continue
+                }
+                let index = bloodsheet.read.whole_number(text) ?? continue
+                let axis: u64 = if is_row { 1 } else { 0 }
+                corner = if is_end && keeps_size { Corner { index: std.num.max(index.to_i64() + gone[axis], 0).to_u32() } } else { trail.corner(index, is_row) }
+                if !is_end { gone[axis] = corner.index.to_i64() - index.to_i64() }
+                if corner.index != index { c.replace(part, start, end, "${corner.index}") }
+            }
+            .Done => return c.finish(part)
+            _ => ()
+        }
+    }
+}
+
+/// The old kind of drawing that shows comments says for each which cell it is about.
+fn followed_notes(part: [u8], trail: Trail) -> Option<Vec<u8>> fails { bloodsheet.read.BadWorkbook } {
+    if trail.shifts.len() == 0 { return .None }
+    let r = bloodsheet.read.Reader.over(part)
+    let c = Copier {}
+    loop {
+        let event = r.next()?
+        if event == .Done { return c.finish(part) }
+        if event != .Open || r.is_empty_tag || !(r.is("Row") || r.is("Column") || r.is("Anchor")) { continue }
+        let is_row = r.is("Row")
+        let is_anchor = r.is("Anchor")
+        let (_, start) = r.span()
+        let text = r.inner_text()?.trim().clone()
+        let (end, _) = r.span()
+        let new = if is_anchor { trail.note_anchor(text) } else if bloodsheet.read.whole_number(text) is .Some(index) { "${trail.corner(index, is_row).index}" } else { text.clone() }
+        if new != text { c.replace(part, start, end, new) }
+    }
+}
+
+const ANCHOR_NUMBERS: u64 = 8
+
+/// Eight numbers: column, offset, row and offset of both corners.
+fn Trail.note_anchor(trail: Trail, anchor: str) -> str {
+    let numbers: Vec<str> = [number.trim().clone() for number in anchor.split(",")]
+    if numbers.len() != ANCHOR_NUMBERS { return anchor.clone() }
+    for i in [0u64, 2, 4, 6] { if bloodsheet.read.whole_number(numbers[i]) is .Some(index) { numbers[i] = "${trail.corner(index, i % 4 == 2).index}" } }
+    std.text.join(numbers, ", ")
+}

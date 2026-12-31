@@ -1,0 +1,322 @@
+/// Changes the references in formulas after rows and columns moved, or a sheet got another name
+/// or went away.
+namespace bloodsheet.formula
+
+const BROKEN: str = "#REF!"
+
+/// What a formula follows and where it stands.
+struct Follower {
+    move_: bloodsheet.model.Move
+    /// The sheet the formula is on. References without a sheet mean that one.
+    owner: Option<str>
+    /// All sheets, in their order.
+    sheets: Vec<str>
+    has_change: bool = false
+}
+
+/// `formula` after `change`, or none if that makes no difference to it.
+pub fn followed(formula: str, change: bloodsheet.model.Move, owner: Option<str>, sheets: Vec<str>) -> Option<str> {
+    let f = Follower { move_: change.clone(), owner: if owner is .Some(own) { .Some(own.clone()) } else { .None }, sheets: sheets.clone() }
+    let source: [u8] = formula
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < source.len() {
+        let start = at
+        if source[at] == '"' {
+            at = after_quoted(source, at)
+            out.push_bytes(source[start..at])
+        } else if source[at] == '#' {
+            // The name of an error, whose `!` isn't one after a sheet.
+            at += 1
+            while at < source.len() && (std.text.is_ascii_alnum(source[at]) || source[at] == '/' || source[at] == '!' || source[at] == '?' || source[at] == '_') { at += 1 }
+            out.push_bytes(source[start..at])
+        } else if is_separator(source, at) {
+            at += scalar_length(source, at)
+            out.push_bytes(source[start..at])
+        } else {
+            at = operand_end(source, at)
+            let next = after_space(source, at)
+            let before = out.len()
+            f.operand(mut out, source[start..at], next < source.len() && source[next] == '(')
+            if !std.bytes.eq(out[before..], BROKEN) { continue }
+            // Neither `@` nor `#` means anything beside an error.
+            if at < source.len() && source[at] == '#' { at += 1 }
+            if before > 0 && out[before - 1] == '@' { out.truncate(before - 1); out.push_bytes(BROKEN) }
+        }
+    }
+    if f.has_change { .Some(std.text.from_utf8_lossy(out.view_of())) } else { .None }
+}
+
+/// The sheet `part` names before its `!`, without quotes.
+fn sheet_in(part: [u8]) -> Option<str> {
+    let start = address_start(part)
+    if start == 0 { return .None }
+    let own = trimmed(part[0..start - 1])
+    let colons = places_of(own, ':')
+    if colons.len() != 1 { return .Some(unquoted_sheet(own)) }
+    .Some("${unquoted_sheet(own[0..colons[0]])}:${unquoted_sheet(own[colons[0] + 1..])}")
+}
+
+fn unquoted_sheet(source: [u8]) -> str {
+    let name = std.text.from_utf8_lossy(trimmed(source))
+    if name.len() < 2 || !name.starts_with("'") || !name.ends_with("'") { return name }
+    let inner = name[1..name.len() - 1].clone()
+    inner.replace("''", "'")
+}
+
+/// A sheet's name as formulas write it.
+pub fn quoted_sheet(name: str) -> str { if is_plain_sheet(name) { name.clone() } else { "'${name.replace("'", "''")}'" } }
+
+fn is_plain_sheet(name: str) -> bool {
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        let is_letter = std.text.is_ascii_alpha(byte) || byte == '_'
+        if !is_letter && (i == 0 || !std.text.is_ascii_digit(byte)) { return false }
+    }
+    let upper = std.text.ascii_upper_str(name)
+    name.len() > 0 && cell_spelled(upper) is .None && !is_row_and_column(upper) && upper != "TRUE" && upper != "FALSE"
+}
+
+fn Follower.place_of(f: Follower, name: str) -> Option<u64> {
+    let wanted = name.lower()
+    for i in 0..f.sheets.len() { if f.sheets[i].lower() == wanted { return .Some(i) } }
+    .None
+}
+
+/// Whether a reference that names `sheet` is about the sheet called `target`.
+fn Follower.is_about(f: Follower, sheet: Option<str>, target: str) -> bool {
+    let own = if sheet is .Some(name) { name.clone() } else if f.owner is .Some(name) { name.clone() } else { return false }
+    if own.lower() == target.lower() { return true }
+    // `Jan:Dec` goes through all sheets in between.
+    let colon = own.find(":") ?? return false
+    let first = f.place_of(own[0..colon].clone()) ?? return false
+    let last = f.place_of(own[colon + 1..].clone()) ?? return false
+    let place = f.place_of(target) ?? return false
+    std.num.min(first, last) <= place && place <= std.num.max(first, last)
+}
+
+fn Follower.operand(mut f: Follower, mut out: Vec<u8>, operand: [u8], is_function: bool) {
+    match f.move_ {
+        .Shifted { sheet, shift, .. } => f.shift_operand(mut out, operand, sheet, shift, is_function)
+        .Renamed { from, to } => f.rename_operand(mut out, operand, from, to)
+        .Removed { sheet, tables } => f.break_operand(mut out, operand, sheet, tables)
+        .ColumnRenamed { table, from, to, is_local } => f.rename_column(mut out, operand, table, from, to, is_local)
+    }
+}
+
+/// An operand cut at its colons. `Jan:Dec!A1` stays in one piece.
+fn operand_parts(operand: [u8]) -> Vec<[u8]> {
+    let parts: Vec<[u8]> = []
+    let start: u64 = 0
+    for colon in places_of(operand, ':') {
+        parts.push(operand[start..colon])
+        start = colon + 1
+    }
+    parts.push(operand[start..])
+    let is_across = parts.len() > 1 && address_start(parts[0]) == 0 && address_start(parts[1]) > 0 && address(parts[0], .Cells) is .None
+    if !is_across { return parts }
+    let joined: Vec<[u8]> = [operand[0..parts[0].len() + 1 + parts[1].len()]]
+    for i in 2..parts.len() { joined.push(parts[i]) }
+    joined
+}
+
+fn Follower.shift_operand(mut f: Follower, mut out: Vec<u8>, operand: [u8], target: str, shift: bloodsheet.model.Shift, is_function: bool) {
+    let parts = operand_parts(operand)
+    let axis: Axis = if are_all(parts, 0, .Columns) { .Columns } else if are_all(parts, 0, .Rows) { .Rows } else { .Cells }
+    let usable = if is_function { parts.len() - 1 } else { parts.len() }
+    let i: u64 = 0
+    while i < parts.len() {
+        if i > 0 { out.push(':') }
+        if i >= usable { out.push_bytes(parts[i]); i += 1; continue }
+        let sheet = sheet_in(parts[i])
+        let first = address(parts[i][address_start(parts[i])..], axis)
+        let second: Option<bloodsheet.model.CellRef> = if i + 1 < usable && (sheet_in(parts[i + 1]) is .None || sheet_in(parts[i + 1]) == sheet) { address(parts[i + 1][address_start(parts[i + 1])..], axis) } else { .None }
+        let is_moved = f.is_about(sheet, target)
+        let .Some(start) = first else { out.push_bytes(parts[i]); i += 1; continue }
+        let width: u64 = if second is .Some(_) { 2 } else { 1 }
+        let end = second ?? start
+        let range = shifted_range(shift, start, end, axis)
+        if !is_moved || range == .Some((start, end)) {
+            for j in i..i + width { if j > i { out.push(':') }; out.push_bytes(parts[j]) }
+        } else {
+            f.has_change = true
+            if range is .Some(own) {
+                push_moved(mut out, parts[i], own.0, axis)
+                if width == 2 { out.push(':'); push_moved(mut out, parts[i + 1], own.1, axis) }
+            } else { out.push_bytes(BROKEN) }
+        }
+        i += width
+    }
+}
+
+/// Where the corners of a range go. Whole columns don't mind rows, nor whole rows columns.
+fn shifted_range(shift: bloodsheet.model.Shift, start: bloodsheet.model.CellRef, end: bloodsheet.model.CellRef, axis: Axis) -> Option<(bloodsheet.model.CellRef, bloodsheet.model.CellRef)> {
+    if (axis == .Columns && shift.is_row) || (axis == .Rows && !shift.is_row) { return .Some((start, end)) }
+    let is_turned = if shift.is_row { start.row > end.row } else { start.col > end.col }
+    let first = if is_turned { end } else { start }
+    let last = if is_turned { start } else { end }
+    let range = shift.range(bloodsheet.model.CellRange { start: first, end: last })?
+    if is_turned { .Some((range.end, range.start)) } else { .Some((range.start, range.end)) }
+}
+
+/// `part` with another address in place of its own.
+fn push_moved(mut out: Vec<u8>, part: [u8], cell: bloodsheet.model.CellRef, axis: Axis) {
+    let start = after_space(part, address_start(part))
+    out.push_bytes(part[0..start])
+    out.push_bytes(spelled_address(cell, axis))
+    out.push_bytes(part[start + trimmed(part[start..]).len()..])
+}
+
+fn Follower.rename_operand(mut f: Follower, mut out: Vec<u8>, operand: [u8], from: str, to: str) {
+    let parts = operand_parts(operand)
+    for i in 0..parts.len() {
+        if i > 0 { out.push(':') }
+        let start = address_start(parts[i])
+        let .Some(sheet) = sheet_in(parts[i]) else { out.push_bytes(parts[i]); continue }
+        let .Some(name) = renamed_sheet(sheet, from, to) else { out.push_bytes(parts[i]); continue }
+        f.has_change = true
+        out.push_bytes(name)
+        out.push_bytes(parts[i][start - 1..])
+    }
+}
+
+/// How a formula names `sheet`, or the sheets it stands for, once `from` is called `to`.
+fn renamed_sheet(sheet: str, from: str, to: str) -> Option<str> {
+    if sheet.lower() == from.lower() { return .Some(quoted_sheet(to)) }
+    let colon = sheet.find(":") ?? return .None
+    let first = sheet[0..colon].clone()
+    let last = sheet[colon + 1..].clone()
+    let is_first = first.lower() == from.lower()
+    let is_last = last.lower() == from.lower()
+    if !is_first && !is_last { return .None }
+    let start = if is_first { to.clone() } else { first }
+    let end = if is_last { to.clone() } else { last }
+    .Some(quoted_span(start, end))
+}
+
+fn Follower.break_operand(mut f: Follower, mut out: Vec<u8>, operand: [u8], target: str, tables: Vec<str>) {
+    let parts = operand_parts(operand)
+    let is_about_target = false
+    let narrowed: Option<(u64, str)> = .None
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if sheet_in(part) is .Some(sheet) {
+            if sheet.lower() == target.lower() { is_about_target = true }
+            if f.narrower_span(sheet, target) is .Some(name) { narrowed = .Some((i, name)) }
+        }
+        for table in tables {
+            let name = std.text.from_utf8_lossy(part)
+            let end = name.find("[") ?? name.len()
+            if name[0..end].lower() == table.lower() { is_about_target = true }
+        }
+    }
+    if is_about_target { f.has_change = true; out.push_bytes(BROKEN); return }
+    let .Some(own) = narrowed else { out.push_bytes(operand); return }
+    f.has_change = true
+    for i in 0..parts.len() {
+        if i > 0 { out.push(':') }
+        if i != own.0 { out.push_bytes(parts[i]); continue }
+        out.push_bytes(own.1)
+        out.push_bytes(parts[i][address_start(parts[i]) - 1..])
+    }
+}
+
+/// `Jan:Dec` without its first or last sheet goes on to the one next to it.
+fn Follower.narrower_span(f: Follower, sheet: str, target: str) -> Option<str> {
+    let colon = sheet.find(":") ?? return .None
+    let first = f.place_of(sheet[0..colon].clone())?
+    let last = f.place_of(sheet[colon + 1..].clone())?
+    let place = f.place_of(target)?
+    if first == last || (place != first && place != last) { return .None }
+    let inwards = if (place == first) == (first < last) { place + 1 } else { place - 1 }
+    if place == first { first = inwards } else { last = inwards }
+    if first == last { .Some(quoted_sheet(f.sheets[first])) } else { .Some(quoted_span(f.sheets[first], f.sheets[last])) }
+}
+
+fn quoted_span(first: str, last: str) -> str {
+    if is_plain_sheet(first) && is_plain_sheet(last) { "$first:$last" } else { "'${first.replace("'", "''")}:${last.replace("'", "''")}'" }
+}
+
+/// `Sales[Price]`, or `[Price]` inside the table.
+fn Follower.rename_column(mut f: Follower, mut out: Vec<u8>, operand: [u8], table: str, from: str, to: str, is_local: bool) {
+    let at: u64 = 0
+    while at < operand.len() {
+        let start = at
+        while at < operand.len() && operand[at] != '[' && operand[at] != '\'' { at += 1 }
+        out.push_bytes(operand[start..at])
+        if at == operand.len() { return }
+        let end = if operand[at] == '[' { after_brackets(operand, at) } else { after_quoted(operand, at) }
+        let name = std.text.from_utf8_lossy(operand[start..at])
+        let is_own = operand[at] == '[' && (if name == "" { is_local } else { name.lower() == table.lower() })
+        if is_own { f.rename_in_brackets(mut out, operand[at..end], from, to) } else { out.push_bytes(operand[at..end]) }
+        at = end
+    }
+}
+
+const SPECIAL_IN_COLUMNS: str = "[]#'@"
+
+fn escaped_column(name: str) -> str {
+    let out = ""
+    for letter in std.text.chars(name) {
+        let own = std.text.from_scalar(letter)
+        if SPECIAL_IN_COLUMNS.contains(own) { out.push("'") }
+        out.push(own)
+    }
+    out
+}
+
+fn unescaped_column(source: [u8]) -> str {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < source.len() {
+        if source[at] == '\'' && at + 1 < source.len() { at += 1 }
+        out.push(source[at])
+        at += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// `part` goes from an opening bracket to its closing one.
+fn Follower.rename_in_brackets(mut f: Follower, mut out: Vec<u8>, part: [u8], from: str, to: str) {
+    let inner = part[1..part.len() - 1]
+    if inner.len() > 0 && inner[0] == '[' && after_brackets(inner, 0) == inner.len() && is_plain_column(to) {
+        // `[[Net Price]]` is only written that way for the sake of the name.
+        let own = std.bytes.of_str("[${std.text.from_utf8_lossy(inner[1..inner.len() - 1])}]")
+        if unescaped_column(own[1..own.len() - 1]).lower() == from.lower() { f.has_change = true; out.push_bytes("[$to]") } else { out.push_bytes(part) }
+        return
+    }
+    let has_nested = false
+    let at: u64 = 0
+    out.push('[')
+    while at < inner.len() {
+        if inner[at] == '[' {
+            has_nested = true
+            let end = after_brackets(inner, at)
+            let own = trimmed(inner[at + 1..end - 1])
+            if unescaped_column(own).lower() == from.lower() { f.has_change = true; out.push_bytes("[${escaped_column(to)}]") } else { out.push_bytes(inner[at..end]) }
+            at = end
+        } else {
+            let start = at
+            while at < inner.len() && inner[at] != '[' { at += if inner[at] == '\'' && at + 1 < inner.len() { 2 } else { 1 } }
+            if has_nested || at < inner.len() { out.push_bytes(inner[start..at]); continue }
+            f.rename_lone_column(mut out, inner[start..at], from, to)
+        }
+    }
+    out.push(']')
+}
+
+/// The only column between brackets, perhaps with an `@` for this row.
+fn Follower.rename_lone_column(mut f: Follower, mut out: Vec<u8>, inner: [u8], from: str, to: str) {
+    let is_this_row = inner.len() > 0 && inner[0] == '@'
+    let own = trimmed(if is_this_row { inner[1..] } else { inner })
+    if unescaped_column(own).lower() != from.lower() { out.push_bytes(inner); return }
+    f.has_change = true
+    if is_this_row { out.push('@') }
+    out.push_bytes(if is_plain_column(to) { to.clone() } else { "[${escaped_column(to)}]" })
+}
+
+/// Whether a column's name needs no brackets of its own.
+fn is_plain_column(name: str) -> bool {
+    for letter in std.text.chars(name) { if !std.text.is_alphabetic(letter) && !(letter >= '0' && letter <= '9') && letter != '_' { return false } }
+    true
+}

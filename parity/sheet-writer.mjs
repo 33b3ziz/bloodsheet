@@ -1,9 +1,13 @@
 // Writes small .xlsx files for the comparisons. Files are stored without compression.
+import { inflateRawSync } from 'node:zlib'
+
 const NS = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
 const REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
 const PACKAGE = 'http://schemas.openxmlformats.org/package/2006'
 const HEAD = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
 const FIRST_CUSTOM_FORMAT = 164
+/** What a zip calls the usual way of packing. */
+const DEFLATED = 8
 
 export const escapeXml = (text) =>
   String(text).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c])
@@ -54,8 +58,9 @@ export function unzip(bytes) {
   let at = 0
   while (bytes.readUInt32LE(at) === 0x04034b50) {
     const size = bytes.readUInt32LE(at + 18)
-    const start = at + 30 + bytes.readUInt16LE(at + 26)
-    parts[bytes.toString('utf8', at + 30, start)] = bytes.toString('utf8', start, start + size)
+    const start = at + 30 + bytes.readUInt16LE(at + 26) + bytes.readUInt16LE(at + 28)
+    const data = bytes.subarray(start, start + size)
+    parts[bytes.toString('utf8', at + 30, at + 30 + bytes.readUInt16LE(at + 26))] = (bytes.readUInt16LE(at + 8) === DEFLATED ? inflateRawSync(data) : data).toString('utf8')
     at = start + size
   }
   return parts

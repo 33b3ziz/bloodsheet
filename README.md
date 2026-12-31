@@ -16,7 +16,8 @@ their formulas, changes cells and how they look, and saves them.
 | Charts, pictures, page setup | not started |
 | Calculating formulas | done, checked against the original |
 | Typing into cells, styles, number formats, sizes, hiding, merges, links, names, frozen panes, new and moved sheets, undo | done, checked against the original |
-| Inserting and deleting rows and columns, deleting and renaming sheets, filters, conditional formats, tables, filling and moving ranges | not started |
+| Inserting and deleting rows and columns, deleting and renaming sheets, table headers | done, checked against the original |
+| Filters, conditional formats, new tables, filling and moving ranges | not started |
 | Saving without losing anything the engine doesn't know | done for everything that can be changed |
 | Drawing sheets | not started |
 | Text and Markdown export | not started |
@@ -60,6 +61,8 @@ RECALCULATE=all node parity/cells.mjs build/bloodsheet /tmp/sums/*.xlsx
 
 # Random changes, saved and opened again
 node parity/edits.mjs build/bloodsheet 1 15 /tmp/books/*.xlsx
+TABLES=0 node parity/random-calculations.mjs /tmp/plain 1 50
+STRUCTURE=6 node parity/edits.mjs build/bloodsheet 1 6 /tmp/plain/*.xlsx
 
 # How long both take
 node parity/speed.mjs build/bloodsheet /tmp/speed 20000
@@ -74,6 +77,9 @@ node parity/speed.mjs build/bloodsheet /tmp/speed 20000
 - Places past 4,294,967,295 are out of reach here. The original starts over at 0 there, so that
   `INDEX(A1:C3,4294967297,1)` gives it the first row.
 - RAND and the like draw other numbers.
+- Conditional formats and page breaks move along with rows and columns. The original leaves them
+  where they were. It also refuses to insert or delete rows when any formula names a table, `A1#`
+  or a range across sheets, and loses array formulas when a deletion is taken back.
 
 ## License
 

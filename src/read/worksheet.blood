@@ -272,7 +272,7 @@ fn SheetReader.read_cell_part(mut s: SheetReader, mut r: Reader, mut cell: OpenC
     if r.is("v") {
         let text = r.inner_text()?
         cell.has_value = true
-        if trimmed(text).len() > 0 { cell.has_result = true }
+        if bloodsheet.formula.trimmed(text).len() > 0 { cell.has_result = true }
         if cell.kind != .InlineText { cell.value = value_of(cell.kind, text, mut book, shared_texts)? }
     } else if r.is("f") {
         if cell.formula is .Some(_) && !is_direct { let _ = r.inner_text()? } else {
@@ -296,7 +296,7 @@ fn pooled(move text: str, mut book: bloodsheet.model.Workbook) -> bloodsheet.mod
 fn value_of(kind: CellKind, text: str, mut book: bloodsheet.model.Workbook, shared_texts: u64) -> bloodsheet.model.Value fails { BadWorkbook } {
     match kind {
         .SharedText => {
-            let .Some(id) = whole_number(trimmed(text)) else { return .Empty }
+            let .Some(id) = whole_number(bloodsheet.formula.trimmed(text)) else { return .Empty }
             if id.to_u64() < shared_texts { .Text { id } } else { .Empty }
         }
         .FormulaText => pooled(without_x_escapes(text), mut book)
@@ -304,7 +304,7 @@ fn value_of(kind: CellKind, text: str, mut book: bloodsheet.model.Workbook, shar
         .Error => if bloodsheet.model.ErrorKind.parse(text) is .Some(error) { .Error { kind: error } } else { pooled(text.clone(), mut book) }
         .InlineText => .Empty
         .Number | .Date => {
-            let digits = trimmed(text)
+            let digits = bloodsheet.formula.trimmed(text)
             if digits.len() == 0 { return .Empty }
             if any_number(digits) is .Some(value) { return .Number { value } }
             if kind == .Number { fail BadWorkbook { reason: "A cell has a broken number" } }
@@ -317,7 +317,7 @@ fn SheetReader.read_formula(mut s: SheetReader, mut r: Reader, mut cell: OpenCel
     let kind = r.attribute_or("t", "")?
     let reference = r.attribute("ref")?
     let group = r.raw("si")
-    let group_number: Option<u32> = if group is .Some(digits) { whole_number(trimmed(digits)) } else { .None }
+    let group_number: Option<u32> = if group is .Some(digits) { whole_number(bloodsheet.formula.trimmed(digits)) } else { .None }
     let text = r.inner_text()?
     if kind == "shared" {
         let .Some(number) = group_number else { fail BadWorkbook { reason: "A shared formula has no number" } }

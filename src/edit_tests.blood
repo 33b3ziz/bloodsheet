@@ -100,3 +100,71 @@ test "new sheets come with everything a file needs for them" {
     assert again.sheets[1].name == "More"
     assert (again.sheets[1].cell(0, 0) ?? fail std.NotFound {}).value == .Number { value: 10.0 }
 }
+
+const THREE_SHEETS: [str; 3] = ["Data", "My Sheet", "Last"]
+
+fn followed_on_data(formula: str, change: bloodsheet.model.Move) -> str {
+    let sheets: Vec<str> = [name.clone() for name in THREE_SHEETS]
+    bloodsheet.formula.followed(formula, change, .Some("Data"), sheets) ?? "unchanged"
+}
+
+fn rows_moved(is_insert: bool, at: u32, count: u32) -> bloodsheet.model.Move {
+    .Shifted { sheet: "Data", origin: .Some(0), shift: bloodsheet.model.Shift { is_row: true, is_insert, at, count } }
+}
+
+test "references follow new rows" {
+    let change = rows_moved(true, 2, 2)
+    assert followed_on_data("A2+A3+$$B$$9", change) == "A2+A5+$$B$$11"
+    assert followed_on_data("SUM( A1:A3 )&\"A3\"", change) == "SUM( A1:A5 )&\"A3\""
+    assert followed_on_data("'My Sheet'!A3", change) == "unchanged"
+    assert followed_on_data("A:A+3:4", change) == "A:A+5:6"
+    assert followed_on_data("LOG10(A3)+x.A3", change) == "LOG10(A5)+x.A3"
+}
+
+test "references to deleted rows break or shrink" {
+    let change = rows_moved(false, 2, 2)
+    assert followed_on_data("A3", change) == "#REF!"
+    assert followed_on_data("Data!A3#+@A4", change) == "#REF!+#REF!"
+    assert followed_on_data("SUM(A1:A9)", change) == "SUM(A1:A7)"
+    assert followed_on_data("SUM(A3:A9)", change) == "SUM(A3:A7)"
+    assert followed_on_data("SUM(A3:A4)", change) == "SUM(#REF!)"
+}
+
+test "references follow a sheet's new name, or break when it goes" {
+    let renamed: bloodsheet.model.Move = .Renamed { from: "My Sheet", to: "It's" }
+    assert followed_on_data("'My Sheet'!A1+SUM(Data:'My Sheet'!B2)", renamed) == "'It''s'!A1+SUM('Data:It''s'!B2)"
+    let removed: bloodsheet.model.Move = .Removed { sheet: "Last", tables: ["Sales"] }
+    assert followed_on_data("Last!A1:B2+SUM(Data:Last!A1)+Sales[x]", removed) == "#REF!+SUM('Data:My Sheet'!A1)+#REF!"
+}
+
+test "references follow a table's column" {
+    let change: bloodsheet.model.Move = .ColumnRenamed { table: "Sales", from: "Net Price", to: "Net", is_local: true }
+    assert followed_on_data("Sales[Net Price]+Sales[[#Totals],[net price]]+[@[Net Price]]+Other[Net Price]", change) == "Sales[Net]+Sales[[#Totals],[Net]]+[@[Net]]+Other[Net Price]"
+}
+
+const RULES: str = "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\"><v>5</v></c></row><row r=\"6\"><c r=\"A6\" cm=\"1\"><v>6</v></c></row></sheetData><conditionalFormatting sqref=\"A2:A8 C3\"><cfRule type=\"expression\" priority=\"1\"><formula>A2&gt;$$A$$6</formula></cfRule></conditionalFormatting><rowBreaks count=\"1\"><brk id=\"5\"/></rowBreaks></worksheet>"
+
+test "what a sheet says about its cells follows them" {
+    let archive = zip.Archive.new()
+    archive.put("[Content_Types].xml", TYPES, .Stored)?
+    archive.put("xl/workbook.xml", BOOK, .Stored)?
+    archive.put("xl/_rels/workbook.xml.rels", RELATIONS, .Stored)?
+    archive.put("xl/worksheets/sheet1.xml", RULES, .Stored)?
+    let file = archive.to_bytes()
+    let session = bloodsheet.edit.Session.start(open_workbook(file.view_of(), OpenOptions {})?, file, bloodsheet.calc.CalcOptions {})
+    session.apply([.ShiftCells { sheet: 0, shift: bloodsheet.model.Shift { is_row: true, is_insert: true, at: 2, count: 3 } }])?
+    let sheet = std.text.from_utf8_lossy(bloodsheet.read.Package.open(session.save()?.view_of())?.bytes(3)?.view_of())
+    assert sheet.contains("<c r=\"A9\" cm=\"1\"><v>6</v></c>")
+    assert sheet.contains("sqref=\"A2:A11 C6\"")
+    assert sheet.contains("<formula>A2&gt;$$A$$9</formula>")
+    assert sheet.contains("<brk id=\"8\"/>")
+}
+
+test "taking back a deletion brings everything back" {
+    let session = small_session()?
+    session.apply([.ShiftCells { sheet: 0, shift: bloodsheet.model.Shift { is_row: false, is_insert: false, at: 0, count: 1 } }])?
+    assert session.book.sheets[0].rows[0].cells.len() == 1
+    assert session.undo()
+    assert number_at(session.book, 0, 1) == 10.0
+    assert session.save()? == small_file()?
+}

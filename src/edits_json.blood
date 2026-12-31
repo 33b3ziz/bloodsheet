@@ -94,8 +94,18 @@ fn read_edit(json: std.json.Value) -> bloodsheet.edit.Edit fails { bloodsheet.ed
         "deleteDefinedName" => .RemoveName { name: text_field(json, "name")?, sheet: whole_or_none(json, "scope") }
         "addSheet" => .AddSheet { index: whole_field(json, "index")?, name: text_field(json, "name")? }
         "moveSheet" => .MoveSheet { from: whole_field(json, "from")?, to: whole_field(json, "to")? }
+        "removeSheet" => .RemoveSheet { index: whole_field(json, "index")? }
+        "renameSheet" => .RenameSheet { sheet: whole_field(json, "sheet")?, name: text_field(json, "name")? }
+        "insertRows" => read_shift(json, true, true)?
+        "deleteRows" => read_shift(json, true, false)?
+        "insertCols" => read_shift(json, false, true)?
+        "deleteCols" => read_shift(json, false, false)?
         kind => fail bad("nothing is known about $kind")
     }
+}
+
+priv fn read_shift(json: std.json.Value, is_row: bool, is_insert: bool) -> bloodsheet.edit.Edit fails { bloodsheet.edit.BadEdit } {
+    .ShiftCells { sheet: whole_field(json, "sheet")?, shift: bloodsheet.model.Shift { is_row, is_insert, at: whole_field(json, "at")?, count: whole_field(json, "count")? } }
 }
 
 fn read_cell_edit(json: std.json.Value) -> bloodsheet.edit.Edit fails { bloodsheet.edit.BadEdit } {

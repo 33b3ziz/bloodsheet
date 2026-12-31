@@ -88,6 +88,7 @@ pub struct Sheet {
     pub name: str
     /// Which sheet of the file it was read from. New sheets are from none.
     pub origin: Option<u32> = .None
+    pub is_hidden: bool = false
     /// From top to bottom, without rows that have no cells.
     pub rows: Vec<Row> = []
     pub frozen: Option<FrozenPane> = .None
@@ -125,6 +126,8 @@ pub struct Table {
     pub header_rows: u32
     pub total_rows: u32
     pub columns: Vec<str>
+    /// The part of the file it was read from.
+    pub part: Option<str> = .None
 }
 
 pub struct Workbook {
@@ -142,6 +145,8 @@ pub struct Workbook {
     /// Every text in a cell, starting with the file's shared strings.
     pub texts: Vec<str> = []
     pub formulas: Vec<str> = []
+    /// What happened to sheets, rows and columns since the file was read.
+    pub moves: Vec<MoveRecord> = []
 }
 
 /// Where a row is in `sheet.rows`, or where it would go.

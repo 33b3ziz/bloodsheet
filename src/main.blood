@@ -5,7 +5,7 @@
 /// `bloodsheet calculate FILE` works out all formulas of an .xlsx file and prints its cells as
 /// JSON. `recalculate` is the same, but doesn't wait for cells that only OFFSET and the like ask
 /// for, just as the engine this one is compared with, and `cells` moreover keeps the results in
-/// the file unless some are missing. `bloodsheet looks FILE` prints everything around the cells
+/// the file unless some are missing. `read` never calculates. `bloodsheet looks FILE` prints everything around the cells
 /// and `bloodsheet time FILE` only calculates it.
 ///
 /// `bloodsheet edit FILE STEPS OUTPUT` makes the changes in the JSON file STEPS and saves the result.
@@ -15,7 +15,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.len() < 2 || (args.len() != 2 && !(args[0] == "edit" && args.len() == 4)) {
-            std.sys.Stdio.eprintln("usage: bloodsheet formats|cells|calculate|recalculate|time|looks FILE\n       bloodsheet edit FILE STEPS OUTPUT")
+            std.sys.Stdio.eprintln("usage: bloodsheet formats|read|cells|calculate|recalculate|time|looks FILE\n       bloodsheet edit FILE STEPS OUTPUT")
             return 2
         }
         try {
@@ -56,6 +56,7 @@ fn run(command: str, file: Vec<u8>) -> str needs { std.sys.Clock } fails { blood
     match command {
         "formats" => show_all(std.text.from_utf8_lossy(file.view_of()))
         "cells" => show_cells(file, .Stale, false)?
+        "read" => dump_cells(bloodsheet.read.read_workbook(file.view_of())?)
         "calculate" => show_cells(file, .All, true)?
         "recalculate" => show_cells(file, .All, false)?
         "time" => {

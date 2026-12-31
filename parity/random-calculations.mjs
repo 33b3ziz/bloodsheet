@@ -1,6 +1,8 @@
 // Writes random .xlsx files whose formulas refer to each other in every way there is: across
 // sheets, through names and tables, in circles, and to what array formulas fill.
 //   node random-calculations.mjs FOLDER SEED COUNT
+// With TABLES=0 there are no tables, `A1#`, references through several sheets and the like, but
+// rules about cells: the reference refuses to insert rows where formulas have any of those.
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { escapeXml, workbook } from './sheet-writer.mjs'
@@ -9,6 +11,7 @@ import { letters, randomSource } from './random.mjs'
 const [folder, seedText = '1', countText = '20'] = process.argv.slice(2)
 const { random, whole, pick, some } = randomSource(Number(seedText))
 
+const HAS_TABLES = process.env.TABLES !== '0'
 const SIZE = { rows: 16, cols: 9 }
 const SHEETS = ['Data', 'My Sheet', "It's"]
 const CODES = ['0.00', '0', '0.0%', 'yyyy-mm-dd', '#,##0.000', '0.00E+0', 'General;-General;"zero"', '# ?/?']
@@ -28,12 +31,12 @@ const range = () => {
 const NAMES = [
   ['rate', '0.05'], ['Rate2', 'rate*2'], ['list', "Data!$A$1:$A$8"], ['whole', 'SUM(list)'], ['beside', 'Data!A1'], ['above', "'My Sheet'!B$2"], ['lost', '#REF!'], ['circle', 'round+1'], ['round', 'circle+1'],
   ['twice', '_xlfn.LAMBDA(_xlpm.x,_xlpm.x*2)'], ['fact', '_xlfn.LAMBDA(_xlpm.n,IF(_xlpm.n<2,1,_xlpm.n*fact(_xlpm.n-1)))'], ['words', '"some text"'], ['grid', '{1,2;3,4}'], ['moving', 'OFFSET(Data!$A$1,1,1,3,2)'], ['strange', 'Nowhere!A1'],
-  ['pair', 'Data!$A$1:$B$2,Data!$D$1:$D$3'], ['summed', 'SUM(Sales[Units])'], ['here', 'ROW()'], ['named.dot', 'Data!$C$3'], ['_low', '1=1'], ['itself', 'SUM(Data!$A$1:$C$3)'],
+  ['pair', 'Data!$A$1:$B$2,Data!$D$1:$D$3'], ['summed', HAS_TABLES ? 'SUM(Sales[Units])' : 'SUM(Data!$B$2:$B$9)'], ['here', 'ROW()'], ['named.dot', 'Data!$C$3'], ['_low', '1=1'], ['itself', 'SUM(Data!$A$1:$C$3)'],
 ]
 const LOCAL_NAMES = [['list', 1, "'My Sheet'!$B$1:$B$6"], ['rate', 2, '0.5'], ['own', 1, '7'], ['whole', 2, "SUM('It''s'!$A$1:$C$3)"]]
 const nameUse = () => pick([() => pick(NAMES)[0], () => pick(NAMES)[0].toUpperCase(), () => `${quotedSheet(pick(SHEETS))}!${pick(['list', 'rate', 'own', 'whole'])}`, () => 'own', () => (callsNames ? `${pick(['twice', 'fact', 'NOPE'])}(${value()})` : 'own'), () => 'missing_name'])()
 const column = () => pick(['Units', 'Net Price', 'Region', "Odd'''[x'''']'#", 'units', 'Nope']).replace("Odd'''[x'''']'#", "Odd'''[x']'#")
-const tableUse = () => pick([() => `Sales[${column()}]`, () => 'Sales', () => `SALES[[#Totals],[${column()}]]`, () => 'Sales[#Headers]', () => 'Sales[#All]', () => `Sales[[${column()}]:[${column()}]]`, () => `Sales[[#Headers],[#Data],[${column()}]]`, () => `Sales[[#This Row],[${column()}]]`, () => 'Sales[#Totals]', () => 'Gone[x]'])()
+const tableUse = () => !HAS_TABLES ? range() : pick([() => `Sales[${column()}]`, () => 'Sales', () => `SALES[[#Totals],[${column()}]]`, () => 'Sales[#Headers]', () => 'Sales[#All]', () => `Sales[[${column()}]:[${column()}]]`, () => `Sales[[#Headers],[#Data],[${column()}]]`, () => `Sales[[#This Row],[${column()}]]`, () => 'Sales[#Totals]', () => 'Gone[x]'])()
 
 /** A formula that calls a name or an unknown function keeps its value, and so does all that depends on it. The reference does formulas with moving references over then, so no book has both. */
 let callsNames = false
@@ -55,7 +58,7 @@ function value(depth = 0) {
     () => (callsNames ? 'rate' : `INDIRECT("${pick([cell, range, nameUse, tableUse])().replaceAll('"', '""')}")`),
     () => `SUBTOTAL(${pick([1, 2, 3, 4, 9, 101, 102, 103, 104, 109])},${range()})`,
     () => `AGGREGATE(${pick([1, 2, 4, 9, 14])},${whole(8)},${range()},1)`,
-    () => `${range()} ${range()}`,
+    () => (HAS_TABLES ? `${range()} ${range()}` : `SUM(${range()})`),
     () => `(${range()})`,
     () => `CHOOSE(${1 + whole(3)},${cell()},${range()},${cell()})`,
     () => `ROW(${cell()})+COLUMN()`,
@@ -63,8 +66,8 @@ function value(depth = 0) {
     () => `YEAR(${cell()})`,
     () => `TEXT(${cell()},"${pick(['0.00', 'yyyy-mm-dd', '0%'])}")`,
     () => `DATEVALUE("${pick(['2024-02-29', '1/2/1903', '1904-01-01'])}")`,
-    () => `SUM(${quotedSheet('Data')}:${quotedSheet("It's")}!${at(whole(5), whole(5))})`.replace("Data:'It''s'", "'Data:It''s'"),
-    () => `${range()}#`.replace(/:[^#]*/, ''),
+    () => !HAS_TABLES ? cell() : `SUM(${quotedSheet('Data')}:${quotedSheet("It's")}!${at(whole(5), whole(5))})`.replace("Data:'It''s'", "'Data:It''s'"),
+    () => (HAS_TABLES ? `${range()}#`.replace(/:[^#]*/, '') : cell()),
     () => `CELL("${pick(['address', 'row', 'contents', 'type', 'format'])}",${cell()})`,
     () => `ISFORMULA(${cell()})`, () => `FORMULATEXT(${cell()})`, () => `SHEET(${range()})`,
   ])()
@@ -72,7 +75,7 @@ function value(depth = 0) {
 
 const array = () => pick([
   () => `_xlfn.SEQUENCE(${1 + whole(4)},${1 + whole(3)})`, () => `${range()}*2`, () => range(), () => `_xlfn._xlws.SORT(${range()})`, () => `_xlfn.UNIQUE(${range()})`, () => `TRANSPOSE(${range()})`, () => `_xlfn.SEQUENCE(${cell()})`,
-  () => `_xlfn._xlws.FILTER(${letters(0)}1:${letters(0)}8,${letters(1)}1:${letters(1)}8>2)`, () => `IF(${range()}>3,${cell()},0)`, () => `${range()}+${range()}`, () => 'Sales[Units]*rate', () => `SUM(${range()}*${range()})`, () => 'grid', () => `_xlfn.VSTACK(${range()},${range()})`,
+  () => `_xlfn._xlws.FILTER(${letters(0)}1:${letters(0)}8,${letters(1)}1:${letters(1)}8>2)`, () => `IF(${range()}>3,${cell()},0)`, () => `${range()}+${range()}`, () => (HAS_TABLES ? 'Sales[Units]*rate' : `${range()}*rate`), () => `SUM(${range()}*${range()})`, () => 'grid', () => `_xlfn.VSTACK(${range()},${range()})`,
 ])()
 
 function cellXml(row, col, taken) {
@@ -109,6 +112,15 @@ function table(hasTotals) {
   return `<table name="${TABLE.name}" displayName="${TABLE.name}" ref="${ref(hasTotals ? end + 1 : end)}"${hasTotals ? ' totalsRowCount="1"' : ''}><autoFilter ref="${ref(end)}"/><tableColumns count="4">${TABLE.columns.map((name, i) => `<tableColumn id="${i + 1}" name="${escapeXml(name)}"/>`).join('')}</tableColumns></table>`
 }
 
+/** Conditional formats, data validation and page breaks. */
+function rules() {
+  const place = () => range().replace(/^.*!/, '').replaceAll('$', '')
+  const formula = () => escapeXml(pick([`${at(whole(9), whole(5))}>Data!$C$3`, `SUM('My Sheet'!$A$1:$A$5)>3`, `COUNTIF($B$2:$B$9,B2)>1`]))
+  const formats = some(1 + whole(3), (i) => `<conditionalFormatting sqref="${place()} ${place()}"><cfRule type="expression" priority="${i + 1}"><formula>${formula()}</formula></cfRule></conditionalFormatting>`).join('')
+  const checks = some(1 + whole(3), () => `<dataValidation type="list" allowBlank="1" sqref="${place()}"><formula1>${pick(['$B$2:$B$9', 'Data!$A$2:$A$8', '&quot;a,b&quot;'])}</formula1></dataValidation>`)
+  return `${formats}<dataValidations count="${checks.length}">${checks.join('')}</dataValidations><rowBreaks count="1" manualBreakCount="1"><brk id="${1 + whole(9)}" max="16383" man="1"/></rowBreaks>`
+}
+
 function book() {
   callsNames = random() < 0.3
   const hasTotals = random() < 0.5
@@ -117,7 +129,7 @@ function book() {
     const taken = new Set()
     const rows = some(SIZE.rows, (row) => `<row r="${row + 1}"${random() < 0.12 ? ' hidden="1"' : ''}>${some(SIZE.cols, (col) => cellXml(row, col, taken)).join('')}</row>`).join('')
     const filter = isFiltered && index === 1 ? `<autoFilter ref="A1:I16"><filterColumn colId="0"><filters><filter val="3"/></filters></filterColumn></autoFilter>` : ''
-    return { name, rows: index === 0 ? rows + tableRows(hasTotals) : rows, tail: filter, tables: index === 0 ? [table(hasTotals)] : [], state: random() < 0.1 && index ? 'hidden' : undefined }
+    return { name, rows: index === 0 && HAS_TABLES ? rows + tableRows(hasTotals) : rows, tail: filter + (HAS_TABLES ? '' : rules()), tables: index === 0 && HAS_TABLES ? [table(hasTotals)] : [], state: random() < 0.1 && index ? 'hidden' : undefined }
   })
   const tag = ([name, text]) => `<definedName name="${name}">${escapeXml(text)}</definedName>`
   const names = NAMES.map(tag).join('') + LOCAL_NAMES.map(([name, sheet, text]) => tag([name, text]).replace('<definedName ', `<definedName localSheetId="${sheet}" `)).join('')

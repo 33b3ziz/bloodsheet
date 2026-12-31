@@ -87,6 +87,9 @@ fn Session.make(mut s: Session, edit: Edit, mut steps: Vec<Restore>) fails { Bad
             s.give_sheet(place, bloodsheet.model.Sheet { name: name.clone() })
             steps.push(.TakeSheet { index: place })
         }
+        .RemoveSheet { index } => s.remove_sheet(index, mut steps)?
+        .RenameSheet { sheet, name } => s.rename_sheet(sheet, name, mut steps)?
+        .ShiftCells { sheet, shift } => s.shift(sheet, shift, mut steps)?
         .MoveSheet { from, to } => {
             s.check_sheet(from)?
             s.check_sheet(to)?
@@ -208,9 +211,25 @@ fn Session.set_cell(mut s: Session, sheet: u32, at: bloodsheet.model.CellRef, co
         .Bool { value } => .Bool { value }
         .Error { kind } => .Error { kind }
     }
+    if s.header_at(sheet, at) is .Some(header) {
+        if formula is .Some(_) { fail BadEdit { reason: "formulas are not supported in table headers" } }
+        s.write_header(sheet, at, header, s.header_text(value), style, mut steps)?
+        return
+    }
     let cell = bloodsheet.model.Cell { col: at.col, style, value }
     if formula is .Some(own) { check_formula(own)?; cell.formula = .Some(s.add_formula(own)) }
     steps.push(s.swap_cell(sheet, at.row, at.col, .Some(cell)))
+}
+
+/// Headers are always text.
+fn Session.header_text(s: Session, value: bloodsheet.model.Value) -> str {
+    match value {
+        .Empty => ""
+        .Number { value: number } => "$number"
+        .Text { id } => s.book.texts[id.to_u64()].clone()
+        .Bool { value: is_true } => if is_true { "TRUE" } else { "FALSE" }
+        .Error { kind } => kind.text()
+    }
 }
 
 /// Types `entry` into its cell. What it means depends on the format the cell has.
@@ -218,6 +237,11 @@ fn Session.enter_one(mut s: Session, sheet: u32, entry: Entry, mut steps: Vec<Re
     let at = entry.at
     let own = s.book.sheets[sheet.to_u64()].cell(at.row, at.col)
     let looks = if own is .Some(cell) { cell.style } else { s.book.sheets[sheet.to_u64()].inherited_style(at.row, at.col) }
+    if s.header_at(sheet, at) is .Some(header) {
+        if entry.text.starts_with("=") { fail BadEdit { reason: "formulas are not supported in table headers" } }
+        s.write_header(sheet, at, header, std.text.strip_prefix(entry.text, "'") ?? entry.text, s.kept_style(sheet, at, false), mut steps)?
+        return
+    }
     let cell = bloodsheet.model.Cell { col: at.col, style: s.kept_style(sheet, at, entry.text.len() == 0) }
     let format: Option<u32> = .None
     match read_typed(entry.text, code_of(s.book.styles, looks), s.book.date_system, s.calculation.now) {
