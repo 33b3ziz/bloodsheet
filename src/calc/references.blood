@@ -5,6 +5,8 @@ struct Reached {
     areas: Vec<Area> = []
     /// Whether that isn't all, or the value can change by itself.
     is_loose: bool = false
+    /// Whether random numbers are drawn.
+    is_random: bool = false
     names: Vec<(u64, u32)> = []
 }
 
@@ -48,6 +50,7 @@ fn Calc.reach(mut c: Calc, mut reached: Reached, place: u32) {
             let is_fixed_offset = function == .Offset && c.is_fixed_place(place)
             if is_fixed_offset && c.area_at(place) is .Some(area) { reached.add(area) }
             if (function == .Offset && !is_fixed_offset) || function.is_ever_new() { reached.is_loose = true }
+            if function == .Rand || function == .Randbetween || function == .Randarray { reached.is_random = true }
         }
         .Number { .. } | .Text { .. } | .Bool { .. } | .Error { .. } | .Omitted => {}
     }

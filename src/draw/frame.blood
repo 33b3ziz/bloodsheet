@@ -20,6 +20,12 @@ pub struct Request {
     pub effects: std.BTreeMap<(u32, u32), bloodsheet.model.StyleChange> = std.BTreeMap.new()
 }
 
+/// The rows and columns that are going to be drawn.
+pub fn Request.window(request: Request, book: bloodsheet.model.Workbook, grid: bloodsheet.layout.Grid) -> bloodsheet.layout.Window {
+    let sheet = book.sheets[request.sheet.to_u64()]
+    if request.paper is .Some(_) { bloodsheet.layout.paper_window(sheet, grid, request.viewport) } else { bloodsheet.layout.screen_window(sheet, grid, request.viewport, request.most_cells) }
+}
+
 /// Where a cell or the merged range it stands for is: whole, and as far as it can be seen.
 @derive(Copy)
 struct CellBox {
@@ -125,8 +131,7 @@ pub fn draw_sheet(book: bloodsheet.model.Workbook, mut request: Request, mut kep
 fn Frame.of(book: bloodsheet.model.Workbook, mut request: Request, mut kept: Kept) -> Frame {
     let sheet = book.sheets[request.sheet.to_u64()]
     let grid = std.mem.replace(mut kept.grid, bloodsheet.layout.Grid.none())
-    let window = if request.paper is .Some(_) { bloodsheet.layout.paper_window(sheet, grid, request.viewport) } else { bloodsheet.layout.screen_window(sheet, grid, request.viewport, request.most_cells) }
-    let bloodsheet.layout.Window { rows, cols } = window
+    let bloodsheet.layout.Window { rows, cols } = request.window(book, grid)
     let paper = std.mem.replace(mut request.paper, .None)
     let frame = Frame {
         canvas: Canvas { factor: request.factor }
@@ -145,6 +150,7 @@ fn Frame.of(book: bloodsheet.model.Workbook, mut request: Request, mut kept: Kep
     }
     frame.look_around(book)
     frame.find_scrolled_merges(book)
+    for i in 0..frame.merges.ranges.len() { if frame.scrolled.contains(i) { let _ = frame.effects.remove((frame.merges.ranges[i].start.row, frame.merges.ranges[i].start.col)) } }
     frame.find_anchors(book)
     frame
 }

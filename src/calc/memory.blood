@@ -82,6 +82,7 @@ fn Memory.forget(mut m: Memory, sheet: u32, row: u32, col: u32) {
 /// Whether what was read from `area`, which is bounded, may be remembered.
 fn Calc.may_remember(mut c: Calc, area: Area) -> bool {
     if area.count() < FEWEST_REMEMBERED || c.group != NO_GROUP { return false }
+    if c.is_apart { return true }
     if c.cells[c.current.to_u64()].is_loose { return false }
     c.first_awaited(area) is .None
 }

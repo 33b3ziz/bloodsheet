@@ -1,0 +1,149 @@
+/// Formulas that are used for many cells, each time with their relative references moved along.
+namespace bloodsheet.calc
+
+/// A node that gets replaced, and what it was in the beginning.
+@derive(Copy)
+struct TemplatePart {
+    node: u32
+    first: Node
+}
+
+/// A formula with nodes of its own, so that these can be changed.
+struct Template {
+    root: u32
+    /// References that depend on where the formula is used.
+    moving: Vec<TemplatePart> = []
+    /// Totals that are the same wherever it is used.
+    fixed: Vec<TemplatePart> = []
+}
+
+fn Script.template(mut script: Script, root: u32) -> Template {
+    let template = Template { root }
+    template.root = script.own_copy(mut template, root)
+    template
+}
+
+/// Copies what is under `place`.
+fn Script.own_copy(mut script: Script, mut template: Template, place: u32) -> u32 {
+    let node = script.nodes[place.to_u64()]
+    match node {
+        .Range { range, .. } => {
+            let copy = script.add(node)
+            if !is_all_fixed(range) { template.moving.push(TemplatePart { node: copy, first: node }) }
+            copy
+        }
+        .Negative { of } => script.add(.Negative { of: script.own_copy(mut template, of) })
+        .Positive { of } => script.add(.Positive { of: script.own_copy(mut template, of) })
+        .Percent { of } => script.add(.Percent { of: script.own_copy(mut template, of) })
+        .Pair { operator, left, right } => {
+            let first = script.own_copy(mut template, left)
+            let second = script.own_copy(mut template, right)
+            script.add(.Pair { operator, left: first, right: second })
+        }
+        .Span { start, end } => {
+            let first = script.own_copy(mut template, start)
+            let last = script.own_copy(mut template, end)
+            script.add(.Span { start: first, end: last })
+        }
+        .Constant { cols, items } => {
+            let copies = script.copied_args(mut template, items)
+            script.add(.Constant { cols, items: copies })
+        }
+        .Call { name, function, args } => {
+            if script.is_fixed_total(function, args) {
+                let copy = script.add(node)
+                template.fixed.push(TemplatePart { node: copy, first: node })
+                return copy
+            }
+            let copies = script.copied_args(mut template, args)
+            script.add(.Call { name, function, args: copies })
+        }
+        .Number { .. } | .Text { .. } | .Bool { .. } | .Error { .. } | .Omitted | .Table { .. } | .Name { .. } => place
+    }
+}
+
+fn Script.copied_args(mut script: Script, mut template: Template, args: Args) -> Args {
+    let copies: Vec<u32> = []
+    for i in 0..args.count { copies.push(script.own_copy(mut template, script.args[(args.first + i).to_u64()])) }
+    script.add_args(copies)
+}
+
+fn spans_rows(range: bloodsheet.model.CellRange) -> bool { range.start.row == 0 && range.end.row == bloodsheet.model.MAX_ROWS - 1 }
+
+fn spans_cols(range: bloodsheet.model.CellRange) -> bool { range.start.col == 0 && range.end.col == bloodsheet.model.MAX_COLS - 1 }
+
+/// Whether a range is the same wherever a formula with it goes.
+fn is_all_fixed(range: bloodsheet.model.CellRange) -> bool {
+    let has_fixed_rows = spans_rows(range) || (range.start.is_row_fixed && range.end.is_row_fixed)
+    let has_fixed_cols = spans_cols(range) || (range.start.is_col_fixed && range.end.is_col_fixed)
+    has_fixed_rows && has_fixed_cols
+}
+
+/// Whether a call comes to the same for every cell and is worth working out just once.
+fn Script.is_fixed_total(script: Script, function: Func, args: Args) -> bool {
+    if !function.reads_range(0) { return false }
+    let has_range = false
+    for i in 0..args.count {
+        match script.nodes[script.args[(args.first + i).to_u64()].to_u64()] {
+            .Range { range, is_cell, .. } => {
+                if !is_all_fixed(range) || !(is_cell || function.reads_range(i)) { return false }
+                has_range = true
+            }
+            .Number { .. } | .Text { .. } | .Bool { .. } => ()
+            _ => return false
+        }
+    }
+    has_range
+}
+
+/// Whether argument `i` is read as a whole range. Only for functions that total cells.
+fn Func.reads_range(function: Func, i: u32) -> bool {
+    match function {
+        .Average | .AverageA | .Count | .CountA | .CountBlank | .Max | .MaxA | .Median | .Min | .MinA | .Product | .StdevA | .StdevP | .StdevS | .Sum | .VarP | .VarS => true
+        .Large | .Small => i == 0
+        .CountIf | .SumIf | .AverageIf => i != 1
+        .CountIfs => i % 2 == 0
+        .SumIfs | .AverageIfs | .MaxIfs | .MinIfs => i == 0 || i % 2 == 1
+        _ => false
+    }
+}
+
+/// Puts the value of a total in the place of the call.
+fn Script.settle_part(mut script: Script, part: TemplatePart, value: bloodsheet.model.Value, words: str) {
+    let node: Node = match value {
+        .Empty => .Omitted
+        .Number { value: number } => .Number { value: number }
+        .Bool { value: is_true } => .Bool { value: is_true }
+        .Error { kind } => .Error { kind }
+        .Text { .. } => .Text { word: script.word(words) }
+    }
+    script.nodes[part.node.to_u64()] = node
+}
+
+/// Moves the relative references of a formula by some rows and columns.
+fn Script.move_template(mut script: Script, template: Template, rows: i64, cols: i64) {
+    for part in template.moving { script.nodes[part.node.to_u64()] = shifted_node(part.first, rows, cols) }
+}
+
+fn shifted_node(node: Node, rows: i64, cols: i64) -> Node {
+    let .Range { sheet, range, is_cell } = node else { return node }
+    if shifted_range(range, rows, cols) is .Some(own) { .Range { sheet, range: own, is_cell } } else { .Error { kind: .Ref } }
+}
+
+/// Nothing if that leads off the sheet.
+fn shifted_range(range: bloodsheet.model.CellRange, rows: i64, cols: i64) -> Option<bloodsheet.model.CellRange> {
+    let down = if spans_rows(range) { 0 } else { rows }
+    let right = if spans_cols(range) { 0 } else { cols }
+    .Some(bloodsheet.model.CellRange.between(shifted_cell(range.start, down, right)?, shifted_cell(range.end, down, right)?))
+}
+
+fn shifted_cell(at: bloodsheet.model.CellRef, rows: i64, cols: i64) -> Option<bloodsheet.model.CellRef> {
+    let row = shifted_line(at.row, if at.is_row_fixed { 0 } else { rows }, bloodsheet.model.MAX_ROWS)?
+    let col = shifted_line(at.col, if at.is_col_fixed { 0 } else { cols }, bloodsheet.model.MAX_COLS)?
+    .Some(bloodsheet.model.CellRef { row, col, ..at })
+}
+
+fn shifted_line(index: u32, by: i64, limit: u32) -> Option<u32> {
+    let own = index.to_i64() + by
+    if own < 0 || own >= limit.to_i64() { .None } else { .Some(own.to_u32()) }
+}

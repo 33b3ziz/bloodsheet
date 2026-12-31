@@ -9,6 +9,7 @@ pub struct Engine {
     is_current: bool = false
     /// Formulas that took the place of others only because cells they refer to moved.
     followed: Vec<(u32, u32)> = []
+    painter: Painter = Painter {}
 }
 
 /// Has to be called when anything but the cells changed: names, tables, sheets, or where things are.
@@ -60,6 +61,7 @@ fn Engine.filled_from(e: Engine, touched: Vec<CellPlace>) -> Vec<Area> {
 }
 
 fn Engine.begin(mut e: Engine, mut book: bloodsheet.model.Workbook, options: CalcOptions) {
+    e.note_changes()
     e.calc.book = std.mem.replace(mut book, bloodsheet.model.Workbook {})
     e.calc.now = options.now
     e.calc.seed = options.seed

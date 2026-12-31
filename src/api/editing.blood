@@ -16,7 +16,7 @@ fn protection_field(json: std.json.Value) -> bloodsheet.edit.Protection fails { 
 /// `changes_before` times. Cells in `edited` aren't told again.
 fn Document.outcome(mut d: Document, changes_before: u64, edited: Vec<bloodsheet.calc.CellPlace>) -> str {
     let was_applied = d.session.changes != changes_before
-    if was_applied { d.laid_out.clear() }
+    if was_applied { d.note_changes() }
     let content = d.content(d.session.book.active_sheet)
     let json = JsonWriter {}
     json.open('{')
@@ -153,7 +153,7 @@ fn Document.set_active_sheet(mut d: Document, sheet: u32) -> str fails { BadRequ
 
 fn Document.recalculate(mut d: Document) -> str {
     d.session.calculate()
-    d.laid_out.clear()
+    d.note_changes()
     d.calculation_status()
 }
 

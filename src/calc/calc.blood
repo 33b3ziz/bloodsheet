@@ -137,6 +137,8 @@ pub struct Calc {
     sheet: u32 = 0
     at: Option<bloodsheet.model.CellRef> = .None
     current: u32 = 0
+    /// Whether it isn't the formula of a cell. Then all cells are done, and `current` means nothing.
+    is_apart: bool = false
     /// Above 0 while whole blocks are asked for, so that ranges aren't narrowed to one cell.
     block_depth: u64 = 0
     /// A formula cell that has to be worked out first.
@@ -283,6 +285,7 @@ fn place_key(sheet: u32, row: u32, col: u32) -> u64 { (sheet.to_u64() << 40) | (
 
 /// Marks the formula behind a cell as one to wait for, unless it is done.
 fn Calc.check_done(mut c: Calc, formula: u32) {
+    if c.is_apart { return }
     let cell = c.cells[formula.to_u64()]
     if cell.progress != .Done {
         if c.awaits(formula) {

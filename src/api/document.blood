@@ -130,6 +130,12 @@ fn Document.lay_out(mut d: Document, sheet: u32) -> u64 {
     d.laid_out.len() - 1
 }
 
+/// Forgets what was worked out about sheets as they were.
+fn Document.note_changes(mut d: Document) {
+    d.laid_out.clear()
+    d.session.engine.note_changes()
+}
+
 fn check_place(at: bloodsheet.model.CellRef) fails { BadRequest } {
     if at.row >= bloodsheet.model.MAX_ROWS || at.col >= bloodsheet.model.MAX_COLS { fail BadRequest { reason: "cell row ${at.row.to_u64() + 1}, column ${at.col.to_u64() + 1} is out of range" } }
 }

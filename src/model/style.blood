@@ -309,6 +309,16 @@ pub struct StyleChange {
     pub fill: Option<u32> = .None
 }
 
+/// Adds what `other` changes where this doesn't change anything yet.
+pub fn StyleChange.over(change: StyleChange, other: StyleChange) -> StyleChange {
+    StyleChange {
+        text_color: if change.text_color is .None { other.text_color } else { change.text_color }
+        is_bold: if change.is_bold is .None { other.is_bold } else { change.is_bold }
+        is_italic: if change.is_italic is .None { other.is_italic } else { change.is_italic }
+        fill: if change.fill is .None { other.fill } else { change.fill }
+    }
+}
+
 pub struct NumberFormat {
     pub id: u32
     pub code: str
@@ -325,6 +335,8 @@ pub struct Styles {
     pub formats: Vec<NumberFormat> = []
     pub palette: Palette = Palette {}
     pub changes: Vec<StyleChange> = []
+    /// Those of `changes` whose pattern has two colors, so that there isn't just one to fill with.
+    pub patterned_changes: std.Map<u32, bool> = std.Map.new()
 }
 
 /// The style a cell names, if the workbook has it.

@@ -10,6 +10,10 @@ fn Document.display_list(mut d: Document, sheet: u32, request: std.json.Value) -
 
 fn Document.drawn(mut d: Document, mut request: bloodsheet.draw.Request) -> str {
     let at = d.lay_out(request.sheet)
+    if d.session.book.sheets[request.sheet.to_u64()].conditional_formats.len() > 0 {
+        let window = request.window(d.session.book, d.laid_out[at].grid)
+        request.effects = d.session.painted(request.sheet, window)
+    }
     // The grid and the number formats are lent out, and come back for the next call.
     let kept = bloodsheet.draw.Kept {
         grid: std.mem.replace(mut d.laid_out[at].grid, bloodsheet.layout.Grid.none())

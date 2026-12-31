@@ -23,7 +23,8 @@ their formulas, changes cells and how they look, and saves them.
 | Changing charts, copying formats | not started |
 | Saving without losing anything the engine doesn't know | done for everything that can be changed |
 | Drawing sheets: cells, borders, tables, formatted text, links | done, checked against the original |
-| Drawing conditional formats, charts, pictures, printed pages | not started |
+| Drawing conditional formats | done, checked against the original (no data bars and icons, as there) |
+| Drawing charts, pictures, printed pages | not started |
 | Text and Markdown export | not started |
 | Working together on one sheet | not started |
 | WebAssembly build and the JavaScript package | not started |
@@ -75,6 +76,7 @@ EDITS=0.5 node parity/calls.mjs build/bloodsheet 1 40 /tmp/books/*.xlsx  # half 
 
 # What sheets look like
 node parity/drawings.mjs build/bloodsheet 1 6 /tmp/looks/*.xlsx
+node parity/random-rules.mjs /tmp/rules 1 100 && node parity/drawings.mjs build/bloodsheet 1 3 /tmp/rules/*.xlsx
 
 # How long both take
 node parity/speed.mjs build/bloodsheet /tmp/speed 20000
@@ -89,6 +91,7 @@ node parity/speed.mjs build/bloodsheet /tmp/speed 20000
 - Places past 4,294,967,295 are out of reach here. The original starts over at 0 there, so that
   `INDEX(A1:C3,4294967297,1)` gives it the first row.
 - RAND and the like draw other numbers.
+- Conditional formats with TODAY are drawn from the start, not only after the first change.
 - Formulas keep the spaces and quotes people typed when their references move. The original writes
   them anew.
 - More can be filled and moved. The original refuses to when anything it can't adjust is on the

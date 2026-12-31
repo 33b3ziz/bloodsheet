@@ -60,6 +60,8 @@ struct Change {
     is_italic: Option<bool> = .None
     text_color: Option<bloodsheet.model.Color> = .None
     fill: Option<bloodsheet.model.Color> = .None
+    /// The other color of the pattern.
+    backdrop: Option<bloodsheet.model.Color> = .None
 }
 
 /// Both parts can be missing, and are then empty.
@@ -256,7 +258,10 @@ fn StyleReader.change_part(mut s: StyleReader, r: Reader) fails { BadWorkbook } 
     else if change.is_in_font && r.is("color") { change.text_color = r.color()? }
     else if change.is_in_fill && r.is("patternFill") { change.is_solid = r.attribute_or("patternType", "solid")? == "solid" }
     else if change.is_in_fill && change.is_solid && r.is("fgColor") { change.fill = r.color()? }
-    else if change.is_in_fill && change.is_solid && r.is("bgColor") && change.fill is .None { change.fill = r.color()? }
+    else if change.is_in_fill && change.is_solid && r.is("bgColor") {
+        change.backdrop = r.color()?
+        if change.fill is .None { change.fill = change.backdrop }
+    }
     s.change = .Some(change)
 }
 
@@ -314,6 +319,9 @@ fn StyleReader.settle_changes(mut s: StyleReader) {
             is_bold: change.is_bold
             is_italic: change.is_italic
         })
+        let fill = s.styles.palette.resolve(change.fill ?? .Automatic)
+        let backdrop = s.styles.palette.resolve(change.backdrop ?? .Automatic)
+        if fill is .Some(_) && backdrop is .Some(_) && fill != backdrop { let _ = s.styles.patterned_changes.put(s.styles.changes.len().to_u32() - 1, true) }
     }
 }
 

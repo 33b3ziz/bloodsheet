@@ -84,6 +84,9 @@ pub fn Session.start(move opened: bloodsheet.calc.Calculated, move source: Vec<u
 pub fn Session.save(s: Session) -> Vec<u8> fails { bloodsheet.read.BadWorkbook, bloodsheet.write.CantSave } { bloodsheet.write.save_workbook(s.source.view_of(), s.book)? }
 
 /// Works everything out again, for when a change may have reached any formula.
+/// What conditional formats change about the cells in a window.
+pub fn Session.painted(mut s: Session, sheet: u32, window: bloodsheet.layout.Window) -> std.BTreeMap<(u32, u32), bloodsheet.model.StyleChange> { s.engine.painted(mut s.book, sheet, window.rows.runs, window.cols.runs, s.calculation) }
+
 pub fn Session.calculate(mut s: Session) { s.report = s.engine.calculate(mut s.book, s.calculation) }
 
 pub fn Session.undo_depth(s: Session) -> u64 { s.undo_steps.len() }
