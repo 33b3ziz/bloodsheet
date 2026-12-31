@@ -32,12 +32,15 @@ fn file_with(drawing: str, preset: str) -> Vec<u8> fails { zip.Error } {
     archive.to_bytes()
 }
 
-/// What the window at the top left of the only sheet draws.
-fn drawing_of(preset: str) -> str fails { zip.Error, bloodsheet.read.BadWorkbook, bloodsheet.api.BadRequest, std.json.Bad } {
+fn document_of(preset: str) -> bloodsheet.api.Document fails { zip.Error, bloodsheet.read.BadWorkbook } {
     let file = drawn_file(preset)?
     let opened = bloodsheet.api.open_workbook(file.view_of(), bloodsheet.api.OpenOptions {})?
-    let session = bloodsheet.edit.Session.start(opened, file, bloodsheet.calc.CalcOptions { now: .Some(45_292.0) })
-    let document = bloodsheet.api.Document.start(session, "test")
+    bloodsheet.api.Document.start(bloodsheet.edit.Session.start(opened, file, bloodsheet.calc.CalcOptions { now: .Some(45_292.0) }), "test")
+}
+
+/// What the window at the top left of the only sheet draws.
+fn drawing_of(preset: str) -> str fails { zip.Error, bloodsheet.read.BadWorkbook, bloodsheet.api.BadRequest, std.json.Bad } {
+    let document = document_of(preset)?
     let call = std.json.Value.parse("[\"displayListForJson\",0,\"{\\\"x\\\":0,\\\"y\\\":0,\\\"width\\\":400,\\\"height\\\":200}\"]")?
     document.call(bloodsheet.api.Call.of(call), 45_292.0)?
 }
@@ -60,4 +63,18 @@ test "shapes nobody knows are left out" {
     assert drawing_of("gear9")?.contains("#AA0000")
     assert !drawing_of("star9")?.contains("#AA0000")
     assert !drawing_of("nonsense")?.contains("#AA0000")
+}
+
+test "pictures and pages are drawn from ranges, but not from too much" {
+    let document = document_of("rect")?
+    let small = document.call(bloodsheet.api.Call.of(std.json.Value.parse("[\"rangePngDisplayListJson\",\"{\\\"range\\\":\\\"a1:b2\\\",\\\"scale\\\":2}\"]")?), 45_292.0)?
+    assert small.starts_with("{\"width\":256.0,\"height\":80.0,")
+    let metrics = "{\\\"dpi\\\":96,\\\"maxDigitWidth\\\":7,\\\"defaultRowHeightPt\\\":15,\\\"defaultColumnWidth\\\":null,\\\"fontSizePt\\\":11,\\\"fontFamily\\\":\\\"Calibri\\\",\\\"fontAscent\\\":11,\\\"fontDescent\\\":3}"
+    let page = document.call(bloodsheet.api.Call.of(std.json.Value.parse("[\"printDisplayListJson\",\"{\\\"sheet\\\":0,\\\"range\\\":\\\"A1:B2\\\",\\\"metrics\\\":$metrics,\\\"gridlines\\\":true}\"]")?), 45_292.0)?
+    assert page.contains("\"op\":\"line\"")
+    let refusal = try { document.call(bloodsheet.api.Call.of(std.json.Value.parse("[\"printDisplayListJson\",\"{\\\"sheet\\\":0,\\\"range\\\":\\\"A1:ZZ9999\\\",\\\"metrics\\\":$metrics,\\\"gridlines\\\":true}\"]")?), 45_292.0)? } catch {
+        bloodsheet.api.BadRequest { reason } => reason
+        _ => ?
+    }
+    assert refusal.contains("displayTooLarge")
 }

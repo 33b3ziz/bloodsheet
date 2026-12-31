@@ -24,7 +24,7 @@ their formulas, changes cells and how they look, and saves them.
 | Drawing sheets: cells, borders, tables, formatted text, links | done, checked against the original |
 | Drawing conditional formats | done, checked against the original (no data bars and icons, as there) |
 | Drawing charts of all kinds with their shapes, and pictures | done, checked against the original |
-| Drawing printed pages | not started |
+| Drawing ranges for printing and for pictures, with the limits of the original | done, checked against the original |
 | Text and Markdown export | not started |
 | Working together on one sheet | not started |
 | WebAssembly build and the JavaScript package | not started |

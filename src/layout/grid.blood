@@ -112,6 +112,17 @@ pub struct PrintMetrics {
     pub descent: f32
 }
 
+const LONGEST_FAMILY: u64 = 1024
+
+/// Whether a printer could have these.
+pub fn PrintMetrics.is_fine(m: PrintMetrics) -> bool {
+    let is_col_fine = if m.col_width is .Some(width) { width >= 0.0 && width <= 255.0 } else { true }
+    m.family != "" && m.family.len() <= LONGEST_FAMILY && is_from(m.dpi, 36.0, 600.0) && is_from(m.digit_width, 1.0, 256.0) && is_from(m.row_height, 0.0, 409.0) && is_col_fine
+        && is_from(m.points, 1.0, 409.0) && is_from(m.ascent, 0.0, 4096.0) && is_from(m.descent, 0.0, 4096.0) && m.ascent + m.descent > 0.0
+}
+
+fn is_from(value: f32, least: f32, most: f32) -> bool { value >= least && value <= most }
+
 /// Heights of rows follow different rules on the screen and on paper.
 @derive(Copy, Eq)
 enum RowFit {

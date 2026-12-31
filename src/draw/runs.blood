@@ -113,7 +113,7 @@ fn Frame.run_layout(f: Frame, book: bloodsheet.model.Workbook, anchor: Anchor, l
     if runs.len() == 0 { return plain }
     let (smallest, largest) = sizes_in(runs, size, units[units.len() - 1])
     if look.wraps && smallest < largest && size.is_finite() && size > 0.0 { return RunLayout { runs, line_size: size, is_uneven: true } }
-    let width = std.f32.max(anchor.room.w - f.text_gaps(look).both, 0.0)
+    let width = f.text_gaps(look).width_in(anchor.room)
     if f.has_room_for_runs(label.text, width, anchor.room.whole_height, size, largest, look.wraps) { RunLayout { runs, line_size: largest } } else { plain }
 }
 

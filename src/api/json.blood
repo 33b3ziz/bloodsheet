@@ -44,6 +44,7 @@ pub fn JsonWriter.raw(mut json: JsonWriter, value: str) {
 
 pub fn JsonWriter.number(mut json: JsonWriter, value: f64) { json.raw("$value") }
 pub fn JsonWriter.whole(mut json: JsonWriter, value: u32) { json.raw("$value") }
+pub fn JsonWriter.long(mut json: JsonWriter, value: u64) { json.raw("$value") }
 pub fn JsonWriter.flag(mut json: JsonWriter, value: bool) { json.raw("$value") }
 pub fn JsonWriter.nothing(mut json: JsonWriter) { json.raw("null") }
 

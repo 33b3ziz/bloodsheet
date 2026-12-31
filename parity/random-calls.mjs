@@ -146,6 +146,35 @@ class CallMaker {
     this.random.pick(makers)()
   }
 
+  /** A range that is mostly small enough for a picture. */
+  pictured() {
+    return this.changes.range(this.happens(0.03) ? 4000 : 25)
+  }
+
+  picture() {
+    const options = this.happens(0.7) ? { range: rangeName(this.pictured()) } : {}
+    if (this.happens(0.5)) options.scale = this.random.pick([0.5, 1, 1.25, 2, 3, 0.1])
+    if (this.happens(0.3)) options.maxWidth = this.random.whole(900)
+    if (this.happens(0.3)) options.maxHeight = this.random.whole(900)
+    return options
+  }
+
+  /** What a printer and the usual font are like. */
+  printer() {
+    const dpi = this.random.pick([72, 96, 150, 300, 600])
+    const fontSizePt = this.random.pick([10, 11, 11, 12])
+    return {
+      dpi,
+      fontSizePt,
+      maxDigitWidth: Math.round((fontSizePt * dpi * 0.507) / 72),
+      defaultRowHeightPt: this.random.pick([12.75, 13.2, 14.4, 15, 15, 20]),
+      defaultColumnWidth: this.random.pick([null, null, 8.43, 12]),
+      fontFamily: this.random.pick(['Calibri', 'Arial', 'Aptos']),
+      fontAscent: (fontSizePt * dpi * 0.75) / 72,
+      fontDescent: (fontSizePt * dpi * 0.25) / 72,
+    }
+  }
+
   /** A chart, mostly one that is there. */
   chart() {
     const known = this.charts.flatMap((charts, sheet) => charts.map((chart) => ({ sheet, chart: chart.index, id: chart.id, series: chart.series.length })))
@@ -243,6 +272,9 @@ class CallMaker {
       chartsJson: () => [this.sheet()],
       chartAtPointJson: () => [json({ viewport: this.viewport(), x: this.random.whole(900), y: this.random.whole(700) })],
       displayListForJson: () => [this.sheet(), json(this.viewport())],
+      pngDisplayListJson: () => [json(this.viewport())],
+      rangePngDisplayListJson: () => [json(this.picture())],
+      printDisplayListJson: () => [json({ sheet: this.sheet(), range: rangeName(this.pictured()), metrics: this.printer(), gridlines: this.happens(0.5) })],
     }
     const name = this.random.pick(Object.keys(makers))
     return [name, ...makers[name]()]

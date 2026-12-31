@@ -211,3 +211,24 @@ fn window_of(sheet: bloodsheet.model.Sheet, grid: Grid, viewport: Viewport, most
     if rows.is_past_end(grid.rows) { cols = Axis.of(grid.cols, hidden, AxisInput { frozen: frozen_cols, scroll: viewport.x, extent: 0.0, most: ALL }) }
     Window { rows, cols }
 }
+
+/// How many cells `viewport` shows of a sheet and its frozen part, without laying them out.
+pub fn shown_cells(sheet: bloodsheet.model.Sheet, grid: Grid, viewport: Viewport, frozen: (u32, u32)) -> u64 {
+    let rows = grid.rows.shown_from(hidden_rows(sheet), viewport.y, viewport.height, frozen.0)
+    let cols = grid.cols.shown_from(hidden_cols(sheet), viewport.x, viewport.width, frozen.1)
+    rows * cols
+}
+
+fn Sizes.shown_from(sizes: Sizes, hidden: Vec<Run>, start: f32, extent: f32, frozen: u32) -> u64 {
+    let count = count_shown(hidden, 0, frozen)
+    let .Some(last) = sizes.last_shown() else { return count }
+    let whole = sizes.start(sizes.limit)
+    if whole - start <= 0.0 { return count }
+    count + count_shown(hidden, std.num.min(sizes.at(start), last), std.num.min(sizes.at(std.f32.min(start + extent, whole)), last) + 1)
+}
+
+fn count_shown(hidden: Vec<Run>, from: u32, to: u32) -> u64 {
+    let count: u64 = 0
+    for run in shown_between(hidden, from, to) { count += (run.last - run.first).to_u64() + 1 }
+    count
+}

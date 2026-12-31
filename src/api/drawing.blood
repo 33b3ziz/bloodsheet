@@ -14,17 +14,26 @@ fn Document.drawn(mut d: Document, mut request: bloodsheet.draw.Request) -> str 
         let window = request.window(d.session.book, d.laid_out[at].grid)
         request.effects = d.session.painted(request.sheet, window)
     }
-    // The grid and the number formats are lent out, and come back for the next call.
+    // The grid is lent out, and comes back for the next call.
+    let grid = std.mem.replace(mut d.laid_out[at].grid, bloodsheet.layout.Grid.none())
+    let drawing = d.drawn_on(mut request, mut grid)
+    std.mem.swap(mut d.laid_out[at].grid, mut grid)
+    drawing ?? fail too_many_strokes()
+}
+
+fn too_many_strokes() -> BadRequest { BadRequest { reason: "chart rendering exceeds the ${bloodsheet.draw.MOST_STROKES}-operation frame limit" } }
+
+/// Draws on any grid. None if charts take too many strokes.
+fn Document.drawn_on(mut d: Document, mut request: bloodsheet.draw.Request, mut grid: bloodsheet.layout.Grid) -> Option<str> {
     let kept = bloodsheet.draw.Kept {
-        grid: std.mem.replace(mut d.laid_out[at].grid, bloodsheet.layout.Grid.none())
+        grid: std.mem.replace(mut grid, bloodsheet.layout.Grid.none())
         display: std.mem.replace(mut d.display, bloodsheet.format.Display {})
         charts: std.mem.replace(mut d.charts, bloodsheet.draw.ChartKeeper {})
     }
     let json = JsonWriter {}
     let is_drawn = try { bloodsheet.draw.draw_sheet(d.session.book, mut request, mut kept, mut json)?; true } catch { bloodsheet.draw.TooManyStrokes {} => false }
-    std.mem.swap(mut d.laid_out[at].grid, mut kept.grid)
+    std.mem.swap(mut grid, mut kept.grid)
     std.mem.swap(mut d.display, mut kept.display)
     std.mem.swap(mut d.charts, mut kept.charts)
-    if !is_drawn { fail BadRequest { reason: "chart rendering exceeds the ${bloodsheet.draw.MOST_STROKES}-operation frame limit" } }
-    json.text_of()
+    if is_drawn { .Some(json.text_of()) } else { .None }
 }

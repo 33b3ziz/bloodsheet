@@ -18,7 +18,18 @@ struct Gaps {
     left: f32
     right: f32
     both: f32
+    /// What indentation adds to either.
+    left_indent: f32 = 0.0
+    right_indent: f32 = 0.0
 }
+
+// Everything is taken off one after another. Adding up the gaps first would round differently.
+
+fn Gaps.start_in(gaps: Gaps, room: CellBox) -> f32 { room.x + gaps.left + gaps.left_indent }
+
+fn Gaps.end_in(gaps: Gaps, room: CellBox) -> f32 { room.x + room.w - gaps.right - gaps.right_indent }
+
+fn Gaps.width_in(gaps: Gaps, room: CellBox) -> f32 { std.f32.max(room.w - gaps.both - gaps.left_indent - gaps.right_indent, 0.0) }
 
 fn gaps_for(paper: Option<Paper>) -> Gaps {
     let .Some(own) = paper else { return Gaps { left: bloodsheet.layout.TEXT_GAP, right: bloodsheet.layout.TEXT_GAP, both: 2.0 * bloodsheet.layout.TEXT_GAP } }
@@ -128,7 +139,7 @@ fn Frame.cell_text(mut f: Frame, book: bloodsheet.model.Workbook, anchor: Anchor
     let gaps = f.text_gaps(look)
     let fills_cell = has_fill(wording.marks)
     label.number = f.number_room(book, anchor, look.format, gaps, wording.marks)
-    let width = std.f32.max(anchor.room.w - gaps.both, 0.0)
+    let width = gaps.width_in(anchor.room)
     if look.wraps && is_text && turn == .Straight && !fills_cell {
         label.wrap = .Some(f.wrap_for(anchor.room, layout, height_of(look.down), width))
         label.number = .None
@@ -152,9 +163,8 @@ fn names_font(styles: bloodsheet.model.Styles, style: Option<u32>) -> bool { sty
 fn Frame.text_gaps(f: Frame, look: CellLook) -> Gaps {
     let gaps = gaps_for(f.paper)
     let indent = look.indent.to_f32() * f.indent
-    if look.across == .Some(.Left) { gaps.left += indent }
-    if look.across == .Some(.Right) { gaps.right += indent }
-    if indent > 0.0 { gaps.both += indent }
+    if look.across == .Some(.Left) { gaps.left_indent = indent }
+    if look.across == .Some(.Right) { gaps.right_indent = indent }
     gaps
 }
 
@@ -184,8 +194,8 @@ fn Frame.place(mut f: Frame, book: bloodsheet.model.Workbook, anchor: Anchor, lo
     let is_upright = turn == .By { degrees: 90.0 } && is_text
     let gaps = f.text_gaps(look)
     label.x = match label.align {
-        .Left => room.x + gaps.left
-        .Right => room.x + room.w - gaps.right
+        .Left => gaps.start_in(room)
+        .Right => gaps.end_in(room)
         .Center => room.x + room.w / 2.0
     }
     label.y = baseline(room, line_size, height, f.paper)
@@ -218,7 +228,7 @@ fn Frame.number_room(mut f: Frame, book: bloodsheet.model.Workbook, anchor: Anch
         if value.is_finite() && f.display.is_general(book.styles, value, format) { general = .Some(value) }
     }
     if !is_number && marks.len() == 0 { return .None }
-    .Some(NumberRoom { left: anchor.room.x + gaps.left, width: std.f32.max(anchor.room.w - gaps.both, 0.0), marks, general, overflows: is_number })
+    .Some(NumberRoom { left: gaps.start_in(anchor.room), width: gaps.width_in(anchor.room), marks, general, overflows: is_number })
 }
 
 /// Room above the last line that doesn't count when lines are fitted into a cell.

@@ -114,8 +114,9 @@ pub fn draw_sheet(book: bloodsheet.model.Workbook, mut request: Request, mut kep
     let viewport = request.viewport
     std.mem.swap(mut frame.canvas.json, mut json)
     frame.canvas.json.open('{')
-    frame.canvas.length("width", viewport.width)
-    frame.canvas.length("height", viewport.height)
+    let edge = frame.edge_width()
+    frame.canvas.length("width", viewport.width + edge)
+    frame.canvas.length("height", viewport.height + edge)
     frame.canvas.json.key("commands")
     frame.canvas.json.open('[')
     frame.canvas.fill_rect(Rect { x: 0.0, y: 0.0, w: viewport.width, h: viewport.height }, PAPER_COLOR, .None)
@@ -131,6 +132,9 @@ pub fn draw_sheet(book: bloodsheet.model.Workbook, mut request: Request, mut kep
     std.mem.swap(mut frame.display, mut kept.display)
     if !outcome { fail TooManyStrokes {} }
 }
+
+/// How much larger lines around a page make it.
+fn Frame.edge_width(f: Frame) -> f32 { if f.paper is .Some(paper) && paper.has_gridlines { SCREEN_DPI / paper.metrics.dpi } else { 0.0 } }
 
 fn Frame.of(book: bloodsheet.model.Workbook, mut request: Request, mut kept: Kept) -> Frame {
     let sheet = book.sheets[request.sheet.to_u64()]

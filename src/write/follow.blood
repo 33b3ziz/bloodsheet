@@ -203,3 +203,11 @@ fn Trail.note_anchor(trail: Trail, anchor: str) -> str {
     for i in [0u64, 2, 4, 6] { if bloodsheet.read.whole_number(numbers[i]) is .Some(index) { numbers[i] = "${trail.corner(index, i % 4 == 2)}" } }
     std.text.join(numbers, ", ")
 }
+
+/// The rows of a sheet of the file as they are numbered after everything that happened since.
+pub fn rows_now(moves: Vec<bloodsheet.model.MoveRecord>, sheet: u32, rows: std.Set<u32>) -> std.Set<u32> {
+    let trail = trail_of(moves, .Some(sheet))
+    let now: std.Set<u32> = std.Set.new()
+    for row in rows.items() { if trail.index(row, true) is .Some(own) { let _ = now.insert(own) } }
+    now
+}
