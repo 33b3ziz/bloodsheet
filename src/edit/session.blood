@@ -47,12 +47,14 @@ pub enum Edit {
     ShiftCells { sheet: u32, shift: bloodsheet.model.Shift }
     SetFilter { sheet: u32, range: Option<bloodsheet.model.CellRange> }
     AddRule { sheet: u32, rule: NewRule }
-    RemoveRule { sheet: u32, id: u32 }
+    RemoveRule { sheet: u32, id: str }
     AddTable { sheet: u32, table: NewTable }
     Fill { sheet: u32, source: bloodsheet.model.CellRange, target: bloodsheet.model.CellRange }
     MoveCells { sheet: u32, source: bloodsheet.model.CellRange, target: bloodsheet.model.CellRef }
     PlaceChart { sheet: u32, id: str, placement: bloodsheet.model.Placement }
     RepinChart { sheet: u32, repinning: Repinning }
+    /// What only the workbook itself does, to take changes back.
+    Internal
 }
 
 /// How to put things back the way they were. Doing so gives the way forward again.
@@ -92,6 +94,14 @@ pub struct Session {
     pub proposals: Vec<Proposal> = []
     /// How many proposals there have been.
     proposals_made: u64 = 0
+    /// The copy that others can work on too, once somebody asked for it.
+    pub replica: Option<bloodsheet.live.Replica> = .None
+    /// Updates of others that build on what isn't here yet.
+    waiting: Vec<Vec<u8>> = []
+    /// The shared document as bytes, between `unpack_state` and `share_again`.
+    shared: Vec<u8> = []
+    /// What the shared document calls whoever works here.
+    pub client: u64 = 1
 }
 
 pub fn Session.start(move opened: bloodsheet.calc.Calculated, move source: Vec<u8>, calculation: bloodsheet.calc.CalcOptions) -> Session {
@@ -128,28 +138,30 @@ pub fn Session.recalculate(mut s: Session) {
 /// Works everything out again, for when a change may have reached any formula.
 pub fn Session.calculate(mut s: Session) { s.report = s.engine.calculate(mut s.book, s.calculation) }
 
-pub fn Session.undo_depth(s: Session) -> u64 { s.undo_steps.len() }
+pub fn Session.undo_depth(s: Session) -> u64 { if s.replica is .Some(r) && r.sharing == .Together { r.undo_depth() } else { s.undo_steps.len() } }
 
-pub fn Session.redo_depth(s: Session) -> u64 { s.redo_steps.len() }
+pub fn Session.redo_depth(s: Session) -> u64 { if s.replica is .Some(r) && r.sharing == .Together { r.redo_depth() } else { s.redo_steps.len() } }
 
-pub fn Session.can_undo(s: Session) -> bool { s.undo_steps.len() > 0 }
+pub fn Session.can_undo(s: Session) -> bool { s.undo_depth() > 0 }
 
-pub fn Session.can_redo(s: Session) -> bool { s.redo_steps.len() > 0 }
+pub fn Session.can_redo(s: Session) -> bool { s.redo_depth() > 0 }
 
 /// Makes all of `edits`, or none if one of them can't be made. They are taken back together.
 pub fn Session.apply(mut s: Session, edits: Vec<Edit>) fails { BadEdit } { s.apply_under(edits, .Respected)? }
 
 pub fn Session.apply_under(mut s: Session, edits: Vec<Edit>, protection: Protection) fails { BadEdit } {
+    s.check_all_shareable(edits)?
     let ends = s.used_ends()
+    let styles = s.book.styles.counts()
     let steps: Vec<Restore> = []
     try { for edit in edits {
         if protection == .Respected { s.check_allowed(edit)? }
         s.make(edit, mut steps)?
     } } catch { BadEdit { reason } => {
-        let _ = s.put_back(steps)
+        s.withdraw(steps, styles)
         fail BadEdit { reason }
     } }
-    if !s.record(steps) { return }
+    if !s.record(steps, styles)? { return }
     s.catch_up_with(false, ends)
 }
 
@@ -162,22 +174,32 @@ pub fn Session.enter_in(mut s: Session, locale: bloodsheet.format.Locale, sheet:
     s.check_worksheet(sheet)?
     for entry in entries { check_cell(entry.at)? }
     if protection == .Respected { for entry in entries { s.check_unlocked(sheet, entry.at)? } }
+    let styles = s.book.styles.counts()
     let steps: Vec<Restore> = []
     try { for entry in entries { s.enter_one(sheet, entry, locale, mut steps)? } } catch { BadEdit { reason } => {
-        let _ = s.put_back(steps)
+        s.withdraw(steps, styles)
         fail BadEdit { reason }
     } }
-    if s.record(steps) { s.follow_entries() }
+    if s.record(steps, styles)? { s.follow_entries() }
+}
+
+/// Has everything as it was before `steps`, when there were as many styles as `styles` says.
+fn Session.withdraw(mut s: Session, move steps: Vec<Restore>, styles: bloodsheet.model.StyleCounts) {
+    let _ = s.put_back(steps)
+    s.book.styles.keep_first(styles)
 }
 
 /// Keeps what takes a change back, unless nothing changed.
-fn Session.record(mut s: Session, move steps: Vec<Restore>) -> bool {
+fn Session.record(mut s: Session, move steps: Vec<Restore>, styles: bloodsheet.model.StyleCounts) -> bool fails { BadEdit } {
     if !s.has_change(steps) {
-        let _ = s.put_back(steps)
+        s.withdraw(steps, styles)
         return false
     }
-    s.undo_steps.push(steps)
-    s.redo_steps.clear()
+    try { s.tell_others(steps, .Undoable)? } catch { BadEdit { reason } => {
+        let _ = s.put_back(steps)
+        fail BadEdit { reason }
+    } }
+    s.keep_steps(steps)
     s.count_change()
     true
 }
@@ -186,13 +208,30 @@ fn Session.record(mut s: Session, move steps: Vec<Restore>) -> bool {
 fn Session.has_change(s: Session, steps: Vec<Restore>) -> bool {
     if s.has_moved_sheets(steps) { return true }
     for step in steps { if step is .Proposals { kept, .. } && kept != s.proposals { return true } }
-    // Now every sheet is where it was, and the other steps can be held against it.
+    // Now every sheet is where it was, and the other steps can be held against it. Only the first
+    // about a thing leads back to what that was at the start.
+    let seen: std.Set<(u32, u32, u32, u32)> = std.Set.new()
     for step in steps {
         // What came after this one was made to what it leads back to.
         if step is .Structure { layout } { return !s.is_same_layout(layout) }
+        let subject = step.subject()
+        if seen.contains(subject) { continue }
+        seen.insert(subject)
         if s.changes_something(step) { return true }
     }
     false
+}
+
+/// What a step is about, as numbers: what kind of thing, on which sheet, and where.
+fn Restore.subject(step: Restore) -> (u32, u32, u32, u32) {
+    match step {
+        .Cell { sheet, row, col, .. } => (0, sheet, row, col)
+        .Frame { sheet, .. } => (1, sheet, 0, 0)
+        .Names { .. } => (2, 0, 0, 0)
+        .Tables { .. } => (3, 0, 0, 0)
+        .Proposals { .. } => (4, 0, 0, 0)
+        .TakeSheet { .. } | .GiveSheet { .. } | .MoveSheet { .. } | .Structure { .. } => (5, 0, 0, 0)
+    }
 }
 
 fn Session.is_same_layout(s: Session, layout: Layout) -> bool {
@@ -223,7 +262,9 @@ fn Session.are_same_cells(s: Session, a: bloodsheet.model.Sheet, b: bloodsheet.m
 pub fn Session.undo(mut s: Session) -> bool {
     let steps = s.undo_steps.pop() ?? return false
     let ends = s.used_ends()
-    s.redo_steps.push(s.put_back(steps))
+    let ways = s.put_back(steps)
+    s.tell_step(ways)
+    s.redo_steps.push(ways)
     s.count_change()
     s.catch_up_with(true, ends)
     true
@@ -233,7 +274,9 @@ pub fn Session.undo(mut s: Session) -> bool {
 pub fn Session.redo(mut s: Session) -> bool {
     let steps = s.redo_steps.pop() ?? return false
     let ends = s.used_ends()
-    s.undo_steps.push(s.put_back(steps))
+    let ways = s.put_back(steps)
+    s.tell_step(ways)
+    s.undo_steps.push(ways)
     s.count_change()
     s.catch_up_with(false, ends)
     true
@@ -292,7 +335,7 @@ fn Session.put_one_back(mut s: Session, move step: Restore) -> Restore {
 /// A copy of a sheet without its cells.
 fn frame_of(sheet: bloodsheet.model.Sheet) -> bloodsheet.model.Sheet {
     bloodsheet.model.Sheet {
-        name: sheet.name.clone(), origin: sheet.origin, facts: sheet.facts.clone(), frozen: sheet.frozen, hyperlinks: sheet.hyperlinks.clone()
+        name: sheet.name.clone(), origin: sheet.origin, key: sheet.key.clone(), facts: sheet.facts.clone(), frozen: sheet.frozen, hyperlinks: sheet.hyperlinks.clone()
         conditional_formats: sheet.conditional_formats.clone(), auto_filter: sheet.auto_filter.clone(), merges: sheet.merges.clone()
         col_widths: sheet.col_widths.clone(), row_heights: sheet.row_heights.clone(), hidden_col_widths: sheet.hidden_col_widths.clone()
         hidden_row_heights: sheet.hidden_row_heights.clone(), format: sheet.format, col_styles: sheet.col_styles.clone()

@@ -21,7 +21,7 @@ fn Document.plan_layout(mut d: Document, mut planner: Planner, step: BatchStep, 
 fn is_checked_when_made(operation: Operation) -> bool { operation is .Filter { .. } | .AddTable { .. } }
 
 fn Document.has_rule(d: Document, sheet: u32, id: str) -> bool {
-    for format in d.session.book.sheets[sheet.to_u64()].conditional_formats { for rule in format.rules { if "cf${rule.id}" == id { return true } } }
+    for format in d.session.book.sheets[sheet.to_u64()].conditional_formats { for rule in format.rules { if rule.name() == id { return true } } }
     false
 }
 
@@ -42,7 +42,7 @@ fn Document.layout_edits(d: Document, step: BatchStep, found: Found, most: u64) 
         .Filter { is_on } => [.SetFilter { sheet, range: if is_on { .Some(range) } else { .None } }]
         .AddTable { name, style, has_header, has_totals } => [.AddTable { sheet, table: bloodsheet.edit.NewTable { range, name: name.clone(), style: style.clone(), has_header, has_totals } }]
         .AddRule { rule } => [.AddRule { sheet, rule: bloodsheet.edit.NewRule { range, kind: rule.kind.clone(), operator: rule.operator.clone(), formulas: rule.formulas.clone(), look: rule.look } }]
-        .RemoveRule { id } => if bloodsheet.read.whole_number(std.text.strip_prefix(id, "cf") ?? "") is .Some(number) { [.RemoveRule { sheet, id: number }] } else { [] }
+        .RemoveRule { id } => [.RemoveRule { sheet, id: id.clone() }]
         _ => []
     }
 }

@@ -1,0 +1,141 @@
+/// Putting new blocks where every copy of the document puts them.
+namespace bloodsheet.share
+
+/// Adds a block whose neighbors, list or map are known. Without a list or map, only its place is kept.
+fn Doc.integrate(mut d: Doc, block: Block) -> u32 {
+    if block.parent == NONE { return d.integrate_gone(block) }
+    let item = Block { slot: d.slot_for(block), ..block }
+    if d.has_conflict(item) { item.left = d.left_after_conflict(item) }
+    let at = d.add_block(item)
+    d.link(at)
+    let parent = item.parent.to_u64()
+    if item.slot == NONE && item.counts() { d.shared[parent].len += item.len }
+    d.note_made(at)
+    if item.kind == .Shared { d.shared[item.at.to_u64()].block = at }
+    if item.kind == .Deleted {
+        d.change.removed.add(item.id.peer, Span { start: item.id.clock, end: item.id.clock + item.len })
+        d.blocks[at.to_u64()].is_deleted = true
+    }
+    d.change.touched.push(Touch { shared: item.parent, slot: item.slot })
+    let holder = d.shared[parent].block
+    if (holder != NONE && d.block(holder).is_deleted) || (item.slot != NONE && d.block(at).right != NONE) { d.remove(at) }
+    at
+}
+
+fn Doc.note_made(mut d: Doc, at: u32) {
+    let block = d.block(at)
+    d.peers[block.id.peer.to_u64()].blocks.push(at)
+    d.change.made.add(block.id.peer, Span { start: block.id.clock, end: block.id.clock + block.len })
+}
+
+fn Doc.integrate_gone(mut d: Doc, block: Block) -> u32 {
+    let at = d.add_block(Block { id: block.id, len: block.len, kind: .Gone, is_deleted: true })
+    d.change.removed.add(block.id.peer, Span { start: block.id.clock, end: block.id.clock + block.len })
+    d.note_made(at)
+    at
+}
+
+/// The slot a block goes to, which is that of its neighbors if they have one.
+fn Doc.slot_for(mut d: Doc, block: Block) -> u32 {
+    let slot = if block.left != NONE { d.block(block.left).slot } else { NONE }
+    if slot == NONE && block.right != NONE { slot = d.block(block.right).slot }
+    if slot == NONE { return block.slot }
+    if d.slots[slot.to_u64()].shared == block.parent { return slot }
+    let key = std.text.from_utf8_lossy(d.key_of(d.slots[slot.to_u64()]))
+    d.slot_or_new(block.parent, key)
+}
+
+/// Whether someone else put something at the same place.
+fn Doc.has_conflict(d: Doc, block: Block) -> bool {
+    if block.left != NONE { return d.block(block.left).right != block.right }
+    block.right == NONE || d.block(block.right).left != NONE
+}
+
+/// The first block at the place of `block`, if nothing is to its left.
+fn Doc.first_rival(d: Doc, block: Block) -> u32 {
+    if block.slot == NONE { return d.shared[block.parent.to_u64()].start }
+    let at = d.slots[block.slot.to_u64()].head
+    while at != NONE && d.block(at).left != NONE { at = d.block(at).left }
+    at
+}
+
+fn Doc.left_after_conflict(d: Doc, block: Block) -> u32 {
+    let at = if block.left != NONE { d.block(block.left).right } else { d.first_rival(block) }
+    let left = block.left
+    let rivals: Set<u32> = Set.new()
+    let before_origin: Set<u32> = Set.new()
+    while at != NONE && at != block.right {
+        before_origin.insert(at)
+        rivals.insert(at)
+        let rival = d.block(at)
+        if rival.origin == block.origin {
+            if d.peers[rival.id.peer.to_u64()].client < d.peers[block.id.peer.to_u64()].client {
+                left = at
+                rivals.clear()
+            } else if rival.right_origin == block.right_origin {
+                break
+            }
+        } else {
+            let origin = d.item(rival.origin)
+            if origin == NONE || !before_origin.contains(origin) { break }
+            if !rivals.contains(origin) {
+                left = at
+                rivals.clear()
+            }
+        }
+        at = rival.right
+    }
+    left
+}
+
+/// Connects a block with its neighbors, and with its list or map.
+fn Doc.link(mut d: Doc, at: u32) {
+    let block = d.block(at)
+    let right: u32 = NONE
+    if block.left != NONE {
+        right = d.block(block.left).right
+        d.blocks[block.left.to_u64()].right = at
+    } else {
+        right = d.first_rival(block)
+        if block.slot == NONE { d.shared[block.parent.to_u64()].start = at }
+    }
+    d.blocks[at.to_u64()].right = right
+    if right != NONE {
+        d.blocks[right.to_u64()].left = at
+    } else if block.slot != NONE {
+        d.slots[block.slot.to_u64()].head = at
+        if block.left != NONE { d.remove(block.left) }
+    }
+}
+
+/// Marks a block and everything inside it as deleted.
+fn Doc.remove(mut d: Doc, first: u32) {
+    let open: Vec<u32> = [first]
+    while true {
+        let at = open.pop() ?? break
+        let block = d.block(at)
+        if block.is_deleted {
+            if at != first { d.change.loose.push(block.id) }
+            continue
+        }
+        if block.slot == NONE && block.counts() { d.shared[block.parent.to_u64()].len -= block.len }
+        d.blocks[at.to_u64()].is_deleted = true
+        d.change.removed.add(block.id.peer, Span { start: block.id.clock, end: block.id.clock + block.len })
+        d.change.touched.push(Touch { shared: block.parent, slot: block.slot })
+        if block.kind == .Shared { d.push_children(block.at, mut open) }
+    }
+}
+
+/// Adds the blocks of a list that aren't deleted, and the newest ones of a map.
+fn Doc.push_children(d: Doc, shared: u32, mut children: Vec<u32>) {
+    let at = d.shared[shared.to_u64()].start
+    while at != NONE {
+        if !d.block(at).is_deleted { children.push(at) }
+        at = d.block(at).right
+    }
+    let slot = d.shared[shared.to_u64()].first_slot
+    while slot != NONE {
+        if d.slots[slot.to_u64()].head != NONE { children.push(d.slots[slot.to_u64()].head) }
+        slot = d.slots[slot.to_u64()].next
+    }
+}

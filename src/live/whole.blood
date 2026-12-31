@@ -1,0 +1,92 @@
+/// Brings the document of a workbook that nobody else works on up to date.
+namespace bloodsheet.live
+
+/// Has the document say all that `book` is now.
+pub fn Replica.write_whole(mut r: Replica, book: bloodsheet.model.Workbook) fails { BadShare } {
+    let known = r.doc.known()
+    let clock = r.clock()
+    r.doc.begin()
+    let problem: Option<BadShare> = try { r.write_all_of(book, clock)?; .None } catch { BadShare { reason, kind } => .Some(BadShare { reason, kind }) }
+    let _ = r.doc.commit(.Untracked)
+    if problem is .Some(own) { fail own }
+    r.tell(known, .Here)
+}
+
+fn Replica.write_all_of(mut r: Replica, book: bloodsheet.model.Workbook, clock: u32) fails { BadShare } {
+    r.write_looks(book.styles)
+    let is_moved = r.follow_sheets(book, clock)
+    if is_moved || book.moves.len() != r.told_moves {
+        r.told_moves = book.moves.len()
+        r.generation += 1
+        r.doc.set(r.root(ABOUT), GENERATION, .Number(r.generation.to_f64()))
+    }
+    r.write_names(book.names)?
+    r.write_rest(book, r.whole_reach(book)?, clock, r.keys.len())?
+    // Sheets without these don't have to say so, and what the file started with has to stay.
+    let ids = RuleIds { client: r.doc.client, clock: clock.to_u64() }
+    for i in 0..book.sheets.len() {
+        let key = r.keys[i].clone()
+        let sheet = book.sheets[i]
+        let map = r.map_of(key)
+        if sheet.conditional_formats.len() > 0 || r.text_at(map, RULES) is .Some(_) { r.write_rules(key, sheet, book.styles, mut ids)? }
+        if sheet.auto_filter is .Some(_) || r.text_at(map, FILTER) is .Some(_) { r.write_filter(key, sheet.auto_filter)? }
+    }
+}
+
+/// Lines the sheets up as they are now, and tells whether that is new.
+fn Replica.follow_sheets(mut r: Replica, book: bloodsheet.model.Workbook, clock: u32) -> bool {
+    let spare = [key.clone() for key in r.keys if key.starts_with(NEW_SHEET)]
+    let next_spare: u64 = 0
+    let keys: Vec<str> = []
+    let added: Vec<u64> = []
+    for i in 0..book.sheets.len() {
+        if book.sheets[i].origin is .Some(place) { keys.push(sheet_key(place.to_u64())); continue }
+        if next_spare < spare.len() {
+            keys.push(spare[next_spare].clone())
+            next_spare += 1
+            continue
+        }
+        keys.push("$NEW_SHEET${r.doc.client}:$clock:${r.sheets_made}")
+        r.sheets_made += 1
+        added.push(i)
+    }
+    for i in added { r.write_sheet(keys[i], book.sheets[i], book) }
+    let is_moved = keys != r.keys
+    if is_moved {
+        for _ in 0..r.keys.len() { r.doc.remove_item(r.root(ORDER), 0) }
+        let items: Vec<bloodsheet.share.Any> = [.Text(key.clone()) for key in keys]
+        r.doc.insert(r.root(ORDER), 0, items)
+        for key in r.keys { if !keys.contains(key) { r.doc.unset(r.root(SHEETS), key) } }
+        r.keys = keys
+    }
+    for i in 0..book.sheets.len() { r.doc.set_new(r.map_of(r.keys[i]), NAME, .Text(book.sheets[i].name.clone())) }
+    is_moved
+}
+
+/// Everything there is, in the document or in the workbook.
+fn Replica.whole_reach(r: Replica, book: bloodsheet.model.Workbook) -> Reach fails { BadShare } {
+    let reach = Reach {}
+    for i in 0..book.sheets.len() {
+        let sheet = i.to_u32()
+        let places: std.BTreeMap<(u32, u32), bool> = std.BTreeMap.new()
+        for name in [CONTENTS, STYLES] { for key in r.doc.keys(r.part(sheet, name)) { places.insert(cell_in(key)?, true) } }
+        for row in book.sheets[i].rows { for cell in row.cells { places.insert((row.row, cell.col), true) } }
+        // What an array formula fills is worked out by everyone.
+        for (anchor, filled) in book.sheets[i].arrays.entries_cloned() {
+            for row in filled.start.row..=filled.end.row { for col in filled.start.col..=filled.end.col { if (row, col) != anchor { let _ = places.remove((row, col)) } } }
+        }
+        for (row, col) in places.keys_cloned() { reach.cells.push(ReachedCell { sheet, row, col, has_content: true, has_style: true }) }
+        r.reach_sizes(mut reach, sheet, .Rows, book.sheets[i].row_heights)?
+        r.reach_sizes(mut reach, sheet, .Cols, book.sheets[i].col_widths)?
+        reach.parts.push(ReachedParts { sheet, pane: true, merges: true, links: true, charts: true })
+    }
+    reach
+}
+
+fn Replica.reach_sizes(r: Replica, mut reach: Reach, sheet: u32, axis: Axis, sizes: std.BTreeMap<u32, f64>) fails { BadShare } {
+    for at in sizes.keys_cloned() { reach.sizes.push(ReachedSize { sheet, axis, at }) }
+    for key in r.doc.keys(r.part(sheet, axis.map_name())) {
+        let at = size_place(key, axis)?
+        if !sizes.contains(at) { reach.sizes.push(ReachedSize { sheet, axis, at }) }
+    }
+}

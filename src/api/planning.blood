@@ -53,7 +53,7 @@ fn Found.rows(found: Found) -> u64 { (found.range.end.row - found.range.start.ro
 
 fn Found.cols(found: Found) -> u64 { (found.range.end.col - found.range.start.col + 1).to_u64() }
 
-fn Found.target(found: Found) -> Target { Target { sheet_id: sheet_key(found.sheet), place: .A1 { text: found.range.a1() } } }
+fn Document.target_of(d: Document, found: Found) -> Target { Target { sheet_id: d.session.book.sheet_key(found.sheet), place: .A1 { text: found.range.a1() } } }
 
 /// The cell in row `row` and column `col` of a range.
 fn Found.at(found: Found, row: u64, col: u64) -> bloodsheet.model.CellRef { bloodsheet.model.CellRef { row: found.range.start.row + row.to_u32(), col: found.range.start.col + col.to_u32() } }
@@ -236,7 +236,7 @@ fn Document.holds(d: Document, value: bloodsheet.model.Value, wanted: bloodsheet
 
 /// What a step does, now that nothing speaks against it.
 fn Document.plan_work(mut d: Document, mut planner: Planner, step: BatchStep, found: Found, move claims: Claims) -> Planned fails { Refusal } {
-    let planned = Planned { found: .Some(found), target: found.target(), claims, turn: .Contents }
+    let planned = Planned { found: .Some(found), target: d.target_of(found), claims, turn: .Contents }
     let sheet = found.sheet
     match step.operation {
         .Enter { inputs, origin } => { planned.work = d.plan_inputs(inputs, origin, found, step.target)? }
@@ -363,6 +363,7 @@ fn Document.plan_name(d: Document, step: BatchStep) -> Planned fails { Refusal }
     }
     let name = if step.operation is .SetName { name: own, .. } | .RemoveName { name: own, .. } { own.clone() } else { "" }
     if std.text.ascii_lower_str(name) == "_xlnm._filterdatabase" { fail refused_step(step.target, "unsupported", "_xlnm._FilterDatabase can only be edited through AutoFilter") }
+    if name == "" && step.operation is .RemoveName { .. } && d.session.is_shared() { fail refused_step(step.target, "invalid-step", "invalid or reserved defined name") }
     Planned { found: .None, target: step.target.clone(), claims: Claims {}, turn: .Layout, work: .Make { edits: [edit] } }
 }
 
@@ -396,5 +397,5 @@ fn Document.plan_move(mut d: Document, planner: Planner, step: BatchStep, source
     }
     let edits: Vec<bloodsheet.edit.Edit> = [.MoveCells { sheet, source: from.range, target: start }]
     try { d.session.check_edits(edits)? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_step(target, "unsupported", reason) } }
-    Planned { found: .Some(found), target: found.target(), claims: Claims { has_content: true }, turn: .Contents, work: .Make { edits } }
+    Planned { found: .Some(found), target: d.target_of(found), claims: Claims { has_content: true }, turn: .Contents, work: .Make { edits } }
 }

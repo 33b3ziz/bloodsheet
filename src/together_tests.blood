@@ -1,0 +1,120 @@
+/// Workbooks that several people work on at once.
+namespace bloodsheet
+
+const SHARED_ID: str = "shared"
+
+/// One of the copies of the chart workbook, for whom the others call `client`.
+fn shared_copy_for(client: u64) -> bloodsheet.api.Document fails { zip.Error, bloodsheet.api.BadRequest, bloodsheet.read.BadWorkbook, std.json.Bad } {
+    let document = bloodsheet.api.Document.open_shared(chart_document()?.session.source.clone(), client, SHARED_ID, SOME_MOMENT)?
+    let _ = answer(mut document, "[\"startUpdateObservation\"]")?
+    document
+}
+
+const SOME_MOMENT: bloodsheet.api.Moment = bloodsheet.api.Moment { now: 45_000.0 }
+
+/// Everything `from` has to tell since the last time, brought to `to`. The first byte of what is
+/// told says who came up with it.
+fn pass_on(mut from: bloodsheet.api.Document, mut to: bloodsheet.api.Document) fails { bloodsheet.api.BadRequest } {
+    while true {
+        let event = from.share("drainUpdateEvent", [])?
+        if event.len() == 0 { return }
+        if event[0] == 0 { let _ = to.apply_update(event.view_of()[1..], SOME_MOMENT)? }
+    }
+}
+
+fn type_into(mut document: bloodsheet.api.Document, row: u32, input: str) -> str fails { bloodsheet.api.BadRequest, std.json.Bad } {
+    proposal_answer(mut document, "editCellJson", "{'sheet':0,'row':$row,'col':6,'input':'$input'}")?
+}
+
+fn shown_in(mut document: bloodsheet.api.Document, row: u32) -> str fails { bloodsheet.api.BadRequest, std.json.Bad } {
+    proposal_answer(mut document, "cellJson", "{'sheet':0,'row':$row,'col':6}")?
+}
+
+/// What the formula in G4 comes to.
+fn results_in(mut document: bloodsheet.api.Document) -> str fails { bloodsheet.api.BadRequest, std.json.Bad } {
+    let cells = proposal_answer(mut document, "readCellsJson", "{'ranges':[{'sheetId':'sheet:0','range':{'kind':'a1','a1':'G4'}}]}")?
+    cells[(cells.find("\"ranges\"") ?? 0)..].clone()
+}
+
+test "what one types shows up for the other, also when both type at once" {
+    let ann = shared_copy_for(11)?
+    let ben = shared_copy_for(22)?
+    let _ = type_into(mut ann, 1, "=1+2")?
+    let _ = type_into(mut ann, 2, "ann")?
+    let _ = type_into(mut ben, 2, "ben")?
+    let _ = type_into(mut ben, 3, "=G2*2")?
+    pass_on(mut ann, mut ben)?
+    pass_on(mut ben, mut ann)?
+    for row in 1u32..4 { assert shown_in(mut ann, row)? == shown_in(mut ben, row)? }
+    assert results_in(mut ann)?.contains("\"displayText\":\"6\"")
+    assert results_in(mut ann)? == results_in(mut ben)?
+    assert ann.share("encodeStateAsUpdate", [])? == ben.share("encodeStateAsUpdate", [])?
+}
+
+test "undo leaves what the other did" {
+    let ann = shared_copy_for(11)?
+    let ben = shared_copy_for(22)?
+    let _ = type_into(mut ann, 1, "ann")?
+    pass_on(mut ann, mut ben)?
+    let _ = type_into(mut ben, 2, "ben")?
+    pass_on(mut ben, mut ann)?
+    let _ = answer(mut ann, "[\"undoJson\"]")?
+    assert !shown_in(mut ann, 1)?.contains("ann")
+    assert shown_in(mut ann, 2)?.contains("ben")
+    assert answer(mut ann, "[\"historyStateJson\"]")?.contains("\"canUndo\":false")
+}
+
+test "nothing moves under the hands of others" {
+    let ann = shared_copy_for(11)?
+    let reason = try {
+        let _ = proposal_answer(mut ann, "applyOpsJson", "{'ops':[{'type':'insertRows','sheet':0,'at':2,'count':1}]}")?
+        ""
+    } catch { bloodsheet.api.BadRequest { reason } => reason, _ => ? }
+    assert reason.contains("unavailable in collaborative mode")
+}
+
+test "updates that arrive too early wait for what they build on" {
+    let ann = shared_copy_for(11)?
+    let ben = shared_copy_for(22)?
+    let updates: Vec<Vec<u8>> = []
+    for input in ["one", "two", "three"] {
+        let _ = type_into(mut ann, 1, input)?
+        updates.push(ann.share("drainUpdateEvent", [])?)
+    }
+    for place in [2u64, 1, 0] { let _ = ben.apply_update(updates[place].view_of()[1..], SOME_MOMENT)? }
+    assert shown_in(mut ben, 1)?.contains("three")
+    assert ben.share("encodeStateVector", [])? == ann.share("encodeStateVector", [])?
+}
+
+test "someone who comes later gets everything" {
+    let ann = shared_copy_for(11)?
+    let _ = type_into(mut ann, 1, "early")?
+    let ben = shared_copy_for(22)?
+    let missing = ann.share("encodeDiff", ben.share("encodeStateVector", [])?.view_of())?
+    let _ = ben.apply_update(missing.view_of(), SOME_MOMENT)?
+    assert shown_in(mut ben, 1)?.contains("early")
+}
+
+test "damaged updates change nothing" {
+    let ann = shared_copy_for(11)?
+    let ben = shared_copy_for(22)?
+    let _ = type_into(mut ann, 1, "whole")?
+    let update = ann.share("drainUpdateEvent", [])?
+    let before = ben.share("encodeStateAsUpdate", [])?
+    for end in 1..update.len() {
+        try { let _ = ben.apply_update(update.view_of()[1..end], SOME_MOMENT)? } catch { bloodsheet.api.BadRequest { reason } => { assert reason != "" } }
+        assert ben.share("encodeStateAsUpdate", [])? == before
+    }
+}
+
+test "a copy of a shared workbook goes on with the others" {
+    let ann = shared_copy_for(11)?
+    let ben = shared_copy_for(22)?
+    let _ = type_into(mut ann, 1, "ann")?
+    pass_on(mut ann, mut ben)?
+    let restored = bloodsheet.api.Document.restore(ben.checkpoint(PLACE, .Dropped).view_of(), PLACE)?
+    let _ = type_into(mut ann, 2, "more")?
+    pass_on(mut ann, mut restored)?
+    assert shown_in(mut restored, 1)?.contains("ann") && shown_in(mut restored, 2)?.contains("more")
+    assert restored.share("encodeStateAsUpdate", [])? == ann.share("encodeStateAsUpdate", [])?
+}

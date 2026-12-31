@@ -9,6 +9,7 @@ const DIGEST_SIZE: u64 = 32
 const BODY_START: u64 = DIGEST_START + DIGEST_SIZE
 /// The first byte of the body tells whether others work on the same workbook.
 const WORKS_ALONE: u8 = 0
+const WORKS_TOGETHER: u8 = 1
 const WRITTEN_BY: str = "bloodsheet 0.1.0"
 
 const UNKNOWN_CHECKPOINT: str = "Unsupported workbook recovery codec"
@@ -21,7 +22,7 @@ const LARGEST_CHECKPOINT: u64 = 0xffff_ffff
 /// refuses the copy if it was made at another one.
 pub fn Document.checkpoint(d: Document, place: u64, history: bloodsheet.edit.History) -> Vec<u8> {
     let body: buf<u8> = std.buf.new()
-    body.push(WORKS_ALONE)
+    body.push(if d.session.is_shared() { WORKS_TOGETHER } else { WORKS_ALONE })
     bind.Pack.pack(WRITTEN_BY, mut body)
     bind.Pack.pack(place, mut body)
     bind.pack_u8_vec(d.session.source, mut body)
@@ -38,6 +39,7 @@ pub fn Document.checkpoint(d: Document, place: u64, history: bloodsheet.edit.His
 /// Answers a call for a copy: at which place it is made, and `true` if changes can be taken back in it.
 pub fn Document.checkpoint_for(d: Document, call: Call) -> Vec<u8> fails { BadRequest } {
     let place = std.text.parse_u64(call.text(1)?) ?? fail BadRequest { reason: "Invalid recovery sequence" }
+    if d.session.is_shared() && call.text(2)? == "true" { fail BadRequest { reason: "History recovery requires a standalone workbook" } }
     d.checkpoint(place, if call.text(2)? == "true" { .Kept } else { .Dropped })
 }
 
@@ -63,20 +65,26 @@ fn read_checkpoint(bytes: [u8]) -> (Document, u64) fails { BadRequest } {
     if bytes.len() <= BODY_START || !is_marked(bytes) || bytes[CHECKPOINT_MAGIC.len()] != CHECKPOINT_VERSION { fail BadRequest { reason: UNKNOWN_CHECKPOINT } }
     let digest = digest_of(bytes[BODY_START..])
     if bytes[DIGEST_START..BODY_START] != digest[0..DIGEST_SIZE] { fail BadRequest { reason: DAMAGED_CHECKPOINT } }
-    try { unpack_checkpoint(bytes[BODY_START + 1..])? } catch {
+    try { unpack_checkpoint(bytes[BODY_START..])? } catch {
         BadRequest { reason } => { fail BadRequest { reason } }
         _ => { fail BadRequest { reason: DAMAGED_CHECKPOINT } }
     }
 }
 
-fn unpack_checkpoint(body: [u8]) -> (Document, u64) fails { BadRequest, std.Malformed, bind.TooLarge } {
+fn unpack_checkpoint(bytes: [u8]) -> (Document, u64) fails { BadRequest, std.Malformed, bind.TooLarge } {
+    let body = bytes[1..]
     let r = bind.reader_with_limit(body, LARGEST_CHECKPOINT)?
     let writer: str = bind.Pack.unpack(body, mut r)?
     if writer != WRITTEN_BY { fail BadRequest { reason: "Workbook recovery engine version mismatch" } }
     let place: u64 = bind.Pack.unpack(body, mut r)?
     let source = bind.unpack_u8_vec(body, mut r)?
-    (unpack_all(source, body, r)?, place)
+    let document = unpack_all(source, body, r)?
+    if bytes[0] == WORKS_TOGETHER { document.share_again()? }
+    (document, place)
 }
+
+/// Goes on working together with others.
+fn Document.share_again(mut d: Document) fails { BadRequest } { try { d.session.share_again()? } catch { bloodsheet.live.BadShare { reason, kind } => { fail unshared(bloodsheet.live.BadShare { reason, kind }) } } }
 
 /// The document in what `r` has yet to read.
 fn unpack_all(move source: Vec<u8>, bytes: [u8], r: bind.Reader) -> Document fails { std.Malformed } {

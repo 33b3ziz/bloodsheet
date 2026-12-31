@@ -205,12 +205,17 @@ fn Document.answer(mut d: Document, call: Call) -> str fails { BadRequest } {
         "listProposalsJson" => d.list_proposals()
         "acceptProposalJson" => d.accept_proposal(call.json(1)?)?
         "rejectProposalJson" => d.reject_proposal(call.json(1)?)?
-        "undoJson" => d.undo()
-        "redoJson" => d.redo()
+        "undoJson" => d.step(.Back)?
+        "redoJson" => d.step(.Forward)?
+        "clientId" => "${d.session.client}"
+        "startUpdateObservation" => d.observe_updates()?
+        "clearUpdateObservation" => d.ignore_updates()
         "setActiveSheet" => d.set_active_sheet(call.whole(1)?)?
         "recalculateJson" => d.recalculate()
         "setCalculationContextJson" => {
-            d.set_context(read_context(call.text(1)?)?)
+            let context = read_context(call.text(1)?)?
+            if context is .Some(_) && d.session.is_shared() { fail BadRequest { reason: "calculation context is unavailable for collaborative workbooks" } }
+            d.set_context(context)
             "null"
         }
         "translateFormulasJson" => translate_formulas(call.json(1)?)?
@@ -256,8 +261,6 @@ fn Document.adopt_version(mut d: Document, version: str) -> str fails { BadReque
 pub fn Document.version(d: Document) -> str { "${d.id}-${d.session.changes}" }
 
 fn Document.shadowed(d: Document) -> bloodsheet.formula.ShadowedFunctions { bloodsheet.formula.ShadowedFunctions.of(d.session.book.names) }
-
-fn sheet_key(sheet: u32) -> str { "sheet:$sheet" }
 
 /// A sheet that a call names, if the workbook has it.
 fn Document.sheet_at(d: Document, sheet: u32) -> u64 fails { BadRequest } {
@@ -305,5 +308,8 @@ fn typed_range_at(json: std.json.Value, key: str) -> bloodsheet.model.CellRange 
 /// How messages name a cell: with its sheet unless that is the active one.
 fn Document.address(d: Document, place: bloodsheet.calc.CellPlace) -> str {
     let own = bloodsheet.model.CellRef { row: place.row, col: place.col }.a1()
-    if place.sheet == d.session.book.active_sheet || place.sheet.to_u64() >= d.session.book.sheets.len() { own } else { "${d.session.book.sheets[place.sheet.to_u64()].name}!$own" }
+    if place.sheet == d.session.book.active_sheet { return own }
+    // A sheet that someone took away again has no name any more.
+    let name = if place.sheet.to_u64() < d.session.book.sheets.len() { d.session.book.sheets[place.sheet.to_u64()].name.clone() } else { "" }
+    "$name!$own"
 }

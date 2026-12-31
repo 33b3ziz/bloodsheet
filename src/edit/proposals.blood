@@ -68,9 +68,10 @@ pub fn Session.propose(mut s: Session, agent: str, note: Option<str>, wanted: Ve
 
 /// Does what is suggested, and tells how to take it back.
 fn Session.suggest(mut s: Session, wanted: Vec<Suggestion>) -> Vec<Restore> fails { BadEdit } {
+    let styles = s.book.styles.counts()
     let steps: Vec<Restore> = []
     try { for own in wanted { s.suggest_one(own, mut steps)? } } catch { BadEdit { reason } => {
-        let _ = s.put_back(steps)
+        s.withdraw(steps, styles)
         fail BadEdit { reason }
     } }
     steps
@@ -164,9 +165,10 @@ pub fn Session.accept(mut s: Session, id: str, is_forced: bool) -> Vec<bloodshee
     if stale.len() > 0 { fail StaleProposal { places: stale } }
     let wanted: Vec<Suggestion> = [edit.wanted.clone() for edit in proposal.edits]
     if !is_forced { s.check_results(place, wanted)? }
+    let styles = s.book.styles.counts()
     let steps = s.suggest(wanted)?
     let _ = s.reject(id)
-    if !s.record(steps) { return [] }
+    if !s.record(steps, styles)? { return [] }
     let written = s.written_last()
     s.follow_entries()
     written

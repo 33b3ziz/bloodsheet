@@ -28,6 +28,7 @@ fn plain_range(range: bloodsheet.model.CellRange) -> bloodsheet.model.CellRange 
 }
 
 fn Session.make(mut s: Session, edit: Edit, mut steps: Vec<Restore>) fails { BadEdit } {
+    if s.is_shared() { s.check_shareable(edit, s.book.sheets.len())? }
     let turn = s.turn_of(edit)
     s.make_only(edit, mut steps)?
     if turn is .Some(own) {
@@ -118,6 +119,7 @@ fn Session.make_only(mut s: Session, edit: Edit, mut steps: Vec<Restore>) fails 
         .Fill { sheet, source, target } => s.fill_cells(sheet, plain_range(source), plain_range(target), mut steps)?
         .MoveCells { sheet, source, target } => s.move_cells(sheet, plain_range(source), target, mut steps)?
         .PlaceChart { sheet, id, placement } => s.place_chart(sheet, id, placement, mut steps)?
+        .Internal => { fail BadEdit { reason: "restore sheet operations are internal" } }
         .RepinChart { sheet, repinning } => s.repin_chart(sheet, repinning, mut steps)?
         .ShiftCells { sheet, shift } => s.shift(sheet, shift, mut steps)?
         .MoveSheet { from, to } => {

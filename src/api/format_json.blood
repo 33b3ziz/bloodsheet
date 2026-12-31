@@ -34,7 +34,7 @@ fn Document.shown_styles(d: Document, place: u64, range: bloodsheet.model.CellRa
     shown
 }
 
-fn JsonWriter.look_source(mut json: JsonWriter, source: bloodsheet.edit.LookSource) {
+pub fn JsonWriter.look_source(mut json: JsonWriter, source: bloodsheet.edit.LookSource) {
     json.open('{')
     json.look(source.look, .LeftOut)
     if source.in_file is .Some(id) { json.key("source_xf"); json.whole(id) }

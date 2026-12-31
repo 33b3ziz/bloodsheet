@@ -135,6 +135,7 @@ fn free_header(columns: Vec<str>, place: u64, wanted: str) -> str {
 
 /// Writes `text` into the header of a table, whose column is called that from then on.
 fn Session.write_header(mut s: Session, sheet: u32, at: bloodsheet.model.CellRef, header: (u64, u64), text: str, style: Option<u32>, mut steps: Vec<Restore>) fails { BadEdit } {
+    if s.is_shared() { fail BadEdit { reason: HEADERS_ARE_FIXED } }
     let (place, column) = header
     if column >= s.book.tables[place].columns.len() { fail BadEdit { reason: "the table has no column for this header" } }
     let name = free_header(s.book.tables[place].columns, column, text)

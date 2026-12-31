@@ -1,0 +1,198 @@
+/// What tells whether two people opened the same workbook.
+namespace bloodsheet.live
+
+const FACETS: str = "xf-facets"
+const PATTERNS: str = "-pattern-fills"
+const DEFAULTS: str = "-style-defaults"
+const DOMAIN: str = "betteroffice-xlsx-yrs-v7-"
+/// What a workbook with codes of its own for built-in number formats is hashed under once more.
+const FORMATS_DOMAIN: str = "betteroffice-xlsx-yrs-v8-number-formats"
+const FIRST_OWN_FORMAT: u32 = 164
+/// The largest number JavaScript can tell from the next.
+pub const LARGEST_CLIENT: u64 = 9_007_199_254_740_991
+const CLIENT_BYTES: u64 = 8
+/// How much is put together before it is hashed.
+const HASHED_AT_ONCE: u64 = 65_536
+
+pub struct Fingerprint {
+    pub text: str
+    /// Who makes the shared document that everyone starts with.
+    pub client: u64
+}
+
+struct Hasher {
+    sha: std.crypto.Sha256 = std.crypto.Sha256.new()
+    waiting: Vec<u8> = []
+}
+
+fn Hasher.flush(mut h: Hasher) {
+    h.sha.update(h.waiting.view_of())
+    h.waiting.clear()
+}
+
+fn Hasher.make_room(mut h: Hasher) { if h.waiting.len() >= HASHED_AT_ONCE { h.flush() } }
+
+fn Hasher.byte(mut h: Hasher, byte: u8) { h.waiting.push(byte) }
+
+fn Hasher.whole(mut h: Hasher, number: u32) { h.waiting.push_u32_le(number) }
+
+fn Hasher.long(mut h: Hasher, number: u64) { h.waiting.push_u64_le(number) }
+
+fn Hasher.raw(mut h: Hasher, text: str) {
+    h.waiting.push_str(text)
+    h.make_room()
+}
+
+/// A text after its length.
+fn Hasher.text(mut h: Hasher, text: str) {
+    h.long(text.len())
+    h.raw(text)
+}
+
+fn Hasher.corner(mut h: Hasher, at: bloodsheet.model.CellRef) {
+    h.whole(at.row)
+    h.whole(at.col)
+    h.byte(if at.is_row_fixed { 1 } else { 0 })
+    h.byte(if at.is_col_fixed { 1 } else { 0 })
+}
+
+fn Hasher.value(mut h: Hasher, value: bloodsheet.model.Value, texts: Vec<str>) {
+    match value {
+        .Empty => h.byte(0)
+        .Number { value: number } => { h.byte(1); h.long(number.to_bits()) }
+        .Text { id } => { h.byte(2); h.text(texts[id.to_u64()]) }
+        .Bool { value: is_true } => { h.byte(3); h.byte(if is_true { 1 } else { 0 }) }
+        .Error { kind } => { h.byte(4); h.text(kind.text()) }
+    }
+}
+
+fn Hasher.sizes(mut h: Hasher, sizes: std.BTreeMap<u32, f64>) {
+    h.long(sizes.len())
+    for (at, size) in sizes.entries_cloned() {
+        h.whole(at)
+        h.long(size.to_bits())
+        h.make_room()
+    }
+}
+
+fn Hasher.cells(mut h: Hasher, sheet: bloodsheet.model.Sheet, book: bloodsheet.model.Workbook) {
+    let count: u64 = 0
+    for row in sheet.rows { count += row.cells.len() }
+    h.long(count)
+    for row in sheet.rows { for cell in row.cells {
+        h.whole(row.row)
+        h.whole(cell.col)
+        h.value(cell.value, book.texts)
+        if cell.formula is .Some(formula) { h.byte(1); h.text(book.formulas[formula.to_u64()]) } else { h.byte(0) }
+        if cell.style is .Some(style) { h.byte(1); h.whole(style) } else { h.byte(0) }
+        h.make_room()
+    } }
+}
+
+fn Hasher.pane(mut h: Hasher, pane: Option<bloodsheet.model.FrozenPane>) {
+    let .Some(own) = pane else {
+        h.byte(0)
+        return
+    }
+    h.byte(1)
+    h.whole(own.rows)
+    h.whole(own.cols)
+    h.corner(own.top_left)
+}
+
+/// Rows and columns with styles of their own, if any sheet has some.
+@derive(Copy)
+struct Defaults { has_cols: bool, has_rows: bool }
+
+fn Defaults.of(book: bloodsheet.model.Workbook) -> Defaults {
+    let found = Defaults { has_cols: false, has_rows: false }
+    for sheet in book.sheets {
+        if sheet.col_styles.len() > 0 { found.has_cols = true }
+        if sheet.row_styles.len() > 0 { found.has_rows = true }
+    }
+    found
+}
+
+fn Hasher.sheet(mut h: Hasher, sheet: bloodsheet.model.Sheet, book: bloodsheet.model.Workbook, defaults: Defaults) {
+    h.text(sheet.name)
+    h.cells(sheet, book)
+    h.long(sheet.merges.len())
+    for merge in sheet.merges {
+        h.corner(merge.start)
+        h.corner(merge.end)
+    }
+    h.sizes(sheet.col_widths)
+    h.sizes(sheet.row_heights)
+    h.pane(sheet.frozen)
+    h.text(links_json(sheet.hyperlinks))
+    h.text(charts_json(sheet.charts))
+    if defaults.has_cols { h.text(column_styles_json(sheet.col_styles)) }
+    if defaults.has_rows { h.text(row_styles_json(sheet.row_styles)) }
+}
+
+fn frame_json(book: bloodsheet.model.Workbook) -> str {
+    let json = bloodsheet.api.JsonWriter {}
+    json.open('[')
+    json.text(if book.date_system == .From1904 { "V1904" } else { "V1900" })
+    json.open('[')
+    for name in book.names { put_name(mut json, name) }
+    json.close(']')
+    json.open('[')
+    for i in 0..book.shared_texts { json.text(book.texts[i]) }
+    json.close(']')
+    put_styles(mut json, book.styles)
+    json.close(']')
+    json.text_of()
+}
+
+fn is_newer_line(line: Option<bloodsheet.model.Line>) -> bool {
+    let .Some(own) = line else { return false }
+    match own.style {
+        .Thin | .Medium | .Thick | .Dashed | .Dotted | .Double | .Hair => false
+        _ => true
+    }
+}
+
+/// Whether there are fills or lines that the first releases of the original didn't know.
+fn has_newer_looks(styles: bloodsheet.model.Styles) -> bool {
+    for fill in styles.fills { if fill is .Patterned { .. } { return true } }
+    for border in styles.borders { if is_newer_line(border.left) || is_newer_line(border.right) || is_newer_line(border.top) || is_newer_line(border.bottom) { return true } }
+    false
+}
+
+/// Whether the workbook has codes of its own for built-in number formats.
+fn redefines_formats(styles: bloodsheet.model.Styles) -> bool {
+    for format in styles.formats { if format.id > 0 && format.id < FIRST_OWN_FORMAT { return true } }
+    false
+}
+
+fn finished(tag: str, digest: [u8; 32]) -> Fingerprint {
+    let client: u64 = 0
+    for i in 0..CLIENT_BYTES { client = (client << 8) | digest[i].to_u64() }
+    client = client & LARGEST_CLIENT
+    Fingerprint { text: "$tag${hex_of(digest)}", client: if client == 0 { 1 } else { client } }
+}
+
+fn hex_of(digest: [u8; 32]) -> str {
+    let digits: Vec<u8> = []
+    for byte in digest { digits.push_hex(byte.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(digits.view_of())
+}
+
+/// The name shared documents have for `text`.
+fn digest_text(text: str) -> str { hex_of(std.crypto.sha256(text)) }
+
+/// The fingerprint of a workbook as it was read from its file.
+pub fn fingerprint(book: bloodsheet.model.Workbook) -> Fingerprint {
+    let defaults = Defaults.of(book)
+    let reading = "$FACETS${if has_newer_looks(book.styles) { PATTERNS } else { "" }}${if defaults.has_cols || defaults.has_rows { DEFAULTS } else { "" }}"
+    let h = Hasher {}
+    h.raw("$DOMAIN$reading")
+    if !book.has_full_precision { h.raw("fullPrecision=0") }
+    h.text(frame_json(book))
+    h.long(book.sheets.len())
+    for sheet in book.sheets { h.sheet(sheet, book, defaults) }
+    h.flush()
+    let own = finished("$reading:", h.sha.finish())
+    if redefines_formats(book.styles) { finished("$reading:", std.crypto.sha256("$FORMATS_DOMAIN${own.text}")) } else { own }
+}

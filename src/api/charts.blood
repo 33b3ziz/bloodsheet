@@ -116,10 +116,9 @@ fn small_or_zero(json: std.json.Value, key: str) -> f32 fails { BadRequest } { (
 fn Document.dragged_chart(d: Document, args: std.json.Value) -> (u32, bloodsheet.model.Chart) fails { BadRequest } {
     let sheet = whole_field(args, "sheet")?
     let id = text_field(args, "chart")?
-    try { (sheet, d.session.movable_chart(sheet, id, protection_field(args)?)?) } catch {
-        bloodsheet.edit.BadEdit { reason } => { fail refused_edit(reason) }
-        BadRequest { reason } => { fail BadRequest { reason } }
-    }
+    let protection = protection_field(args)?
+    d.check_protection(protection)?
+    try { (sheet, d.session.movable_chart(sheet, id, protection)?) } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_edit(reason) } }
 }
 
 fn Document.place_chart(mut d: Document, id: str, placement: bloodsheet.model.Placement, args: std.json.Value) -> str fails { BadRequest } {

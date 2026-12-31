@@ -1,0 +1,230 @@
+/// What a shared document is made of. Everything is kept in flat lists, so that a whole document
+/// can be copied before a change that may turn out to be wrong.
+namespace bloodsheet.share
+
+/// Stands for "nothing" where a place in a list is expected.
+pub const NONE: u32 = 0xffff_ffff
+
+/// The name of one change: who made it, by the place in `Doc.peers`, and which one of theirs it is.
+@derive(Copy, Eq)
+pub struct Id { peer: u32 = NONE, clock: u32 = 0 }
+
+@derive(Copy, Eq)
+enum Kind {
+    /// Nothing but a number of changes is left of this.
+    Gone
+    /// The content is gone, the place isn't.
+    Deleted
+    Values
+    Shared
+}
+
+/// Some changes that one client made after each other and that belong together.
+@derive(Copy)
+struct Block {
+    id: Id
+    len: u32
+    left: u32 = NONE
+    right: u32 = NONE
+    origin: Id = Id {}
+    right_origin: Id = Id {}
+    /// The shared list or map this is in.
+    parent: u32 = NONE
+    /// The place in a map, if it is in one.
+    slot: u32 = NONE
+    kind: Kind
+    is_deleted: bool = false
+    /// Whether undo still needs the content.
+    is_kept: bool = false
+    /// Where the values are, or which list or map this is.
+    at: u32 = 0
+    size: u32 = 0
+    redone: Id = Id {}
+}
+
+@derive(Copy, Eq)
+pub enum SharedKind {
+    Unknown
+    List
+    Map
+}
+
+/// A list or a map in the document.
+@derive(Copy)
+struct SharedType {
+    kind: SharedKind
+    start: u32 = NONE
+    len: u32 = 0
+    /// The block that put this into the document. The outermost ones have a name instead.
+    block: u32 = NONE
+    name_at: u32 = 0
+    name_size: u32 = 0
+    first_slot: u32 = NONE
+    last_slot: u32 = NONE
+}
+
+/// What a map holds for one key.
+@derive(Copy)
+struct Slot {
+    shared: u32
+    key_at: u32
+    key_size: u32
+    hash: u64
+    /// The newest block, which may be a deleted one.
+    head: u32 = NONE
+    next: u32 = NONE
+}
+
+struct Peer {
+    client: u64
+    /// The blocks in the order of their clocks, without gaps.
+    blocks: Vec<u32> = []
+}
+
+const FIRST_TABLE_SIZE: u64 = 64
+
+pub struct Doc {
+    pub client: u64
+    blocks: Vec<Block> = []
+    unused: Vec<u32> = []
+    shared: Vec<SharedType> = []
+    slots: Vec<Slot> = []
+    /// Where to look for the slot of a key: a power of two places, at least half of them empty.
+    table: Vec<u32> = []
+    peers: Vec<Peer> = []
+    peer_of: Map<u64, u32> = Map.new()
+    /// The texts of keys and names, and values the way updates store them.
+    pool: Vec<u8> = []
+    change: Change = Change {}
+    undo_steps: Vec<Step> = []
+    redo_steps: Vec<Step> = []
+    /// The outermost lists and maps whose changes can be taken back.
+    undoable: Vec<u32> = []
+    /// Whether nothing is kept of what others put into something that is gone here, even if undo
+    /// may bring that back.
+    pub drops_strays: bool = false
+}
+
+pub fn Doc.start(client: u64) -> Doc { Doc { client } }
+
+fn Doc.peer(mut d: Doc, client: u64) -> u32 {
+    if d.peer_of.get_cloned(client) is .Some(known) { return known }
+    let peer = d.peers.len().to_u32()
+    d.peers.push(Peer { client })
+    d.peer_of.insert(client, peer)
+    peer
+}
+
+/// How many changes of a client are known.
+fn Doc.clock_of(d: Doc, peer: u32) -> u32 {
+    let count = d.peers[peer.to_u64()].blocks.len()
+    if count == 0 { return 0 }
+    let last = d.blocks[d.peers[peer.to_u64()].blocks[count - 1].to_u64()]
+    last.id.clock + last.len
+}
+
+/// About how long the document is when it is written down, if a change takes `per_change` bytes
+/// apart from its values.
+pub fn Doc.size_at_most(d: Doc, per_change: u64) -> u64 { d.pool.len() + d.blocks.len() * per_change }
+
+/// Whether the only thing that was ever replaced is what the start itself replaces.
+pub fn Doc.is_as_started(d: Doc) -> bool {
+    let replaced: u64 = 0
+    for block in d.blocks { if block.is_deleted { replaced += 1 } }
+    replaced <= 1
+}
+
+fn Doc.block(d: Doc, at: u32) -> Block { d.blocks[at.to_u64()] }
+
+fn Block.last_id(b: Block) -> Id { Id { peer: b.id.peer, clock: b.id.clock + b.len - 1 } }
+
+fn Block.is_item(b: Block) -> bool { b.kind != .Gone }
+
+fn Block.counts(b: Block) -> bool { b.kind == .Values || b.kind == .Shared }
+
+/// The place of the block with `clock` among those of its client.
+fn Doc.place(d: Doc, id: Id) -> Option<u64> {
+    if id.peer == NONE { return .None }
+    let blocks = d.peers[id.peer.to_u64()].blocks.view_of()
+    let low: u64 = 0
+    let high = blocks.len()
+    while low < high {
+        let middle = (low + high) / 2
+        let block = d.blocks[blocks[middle].to_u64()]
+        if block.id.clock > id.clock {
+            high = middle
+        } else if block.id.clock + block.len <= id.clock {
+            low = middle + 1
+        } else {
+            return .Some(middle)
+        }
+    }
+    .None
+}
+
+/// The block with the change `id`, unless it is unknown or gone.
+fn Doc.item(d: Doc, id: Id) -> u32 {
+    let place = d.place(id) ?? return NONE
+    let at = d.peers[id.peer.to_u64()].blocks[place]
+    if d.block(at).is_item() { at } else { NONE }
+}
+
+fn Doc.add_block(mut d: Doc, block: Block) -> u32 {
+    let free = d.unused.pop() ?? NONE
+    if free != NONE {
+        d.blocks[free.to_u64()] = block
+        return free
+    }
+    d.blocks.push(block)
+    (d.blocks.len() - 1).to_u32()
+}
+
+/// Where in the pool the value number `index` of a block starts.
+fn Doc.value_at(d: Doc, block: Block, index: u32) -> u32 {
+    let at = block.at.to_u64()
+    for _ in 0..index { at = past_value(d.pool.view_of(), at) }
+    at.to_u32()
+}
+
+/// Cuts a block in two, and gives the second one, which starts after `offset` changes.
+fn Doc.split(mut d: Doc, at: u32, offset: u32) -> u32 {
+    let block = d.block(at)
+    let place = d.place(block.id) ?? return at
+    let rest = Block {
+        id: Id { peer: block.id.peer, clock: block.id.clock + offset }
+        len: block.len - offset
+        left: at
+        origin: Id { peer: block.id.peer, clock: block.id.clock + offset - 1 }
+        redone: if block.redone.peer == NONE { block.redone } else { Id { peer: block.redone.peer, clock: block.redone.clock + offset } }
+        ..block
+    }
+    let first_size = block.size
+    if block.kind == .Values {
+        rest.at = d.value_at(block, offset)
+        first_size = rest.at - block.at
+        rest.size = block.size - first_size
+    }
+    let added = d.add_block(rest)
+    if block.right != NONE { d.blocks[block.right.to_u64()].left = added }
+    if block.right == NONE && block.slot != NONE { d.slots[block.slot.to_u64()].head = added }
+    d.blocks[at.to_u64()].len = offset
+    d.blocks[at.to_u64()].size = first_size
+    d.blocks[at.to_u64()].right = added
+    d.peers[block.id.peer.to_u64()].blocks.insert(place + 1, added) ?? return added
+    added
+}
+
+/// The block that starts with the change `id`, cut out of a longer one if needed.
+fn Doc.item_from(mut d: Doc, id: Id) -> u32 {
+    let at = d.item(id)
+    if at == NONE || d.block(at).id.clock == id.clock { return at }
+    d.split(at, id.clock - d.block(at).id.clock)
+}
+
+/// The block that ends with the change `id`, cut out of a longer one if needed.
+fn Doc.item_up_to(mut d: Doc, id: Id) -> u32 {
+    let at = d.item(id)
+    if at == NONE || d.block(at).last_id() == id { return at }
+    let _ = d.split(at, id.clock + 1 - d.block(at).id.clock)
+    at
+}

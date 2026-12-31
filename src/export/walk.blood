@@ -97,7 +97,7 @@ pub struct ExportRequest {
     pub markdown: Option<MarkdownLimits> = .None
 }
 
-pub fn identity_of(book: bloodsheet.model.Workbook, index: u64) -> SheetIdentity { SheetIdentity { id: "sheet:$index", index: index.to_u32(), name: book.sheets[index].name.clone() } }
+pub fn identity_of(book: bloodsheet.model.Workbook, index: u64) -> SheetIdentity { SheetIdentity { id: book.sheet_key(index.to_u32()), index: index.to_u32(), name: book.sheets[index].name.clone() } }
 
 fn cell_set(places: Vec<bloodsheet.calc.CellPlace>) -> std.Set<(u32, u32, u32)> {
     let all: std.Set<(u32, u32, u32)> = std.Set.new()

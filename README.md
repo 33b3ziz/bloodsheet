@@ -30,8 +30,8 @@ their formulas, changes cells and how they look, and saves them.
 | Exports as structured data and as Markdown | done, checked against the original |
 | Recovery checkpoints, copies of open workbooks, numbers and dates of other countries | done, checked against the original |
 | Fonts of font packs | done, all of the original's packs come out byte for byte |
-| Working together on one sheet | not started |
-| WebAssembly build with the original's JavaScript calls | works, checked with the original's own tests; working together is missing |
+| Working together on one workbook, over updates that Yjs and the original understand | done, every byte checked against the original |
+| WebAssembly build with the original's JavaScript calls | works, checked with the original's own tests |
 | The JavaScript package around it | not started |
 
 ## Building
@@ -50,6 +50,8 @@ blood test src/proposal_tests.blood
 blood test src/request_tests.blood
 blood test src/checkpoint_tests.blood
 blood test src/font_tests.blood
+blood test src/share_tests.blood
+blood test src/together_tests.blood
 blood build src/main.blood -o build/bloodsheet --release
 
 # For browsers and Node, next to web/engine.js. This takes a clang that knows wasm32, and wasm-ld.
@@ -102,6 +104,11 @@ node parity/random-rules.mjs /tmp/rules 1 100 && node parity/drawings.mjs build/
 node parity/random-charts.mjs /tmp/charts 1 100 && node parity/drawings.mjs build/bloodsheet 1 3 /tmp/charts/*.xlsx
 node parity/named-shapes.mjs build/bloodsheet /tmp/shapes rightArrow star5 cloudCallout
 
+# Several people at once: random changes and updates, answers and bytes compared. GENERATED is the
+# folder with the original's WebAssembly bindings, as its own build makes them.
+cp web/engine.js build/bloodsheet.wasm /tmp/ours
+GENERATED=THEIRS WASM=bloodsheet.wasm node parity/shared.mjs /tmp/ours 1 25 /tmp/books/*.xlsx
+
 # How long both take
 node parity/speed.mjs build/bloodsheet /tmp/speed 20000
 ```
@@ -115,6 +122,8 @@ node parity/speed.mjs build/bloodsheet /tmp/speed 20000
 - Places past 4,294,967,295 are out of reach here. The original starts over at 0 there, so that
   `INDEX(A1:C3,4294967297,1)` gives it the first row.
 - RAND and the like draw other numbers.
+- Shared workbooks don't collect one more unused style in the shared document each time a plain cell
+  is read, as they do in the original. Everyone still sees the same.
 - Conditional formats with TODAY are drawn from the start, not only after the first change.
 - Formulas keep the spaces and quotes people typed when their references move. The original writes
   them anew.

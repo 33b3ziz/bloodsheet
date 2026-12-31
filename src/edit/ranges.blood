@@ -19,8 +19,8 @@ fn Session.set_filter(mut s: Session, sheet: u32, range: Option<bloodsheet.model
         check_range(own)?
         check_filter_range(own, previous)?
         for table in s.book.tables { if table.sheet == sheet && table.range.overlaps(own) { fail BadEdit { reason: "The auto filter range overlaps a table. Choose a range outside tables; table filters belong to the table part." } } }
-        let formula = "'${s.book.sheets[place].name.replace("'", "''")}'!${fixed(own.start).a1()}:${fixed(own.end).a1()}"
-        s.set_name(FILTER_NAME, formula, .Some(sheet), .Some(true), mut steps)?
+        let name = filter_name(s.book.sheets[place].name, sheet, own)
+        s.set_name(name.name, name.formula, name.sheet, .Some(true), mut steps)?
     } else if s.place_of_name(FILTER_NAME, .Some(sheet))? is .Some(at) {
         steps.push(.Names { names: s.book.names.clone() })
         let _ = bloodsheet.model.take_out(mut s.book.names, at)
@@ -32,9 +32,15 @@ fn Session.set_filter(mut s: Session, sheet: u32, range: Option<bloodsheet.model
     s.book.sheets[own_place].auto_filter = .Some(filter)
 }
 
+/// The hidden name that says where the filter of a sheet is.
+pub fn filter_name(sheet_name: str, sheet: u32, range: bloodsheet.model.CellRange) -> bloodsheet.model.DefinedName {
+    let formula = "'${sheet_name.replace("'", "''")}'!${fixed(range.start).a1()}:${fixed(range.end).a1()}"
+    bloodsheet.model.DefinedName { name: FILTER_NAME, formula, sheet: .Some(sheet), is_hidden: true }
+}
+
 fn fixed(at: bloodsheet.model.CellRef) -> bloodsheet.model.CellRef { bloodsheet.model.CellRef { row: at.row, col: at.col, is_row_fixed: true, is_col_fixed: true } }
 
-fn check_filter_range(range: bloodsheet.model.CellRange, previous: Option<bloodsheet.model.AutoFilter>) fails { BadEdit } {
+pub fn check_filter_range(range: bloodsheet.model.CellRange, previous: Option<bloodsheet.model.AutoFilter>) fails { BadEdit } {
     let .Some(filter) = previous else { return }
     let is_kept = range.start.col == filter.range.start.col || (filter.filtered.len() == 0 && !filter.is_sorted)
     for column in filter.filtered { if column is .Some(own) && own > range.end.col - range.start.col { is_kept = false } }
@@ -49,6 +55,8 @@ pub struct RuleLook {
     pub is_bold: Option<bool> = .None
     pub is_italic: Option<bool> = .None
 }
+
+pub fn RuleLook.change(look: RuleLook) -> bloodsheet.model.StyleChange { bloodsheet.model.StyleChange { text_color: look.text_color, fill: look.fill, is_bold: look.is_bold, is_italic: look.is_italic } }
 
 /// A new rule about how cells look.
 pub struct NewRule {
@@ -85,14 +93,23 @@ fn NewRule.checked_formulas(rule: NewRule) -> Vec<str> fails { BadEdit } {
     formulas
 }
 
+const NOT_AS_KEPT: str = "conditional format formulas are not in stored form"
+
+/// Makes sure that a rule is as it is kept.
+pub fn NewRule.check_shared(rule: NewRule) fails { BadEdit } {
+    check_range(rule.range)?
+    if rule.checked_formulas()? != rule.formulas { fail BadEdit { reason: NOT_AS_KEPT } }
+}
+
 fn Session.add_rule(mut s: Session, sheet: u32, rule: NewRule, mut steps: Vec<Restore>) fails { BadEdit } {
     let formulas = rule.checked_formulas()?
+    if s.is_shared() && formulas.any({ formula => formula.starts_with("=") }) { fail BadEdit { reason: NOT_AS_KEPT } }
     check_range(rule.range)?
     let place = s.frame(sheet, mut steps)?
     let id: u32 = 0
     let priority: u32 = 0
     for format in s.book.sheets[place].conditional_formats { for known in format.rules { id = std.num.max(id, known.id); priority = std.num.max(priority, known.priority) } }
-    s.book.styles.changes.push(bloodsheet.model.StyleChange { text_color: rule.look.text_color, fill: rule.look.fill, is_bold: rule.look.is_bold, is_italic: rule.look.is_italic })
+    s.book.styles.changes.push(rule.look.change())
     let change = s.book.styles.changes.len().to_u32() - 1
     let own = bloodsheet.model.ConditionalRule { id: id + 1, kind: rule.kind.clone(), operator: rule.operator.clone(), formulas, priority: priority + 1, change: .Some(change), source: "", given_text_color: rule.given_text_color.clone(), given_fill: rule.given_fill.clone() }
     let ranges = plain_range(rule.range).a1()
@@ -102,20 +119,20 @@ fn Session.add_rule(mut s: Session, sheet: u32, rule: NewRule, mut steps: Vec<Re
     s.book.sheets[place].conditional_formats.push(bloodsheet.model.ConditionalFormat { ranges, rules: [own] })
 }
 
-fn Session.remove_rule(mut s: Session, sheet: u32, id: u32, mut steps: Vec<Restore>) fails { BadEdit } {
+fn Session.remove_rule(mut s: Session, sheet: u32, id: str, mut steps: Vec<Restore>) fails { BadEdit } {
     let place = s.frame(sheet, mut steps)?
     let is_found = false
     let formats: Vec<bloodsheet.model.ConditionalFormat> = []
     for format in s.book.sheets[place].conditional_formats {
         let kept: Vec<bloodsheet.model.ConditionalRule> = []
         for rule in format.rules {
-            if rule.id != id { kept.push(rule.clone()); continue }
+            if rule.name() != id { kept.push(rule.clone()); continue }
             is_found = true
-            if rule.kind != "cellIs" && rule.kind != "expression" { fail BadEdit { reason: "conditional format cf$id of type ${rule.kind} is not editable" } }
+            if !rule.is_editable() { fail BadEdit { reason: "conditional format $id of type ${rule.kind} is not editable" } }
         }
         if kept.len() > 0 { formats.push(bloodsheet.model.ConditionalFormat { rules: kept, ..format.clone() }) }
     }
-    if !is_found { fail BadEdit { reason: "conditional format cf$id not found" } }
+    if !is_found { fail BadEdit { reason: "conditional format $id not found" } }
     s.book.sheets[place].conditional_formats = formats
 }
 

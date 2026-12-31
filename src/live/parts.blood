@@ -1,0 +1,252 @@
+/// The other parts of a shared sheet: its filter, its panes, its charts, its sizes and its cells.
+namespace bloodsheet.live
+
+/// The filter of a sheet. One that nobody can have put there is a change to the file itself.
+pub fn Replica.filter(r: Replica, key: str) -> Option<bloodsheet.model.AutoFilter> fails { BadShare } {
+    let first = r.base_sheet(key).auto_filter
+    match r.doc.get(r.map_of(key), FILTER) {
+        .Nothing => first
+        .Value(.Text(json)) => {
+            let own = try { bloodsheet.api.read_shared_filter(json)? } catch { bloodsheet.api.BadRequest { reason, .. } => { fail bad_state("sheet auto filter is invalid: $reason") } }
+            if json != filter_json(first) { check_filter(own, first)? }
+            own
+        }
+        _ => fail bad_state("sheet auto filter is not a string")
+    }
+}
+
+/// The filter the file has for a sheet.
+pub fn Replica.first_filter(r: Replica, sheet: u32) -> Option<bloodsheet.model.AutoFilter> { r.base_sheet(r.keys[sheet.to_u64()]).auto_filter }
+
+fn check_filter(own: Option<bloodsheet.model.AutoFilter>, first: Option<bloodsheet.model.AutoFilter>) fails { BadShare } {
+    let foreign = BadShare { kind: .Structure, reason: STRUCTURE_CHANGED }
+    if first is .Some(source) && source.count > 1 { fail foreign }
+    let .Some(filter) = own else { return }
+    let is_moved = if first is .Some(source) { source.source == filter.source && source.count == filter.count && source.filtered == filter.filtered && source.is_sorted == filter.is_sorted } else { false }
+    let is_bare = filter.source == "" && filter.count == 1 && filter.filtered.len() == 0 && !filter.is_sorted
+    if (!is_moved && !is_bare) || is_anchored(filter.range) || filter.range.end.row >= bloodsheet.model.MAX_ROWS || filter.range.end.col >= bloodsheet.model.MAX_COLS { fail foreign }
+    try { bloodsheet.edit.check_filter_range(filter.range, if is_moved { first } else { .None })? } catch { bloodsheet.edit.BadEdit { .. } => { fail foreign } }
+}
+
+fn Replica.write_filter(mut r: Replica, key: str, filter: Option<bloodsheet.model.AutoFilter>) fails { BadShare } {
+    let own = filter.clone()
+    if own is .Some(known) {
+        let start = bloodsheet.model.CellRef { row: known.range.start.row, col: known.range.start.col }
+        let end = bloodsheet.model.CellRef { row: known.range.end.row, col: known.range.end.col }
+        own = .Some(bloodsheet.model.AutoFilter { range: bloodsheet.model.CellRange { start, end }, ..known.clone() })
+    }
+    if r.filter(key)? != own { r.doc.set_new(r.map_of(key), FILTER, .Text(filter_json(own))) }
+}
+
+const PANE_FIELDS: u64 = 6
+
+pub fn Replica.pane(r: Replica, key: str) -> Option<bloodsheet.model.FrozenPane> fails { BadShare } {
+    let own = match r.doc.get(r.map_of(key), FROZEN) {
+        .Nothing => return r.base_sheet(key).frozen
+        .Value(.Null) => return .None
+        .Value(.List(items)) => items
+        _ => fail bad_state("sheet freeze pane is not an array")
+    }
+    if own.len() != PANE_FIELDS { fail bad_state("sheet freeze pane must contain six values") }
+    let top_left = bloodsheet.model.CellRef {
+        row: whole_in(own[2], "freeze pane top row")?, col: whole_in(own[3], "freeze pane left column")?
+        is_row_fixed: flag_in(own[4], "freeze pane absolute row")?, is_col_fixed: flag_in(own[5], "freeze pane absolute column")?
+    }
+    let pane = bloodsheet.model.FrozenPane { rows: whole_in(own[0], "frozen row count")?, cols: whole_in(own[1], "frozen column count")?, top_left }
+    if pane.rows > bloodsheet.model.MAX_ROWS || pane.cols > bloodsheet.model.MAX_COLS || top_left.row >= bloodsheet.model.MAX_ROWS || top_left.col >= bloodsheet.model.MAX_COLS { fail bad_state("sheet freeze pane is out of bounds") }
+    .Some(pane)
+}
+
+/// The charts of a sheet. Only where they are can have changed.
+pub fn Replica.charts(r: Replica, key: str) -> Vec<bloodsheet.model.Chart> fails { BadShare } {
+    let charts = r.base_sheet(key).charts
+    let json = match r.doc.get(r.map_of(key), CHARTS) {
+        .Nothing => return charts
+        .Value(.Text(text)) => text
+        _ => fail bad_state("sheet charts are not a string")
+    }
+    let places = try { bloodsheet.api.read_shared_places(json)? } catch { bloodsheet.api.BadRequest { reason, .. } => { fail bad_state("sheet charts are invalid: $reason") } }
+    let other = BadShare { kind: .Structure, reason: STRUCTURE_CHANGED }
+    if places.len() != charts.len() { fail other }
+    for i in 0..charts.len() {
+        if places[i] == charts[i].placement { continue }
+        if !places[i].is_held_like(charts[i].placement) { fail other }
+        try { places[i].check_measures()? } catch { bloodsheet.edit.BadEdit { reason } => { fail bad_state("remote update repins ${charts[i].part}: $reason") } }
+        charts[i].placement = places[i]
+    }
+    if charts_json(charts) != json { fail other }
+    charts
+}
+
+/// The charts of all sheets. Where several show the same one, it is where the first has it.
+pub fn Replica.all_charts(r: Replica) -> Vec<Vec<bloodsheet.model.Chart>> fails { BadShare } {
+    let all: Vec<Vec<bloodsheet.model.Chart>> = []
+    let places: std.Map<str, bloodsheet.model.Placement> = std.Map.new()
+    for key in r.keys {
+        let charts = r.charts(key)?
+        for i in 0..charts.len() {
+            let id = charts[i].id()
+            if places.get_cloned(id) is .Some(known) { charts[i].placement = known } else { let _ = places.put(id, charts[i].placement) }
+        }
+        all.push(charts)
+    }
+    all
+}
+
+/// Tells the document where the charts of a sheet are now.
+fn Replica.write_charts(mut r: Replica, key: str, now: Vec<bloodsheet.model.Chart>) fails { BadShare } {
+    if r.sharing == .Alone { r.doc.set_new(r.map_of(key), CHARTS, .Text(charts_json(now))); return }
+    let charts = r.charts(key)?
+    for i in 0..charts.len() { for own in now { if own.id() == charts[i].id() { charts[i].placement = own.placement } } }
+    r.doc.set_new(r.map_of(key), CHARTS, .Text(charts_json(charts)))
+}
+
+/// What the document calls a sheet, which others may do as well.
+fn Replica.stored_name(r: Replica, key: str) -> str fails { BadShare } { r.text_at(r.map_of(key), NAME) ?? fail bad_state("sheet is missing its name") }
+
+const LONGEST_SHEET_NAME: u64 = 31
+
+/// The names of the sheets. Where several have the same one, the first keeps it.
+pub fn Replica.sheet_names(r: Replica) -> Vec<str> fails { BadShare } {
+    let names: Vec<str> = []
+    for key in r.keys { names.push(r.stored_name(key)?) }
+    unlike_each_other(mut names)
+    names
+}
+
+fn unlike_each_other(mut names: Vec<str>) {
+    let taken: std.Set<str> = std.Set.new()
+    let doubles: Vec<u64> = []
+    for i in 0..names.len() {
+        let lower = names[i].lower()
+        if taken.contains(lower) { doubles.push(i) } else { taken.insert(lower) }
+    }
+    for i in doubles {
+        let number: u64 = 2
+        let name = numbered(names[i], number)
+        while taken.contains(name.lower()) {
+            number += 1
+            name = numbered(names[i], number)
+        }
+        taken.insert(name.lower())
+        names[i] = name
+    }
+}
+
+fn numbered(name: str, number: u64) -> str {
+    let ending = " ($number)"
+    let start = ""
+    let count: u64 = 0
+    for letter in name.chars() {
+        if count + ending.len() >= LONGEST_SHEET_NAME { break }
+        std.text.push_char(mut start, letter)
+        count += 1
+    }
+    "$start$ending"
+}
+
+fn number_in(key: str, limit: u32, what: str) -> u32 fails { BadShare } {
+    let number = bloodsheet.read.whole_number(key) ?? fail bad_state("invalid numeric key $key")
+    if "$number" != key { fail bad_state("noncanonical numeric key $key") }
+    if number >= limit { fail bad_state("$what key $key is out of bounds") }
+    number
+}
+
+/// Which row or column an entry about sizes is for.
+fn size_place(key: str, axis: Axis) -> u32 fails { BadShare } { number_in(key, axis.limit(), axis.what())? }
+
+@derive(Copy, Eq)
+pub enum Axis {
+    Rows
+    Cols
+}
+
+fn Axis.limit(axis: Axis) -> u32 { if axis == .Rows { bloodsheet.model.MAX_ROWS } else { bloodsheet.model.MAX_COLS } }
+
+fn Axis.what(axis: Axis) -> str { if axis == .Rows { "row height" } else { "column width" } }
+
+fn Axis.map_name(axis: Axis) -> str { if axis == .Rows { ROW_HEIGHTS } else { COL_WIDTHS } }
+
+/// The size of a row or column, if it has one.
+fn Replica.size(r: Replica, map: u32, key: str, axis: Axis) -> Option<f64> fails { BadShare } {
+    match r.doc.get(map, key) {
+        .Nothing => .None
+        .Value(.Number(size)) => if size.is_finite() { .Some(size) } else { fail bad_state("nonfinite ${axis.what()} at $key") }
+        _ => fail bad_state("invalid numeric value at $key")
+    }
+}
+
+/// The row and column of an entry about a cell.
+fn cell_in(key: str) -> (u32, u32) fails { BadShare } {
+    let split = key.find(":") ?? fail bad_state("invalid cell key $key")
+    let row = bloodsheet.read.whole_number(key[0..split]) ?? fail bad_state("invalid cell row in $key")
+    let col = bloodsheet.read.whole_number(key[split + 1..]) ?? fail bad_state("invalid cell column in $key")
+    if cell_key(row, col) != key { fail bad_state("noncanonical cell key $key") }
+    if row >= bloodsheet.model.MAX_ROWS || col >= bloodsheet.model.MAX_COLS { fail bad_state("cell key $key is out of bounds") }
+    (row, col)
+}
+
+/// What a cell holds, with its texts still in it.
+pub struct SharedContent {
+    pub formula: Option<str>
+    pub value: SharedValue
+}
+
+pub enum SharedValue {
+    Empty
+    Number(f64)
+    Text(str)
+    Bool(bool)
+    Error(bloodsheet.model.ErrorKind)
+}
+
+fn kind_in(items: Vec<bloodsheet.share.Any>, what: str) -> i64 fails { BadShare } {
+    if items.len() == 0 { fail bad_state("$what is empty") }
+    if items[0] is .Whole(kind) { kind } else { fail bad_state("$what kind is not an integer") }
+}
+
+fn value_in(value: bloodsheet.share.Any) -> SharedValue fails { BadShare } {
+    let .List(items) = value else { fail bad_state("cell value is not an array") }
+    let kind = kind_in(items, "cell value")?
+    if kind == 0 && items.len() == 1 { return .Empty }
+    if kind < 0 || kind > 4 { fail bad_state("unsupported cell value kind $kind") }
+    if items.len() != 2 || kind == 0 { fail bad_state("cell value has the wrong payload length") }
+    match (kind, items[1].clone()) {
+        (1, .Number(number)) => if number.is_finite() { .Number(number) } else { fail bad_state("numeric cell has a non-number value") }
+        (2, .Text(text)) => .Text(text)
+        (3, .Flag(is_true)) => .Bool(is_true)
+        (4, .Text(text)) => .Error(bloodsheet.model.ErrorKind.parse(text) ?? fail bad_state("unsupported cell error $text"))
+        (1, _) => fail bad_state("numeric cell has a non-number value")
+        (2, _) => fail bad_state("text cell has a non-string value")
+        (3, _) => fail bad_state("boolean cell has a non-boolean value")
+        _ => fail bad_state("error cell has a non-string value")
+    }
+}
+
+fn Replica.content(r: Replica, map: u32, key: str) -> Option<SharedContent> fails { BadShare } {
+    let value = match r.doc.get(map, key) {
+        .Nothing => return .None
+        .Value(own) => own
+        .Nested(_) => fail bad_state("cell content $key is not an atomic value")
+    }
+    let .List(items) = value else { fail bad_state("cell content is not an array") }
+    let kind = kind_in(items, "cell content")?
+    if kind != 0 && kind != 1 { fail bad_state("unsupported cell content kind $kind") }
+    if items.len() != (if kind == 0 { 2 } else { 3 }) { fail bad_state("cell content has the wrong payload length") }
+    if kind == 0 {
+        let own = value_in(items[1])?
+        if own is .Empty { fail bad_state("empty literal cell content must be omitted") }
+        return .Some(SharedContent { formula: .None, value: own })
+    }
+    let .Text(formula) = items[1] else { fail bad_state("formula cell content is missing formula text") }
+    .Some(SharedContent { formula: .Some(formula.clone()), value: value_in(items[2])? })
+}
+
+/// The style of a cell, which has to be one of the known ones.
+fn Replica.style_at(r: Replica, map: u32, key: str) -> Option<u32> fails { BadShare } {
+    match r.doc.get(map, key) {
+        .Nothing => .None
+        .Value(.Text(look)) => .Some(r.style_places.get_cloned(look) ?? fail bad_state("cell style $key references an unknown format"))
+        _ => fail bad_state("cell style $key is not a string")
+    }
+}

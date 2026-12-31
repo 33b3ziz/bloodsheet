@@ -1,0 +1,68 @@
+/// Tells whoever wants to know what became of the shared document.
+namespace bloodsheet.live
+
+const MOST_EVENTS: u64 = 4_097
+/// Neither an update nor the whole document may be larger.
+pub const LARGEST_SHARE: u64 = 67_108_864
+const LARGEST_NEWS: u64 = LARGEST_SHARE * 2 + MOST_EVENTS
+
+/// Where a change came from.
+@derive(Copy, Eq)
+pub enum Origin {
+    Here
+    Elsewhere
+    /// All of the document came from elsewhere, and is passed on from here.
+    Everything
+}
+
+/// Keeps what others don't have if they know as much as is `known`.
+fn Replica.tell(mut r: Replica, known: Vec<bloodsheet.share.Known>, origin: Origin) {
+    let .Some(news) = r.news else { return }
+    if news.is_over { return }
+    let event: Vec<u8> = [if origin == .Elsewhere { 1 } else { 0 }]
+    let update = r.doc.write_since(known)
+    if bloodsheet.share.is_no_change(update) { return }
+    event.push_bytes(update)
+    if news.events.len() >= MOST_EVENTS || news.size + event.len() > LARGEST_NEWS {
+        r.news = .Some(News { is_over: true })
+        return
+    }
+    let more = news.clone()
+    more.size += event.len()
+    more.events.push(event)
+    r.news = .Some(more)
+}
+
+/// Tells what is different from `before`.
+pub fn Replica.tell_since(mut r: Replica, before: Replica, origin: Origin) { r.tell(if origin == .Everything { [] } else { before.doc.known() }, origin) }
+
+pub fn Replica.start_news(mut r: Replica) { if r.news is .None { r.news = .Some(News {}) } }
+
+pub fn Replica.stop_news(mut r: Replica) { r.news = .None }
+
+pub fn Replica.has_listener(r: Replica) -> bool { r.news is .Some(_) }
+
+/// The oldest thing that wasn't told yet, or nothing.
+pub fn Replica.next_news(mut r: Replica) -> Vec<u8> fails { BadShare } {
+    let .Some(news) = r.news else { return [] }
+    if news.is_over {
+        r.news = .Some(News {})
+        fail BadShare { kind: .TooLarge, reason: "xlsx update observation queue exceeded its limit" }
+    }
+    if news.events.len() == 0 { return [] }
+    let rest = news.clone()
+    let event = rest.events.remove(0) ?? return []
+    rest.size -= event.len()
+    r.news = .Some(rest)
+    event
+}
+
+/// How much is known here, for others to work out what is missing.
+pub fn Replica.known(r: Replica) -> Vec<u8> { bloodsheet.share.write_known(r.doc.known()) }
+
+pub fn Replica.everything(r: Replica) -> Vec<u8> { r.doc.write() }
+
+/// What someone who knows as much as `known` says is missing.
+pub fn Replica.missing_from(r: Replica, known: [u8]) -> Vec<u8> fails { BadShare } {
+    try { r.doc.write_since(bloodsheet.share.read_known(known)?) } catch { bloodsheet.share.BadUpdate { reason } => { fail BadShare { kind: .Update, reason: "invalid Yrs v1 state vector: $reason" } } }
+}

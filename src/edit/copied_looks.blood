@@ -99,4 +99,7 @@ fn sourced_style(mut styles: bloodsheet.model.Styles, look: bloodsheet.model.Loo
     .Some(style_like(mut styles, look))
 }
 
+/// The style that someone else's cells have, for cells that say themselves how they look.
+pub fn shared_style(mut styles: bloodsheet.model.Styles, source: LookSource) -> u32 { sourced_style(mut styles, source.look, source, .None) ?? 0 }
+
 fn has_style(styles: bloodsheet.model.Styles, style: Option<u32>) -> bool { style is .None || styles.style(style) is .Some(_) }

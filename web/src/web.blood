@@ -78,6 +78,25 @@ pub fn open(file: [u8], how: u32, about: [u8], now: f64, chance: u32) -> u64 nee
     std.hot.box_new(document)
 }
 
+/// Opens a workbook that others work on too, where whoever works here is known as `client`. Otherwise like `open`.
+@export("bloodsheet_open_shared")
+pub fn open_shared(file: [u8], id: [u8], client: f64, now: f64, chance: u32) -> u64 needs { Page } {
+    let opened: Option<bloodsheet.api.Document> = try {
+        .Some(bloodsheet.api.Document.open_shared(file.to_vec(), client.to_u64(), std.text.from_utf8_lossy(id), bloodsheet.api.Moment { now, chance: .Some(chance) })?)
+    } catch {
+        bloodsheet.read.BadWorkbook { reason } => {
+            tell(.Refusal, reason)
+            .None
+        }
+        bloodsheet.api.BadRequest { reason } => {
+            tell(.Refusal, reason)
+            .None
+        }
+    }
+    let .Some(document) = opened else { return 0 }
+    std.hot.box_new(document)
+}
+
 /// Opens a copy that `recoveryCheckpoint` made at `place`, like `open`.
 @export("bloodsheet_restore")
 pub fn restore(checkpoint: [u8], place: u64) -> u64 needs { Page } {
@@ -91,9 +110,9 @@ pub fn restore(checkpoint: [u8], place: u64) -> u64 needs { Page } {
 @export("bloodsheet_close")
 pub fn close(document: u64) { let _ = std.hot.try_box_drop<bloodsheet.api.Document>(document) }
 
-/// Answers a call to a workbook. `call` holds its name and its arguments.
+/// Answers a call to a workbook. `call` holds its name and its arguments, apart from the bytes in `attached`.
 @export("bloodsheet_call")
-pub fn call(document: u64, call: [u8], now: f64, chance: u32) needs { Page } {
+pub fn call(document: u64, call: [u8], attached: [u8], now: f64, chance: u32) needs { Page } {
     let texts = texts_in(call)
     let name = texts.remove(0) ?? ""
     let own = bloodsheet.api.Call { name, args: texts }
@@ -106,6 +125,8 @@ pub fn call(document: u64, call: [u8], now: f64, chance: u32) needs { Page } {
             "saveBytes" => Page.give(Answer.Bytes.number(), book.saved()?.view_of())
             "recoveryCheckpoint" => Page.give(Answer.Bytes.number(), book.checkpoint_for(own)?.view_of())
             "mediaBytes" => Page.give(Answer.Bytes.number(), book.media(own.args[0])?.view_of())
+            "applyUpdateJson" => tell(.Text, book.apply_update(attached, bloodsheet.api.Moment { now, chance: .Some(chance) })?)
+            name if bloodsheet.api.is_about_sharing(name) => Page.give(Answer.Bytes.number(), book.share(name, attached)?.view_of())
             _ => { provide { PageWatch } { tell(.Text, book.timed_call(own, bloodsheet.api.Moment { now, chance: .Some(chance) })?) } }
         }
     } catch { bloodsheet.api.BadRequest { reason } => tell(.Refusal, reason) }

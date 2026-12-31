@@ -35,6 +35,7 @@ struct Staged {
 
 fn Document.validate_edits(mut d: Document, request: std.json.Value) -> str fails { BadRequest } {
     let own = read_batch(request, true)?
+    d.check_protection(own.protection)?
     if own.now is .Some(_) { d.session.calculation.now = own.now }
     try {
         d.check_batch(own)?
@@ -49,6 +50,7 @@ fn Document.validate_edits(mut d: Document, request: std.json.Value) -> str fail
 
 fn Document.apply_batch(mut d: Document, request: std.json.Value) -> str fails { BadRequest } {
     let own = read_batch(request, d.context is .None)?
+    d.check_protection(own.protection)?
     if own.now is .Some(_) { d.session.calculation.now = own.now }
     try {
         d.check_batch(own)?
@@ -57,6 +59,9 @@ fn Document.apply_batch(mut d: Document, request: std.json.Value) -> str fails {
         d.receipt(own, outcome, base)
     } catch { Refusal { code, reason, target, step, rival } => d.refused(Refusal { code, reason, target, step, rival }) }
 }
+
+/// How a refusal ends that is about merged cells of a shared workbook.
+const TOO_MANY_MERGES: str = "too many sheet merge edits"
 
 fn is_name_step(step: BatchStep) -> bool { step.operation is .SetName { .. } | .RemoveName { .. } }
 
@@ -148,7 +153,7 @@ fn Document.make_batch(mut d: Document, request: BatchRequest) -> BatchOutcome f
         return outcome
     }
     for sheet in d.session.sheets_with_other_formulas(staged.batch) { outcome.sheets.insert(sheet, true) }
-    d.session.keep_batch(staged.batch, if request.is_recorded { .Undoable } else { .Lasting }, outcome.written, staged.is_far)
+    try { d.session.keep_batch(staged.batch, if request.is_recorded { .Undoable } else { .Lasting }, outcome.written, staged.is_far)? } catch { bloodsheet.edit.BadEdit { reason } => { fail refuse(if reason.ends_with(TOO_MANY_MERGES) { "limit-exceeded" } else { "unsupported" }, reason) } }
     outcome
 }
 
@@ -227,26 +232,26 @@ fn Document.receipt(mut d: Document, request: BatchRequest, move outcome: BatchO
         json.key("stepIndex"); json.whole(i.to_u32())
         json.key("changed"); json.flag(own.is_changed)
         json.key("target"); json.target(own.target)
-        json.key("changedCells"); json.all_places(own.cells)
+        json.key("changedCells"); json.all_places(d.session.book, own.cells)
         if own.stats is .Some(stats) { json.key("replace"); json.replace_stats(stats) }
         json.close('}')
     }
     json.close(']')
-    json.key("changedSheets"); json.texts([sheet_key(sheet) for sheet in outcome.sheets.keys_cloned()])
-    json.key("calculation"); json.batch_calculation(report, outcome.written)
+    json.key("changedSheets"); json.texts([d.session.book.sheet_key(sheet) for sheet in outcome.sheets.keys_cloned()])
+    json.key("calculation"); json.batch_calculation(d.session.book, report, outcome.written)
     json.close('}')
     json.text_of()
 }
 
 /// The formulas that came to something else, apart from the cells that steps wrote.
-fn JsonWriter.batch_calculation(mut json: JsonWriter, report: bloodsheet.calc.Report, written: Vec<bloodsheet.calc.CellPlace>) {
+fn JsonWriter.batch_calculation(mut json: JsonWriter, book: bloodsheet.model.Workbook, report: bloodsheet.calc.Report, written: Vec<bloodsheet.calc.CellPlace>) {
     let known: std.BTreeMap<(u32, u32, u32), bool> = std.BTreeMap.new()
     for place in written { known.insert((place.sheet, place.row, place.col), true) }
     let changed: Vec<bloodsheet.calc.CellPlace> = [place for place in report.changed if !known.contains((place.sheet, place.row, place.col))]
     json.open('{')
-    json.key("changed"); json.places(changed)
-    json.key("cycleCells"); json.places(report.circles)
-    json.key("limitedCells"); json.places(report.limited)
+    json.key("changed"); json.places(book, changed)
+    json.key("cycleCells"); json.places(book, report.circles)
+    json.key("limitedCells"); json.places(book, report.limited)
     json.key("truncated"); json.flag(changed.len() > MOST_CELLS_TOLD || report.circles.len() > MOST_CELLS_TOLD || report.limited.len() > MOST_CELLS_TOLD)
     json.close('}')
 }

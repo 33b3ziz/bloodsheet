@@ -1,0 +1,73 @@
+/// Reads the parts of a workbook that a shared document holds as JSON.
+namespace bloodsheet.api
+
+fn views(list: std.json.Value) -> Vec<std.json.Value> {
+    let items: Vec<std.json.Value> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(item) { items.push(item.to_owned()) } }
+    items
+}
+
+fn shared_link(link: std.json.Value) -> bloodsheet.model.Hyperlink fails { BadRequest } {
+    bloodsheet.model.Hyperlink { range: range_field(link, "range")?, target: text_if(link, "external_target")?, location: text_if(link, "location")?, tooltip: text_if(link, "tooltip")?, display: text_if(link, "display")? }
+}
+
+pub fn read_shared_links(source: str) -> Vec<bloodsheet.model.Hyperlink> fails { BadRequest } {
+    let links: Vec<bloodsheet.model.Hyperlink> = []
+    for item in views(parsed(source)?) { links.push(shared_link(item)?) }
+    links
+}
+
+pub fn read_shared_filter(source: str) -> Option<bloodsheet.model.AutoFilter> fails { BadRequest } {
+    let json = parsed(source)?
+    if json.is_null() { return .None }
+    let filtered: Vec<Option<u32>> = []
+    if json.get_view("filter_columns") is .Some(list) { for item in views(list) { filtered.push(whole_of(item)) } }
+    .Some(bloodsheet.model.AutoFilter {
+        range: range_field(json, "range")?, source: text_if(json, "raw_xml")? ?? "", count: whole_field(json, "source_count")?, filtered
+        is_sorted: flag_if(json, "has_sort_state")? ?? false
+    })
+}
+
+/// A rule that someone added, and its place among all that were added.
+pub struct SharedRule {
+    pub rule: bloodsheet.edit.NewRule
+    pub order: u64
+}
+
+pub fn read_shared_rule(source: str) -> SharedRule fails { BadRequest } {
+    let json = parsed(source)?
+    let range = try { bloodsheet.model.CellRange.parse(text_field(json, "sqref")?)? } catch {
+        bloodsheet.model.BadAddress { .. } => { fail bad("invalid conditional format range") }
+        BadRequest { reason, .. } => { fail bad(reason) }
+    }
+    SharedRule { rule: rule_for(json, range, text_field(json, "type")?)?, order: long_field(json, "seq")? }
+}
+
+fn long_field(json: std.json.Value, key: str) -> u64 fails { BadRequest } {
+    let .Some(value) = json.get_view(key) else { fail bad("missing field `$key`") }
+    value.as_u64() ?? fail bad("$key isn't a whole number")
+}
+
+pub struct SharedName {
+    pub name: str
+    pub formula: str
+    pub is_hidden: bool
+    pub order: u64
+}
+
+pub fn read_shared_name(source: str) -> SharedName fails { BadRequest } {
+    let json = parsed(source)?
+    SharedName { name: text_field(json, "name")?, formula: text_field(json, "formula")?, is_hidden: flag_if(json, "hidden")? ?? false, order: long_field(json, "seq")? }
+}
+
+pub fn read_shared_look(source: str) -> bloodsheet.edit.LookSource fails { BadRequest } {
+    let json = parsed(source)?
+    bloodsheet.edit.LookSource { look: read_look(json)?, in_file: whole_if(json, "source_xf")?, derived_from: whole_if(json, "derived_from")?, is_known: false }
+}
+
+/// Where the charts of a sheet are.
+pub fn read_shared_places(source: str) -> Vec<bloodsheet.model.Placement> fails { BadRequest } {
+    let places: Vec<bloodsheet.model.Placement> = []
+    for item in views(parsed(source)?) { places.push(placement_field(item, "anchor")?) }
+    places
+}

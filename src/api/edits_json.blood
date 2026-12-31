@@ -92,7 +92,7 @@ fn read_edit(json: std.json.Value) -> bloodsheet.edit.Edit fails { BadRequest } 
         "moveSheet" => .MoveSheet { from: whole_field(json, "from")?, to: whole_field(json, "to")? }
         "setAutoFilter" => .SetFilter { sheet: whole_field(json, "sheet")?, range: if text_if(json, "range")? is .Some(text) { .Some(address_range(text)?) } else { .None } }
         "addConditionalFormat" => .AddRule { sheet: whole_field(json, "sheet")?, rule: read_rule(json)? }
-        "removeConditionalFormat" => .RemoveRule { sheet: whole_field(json, "sheet")?, id: rule_number(text_field(json, "id")?)? }
+        "removeConditionalFormat" => .RemoveRule { sheet: whole_field(json, "sheet")?, id: rule_name(text_field(json, "id")?) }
         "addTable" => .AddTable { sheet: whole_field(json, "sheet")?, table: bloodsheet.edit.NewTable { range: range_field(json, "range")?, name: text_field(json, "name")?, style: text_if(json, "style")?, has_header: flag_field(json, "header_row")?, has_totals: flag_field(json, "totals_row")? } }
         "fillRange" => .Fill { sheet: whole_field(json, "sheet")?, source: range_field(json, "source")?, target: range_field(json, "destination")? }
         "moveRange" => .MoveCells { sheet: whole_field(json, "sheet")?, source: range_field(json, "source")?, target: cell_field(json, "destination")? }
@@ -105,15 +105,27 @@ fn read_edit(json: std.json.Value) -> bloodsheet.edit.Edit fails { BadRequest } 
         "setChartAnchor" => read_repinning(json)?
         "moveRows" | "moveCols" => fail BadRequest { reason: "cannot move sheet ${whole_field(json, "sheet")?} tracks: moving rows or columns is not supported yet" }
         "setRowsVisibility" | "setColsVisibility" => fail BadRequest { reason: "cannot hide or unhide sheet ${whole_field(json, "sheet")?} tracks: hiding or unhiding rows or columns is not supported yet" }
+        kind if is_internal(kind) => .Internal
         kind => fail bad("unknown variant `$kind`")
     }
 }
 
+fn is_internal(kind: str) -> bool {
+    for own in INTERNAL_EDITS { if own == kind { return true } }
+    false
+}
+
+const INTERNAL_EDITS: [str; 10] = ["restoreAutoFilter", "setConditionalFormats", "restoreColStyles", "restoreRowStyles", "setCharts", "setDefinedNames", "restoreSheet", "setTables", "restoreTable", "restoreTableColumn"]
+
 fn address_range(text: str) -> bloodsheet.model.CellRange fails { BadRequest } { try { bloodsheet.model.CellRange.parse(text)? } catch { bloodsheet.model.BadAddress => { fail BadRequest { reason: "bad range: invalid A1 reference ${bloodsheet.model.quoted(text)}" } } } }
 
-fn rule_number(id: str) -> u32 fails { BadRequest } { bloodsheet.read.whole_number(std.text.strip_prefix(id, "cf") ?? id) ?? fail bad("an unknown rule $id") }
+/// Rules of files can also be named by their number alone.
+fn rule_name(id: str) -> str { if bloodsheet.read.whole_number(id) is .Some(number) { "cf$number" } else { id.clone() } }
 
-fn read_rule(json: std.json.Value) -> bloodsheet.edit.NewRule fails { BadRequest } {
+fn read_rule(json: std.json.Value) -> bloodsheet.edit.NewRule fails { BadRequest } { rule_for(json, range_field(json, "range")?, text_field(json, "kind")?)? }
+
+/// The rule of a kind in `json`, for the cells of `range`.
+fn rule_for(json: std.json.Value, range: bloodsheet.model.CellRange, move kind: str) -> bloodsheet.edit.NewRule fails { BadRequest } {
     let formulas: Vec<str> = []
     if json.get_view("formulas") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(item) { formulas.push(item.as_str() ?? "") } } }
     let look = bloodsheet.edit.RuleLook {}
@@ -123,7 +135,7 @@ fn read_rule(json: std.json.Value) -> bloodsheet.edit.NewRule fails { BadRequest
         fill = text_if(own, "fill")? ?? ""
         look = bloodsheet.edit.RuleLook { text_color: color_if(own, "fontColor")?, fill: color_if(own, "fill")?, is_bold: flag_if(own, "bold")?, is_italic: flag_if(own, "italic")? }
     }
-    bloodsheet.edit.NewRule { range: range_field(json, "range")?, kind: text_field(json, "kind")?, operator: text_if(json, "operator")?, formulas, look, given_text_color: text_color, given_fill: fill }
+    bloodsheet.edit.NewRule { range, kind, operator: text_if(json, "operator")?, formulas, look, given_text_color: text_color, given_fill: fill }
 }
 
 priv fn read_shift(json: std.json.Value, is_row: bool, is_insert: bool) -> bloodsheet.edit.Edit fails { BadRequest } {
@@ -156,7 +168,7 @@ fn read_pane(json: std.json.Value) -> Option<bloodsheet.model.FrozenPane> fails 
 
 fn read_link(json: std.json.Value) -> bloodsheet.model.Hyperlink fails { BadRequest } {
     let .Some(link) = json.get_view("hyperlink") else { fail bad("missing field `hyperlink`") }
-    bloodsheet.model.Hyperlink { range: range_field(link, "range")?, target: text_if(link, "external_target")?, location: text_if(link, "location")?, tooltip: text_if(link, "tooltip")?, display: text_if(link, "display")? }
+    shared_link(link)?
 }
 
 fn color_if(json: std.json.Value, key: str) -> Option<u32> fails { BadRequest } {

@@ -26,6 +26,16 @@ pub fn open_workbook(file: [u8], options: OpenOptions) -> bloodsheet.calc.Calcul
     if options.recalculation == .All || book.needs_calculation { bloodsheet.calc.calculate(book, options.calculation) } else { bloodsheet.calc.Calculated { book } }
 }
 
+/// Opens a workbook that others work on too. They know whoever works here as `client`.
+pub fn Document.open_shared(move file: Vec<u8>, client: u64, id: str, moment: Moment) -> Document fails { bloodsheet.read.BadWorkbook, BadRequest } {
+    let calculation = moment.calculation()
+    let book = bloodsheet.read.read_workbook(file.view_of())?
+    let replica = try { bloodsheet.edit.shared_from(book, client)? } catch { bloodsheet.live.BadShare { reason, kind } => { fail unshared(bloodsheet.live.BadShare { reason, kind }) } }
+    let session = bloodsheet.edit.Session.start(bloodsheet.calc.calculate(book, calculation), file, calculation)
+    session.share_with(replica)
+    Document.start(session, id.clone())
+}
+
 /// The time on this computer's clock, as days counted from 1900.
 pub fn local_now() -> f64 needs { std.sys.Clock } fails { std.sys.IoError } {
     let now = std.sys.Clock.wall()
@@ -60,6 +70,7 @@ pub fn Document.open(move file: Vec<u8>, opening: Opening, moment: Moment) -> Do
     let was_calculated = opening.recalculation == .All || opened.book.needs_calculation
     if !was_calculated { opened.report.kept = bloodsheet.calc.find_gaps(opened.book, calculation) }
     let document = Document.start(bloodsheet.edit.Session.start(opened, file, calculation), opening.id.clone())
+    document.session.client = client_for(opening.id)
     document.was_calculated = was_calculated
     document.set_context(opening.context)
     document

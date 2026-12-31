@@ -68,7 +68,7 @@ fn Document.search_text(mut d: Document, args: std.json.Value) -> str fails { Ba
                 count += 1
                 json.open('{')
                 json.key("sheet"); json.whole(i.to_u32())
-                json.key("sheetId"); json.text(sheet_key(i.to_u32()))
+                json.key("sheetId"); json.text(d.session.book.sheet_key(i.to_u32()))
                 json.key("sheetName"); json.text(d.session.book.sheets[i].name)
                 json.key("row"); json.whole(row.row)
                 json.key("col"); json.whole(cell.col)

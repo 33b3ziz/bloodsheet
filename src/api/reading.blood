@@ -80,7 +80,7 @@ struct Found {
 
 /// The sheet with an id, if there is one.
 fn Document.sheet_with_id(d: Document, id: str) -> Option<u32> {
-    for i in 0..d.session.book.sheets.len() { if sheet_key(i.to_u32()) == id { return .Some(i.to_u32()) } }
+    for i in 0..d.session.book.sheets.len() { if d.session.book.sheet_key(i.to_u32()) == id { return .Some(i.to_u32()) } }
     .None
 }
 
@@ -137,8 +137,8 @@ fn Document.refused(d: Document, refusal: Refusal) -> str {
     json.text_of()
 }
 
-fn JsonWriter.cell_target(mut json: JsonWriter, sheet: u32, at: bloodsheet.model.CellRef) {
-    json.key("sheetId"); json.text(sheet_key(sheet))
+fn JsonWriter.cell_target(mut json: JsonWriter, book: bloodsheet.model.Workbook, sheet: u32, at: bloodsheet.model.CellRef) {
+    json.key("sheetId"); json.text(book.sheet_key(sheet))
     json.key("row"); json.whole(at.row)
     json.key("col"); json.whole(at.col)
     json.key("a1"); json.text(bloodsheet.model.CellRef { row: at.row, col: at.col }.a1())
@@ -180,7 +180,7 @@ priv fn Document.read_targets(mut d: Document, targets: Vec<Target>, includes_in
     json.open('[')
     for own in found {
         json.open('{')
-        json.key("target"); json.target(Target { sheet_id: sheet_key(own.sheet), place: .A1 { text: own.range.a1() } })
+        json.key("target"); json.target(Target { sheet_id: d.session.book.sheet_key(own.sheet), place: .A1 { text: own.range.a1() } })
         json.key("cells")
         json.open('[')
         for row in own.range.start.row..=own.range.end.row {
@@ -196,7 +196,7 @@ priv fn Document.read_targets(mut d: Document, targets: Vec<Target>, includes_in
     }
     json.close(']')
     json.key("sheets"); json.sheet_entries(d.session.book)
-    json.key("calculation"); json.calculation(d.session.report)
+    json.key("calculation"); json.calculation(d.session.book, d.session.report)
     json.close('}')
     json.text_of()
 }
@@ -226,7 +226,7 @@ fn JsonWriter.sheet_entries(mut json: JsonWriter, book: bloodsheet.model.Workboo
     for i in 0..book.sheets.len() {
         let sheet = book.sheets[i]
         json.open('{')
-        json.key("sheetId"); json.text(sheet_key(i.to_u32()))
+        json.key("sheetId"); json.text(book.sheet_key(i.to_u32()))
         json.key("name"); json.text(sheet.name)
         json.key("kind"); json.text(sheet.facts.kind.name())
         json.key("visibility"); json.text(sheet.facts.visibility.name())
@@ -246,28 +246,28 @@ fn JsonWriter.sheet_entries(mut json: JsonWriter, book: bloodsheet.model.Workboo
 const MOST_CELLS_TOLD: u64 = 10_000
 
 /// The first of `places`, as far as anyone would read them.
-fn JsonWriter.places(mut json: JsonWriter, places: Vec<bloodsheet.calc.CellPlace>) { if places.len() > MOST_CELLS_TOLD { json.all_places([places[i] for i in 0..MOST_CELLS_TOLD]) } else { json.all_places(places) } }
+fn JsonWriter.places(mut json: JsonWriter, book: bloodsheet.model.Workbook, places: Vec<bloodsheet.calc.CellPlace>) { if places.len() > MOST_CELLS_TOLD { json.all_places(book, [places[i] for i in 0..MOST_CELLS_TOLD]) } else { json.all_places(book, places) } }
 
-fn JsonWriter.all_places(mut json: JsonWriter, places: Vec<bloodsheet.calc.CellPlace>) {
+fn JsonWriter.all_places(mut json: JsonWriter, book: bloodsheet.model.Workbook, places: Vec<bloodsheet.calc.CellPlace>) {
     json.open('[')
     for place in places {
         json.open('{')
-        json.cell_target(place.sheet, bloodsheet.model.CellRef { row: place.row, col: place.col })
+        json.cell_target(book, place.sheet, bloodsheet.model.CellRef { row: place.row, col: place.col })
         json.close('}')
     }
     json.close(']')
 }
 
-fn JsonWriter.calculation(mut json: JsonWriter, report: bloodsheet.calc.Report) {
+fn JsonWriter.calculation(mut json: JsonWriter, book: bloodsheet.model.Workbook, report: bloodsheet.calc.Report) {
     json.open('{')
-    json.key("cycleCells"); json.places(report.circles)
-    json.key("limitedCells"); json.places(report.limited)
+    json.key("cycleCells"); json.places(book, report.circles)
+    json.key("limitedCells"); json.places(book, report.limited)
     json.key("unevaluatedCells")
     json.open('[')
     for i in 0..std.num.min(report.kept.len(), MOST_CELLS_TOLD) {
         let own = report.kept[i]
         json.open('{')
-        json.cell_target(own.place.sheet, bloodsheet.model.CellRef { row: own.place.row, col: own.place.col })
+        json.cell_target(book, own.place.sheet, bloodsheet.model.CellRef { row: own.place.row, col: own.place.col })
         json.key("functions"); json.texts(own.functions)
         json.close('}')
     }
@@ -352,7 +352,7 @@ fn Document.search(mut d: Document, request: FindRequest, scopes: Vec<Found>) ->
                 json.open('{')
                 json.key("cell")
                 json.open('{')
-                json.cell_target(scope.sheet, at)
+                json.cell_target(d.session.book, scope.sheet, at)
                 json.close('}')
                 json.key("text"); json.text(shown)
                 json.close('}')

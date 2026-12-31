@@ -1,0 +1,62 @@
+/// Calls about working on a workbook together. What people send each other is bytes, not JSON.
+namespace bloodsheet.api
+
+/// The largest number that JavaScript knows for sure.
+const LARGEST_CLIENT: u64 = 9_007_199_254_740_991
+
+/// A number for whoever works on a workbook that isn't shared from the start.
+fn client_for(id: str) -> u64 {
+    let digest = digest_of(id)
+    let number: u64 = 0
+    for byte in digest[0..8] { number = (number << 8) | byte.to_u64() }
+    std.num.max(number & LARGEST_CLIENT, 1)
+}
+
+/// Says why something can't be shared.
+fn unshared(problem: bloodsheet.live.BadShare) -> BadRequest { BadRequest { reason: problem.message() } }
+
+/// Whether a call answers with bytes that are about sharing.
+pub fn is_about_sharing(name: str) -> bool {
+    for own in SHARING_CALLS { if own == name { return true } }
+    false
+}
+
+const SHARING_CALLS: [str; 4] = ["encodeStateVector", "encodeStateAsUpdate", "encodeDiff", "drainUpdateEvent"]
+
+/// Answers one of these calls. `attached` is what somebody else sent.
+pub fn Document.share(mut d: Document, name: str, attached: [u8]) -> Vec<u8> fails { BadRequest } {
+    try {
+        match name {
+            "encodeStateVector" => d.session.shared_copy()?.known()
+            "encodeStateAsUpdate" => d.session.shared_copy()?.everything()
+            "encodeDiff" => {
+                bloodsheet.live.check_share_size(attached.len())?
+                let missing = d.session.shared_copy()?.missing_from(attached)?
+                bloodsheet.live.check_share_size(missing.len())?
+                missing
+            }
+            _ => d.session.next_news()?
+        }
+    } catch { bloodsheet.live.BadShare { reason, kind } => { fail unshared(bloodsheet.live.BadShare { reason, kind }) } }
+}
+
+/// Takes in what somebody else did.
+pub fn Document.apply_update(mut d: Document, update: [u8], moment: Moment) -> str fails { BadRequest } {
+    d.ready(moment)
+    let before = d.session.changes
+    let arrival = try { d.session.apply_update(update)? } catch { bloodsheet.live.BadShare { reason, kind } => { fail unshared(bloodsheet.live.BadShare { reason, kind }) } }
+    // Versions of what was here before mean nothing for what is here now.
+    if arrival == .Replaced { d.id = "${d.id}+" }
+    d.outcome(before, [])
+}
+
+/// Starts or stops keeping what `drainUpdateEvent` gives.
+fn Document.observe_updates(mut d: Document) -> str fails { BadRequest } {
+    try { d.session.start_news()? } catch { bloodsheet.live.BadShare { reason, kind } => { fail unshared(bloodsheet.live.BadShare { reason, kind }) } }
+    "null"
+}
+
+fn Document.ignore_updates(mut d: Document) -> str {
+    d.session.stop_news()
+    "null"
+}

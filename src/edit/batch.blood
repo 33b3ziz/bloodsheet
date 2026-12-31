@@ -112,17 +112,22 @@ fn Session.changes_of(s: Session, steps: Vec<Restore>) -> PartChanges {
 /// The cells that aren't what they were in `layout`, which had the same sheets.
 fn Session.changed_cells(s: Session, layout: Layout) -> Vec<(u32, u32, u32)> {
     let changed: Vec<(u32, u32, u32)> = []
-    for i in 0..std.num.min(layout.sheets.len(), s.book.sheets.len()) {
-        let places: std.BTreeMap<(u32, u32), bool> = std.BTreeMap.new()
-        note_cells(mut places, layout.sheets[i])
-        note_cells(mut places, s.book.sheets[i])
-        for (row, col) in places.keys_cloned() {
-            let old = layout.sheets[i].cell(row, col) ?? bloodsheet.model.Cell { col }
-            let new = s.book.sheets[i].cell(row, col) ?? bloodsheet.model.Cell { col }
-            if old.style != new.style || !s.has_same_formula(old, new) || !s.is_same_value(old.value, new.value) { changed.push((i.to_u32(), row, col)) }
-        }
-    }
+    for i in 0..std.num.min(layout.sheets.len(), s.book.sheets.len()) { for (row, col) in s.unlike_cells(layout.sheets[i], s.book.sheets[i]) { changed.push((i.to_u32(), row, col)) } }
     changed
+}
+
+/// Where the cells of two sheets differ, in order.
+fn Session.unlike_cells(s: Session, before: bloodsheet.model.Sheet, now: bloodsheet.model.Sheet) -> Vec<(u32, u32)> {
+    let places: std.BTreeMap<(u32, u32), bool> = std.BTreeMap.new()
+    note_cells(mut places, before)
+    note_cells(mut places, now)
+    let unlike: Vec<(u32, u32)> = []
+    for (row, col) in places.keys_cloned() {
+        let old = before.cell(row, col) ?? bloodsheet.model.Cell { col }
+        let new = now.cell(row, col) ?? bloodsheet.model.Cell { col }
+        if old.style != new.style || !s.has_same_formula(old, new) || !s.is_same_value(old.value, new.value) { unlike.push((row, col)) }
+    }
+    unlike
 }
 
 fn note_cells(mut places: std.BTreeMap<(u32, u32), bool>, sheet: bloodsheet.model.Sheet) { for row in sheet.rows { for cell in row.cells { places.insert((row.row, cell.col), true) } } }
@@ -135,17 +140,18 @@ pub fn Session.drop_batch(mut s: Session, move batch: Batch) {
 
 /// Keeps the batch and works out what depends on it. `seeds` are the cells that got other
 /// contents, and `is_far` tells whether any formula may be concerned.
-pub fn Session.keep_batch(mut s: Session, move batch: Batch, recording: Recording, seeds: Vec<bloodsheet.calc.CellPlace>, is_far: bool) {
+pub fn Session.keep_batch(mut s: Session, move batch: Batch, recording: Recording, seeds: Vec<bloodsheet.calc.CellPlace>, is_far: bool) fails { BadEdit } {
+    try { s.tell_others(batch.steps, if recording == .Undoable { .Undoable } else { .Lasting })? } catch { BadEdit { reason } => {
+        s.drop_batch(batch)
+        fail BadEdit { reason }
+    } }
     let effect = Effect.None
     let has_sizes = false
     for step in batch.steps {
         effect = effect.or(s.effect_of(step))
         if step is .Frame { .. } && s.effect_of(step) == .Values { has_sizes = true }
     }
-    if recording == .Undoable {
-        s.undo_steps.push(batch.steps)
-        s.redo_steps.clear()
-    }
+    if recording == .Undoable { s.keep_steps(batch.steps) }
     s.count_change()
     s.note_effect(effect)
     if is_far || has_sizes || effect == .References { s.calculate() } else { s.report = s.engine.follow(mut s.book, seeds, s.calculation) }

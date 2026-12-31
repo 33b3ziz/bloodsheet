@@ -49,7 +49,14 @@ pub struct ConditionalRule {
     /// The colors as they were written by whoever made the rule here.
     pub given_text_color: str = ""
     pub given_fill: str = ""
+    /// What a rule that others know of is called by all of them.
+    pub shared_id: str = ""
 }
+
+/// Rules of other kinds stay as the file has them.
+pub fn ConditionalRule.is_editable(rule: ConditionalRule) -> bool { rule.kind == "cellIs" || rule.kind == "expression" }
+
+pub fn ConditionalRule.name(rule: ConditionalRule) -> str { if rule.shared_id == "" { "cf${rule.id}" } else { rule.shared_id.clone() } }
 
 @derive(Eq, bind.Pack)
 pub struct ConditionalFormat {
@@ -92,6 +99,8 @@ pub struct Sheet {
     pub name: str
     /// Which sheet of the file it was read from. New sheets are from none.
     pub origin: Option<u32> = .None
+    /// What those who share the workbook call this sheet.
+    pub key: str = ""
     pub facts: SheetFacts = SheetFacts {}
     /// From top to bottom, without rows that have no cells.
     pub rows: Vec<Row> = []
@@ -114,6 +123,12 @@ pub struct Sheet {
     pub arrays: std.BTreeMap<(u32, u32), CellRange> = std.BTreeMap.new()
     pub charts: Vec<Chart> = []
     pub pictures: Vec<Picture> = []
+}
+
+/// What tells the sheet at `place` from all others.
+pub fn Workbook.sheet_key(book: Workbook, place: u32) -> str {
+    let key = book.sheets[place.to_u64()].key
+    if key == "" { "sheet:$place" } else { key.clone() }
 }
 
 @derive(Eq, bind.Pack)
@@ -155,6 +170,8 @@ pub struct Workbook {
     pub styles: Styles = Styles {}
     /// Every text in a cell, starting with the file's shared strings.
     pub texts: Vec<str> = []
+    /// How many of `texts` are the file's shared strings.
+    pub shared_texts: u64 = 0
     /// The runs of the texts that have some, by their place in `texts`.
     pub rich_texts: std.Map<u32, Vec<RichRun>> = std.Map.new()
     /// Texts with runs that don't make sense, by their place in `texts`.

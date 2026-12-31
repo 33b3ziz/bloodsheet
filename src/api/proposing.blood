@@ -68,7 +68,7 @@ fn Document.accept_proposal(mut d: Document, args: std.json.Value) -> str fails 
     let before = d.session.changes
     let written = try { d.session.accept(id, is_forced)? } catch {
         bloodsheet.edit.BadEdit { reason } => { fail refused_edit(reason) }
-        bloodsheet.edit.StaleProposal { places } => { fail BadRequest { reason: stale_proposal(places) } }
+        bloodsheet.edit.StaleProposal { places } => { fail BadRequest { reason: d.stale_proposal(places) } }
     }
     let json = JsonWriter {}
     json.open('{')
@@ -79,7 +79,7 @@ fn Document.accept_proposal(mut d: Document, args: std.json.Value) -> str fails 
 }
 
 /// Which cells keep a proposal from being accepted, for programs.
-fn stale_proposal(places: Vec<bloodsheet.calc.CellPlace>) -> str {
+fn Document.stale_proposal(d: Document, places: Vec<bloodsheet.calc.CellPlace>) -> str {
     let cells = [bloodsheet.model.CellRef { row: place.row, col: place.col }.a1() for place in places]
     let json = JsonWriter {}
     json.open('{')
@@ -91,7 +91,7 @@ fn stale_proposal(places: Vec<bloodsheet.calc.CellPlace>) -> str {
     for place in places {
         json.open('{')
         json.key("sheet"); json.whole(place.sheet)
-        json.cell_target(place.sheet, bloodsheet.model.CellRef { row: place.row, col: place.col })
+        json.cell_target(d.session.book, place.sheet, bloodsheet.model.CellRef { row: place.row, col: place.col })
         json.close('}')
     }
     json.close(']')

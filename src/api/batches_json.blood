@@ -93,7 +93,7 @@ fn read_batch(json: std.json.Value, can_ignore_protection: bool) -> BatchRequest
     expect_object(json, known.view_of())?
     let protection = protection_field(json)?
     let is_from_agent = json.get_view("source") is .Some(_) && known_word(json, "source", [(false, "host"), (true, "agent")])?
-    if protection == .Ignored && !is_from_agent { fail refused_edit("malformed request: protectedSheets allow requires a standalone agent workbook") }
+    if protection == .Ignored && !is_from_agent { fail refused_edit(ALONE_ONLY) }
     let now: Option<f64> = .None
     if json.get_view("calculation") is .Some(own) {
         expect_object(own, ["nowSerial"])?

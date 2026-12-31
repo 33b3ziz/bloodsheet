@@ -29,7 +29,7 @@ fn JsonWriter.color(mut json: JsonWriter, color: Option<bloodsheet.model.Color>)
     json.close('}')
 }
 
-fn JsonWriter.font(mut json: JsonWriter, font: bloodsheet.model.Font) {
+pub fn JsonWriter.font(mut json: JsonWriter, font: bloodsheet.model.Font) {
     json.open('{')
     json.key("name"); json.text_or_nothing(font.name)
     json.key("size_pt"); json.number_or_nothing(font.points)
@@ -42,7 +42,7 @@ fn JsonWriter.font(mut json: JsonWriter, font: bloodsheet.model.Font) {
     json.close('}')
 }
 
-fn JsonWriter.fill(mut json: JsonWriter, fill: bloodsheet.model.Fill) {
+pub fn JsonWriter.fill(mut json: JsonWriter, fill: bloodsheet.model.Fill) {
     match fill {
         .None => json.text("None")
         .Solid { color } => { json.open('{'); json.key("Solid"); json.color(.Some(color)); json.close('}') }
@@ -71,7 +71,7 @@ fn JsonWriter.line(mut json: JsonWriter, side: str, line: Option<bloodsheet.mode
     json.close('}')
 }
 
-fn JsonWriter.border(mut json: JsonWriter, border: bloodsheet.model.Border) {
+pub fn JsonWriter.border(mut json: JsonWriter, border: bloodsheet.model.Border) {
     json.open('{')
     json.line("left", border.left)
     json.line("right", border.right)
@@ -82,12 +82,12 @@ fn JsonWriter.border(mut json: JsonWriter, border: bloodsheet.model.Border) {
 
 /// Whether parts of a look that say nothing are written.
 @derive(Copy, Eq)
-enum Unsaid {
+pub enum Unsaid {
     Written
     LeftOut
 }
 
-fn JsonWriter.alignment(mut json: JsonWriter, alignment: bloodsheet.model.Alignment, unsaid: Unsaid) {
+pub fn JsonWriter.alignment(mut json: JsonWriter, alignment: bloodsheet.model.Alignment, unsaid: Unsaid) {
     json.open('{')
     json.key("h"); if alignment.across is .Some(across) { json.text(capitalized(across.name())) } else { json.nothing() }
     json.key("v"); if alignment.down is .Some(down) { json.text(capitalized(down.name())) } else { json.nothing() }
@@ -115,7 +115,7 @@ pub fn JsonWriter.style(mut json: JsonWriter, styles: bloodsheet.model.Styles, s
     json.close('}')
 }
 
-fn JsonWriter.look(mut json: JsonWriter, look: bloodsheet.model.Look, unsaid: Unsaid) {
+pub fn JsonWriter.look(mut json: JsonWriter, look: bloodsheet.model.Look, unsaid: Unsaid) {
     json.key("font"); json.font(look.font)
     json.key("fill"); json.fill(look.fill)
     json.key("border"); json.border(look.border)

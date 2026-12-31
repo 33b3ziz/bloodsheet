@@ -1,0 +1,79 @@
+/// Finding the lists, maps and keys of a shared document.
+namespace bloodsheet.share
+
+fn Doc.keep_text(mut d: Doc, text: str) -> u32 {
+    d.pool.push_str(text)
+    (d.pool.len() - text.len()).to_u32()
+}
+
+fn Doc.name_of(d: Doc, shared: SharedType) -> [u8] { d.pool.view_range(shared.name_at.to_u64(), (shared.name_at + shared.name_size).to_u64()) }
+
+fn Doc.key_of(d: Doc, slot: Slot) -> [u8] { d.pool.view_range(slot.key_at.to_u64(), (slot.key_at + slot.key_size).to_u64()) }
+
+/// The outermost list or map called `name`.
+pub fn Doc.root(d: Doc, name: str) -> Option<u32> {
+    let wanted: [u8] = name
+    for i in 0..d.shared.len() {
+        let shared = d.shared[i]
+        if shared.block == NONE && shared.name_size.to_u64() == name.len() && d.name_of(shared) == wanted { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Like `root`, but makes the list or map if it isn't there.
+pub fn Doc.root_or_new(mut d: Doc, name: str, kind: SharedKind) -> u32 {
+    if d.root(name) is .Some(known) {
+        if d.shared[known.to_u64()].kind == .Unknown { d.shared[known.to_u64()].kind = kind }
+        return known
+    }
+    let name_at = d.keep_text(name)
+    d.shared.push(SharedType { kind, name_at, name_size: name.len().to_u32() })
+    (d.shared.len() - 1).to_u32()
+}
+
+fn hash_of(shared: u32, key: [u8]) -> u64 { std.hash.wymix(std.hash.fnv1a(key), shared.to_u64() + 1) }
+
+/// Where in the table the key is, or where it would go.
+fn Doc.table_place(d: Doc, shared: u32, key: [u8], hash: u64) -> u64 {
+    let mask = d.table.len() - 1
+    let at = hash & mask
+    while d.table[at] != NONE {
+        let slot = d.slots[d.table[at].to_u64()]
+        if slot.hash == hash && slot.shared == shared && d.key_of(slot) == key { break }
+        at = (at + 1) & mask
+    }
+    at
+}
+
+fn Doc.grow_table(mut d: Doc) {
+    let size = std.num.max(2 * d.table.len(), FIRST_TABLE_SIZE)
+    d.table = Vec.filled(size, NONE)
+    for i in 0..d.slots.len() {
+        let at = d.slots[i].hash & (size - 1)
+        while d.table[at] != NONE { at = (at + 1) & (size - 1) }
+        d.table[at] = i.to_u32()
+    }
+}
+
+/// The slot of `key` in a map, if there ever was something.
+fn Doc.slot(d: Doc, shared: u32, key: str) -> u32 {
+    if d.table.len() == 0 { return NONE }
+    let bytes: [u8] = key
+    d.table[d.table_place(shared, bytes, hash_of(shared, bytes))]
+}
+
+fn Doc.slot_or_new(mut d: Doc, shared: u32, key: str) -> u32 {
+    if 2 * d.slots.len() >= d.table.len() { d.grow_table() }
+    let bytes: [u8] = key
+    let hash = hash_of(shared, bytes)
+    let place = d.table_place(shared, bytes, hash)
+    if d.table[place] != NONE { return d.table[place] }
+    let added = d.slots.len().to_u32()
+    let key_at = d.keep_text(key)
+    d.slots.push(Slot { shared, key_at, key_size: key.len().to_u32(), hash })
+    d.table[place] = added
+    let last = d.shared[shared.to_u64()].last_slot
+    if last == NONE { d.shared[shared.to_u64()].first_slot = added } else { d.slots[last.to_u64()].next = added }
+    d.shared[shared.to_u64()].last_slot = added
+    added
+}

@@ -1,0 +1,282 @@
+/// Takes what others did into the workbook.
+namespace bloodsheet.edit
+
+const MOST_WAITING: u64 = 4_096
+
+/// Cells that are different, by sheet, row and column.
+struct Changed { places: std.BTreeMap<(u32, u32, u32), bool> = std.BTreeMap.new() }
+
+fn Changed.note(mut changed: Changed, sheet: u32, row: u32, col: u32) { changed.places.insert((sheet, row, col), true) }
+
+/// What became of the updates of others.
+@derive(Copy, Eq)
+pub enum Arrival {
+    Nothing
+    Applied
+    /// A workbook nobody had touched yet became the one others work on.
+    Replaced
+}
+
+/// What became of a single one.
+@derive(Copy)
+struct Taken { is_applied: bool, is_complete: bool }
+
+fn Changed.list(changed: Changed) -> Vec<bloodsheet.calc.CellPlace> { [bloodsheet.calc.CellPlace { sheet, row, col } for (sheet, row, col) in changed.places.keys_cloned()] }
+
+/// Takes in what others did, or keeps it until what it builds on arrives.
+pub fn Session.apply_update(mut s: Session, bytes: [u8]) -> Arrival fails { bloodsheet.live.BadShare } {
+    if !s.is_shared() { fail bloodsheet.live.BadShare { kind: .Edit, reason: "remote updates require a collaborative workbook" } }
+    bloodsheet.live.check_share_size(bytes.len())?
+    let changed = Changed {}
+    if s.replace_with(bytes, mut changed)? {
+        s.report.changed = changed.list()
+        return .Replaced
+    }
+    // Updates that waited for this one may undo what it does.
+    let first: Vec<bloodsheet.model.Sheet> = if s.waiting.len() > 0 { s.book.sheets.clone() } else { [] }
+    let place: u64 = 0
+    while place < s.waiting.len() && s.waiting[place].view_of() != bytes { place += 1 }
+    let is_listed = place < s.waiting.len()
+    let taken = s.take_update(bytes, is_listed, mut changed)?
+    if taken.is_complete && is_listed { let _ = s.waiting.remove(place) ?? [] }
+    if !taken.is_complete && !is_listed { s.waiting.push(bytes.to_vec()) }
+    let is_applied = s.retry_waiting(mut changed) || taken.is_applied
+    if first.len() == s.book.sheets.len() { s.keep_different(first, mut changed) }
+    if !is_applied { return .Nothing }
+    s.report.changed = changed.list()
+    .Applied
+}
+
+/// Forgets the cells that are what they were in `first` again.
+fn Session.keep_different(s: Session, first: Vec<bloodsheet.model.Sheet>, mut changed: Changed) {
+    for (sheet, row, col) in changed.places.keys_cloned() {
+        if s.is_same_cell(first[sheet.to_u64()].cell(row, col), s.book.sheets[sheet.to_u64()].cell(row, col)) { let _ = changed.places.remove((sheet, row, col)) }
+    }
+}
+
+/// Someone may send all there is. A workbook that nothing happened to yet becomes that.
+fn Session.replace_with(mut s: Session, bytes: [u8], mut changed: Changed) -> bool fails { bloodsheet.live.BadShare } {
+    let .Some(before) = s.replica.clone() else { return false }
+    if !before.is_untouched() || !before.is_whole(bytes) { return false }
+    let r = before.clone()
+    let received = r.receive(bytes)?
+    s.adopt(r, before, received.touched, .Everything, mut changed)?
+    s.waiting.clear()
+    s.proposals.clear()
+    true
+}
+
+fn Session.take_update(mut s: Session, bytes: [u8], is_listed: bool, mut changed: Changed) -> Taken fails { bloodsheet.live.BadShare } {
+    let .Some(before) = s.replica.clone() else { return Taken { is_applied: false, is_complete: true } }
+    let r = before.clone()
+    let received = r.receive(bytes)?
+    let is_complete = !received.is_waiting
+    if !is_complete && !is_listed { s.check_waiting(bytes.len())? }
+    if !received.is_news { return Taken { is_applied: false, is_complete } }
+    try { s.adopt(r, before, received.touched, .Elsewhere, mut changed)? } catch { bloodsheet.live.BadShare { reason, kind } => {
+        // What makes no sense yet may do so once the rest is there.
+        if is_complete || kind != .State { fail bloodsheet.live.BadShare { reason, kind } }
+        return Taken { is_applied: false, is_complete }
+    } }
+    Taken { is_applied: true, is_complete }
+}
+
+fn Session.check_waiting(s: Session, size: u64) fails { bloodsheet.live.BadShare } {
+    let count = s.waiting.len() + 1
+    if count > MOST_WAITING { fail bloodsheet.live.BadShare { kind: .TooLarge, reason: "collaboration has $count unresolved updates, exceeds the $MOST_WAITING-update limit" } }
+    let total = size
+    for known in s.waiting { total += known.len() }
+    bloodsheet.live.check_share_size(total)?
+}
+
+/// Tries all that waits again, from the start after each success. Whatever turns out to be wrong
+/// is dropped.
+fn Session.retry_waiting(mut s: Session, mut changed: Changed) -> bool {
+    let is_applied = false
+    let place: u64 = 0
+    while place < s.waiting.len() {
+        let update = s.waiting[place].clone()
+        let taken = try { s.take_update(update.view_of(), true, mut changed)? } catch { bloodsheet.live.BadShare { .. } => Taken { is_applied: false, is_complete: true } }
+        if taken.is_complete { let _ = s.waiting.remove(place) ?? [] }
+        if taken.is_applied {
+            is_applied = true
+            place = 0
+        } else if !taken.is_complete { place += 1 }
+    }
+    is_applied
+}
+
+/// Goes on with `r`, in which `touched` is different from `before`. If the workbook can't be made
+/// to follow, everything stays as it was.
+fn Session.adopt(mut s: Session, move r: bloodsheet.live.Replica, before: bloodsheet.live.Replica, touched: Vec<bloodsheet.share.Touch>, origin: bloodsheet.live.Origin, mut changed: Changed) fails { bloodsheet.live.BadShare } {
+    let styles = s.book.styles.clone()
+    let old_sheets = s.book.sheets.clone()
+    let ends = s.used_ends()
+    let steps: Vec<Restore> = []
+    let own = r
+    try {
+        own.check_total()?
+        let arrived = own.hear(before, touched, mut s.book.styles)?
+        s.put_in(arrived, own, mut steps)?
+    } catch { bloodsheet.live.BadShare { reason, kind } => {
+        let _ = s.put_back(steps)
+        s.book.styles = styles
+        s.replica = .Some(before.clone())
+        fail bloodsheet.live.BadShare { reason, kind }
+    } }
+    own.tell_since(before, origin)
+    s.replica = .Some(own)
+    s.keep_steps(steps)
+    s.count_change()
+    s.catch_up_with(false, ends)
+    s.note_changed(old_sheets, mut changed)
+}
+
+/// Notes the cells the last change made different, whether directly or because they depend on others.
+fn Session.note_changed(s: Session, old: Vec<bloodsheet.model.Sheet>, mut changed: Changed) {
+    for place in s.report.changed { changed.note(place.sheet, place.row, place.col) }
+    let steps = s.undo_steps[s.undo_steps.len() - 1]
+    if s.has_moved_sheets(steps) {
+        for i in 0..std.num.max(old.len(), s.book.sheets.len()) { for (row, col) in s.unlike_cells(sheet_or_none(old, i), sheet_or_none(s.book.sheets, i)) { changed.note(i.to_u32(), row, col) } }
+        return
+    }
+    for step in steps { if step is .Cell { sheet, row, col, .. } && s.changes_something(step) { changed.note(sheet, row, col) } }
+}
+
+/// The sheet at `place`, or an empty one if there is none.
+fn sheet_or_none(sheets: Vec<bloodsheet.model.Sheet>, place: u64) -> bloodsheet.model.Sheet { if place < sheets.len() { sheets[place].clone() } else { bloodsheet.model.Sheet { name: "" } } }
+
+/// Makes the workbook what `r` says it is.
+fn Session.put_in(mut s: Session, arrived: bloodsheet.live.Arrived, r: bloodsheet.live.Replica, mut steps: Vec<Restore>) fails { bloodsheet.live.BadShare } {
+    s.put_sheets_in(arrived, mut steps)
+    s.note_keys(r)
+    s.put_sheet_names_in(r, mut steps)?
+    for own in arrived.cells { s.put_cell_in(own, mut steps)? }
+    let sizes = arrived.sizes.clone()
+    sizes.sort_by({ a, b => a.at.sheet.cmp(b.at.sheet) })
+    for own in sizes { s.put_size_in(own, mut steps)? }
+    s.put_parts_in(arrived, r, mut steps)?
+}
+
+fn Session.put_sheets_in(mut s: Session, arrived: bloodsheet.live.Arrived, mut steps: Vec<Restore>) {
+    let kept: Vec<bool> = Vec.filled(s.book.sheets.len(), false)
+    for own in arrived.from { if own is .Some(place) { kept[place] = true } }
+    for i in 0..kept.len() {
+        let place = kept.len() - 1 - i
+        if kept[place] { continue }
+        s.turn_with(.RemoveSheet { index: place.to_u32() })
+        steps.push(s.put_one_back(.TakeSheet { index: place.to_u32() }))
+    }
+    for i in 0..arrived.from.len() {
+        if arrived.from[i] is .Some(_) { continue }
+        let index = i.to_u32()
+        s.turn_with(.AddSheet { index, name: "" })
+        s.give_sheet(index, bloodsheet.model.Sheet { name: "" })
+        steps.push(.TakeSheet { index })
+    }
+}
+
+/// Has the proposals follow a change of others.
+fn Session.turn_with(mut s: Session, edit: Edit) { if s.turn_of(edit) is .Some(turn) { s.turn_proposals(turn, []) } }
+
+fn Session.put_sheet_names_in(mut s: Session, r: bloodsheet.live.Replica, mut steps: Vec<Restore>) fails { bloodsheet.live.BadShare } {
+    let names = r.sheet_names()?
+    for i in 0..names.len() {
+        if names[i] == s.book.sheets[i].name { continue }
+        if !is_sheet_name(names[i]) { fail bloodsheet.live.BadShare { reason: "invalid sheet name: ${bloodsheet.model.quoted(names[i])}" } }
+        s.sheet_frame(i.to_u32(), mut steps)?
+        s.book.sheets[i].name = names[i].clone()
+    }
+}
+
+/// `frame` for a sheet that is there for sure.
+fn Session.sheet_frame(mut s: Session, sheet: u32, mut steps: Vec<Restore>) fails { bloodsheet.live.BadShare } {
+    try { let _ = s.frame(sheet, mut steps)? } catch { BadEdit { reason } => { fail bloodsheet.live.BadShare { reason } } }
+}
+
+fn Session.put_cell_in(mut s: Session, own: bloodsheet.live.ArrivedCell, mut steps: Vec<Restore>) fails { bloodsheet.live.BadShare } {
+    let at = own.at
+    let old = s.book.sheets[at.sheet.to_u64()].cell(at.row, at.col) ?? bloodsheet.model.Cell { col: at.col }
+    let new = bloodsheet.model.Cell { style: if at.has_style { own.style } else { old.style }, ..old }
+    if at.has_content { s.fill_from(mut new, old, own.content) }
+    let is_header = s.header_at(at.sheet, bloodsheet.model.CellRef { row: at.row, col: at.col }) is .Some(_)
+    if is_header && !s.is_same_content(old, new) { fail bloodsheet.live.BadShare { kind: .Edit, reason: HEADERS_ARE_FIXED } }
+    steps.push(s.swap_cell(at.sheet, at.row, at.col, .Some(new)))
+}
+
+/// Gives a cell what others put there. A formula that is there already keeps what it came to.
+fn Session.fill_from(mut s: Session, mut new: bloodsheet.model.Cell, old: bloodsheet.model.Cell, content: Option<bloodsheet.live.SharedContent>) {
+    let .Some(own) = content else {
+        new.formula = .None
+        new.value = .Empty
+        return
+    }
+    if own.formula is .Some(text) {
+        if old.formula is .Some(id) && s.book.formulas[id.to_u64()] == text { return }
+        new.formula = .Some(s.add_formula(text))
+    } else { new.formula = .None }
+    new.value = match own.value {
+        .Empty => .Empty
+        .Number(value) => .Number { value }
+        .Text(text) => s.add_text(text)
+        .Bool(value) => .Bool { value }
+        .Error(kind) => .Error { kind }
+    }
+}
+
+fn Session.put_size_in(mut s: Session, own: bloodsheet.live.ArrivedSize, mut steps: Vec<Restore>) fails { bloodsheet.live.BadShare } {
+    s.sheet_frame(own.at.sheet, mut steps)?
+    let place = own.at.sheet.to_u64()
+    if own.at.axis == .Rows {
+        resize(mut s.book.sheets[place].row_heights, mut s.book.sheets[place].hidden_row_heights, own.at.at, own.size)
+    } else {
+        resize(mut s.book.sheets[place].col_widths, mut s.book.sheets[place].hidden_col_widths, own.at.at, own.size)
+    }
+}
+
+/// Everything that isn't about single cells, rows or columns.
+fn Session.put_parts_in(mut s: Session, arrived: bloodsheet.live.Arrived, r: bloodsheet.live.Replica, mut steps: Vec<Restore>) fails { bloodsheet.live.BadShare } {
+    let has_charts = false
+    let has_names = arrived.has_names
+    for own in arrived.parts {
+        s.sheet_frame(own.sheet, mut steps)?
+        s.show_parts(r, own)?
+        if own.filter { s.check_shared_filter(own.sheet, r)? }
+        if own.charts { has_charts = true }
+        if own.filter { has_names = true }
+    }
+    if has_charts {
+        let charts = r.all_charts()?
+        for i in 0..charts.len() {
+            if charts[i] == s.book.sheets[i].charts { continue }
+            s.sheet_frame(i.to_u32(), mut steps)?
+            s.book.sheets[i].charts = charts[i].clone()
+        }
+    }
+    if !has_names { return }
+    let names = r.names_with_filters(s.book.sheets)?
+    if names == s.book.names { return }
+    for name in names { s.check_arrived_name(name)? }
+    steps.push(.Names { names: std.mem.replace(mut s.book.names, names) })
+}
+
+/// Tables have filters of their own.
+fn Session.check_shared_filter(s: Session, sheet: u32, r: bloodsheet.live.Replica) fails { bloodsheet.live.BadShare } {
+    let own = s.book.sheets[sheet.to_u64()].auto_filter
+    let .Some(filter) = own else { return }
+    if r.first_filter(sheet) == own { return }
+    for table in s.book.tables { if table.sheet == sheet && table.range.overlaps(filter.range) { fail bloodsheet.live.BadShare { reason: "remote update sets an auto filter over a table" } } }
+}
+
+/// Others can only have added names that they could have added here.
+fn Session.check_arrived_name(s: Session, name: bloodsheet.model.DefinedName) fails { bloodsheet.live.BadShare } {
+    let is_known = false
+    for own in s.book.names {
+        if own == name { return }
+        if own.sheet == name.sheet && std.text.ascii_lower_str(own.name) == std.text.ascii_lower_str(name.name) { is_known = true }
+    }
+    if !is_known && !(name.sheet is .Some(_) && is_reserved_name(name.name)) {
+        try { s.check_new_name(name.name)? } catch { BadEdit { reason } => { fail bloodsheet.live.BadShare { reason } } }
+    }
+    if name.formula.len() == 0 || name.formula.starts_with("=") || !bloodsheet.calc.is_formula(name.formula) { fail bloodsheet.live.BadShare { reason: "invalid defined name formula" } }
+}

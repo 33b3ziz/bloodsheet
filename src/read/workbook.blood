@@ -188,12 +188,13 @@ fn read_shared_texts(part: Vec<u8>, mut book: bloodsheet.model.Workbook) fails {
     let runs = RunReader {}
     loop {
         let event = r.next()?
-        if event == .Done { return }
+        if event == .Done { break }
         if event != .Open || !r.is("si") { continue }
         if book.texts.len() >= MOST_TEXTS { fail BadWorkbook { reason: "The workbook has too many texts" } }
         book.texts.push(runs.read(mut r)?)
         runs.keep(mut book)
     }
+    book.shared_texts = book.texts.len()
 }
 
 /// A table without a usable range or name is left out.

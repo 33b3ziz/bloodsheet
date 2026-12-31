@@ -26,7 +26,7 @@ fn Document.plan_structure(d: Document, step: BatchStep, protection: bloodsheet.
     if own.facts.kind != .Worksheet { fail refused_step(step.target, "unsupported", "sheet ${bloodsheet.model.quoted(own.name)} is not a worksheet") }
     let is_about_sheet = step.operation is .RemoveSheet | .MoveSheet { .. } | .RenameSheet { .. }
     if is_about_sheet && protection == .Respected && own.facts.is_protected() { fail refused_step(step.target, "locked-target", "sheet ${bloodsheet.model.quoted(own.name)} is protected") }
-    let target = found.target()
+    let target = d.target_of(found)
     match step.operation {
         .RemoveSheet => {
             if !d.has_other_shown_sheet(sheet) { fail refused_step(step.target, "invalid-step", "A workbook needs at least one sheet.") }

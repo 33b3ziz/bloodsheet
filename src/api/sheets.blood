@@ -56,7 +56,7 @@ fn JsonWriter.sheet_info(mut json: JsonWriter, book: bloodsheet.model.Workbook, 
     let own = book.sheets[sheet.to_u64()]
     json.open('{')
     json.key("sheetIds")
-    json.texts([sheet_key(i.to_u32()) for i in 0..book.sheets.len()])
+    json.texts([book.sheet_key(i.to_u32()) for i in 0..book.sheets.len()])
     json.key("sheetNames")
     json.texts([each.name.clone() for each in book.sheets])
     json.key("activeSheet"); json.whole(sheet)

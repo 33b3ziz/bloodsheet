@@ -49,8 +49,17 @@ fn check_repinning(frame: str, from: bloodsheet.model.Placement, to: bloodsheet.
     fail BadEdit { reason: "chart $frame $reason" }
 }
 
+/// Whether two places differ in nothing but the cells they are at.
+pub fn bloodsheet.model.Placement.is_held_like(a: bloodsheet.model.Placement, b: bloodsheet.model.Placement) -> bool {
+    match (a, b) {
+        (.Between { anchoring: first, .. }, .Between { anchoring: second, .. }) => first == second
+        (.At { width, height, .. }, .At { width: other_width, height: other_height, .. }) => width == other_width && height == other_height
+        _ => a == b
+    }
+}
+
 /// What has to be right about a place whatever sheet it is on.
-fn bloodsheet.model.Placement.check_measures(place: bloodsheet.model.Placement) fails { BadEdit } {
+pub fn bloodsheet.model.Placement.check_measures(place: bloodsheet.model.Placement) fails { BadEdit } {
     match place {
         .Between { from, to, .. } => {
             check_offsets([from.col_offset, from.row_offset, to.col_offset, to.row_offset])?

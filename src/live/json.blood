@@ -1,0 +1,271 @@
+/// The parts of a workbook that are shared as JSON, spelled exactly as the original does: other
+/// copies compare them letter by letter.
+namespace bloodsheet.live
+
+fn put_corner(mut json: bloodsheet.api.JsonWriter, at: bloodsheet.model.CellRef) {
+    json.open('{')
+    json.key("row"); json.whole(at.row)
+    json.key("col"); json.whole(at.col)
+    if at.is_row_fixed { json.key("abs_row"); json.flag(true) }
+    if at.is_col_fixed { json.key("abs_col"); json.flag(true) }
+    json.close('}')
+}
+
+fn put_range(mut json: bloodsheet.api.JsonWriter, range: bloodsheet.model.CellRange) {
+    json.open('{')
+    json.key("start"); put_corner(mut json, range.start)
+    json.key("end"); put_corner(mut json, range.end)
+    json.close('}')
+}
+
+fn put_link(mut json: bloodsheet.api.JsonWriter, link: bloodsheet.model.Hyperlink) {
+    json.open('{')
+    json.key("range"); put_range(mut json, link.range)
+    json.key("external_target"); json.text_or_nothing(link.target)
+    json.key("location"); json.text_or_nothing(link.location)
+    json.key("tooltip"); json.text_or_nothing(link.tooltip)
+    json.key("display"); json.text_or_nothing(link.display)
+    json.close('}')
+}
+
+fn link_json(link: bloodsheet.model.Hyperlink) -> str {
+    let json = bloodsheet.api.JsonWriter {}
+    put_link(mut json, link)
+    json.text_of()
+}
+
+fn links_json(links: Vec<bloodsheet.model.Hyperlink>) -> str {
+    let json = bloodsheet.api.JsonWriter {}
+    json.open('[')
+    for link in links { put_link(mut json, link) }
+    json.close(']')
+    json.text_of()
+}
+
+fn filter_json(filter: Option<bloodsheet.model.AutoFilter>) -> str {
+    let .Some(own) = filter else { return "null" }
+    let json = bloodsheet.api.JsonWriter {}
+    json.open('{')
+    json.key("range"); put_range(mut json, own.range)
+    json.key("raw_xml"); json.text_or_nothing(if own.source == "" { .None } else { .Some(own.source.clone()) })
+    json.key("source_count"); json.whole(own.count)
+    json.key("filter_columns")
+    json.open('[')
+    for col in own.filtered { json.whole(col ?? 0) }
+    json.close(']')
+    json.key("has_sort_state"); json.flag(own.is_sorted)
+    json.close('}')
+    json.text_of()
+}
+
+fn put_rule(mut json: bloodsheet.api.JsonWriter, styles: bloodsheet.model.Styles, rule: bloodsheet.model.ConditionalRule) {
+    json.open('{')
+    json.key("id"); json.text(rule.name())
+    json.key("type"); json.text(rule.kind)
+    if rule.operator is .Some(operator) { json.key("operator"); json.text(operator) }
+    json.key("formulas"); json.texts(rule.formulas)
+    json.key("priority"); json.whole(rule.priority)
+    if rule.change is .Some(id) && rule.source != "" { json.key("dxfId"); json.whole(id) }
+    json.key("format"); json.change(styles, rule)
+    if rule.source != "" { json.key("rawXml"); json.text(rule.source) }
+    json.close('}')
+}
+
+fn formats_json(styles: bloodsheet.model.Styles, formats: Vec<bloodsheet.model.ConditionalFormat>) -> str {
+    let json = bloodsheet.api.JsonWriter {}
+    json.open('[')
+    for format in formats {
+        json.open('{')
+        json.key("sqref"); json.text(format.ranges)
+        json.key("rules")
+        json.open('[')
+        for rule in format.rules { put_rule(mut json, styles, rule) }
+        json.close(']')
+        json.close('}')
+    }
+    json.close(']')
+    json.text_of()
+}
+
+fn signed_text(number: i64) -> str { "$number" }
+
+fn put_corner_cell(mut json: bloodsheet.api.JsonWriter, corner: bloodsheet.model.CornerCell) {
+    json.open('{')
+    json.key("col"); json.whole(corner.col)
+    json.key("colOff"); json.raw(signed_text(corner.col_offset))
+    json.key("row"); json.whole(corner.row)
+    json.key("rowOff"); json.raw(signed_text(corner.row_offset))
+    json.close('}')
+}
+
+fn put_extent(mut json: bloodsheet.api.JsonWriter, width: i64, height: i64) { json.raw("{\"cx\":${signed_text(width)},\"cy\":${signed_text(height)}}") }
+
+fn anchoring_name(anchoring: bloodsheet.model.Anchoring) -> str {
+    match anchoring {
+        .BothCells => "twoCell"
+        .FirstCell => "oneCell"
+        .Nothing => "absolute"
+    }
+}
+
+fn put_placement(mut json: bloodsheet.api.JsonWriter, placement: bloodsheet.model.Placement) {
+    json.open('{')
+    json.key("kind")
+    match placement {
+        .Between { from, to, anchoring } => {
+            json.text("twoCell")
+            json.key("from"); put_corner_cell(mut json, from)
+            json.key("to"); put_corner_cell(mut json, to)
+            json.key("edit_as"); json.text(anchoring_name(anchoring))
+        }
+        .At { from, width, height } => {
+            json.text("oneCell")
+            json.key("from"); put_corner_cell(mut json, from)
+            json.key("extent"); put_extent(mut json, width, height)
+        }
+        .Absolute { x, y, width, height } => {
+            json.text("absolute")
+            json.key("pos"); json.raw("{\"x\":${signed_text(x)},\"y\":${signed_text(y)}}")
+            json.key("extent"); put_extent(mut json, width, height)
+        }
+    }
+    json.close('}')
+}
+
+fn use_name(kind: bloodsheet.model.ReferenceUse) -> str {
+    match kind {
+        .SeriesName => "seriesName"
+        .Categories => "categories"
+        .Values => "values"
+        .BubbleSizes => "bubbleSize"
+        .Title => "title"
+        .DataLabels => "dataLabels"
+        .Other => "other"
+    }
+}
+
+fn charts_json(charts: Vec<bloodsheet.model.Chart>) -> str {
+    let json = bloodsheet.api.JsonWriter {}
+    json.open('[')
+    for chart in charts {
+        json.open('{')
+        json.key("part"); json.text(chart.part)
+        json.key("drawing"); json.text(chart.drawing)
+        json.key("anchorIndex"); json.long(chart.place)
+        json.key("anchor"); put_placement(mut json, chart.placement)
+        json.key("refs")
+        json.open('[')
+        for reference in chart.references {
+            json.open('{')
+            json.key("kind"); json.text(use_name(reference.use))
+            json.key("formula"); json.text(reference.formula)
+            json.close('}')
+        }
+        json.close(']')
+        if chart.source is .Some(source) { json.key("rawXml"); json.text(source) }
+        json.close('}')
+    }
+    json.close(']')
+    json.text_of()
+}
+
+fn put_name(mut json: bloodsheet.api.JsonWriter, name: bloodsheet.model.DefinedName) {
+    json.open('{')
+    json.key("name"); json.text(name.name)
+    json.key("formula"); json.text(name.formula)
+    json.key("local_sheet"); json.whole_or_nothing(name.sheet)
+    json.key("hidden"); json.flag(name.is_hidden)
+    json.close('}')
+}
+
+/// How a style of the workbook looks and where it comes from.
+fn style_json(styles: bloodsheet.model.Styles, style: u32) -> str { source_json(bloodsheet.edit.source_of(styles, .Some(style))) }
+
+fn source_json(source: bloodsheet.edit.LookSource) -> str {
+    let json = bloodsheet.api.JsonWriter {}
+    json.look_source(source)
+    json.text_of()
+}
+
+fn put_cell_style(mut json: bloodsheet.api.JsonWriter, style: bloodsheet.model.CellStyle) {
+    json.open('{')
+    json.key("font"); json.whole_or_nothing(style.font)
+    json.key("fill"); json.whole_or_nothing(style.fill)
+    json.key("border"); json.whole_or_nothing(style.border)
+    json.key("num_fmt_id"); json.whole_or_nothing(style.format)
+    json.key("alignment"); if style.alignment is .Some(own) { json.alignment(own, .LeftOut) } else { json.nothing() }
+    if style.protection is .Some(own) { json.key("protection"); json.raw("{\"locked\":${own.is_locked},\"hidden\":${own.is_hidden}}") }
+    if style.parent is .Some(own) { json.key("xf_id"); json.whole(own) }
+    if style.has_quote_prefix { json.key("quote_prefix"); json.flag(true) }
+    if style.has_pivot_button { json.key("pivot_button"); json.flag(true) }
+    json.close('}')
+}
+
+fn put_palette(mut json: bloodsheet.api.JsonWriter, palette: bloodsheet.model.Palette) {
+    json.key("theme")
+    json.open('{')
+    json.key("colors")
+    json.open('[')
+    for color in palette.theme { json.text(bloodsheet.model.color_text(color)) }
+    json.close(']')
+    json.close('}')
+    if palette.indexed.len() == 0 { return }
+    json.key("indexed_colors")
+    json.open('[')
+    for color in palette.indexed { json.text(if color is .Some(own) { bloodsheet.model.color_text(own) } else { "" }) }
+    json.close(']')
+}
+
+/// Everything about the looks of a workbook.
+fn put_styles(mut json: bloodsheet.api.JsonWriter, styles: bloodsheet.model.Styles) {
+    json.open('{')
+    json.key("fonts")
+    json.open('[')
+    for font in styles.fonts { json.font(font) }
+    json.close(']')
+    json.key("fills")
+    json.open('[')
+    for fill in styles.fills { json.fill(fill) }
+    json.close(']')
+    json.key("borders")
+    json.open('[')
+    for border in styles.borders { json.border(border) }
+    json.close(']')
+    json.key("cell_xfs")
+    json.open('[')
+    for style in styles.cells { put_cell_style(mut json, style) }
+    json.close(']')
+    json.key("num_fmts")
+    json.open('[')
+    for format in styles.formats {
+        json.open('[')
+        json.whole(format.id)
+        json.text(format.code)
+        json.close(']')
+    }
+    json.close(']')
+    put_palette(mut json, styles.palette)
+    json.close('}')
+}
+
+fn put_wholes(mut json: bloodsheet.api.JsonWriter, numbers: Vec<(str, u32)>) {
+    json.open('{')
+    for (key, number) in numbers { json.key(key); json.whole(number) }
+    json.close('}')
+}
+
+fn column_styles_json(runs: Vec<bloodsheet.model.ColumnStyle>) -> str {
+    let json = bloodsheet.api.JsonWriter {}
+    json.open('[')
+    for run in runs { put_wholes(mut json, [("first", run.first), ("last", run.last), ("xf", run.style)]) }
+    json.close(']')
+    json.text_of()
+}
+
+fn row_styles_json(rows: std.BTreeMap<u32, u32>) -> str {
+    let json = bloodsheet.api.JsonWriter {}
+    json.open('{')
+    for (row, style) in rows.entries_cloned() { json.key("$row"); json.whole(style) }
+    json.close('}')
+    json.text_of()
+}

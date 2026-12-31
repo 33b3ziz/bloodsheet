@@ -119,7 +119,7 @@ fn JsonWriter.rules(mut json: JsonWriter, sheet: bloodsheet.model.Sheet, styles:
 
 fn JsonWriter.rule(mut json: JsonWriter, ranges: str, rule: bloodsheet.model.ConditionalRule, formulas: Vec<str>, styles: bloodsheet.model.Styles) {
     json.open('{')
-    json.key("id"); json.text("cf${rule.id}")
+    json.key("id"); json.text(rule.name())
     json.key("range"); json.text(ranges)
     json.key("type"); json.text(rule.kind)
     if rule.operator is .Some(operator) { json.key("operator"); json.text(operator) }
@@ -135,7 +135,7 @@ fn JsonWriter.rule(mut json: JsonWriter, ranges: str, rule: bloodsheet.model.Con
     json.close('}')
 }
 
-fn JsonWriter.change(mut json: JsonWriter, styles: bloodsheet.model.Styles, rule: bloodsheet.model.ConditionalRule) {
+pub fn JsonWriter.change(mut json: JsonWriter, styles: bloodsheet.model.Styles, rule: bloodsheet.model.ConditionalRule) {
     json.open('{')
     let at = if rule.change is .Some(own) { own.to_u64() } else { styles.changes.len() }
     if at < styles.changes.len() {

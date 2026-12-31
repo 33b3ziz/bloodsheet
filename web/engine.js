@@ -123,12 +123,9 @@ function allTaken(Failure) {
 
 const taken = (Failure) => allTaken(Failure)[0]
 
-const unavailable = (what) => {
-  throw `${what} not in this build`
-}
-
 const freed = new FinalizationRegistry((handle) => engine?.bloodsheet_close(handle))
 const KEY = Symbol('document')
+const NOTHING = new Uint8Array(0)
 
 /** Which of the changes to a workbook a checkpoint covers. */
 function recoverySequence(given) {
@@ -176,8 +173,13 @@ export class XlsxDocument {
     return XlsxDocument.#open(bytes, KEEP_RESULTS, context, context == null ? undefined : TypeError)
   }
 
-  static openCollaborative() {
-    return unavailable('collaboration')
+  /** Opens a workbook that others change too. `clientId` tells this copy from all others. */
+  static openCollaborative(bytes, clientId) {
+    if (!Number.isSafeInteger(clientId) || clientId < 1) throw 'client ID must be a nonzero integer no greater than Number.MAX_SAFE_INTEGER'
+    const id = encoder.encode(`${session}${++documentsOpened}`)
+    const handle = lend([bytes, id], (...places) => engine.bloodsheet_open_shared(...places, clientId, nowSerial(), chance()))
+    if (handle === CLOSED) taken()
+    return new XlsxDocument(KEY, handle)
   }
 
   static openRecoveryCheckpoint(bytes, throughSequence) {
@@ -192,10 +194,10 @@ export class XlsxDocument {
     return '0.1.0'
   }
 
-  /** @internal Makes the call `name`, with everything but bytes written as text. */
-  ask(name, args, Failure) {
+  /** @internal Makes the call `name`, with everything but the bytes in `attached` written as text. */
+  ask(name, args, Failure, attached = NOTHING) {
     if (this.#handle === CLOSED) throw new Error(CLOSED_ALREADY)
-    lend([packed([name, ...args])], (call, length) => engine.bloodsheet_call(this.#handle, call, length, nowSerial(), chance()))
+    lend([packed([name, ...args]), attached], (...places) => engine.bloodsheet_call(this.#handle, ...places, nowSerial(), chance()))
     return taken(Failure)
   }
 
@@ -216,7 +218,37 @@ export class XlsxDocument {
   }
 
   get clientId() {
-    return 0
+    return Number(this.ask('clientId', []))
+  }
+
+  /** How much this copy knows, for another one to work out what it is missing. */
+  encodeStateVector() {
+    return this.ask('encodeStateVector', [])
+  }
+
+  encodeStateAsUpdate() {
+    return this.ask('encodeStateAsUpdate', [])
+  }
+
+  encodeDiff(stateVector) {
+    return this.ask('encodeDiff', [], undefined, stateVector)
+  }
+
+  applyUpdateJson(update) {
+    return this.ask('applyUpdateJson', [], undefined, update)
+  }
+
+  startUpdateObservation() {
+    this.ask('startUpdateObservation', [])
+  }
+
+  clearUpdateObservation() {
+    this.ask('clearUpdateObservation', [])
+  }
+
+  /** The oldest update nobody took yet, after a byte that tells whether it came from elsewhere. */
+  drainUpdateEvent() {
+    return this.ask('drainUpdateEvent', [])
   }
 
   free() {

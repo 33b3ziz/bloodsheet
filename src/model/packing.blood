@@ -17,6 +17,7 @@ impl bind.Pack for Sheet {
     fn pack(x: Sheet, mut out: buf<u8>) {
         bind.Pack.pack(x.name, mut out)
         bind.Pack.pack(x.origin, mut out)
+        bind.Pack.pack(x.key, mut out)
         bind.Pack.pack(x.facts, mut out)
         bind.Pack.pack(x.rows, mut out)
         bind.Pack.pack(x.frozen, mut out)
@@ -41,6 +42,7 @@ impl bind.Pack for Sheet {
         let sheet = Sheet {
             name: bind.Pack.unpack(bytes, mut r)?
             origin: bind.Pack.unpack(bytes, mut r)?
+            key: bind.Pack.unpack(bytes, mut r)?
             facts: bind.Pack.unpack(bytes, mut r)?
             rows: bind.Pack.unpack(bytes, mut r)?
             frozen: bind.Pack.unpack(bytes, mut r)?

@@ -1,0 +1,193 @@
+/// Rules about looks in a shared workbook. Those of the file stay where they are, with an entry for
+/// each that is gone. What was added has an entry of its own that nobody changes afterwards.
+namespace bloodsheet.live
+
+const RULE_KEY: str = "cf:"
+const LARGEST_RULE: u64 = 65_536
+
+/// Who added a rule, how much they had changed until then, and which of their rules it is.
+@derive(Copy, Eq)
+struct RuleId { client: u64, clock: u64, place: u64 }
+
+fn RuleId.key(id: RuleId) -> str { "$RULE_KEY${id.client}:${id.clock}:${id.place}" }
+
+fn rule_id(key: str) -> Option<RuleId> {
+    let numbers: Vec<u64> = []
+    let own = key[RULE_KEY.len()..].clone()
+    for part in own.split(":") { numbers.push(std.text.parse_u64(part) ?? return .None) }
+    if numbers.len() != 3 { return .None }
+    let id = RuleId { client: numbers[0], clock: numbers[1], place: numbers[2] }
+    if id.key() == key { .Some(id) } else { .None }
+}
+
+struct AddedRule { id: RuleId, order: u64, own: bloodsheet.edit.NewRule }
+
+fn RuleId.is_before(a: RuleId, b: RuleId) -> bool {
+    if a.client != b.client { return a.client < b.client }
+    if a.clock != b.clock { a.clock < b.clock } else { a.place < b.place }
+}
+
+fn AddedRule.compared(a: AddedRule, b: AddedRule) -> std.Ordering {
+    if a.order != b.order { return a.order.cmp(b.order) }
+    if a.id == b.id { .Equal } else if a.id.is_before(b.id) { .Less } else { .Greater }
+}
+
+/// How a rule that is added here is told to others.
+fn rule_json(styles: bloodsheet.model.Styles, ranges: str, rule: bloodsheet.model.ConditionalRule, order: u64) -> str {
+    let json = bloodsheet.api.JsonWriter {}
+    json.open('{')
+    json.key("sqref"); json.text(ranges)
+    json.key("type"); json.text(rule.kind)
+    if rule.operator is .Some(operator) { json.key("operator"); json.text(operator) }
+    json.key("formulas"); json.texts(rule.formulas)
+    json.key("format"); json.change(styles, rule)
+    json.key("seq"); json.long(order)
+    json.close('}')
+    json.text_of()
+}
+
+fn Replica.added_rule(r: Replica, map: u32, key: str) -> AddedRule fails { BadShare } {
+    let id = rule_id(key) ?? fail bad_state("invalid conditional format key $key")
+    let json = r.text_at(map, key) ?? fail bad_state("conditional format $key is not a string")
+    if json.len() > LARGEST_RULE { fail bad_state("conditional format $key exceeds its size limit") }
+    let shared = try { bloodsheet.api.read_shared_rule(json)? } catch { bloodsheet.api.BadRequest { reason, .. } => { fail bad_state("invalid conditional format $key: $reason") } }
+    try { shared.rule.check_shared()? } catch { bloodsheet.edit.BadEdit { reason } => { fail bad_state(reason) } }
+    let own = AddedRule { id, order: shared.order, own: shared.rule }
+    let styles = bloodsheet.model.Styles {}
+    if rule_json(styles, own.own.range.a1(), own.made(mut styles, 0), shared.order) != json { fail bad_state("conditional format $key is not in stored form") }
+    own
+}
+
+/// The rule as the workbook has it.
+fn AddedRule.made(added: AddedRule, mut styles: bloodsheet.model.Styles, priority: u32) -> bloodsheet.model.ConditionalRule {
+    let own = added.own
+    let change = own.look.change()
+    let place: u64 = 0
+    while place < styles.changes.len() && styles.changes[place] != change { place += 1 }
+    if place == styles.changes.len() { styles.changes.push(change) }
+    bloodsheet.model.ConditionalRule {
+        id: 0, kind: own.kind.clone(), operator: own.operator.clone(), formulas: own.formulas.clone(), priority, change: .Some(place.to_u32()), source: ""
+        given_text_color: own.given_text_color.clone(), given_fill: own.given_fill.clone(), shared_id: added.id.key()
+    }
+}
+
+/// What a sheet's rules were at first.
+fn Replica.first_rules(r: Replica, key: str) -> Vec<bloodsheet.model.ConditionalFormat> fails { BadShare } {
+    let first = r.base_sheet(key).conditional_formats
+    if base_place(key) is .None && (r.text_at(r.map_of(key), RULES) ?? "[]") != "[]" { fail BadShare { kind: .Structure, reason: STRUCTURE_CHANGED } }
+    first
+}
+
+const STRUCTURE_CHANGED: str = "remote update changes the frozen workbook structure"
+
+/// The rules of a sheet: what is left of the first ones, and then the added ones.
+pub fn Replica.rules(r: Replica, key: str, mut styles: bloodsheet.model.Styles) -> Vec<bloodsheet.model.ConditionalFormat> fails { BadShare } {
+    let formats = r.first_rules(key)?
+    let map = r.map_of(key)
+    let (added, removed) = (r.added_rules(map)?, r.removed_rules(map, formats)?)
+    if added.len() == 0 && removed.len() == 0 { return formats }
+    let priority: u32 = 0
+    for format in formats { for rule in format.rules { priority = std.num.max(priority, rule.priority) } }
+    for i in 0..formats.len() { formats[i].rules = formats[i].rules.filter { rule => !removed.contains(rule.name()) }.map { rule => rule.clone() } }
+    let places: std.Map<str, u64> = std.Map.new()
+    for i in 0..formats.len() { if !places.contains(formats[i].ranges) { let _ = places.put(formats[i].ranges.clone(), i) } }
+    for rule in added {
+        if priority < 0xffff_ffff { priority += 1 }
+        let ranges = rule.own.range.a1()
+        let place = places.get_cloned(ranges) ?? formats.len()
+        if place == formats.len() {
+            let _ = places.put(ranges.clone(), place)
+            formats.push(bloodsheet.model.ConditionalFormat { ranges, rules: [] })
+        }
+        formats[place].rules.push(rule.made(mut styles, priority))
+    }
+    let kept = formats.filter { format => format.rules.len() > 0 }.map { format => format.clone() }
+    number(mut kept)
+    kept
+}
+
+/// Gives the added rules numbers that no other has.
+fn number(mut formats: Vec<bloodsheet.model.ConditionalFormat>) {
+    let last: u32 = 0
+    for format in formats { for rule in format.rules { last = std.num.max(last, rule.id) } }
+    for i in 0..formats.len() { for j in 0..formats[i].rules.len() { if formats[i].rules[j].shared_id != "" {
+        last += 1
+        formats[i].rules[j].id = last
+    } } }
+}
+
+/// The entries of rules that were added, in the order of the rules.
+fn Replica.added_rules(r: Replica, map: u32) -> Vec<AddedRule> fails { BadShare } {
+    let added: Vec<AddedRule> = []
+    for key in r.keys_with(map, RULE_KEY) { if key[RULE_KEY.len()..].contains(":") { added.push(r.added_rule(map, key)?) } }
+    added.sort_by({ a, b => a.compared(b) })
+    added
+}
+
+/// The rules of the file that are gone.
+fn Replica.removed_rules(r: Replica, map: u32, first: Vec<bloodsheet.model.ConditionalFormat>) -> std.Set<str> fails { BadShare } {
+    let removed: std.Set<str> = std.Set.new()
+    for key in r.keys_with(map, RULE_KEY) {
+        let own = key[RULE_KEY.len()..].clone()
+        if own.contains(":") { continue }
+        if own == "" || !(r.doc.get(map, key) is .Value(.Flag(false))) { fail bad_state("invalid conditional format removal $key") }
+        let is_known = false
+        for format in first { for rule in format.rules { if rule.name() == own {
+            if !rule.is_editable() { fail bad_state("conditional format $own is not editable") }
+            is_known = true
+        } } }
+        if !is_known { fail bad_state("conditional format $own has no source rule") }
+        removed.insert(own)
+    }
+    removed
+}
+
+/// Hands out ids for the rules that one change adds.
+@derive(Copy)
+struct RuleIds { client: u64, clock: u64, given: u64 = 0 }
+
+fn RuleIds.next(mut ids: RuleIds) -> str {
+    ids.given += 1
+    RuleId { client: ids.client, clock: ids.clock, place: ids.given - 1 }.key()
+}
+
+/// Tells the document which rules a sheet has now.
+fn Replica.write_rules(mut r: Replica, key: str, sheet: bloodsheet.model.Sheet, styles: bloodsheet.model.Styles, mut ids: RuleIds) fails { BadShare } {
+    let map = r.map_of(key)
+    if r.sharing == .Alone {
+        r.doc.set_new(map, RULES, .Text(formats_json(styles, sheet.conditional_formats)))
+        return
+    }
+    let scratch = bloodsheet.model.Styles {}
+    let known = rules_by_name(r.rules(key, mut scratch)?)
+    let now = rules_by_name(sheet.conditional_formats)
+    for (name, before) in known.entries_cloned() {
+        let is_kept = if now.get_cloned(name) is .Some(after) { after.is_like(before) } else { false }
+        if is_kept { continue }
+        if before.rule.shared_id == "" { r.doc.set_new(map, "$RULE_KEY$name", .Flag(false)); continue }
+        if now.contains(name) { fail bad_state("conditional format $name cannot change") }
+        r.doc.unset(map, name)
+    }
+    let order: u64 = 0
+    for rule in r.added_rules(map)? { order = std.num.max(order, rule.order + 1) }
+    let new: Vec<PlacedRule> = []
+    for (name, own) in now.entries_cloned() { if known.get_cloned(name) is .Some(before) && own.is_like(before) { continue } else { new.push(own.clone()) } }
+    new.sort_by({ a, b => a.rule.priority.cmp(b.rule.priority) })
+    for own in new {
+        let json = rule_json(styles, own.ranges, own.rule, order)
+        if json.len() > LARGEST_RULE { fail bad_state("conditional format exceeds its size limit") }
+        r.doc.set(map, ids.next(), .Text(json))
+        order += 1
+    }
+}
+
+/// A rule and the cells it is for.
+struct PlacedRule { ranges: str, rule: bloodsheet.model.ConditionalRule }
+
+fn PlacedRule.is_like(a: PlacedRule, b: PlacedRule) -> bool { a.ranges == b.ranges && a.rule.kind == b.rule.kind && a.rule.operator == b.rule.operator && a.rule.formulas == b.rule.formulas && a.rule.priority == b.rule.priority && a.rule.source == b.rule.source }
+
+fn rules_by_name(formats: Vec<bloodsheet.model.ConditionalFormat>) -> std.BTreeMap<str, PlacedRule> {
+    let by_name: std.BTreeMap<str, PlacedRule> = std.BTreeMap.new()
+    for format in formats { for rule in format.rules { by_name.insert(rule.name(), PlacedRule { ranges: format.ranges.clone(), rule: rule.clone() }) } }
+    by_name
+}

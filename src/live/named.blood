@@ -1,0 +1,141 @@
+/// The names of a shared workbook. An entry holds what a name is now, and another one says that a
+/// name of the file is gone.
+namespace bloodsheet.live
+
+const NAME_KEY: str = "set:"
+const LOST_NAME_KEY: str = "del:"
+const EVERYWHERE: str = "*"
+const FILTER_NAME: str = "_xlnm._filterdatabase"
+
+/// What a name is called among all others: the sheet it is for and the name itself.
+fn name_id(name: bloodsheet.model.DefinedName, keys: Vec<str>) -> Option<str> {
+    let own = std.text.ascii_lower_str(name.name)
+    let .Some(sheet) = name.sheet else { return .Some("$EVERYWHERE/$own") }
+    if sheet.to_u64() < keys.len() { .Some("${keys[sheet.to_u64()]}/$own") } else { .None }
+}
+
+/// Everyone works these out from the filter itself.
+fn is_filter_name(name: str) -> bool { std.text.ascii_lower_str(name) == FILTER_NAME }
+
+fn check_name_key(key: str, prefix: str) -> str fails { BadShare } {
+    let id = key[prefix.len()..].clone()
+    let split = id.find("/") ?? fail bad_state("invalid defined name key $key")
+    let sheet = id[0..split].clone()
+    if (sheet != EVERYWHERE && base_place(sheet) is .None && !sheet.starts_with(NEW_SHEET)) || split + 1 == id.len() { fail bad_state("invalid defined name key $key") }
+    if is_filter_name(id[split + 1..].clone()) { fail bad_state("defined name key $key is not replicated") }
+    id
+}
+
+struct NameEntries { set: std.BTreeMap<str, bloodsheet.api.SharedName>, lost: std.BTreeMap<str, bool> }
+
+fn Replica.name_entries(r: Replica) -> NameEntries fails { BadShare } {
+    let names = r.root(NAMES)
+    let entries = NameEntries { set: std.BTreeMap.new(), lost: std.BTreeMap.new() }
+    for key in r.doc.keys(names) {
+        if key.starts_with(LOST_NAME_KEY) {
+            let id = check_name_key(key, LOST_NAME_KEY)?
+            if !(r.doc.get(names, key) is .Value(.Flag(true))) { fail bad_state("defined name tombstone $key is not true") }
+            entries.lost.insert(id, true)
+            continue
+        }
+        if !key.starts_with(NAME_KEY) { fail bad_state("invalid defined name key $key") }
+        let id = check_name_key(key, NAME_KEY)?
+        let json = r.text_at(names, key) ?? fail bad_state("defined name $key is not a string")
+        let own = try { bloodsheet.api.read_shared_name(json)? } catch { bloodsheet.api.BadRequest { reason, .. } => { fail bad_state("invalid defined name $key: $reason") } }
+        if !id.ends_with("/${std.text.ascii_lower_str(own.name)}") { fail bad_state("defined name $key holds ${own.name}") }
+        entries.set.insert(id, own)
+    }
+    entries
+}
+
+fn defined(own: bloodsheet.api.SharedName, sheet: Option<u32>) -> bloodsheet.model.DefinedName { bloodsheet.model.DefinedName { name: own.name.clone(), formula: own.formula.clone(), sheet, is_hidden: own.is_hidden } }
+
+/// The names of the workbook: those of the file in their places, then the new ones in the order
+/// they were made. Names for sheets that aren't there wait for them.
+pub fn Replica.names(r: Replica) -> Vec<bloodsheet.model.DefinedName> fails { BadShare } {
+    let entries = r.name_entries()?
+    let names: Vec<bloodsheet.model.DefinedName> = []
+    for name in r.base_names {
+        let .Some(id) = name_id(name, r.keys) else { names.push(name.clone()); continue }
+        if entries.set.contains(id) {
+            let .Some(own) = entries.set.remove(id) else { continue }
+            names.push(defined(own, name.sheet))
+            let _ = entries.lost.remove(id)
+            continue
+        }
+        if entries.lost.contains(id) { let _ = entries.lost.remove(id); continue }
+        names.push(name.clone())
+    }
+    for id in entries.lost.keys_cloned() { fail bad_state("defined name tombstone $id has no source") }
+    let added: Vec<(u64, str)> = [(own.order, id.clone()) for (id, own) in entries.set.entries_cloned()]
+    added.sort_by({ a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)) })
+    for (_, id) in added {
+        let .Some(own) = entries.set.remove(id) else { continue }
+        if id.starts_with("$EVERYWHERE/") { names.push(defined(own, .None)); continue }
+        for i in 0..r.keys.len() { if id.starts_with("${r.keys[i]}/") { names.push(defined(own, .Some(i.to_u32()))) } }
+    }
+    names
+}
+
+fn Replica.names_by_id(r: Replica, names: Vec<bloodsheet.model.DefinedName>) -> std.BTreeMap<str, u64> {
+    let by_id: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..names.len() {
+        if is_filter_name(names[i].name) { continue }
+        let .Some(id) = name_id(names[i], r.keys) else { continue }
+        if !by_id.contains(id) { by_id.insert(id, i) }
+    }
+    by_id
+}
+
+/// Tells the document which names there are now.
+fn Replica.write_names(mut r: Replica, names: Vec<bloodsheet.model.DefinedName>) fails { BadShare } {
+    let map = r.root(NAMES)
+    let entries = r.name_entries()?
+    let known = r.names()?
+    let (first, before, now) = (r.names_by_id(r.base_names), r.names_by_id(known), r.names_by_id(names))
+    for id in before.keys_cloned() {
+        if now.contains(id) { continue }
+        r.doc.unset(map, "$NAME_KEY$id")
+        if first.contains(id) { r.doc.set_new(map, "$LOST_NAME_KEY$id", .Flag(true)) }
+    }
+    let next: u64 = 0
+    for (_, own) in entries.set.entries_cloned() { next = std.num.max(next, own.order + 1) }
+    let changed: Vec<(u64, str)> = []
+    for (id, place) in now.entries_cloned() { if before.get_cloned(id) is .Some(old) && known[old] == names[place] { continue } else { changed.push((place, id.clone())) } }
+    changed.sort_by({ a, b => a.0.cmp(b.0) })
+    for (place, id) in changed {
+        let order: u64 = if entries.set.get_cloned(id) is .Some(own) { own.order } else if first.contains(id) { 0 } else { next }
+        if order == next && !entries.set.contains(id) && !first.contains(id) { next += 1 }
+        r.doc.set(map, "$NAME_KEY$id", .Text(name_json(names[place], order)))
+        r.doc.unset(map, "$LOST_NAME_KEY$id")
+    }
+}
+
+fn name_json(name: bloodsheet.model.DefinedName, order: u64) -> str {
+    let json = bloodsheet.api.JsonWriter {}
+    json.open('{')
+    json.key("name"); json.text(name.name)
+    json.key("formula"); json.text(name.formula)
+    json.key("hidden"); json.flag(name.is_hidden)
+    json.key("seq"); json.long(order)
+    json.close('}')
+    json.text_of()
+}
+
+/// All names, with those that filters give to the cells they are on.
+pub fn Replica.names_with_filters(r: Replica, sheets: Vec<bloodsheet.model.Sheet>) -> Vec<bloodsheet.model.DefinedName> fails { BadShare } {
+    let names = r.names()?
+    for i in 0..sheets.len() {
+        if sheets[i].auto_filter == r.base_sheet(r.keys[i]).auto_filter { continue }
+        let sheet: Option<u32> = .Some(i.to_u32())
+        let place: u64 = 0
+        while place < names.len() && !(names[place].sheet == sheet && is_filter_name(names[place].name)) { place += 1 }
+        let .Some(filter) = sheets[i].auto_filter else {
+            let _ = bloodsheet.model.take_out(mut names, place)
+            continue
+        }
+        let own = bloodsheet.edit.filter_name(sheets[i].name, i.to_u32(), filter.range)
+        if place == names.len() { names.push(own) } else { names[place] = bloodsheet.model.DefinedName { name: names[place].name.clone(), ..own } }
+    }
+    names
+}

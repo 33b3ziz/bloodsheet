@@ -1,0 +1,112 @@
+/// The shared document everyone starts with. All who open the same file make the very same one,
+/// so nobody has to send it.
+namespace bloodsheet.live
+
+/// How many cells, styles and sizes go into one transaction.
+const ENTRIES_AT_ONCE: u64 = 200_000
+
+struct Seeder {
+    doc: bloodsheet.share.Doc
+    /// How much more fits into this transaction.
+    room: u64 = ENTRIES_AT_ONCE
+    /// The keys of the workbook's styles.
+    styles: Vec<str> = []
+}
+
+/// The shared document of a workbook as it was read from its file.
+pub fn seeded(book: bloodsheet.model.Workbook, start: Fingerprint) -> bloodsheet.share.Doc {
+    let s = Seeder { doc: bloodsheet.share.Doc.start(start.client) }
+    s.doc.begin()
+    s.add_looks(book.styles)
+    let about = s.doc.root_or_new(ABOUT, .Map)
+    s.doc.set(about, FINGERPRINT, .Text(start.text.clone()))
+    s.doc.set(about, LAYOUT, .Number(FIRST_LAYOUT))
+    s.doc.set(about, GENERATION, .Number(0.0))
+    let keys: Vec<bloodsheet.share.Any> = []
+    for i in 0..book.sheets.len() { keys.push(.Text(sheet_key(i))) }
+    let order = s.doc.root_or_new(ORDER, .List)
+    s.doc.insert(order, 0, keys)
+    let sheets = s.doc.root_or_new(SHEETS, .Map)
+    for i in 0..book.sheets.len() { s.add_sheet(sheets, sheet_key(i), book.sheets[i], book) }
+    s.doc.set(about, LAYOUT, .Number(layout_of(book.styles)))
+    let _ = s.doc.commit(.Untracked)
+    s.doc
+}
+
+fn Seeder.add_look(mut s: Seeder, looks: u32, json: str) -> str {
+    let key = digest_text(json)
+    s.doc.set_new(looks, key, .Text(json.clone()))
+    key
+}
+
+fn Seeder.add_looks(mut s: Seeder, styles: bloodsheet.model.Styles) {
+    let looks = s.doc.root_or_new(LOOKS, .Map)
+    let _ = s.add_look(looks, source_json(bloodsheet.edit.LookSource { look: bloodsheet.model.Look {} }))
+    for style in 0..styles.cells.len() { s.styles.push(s.add_look(looks, style_json(styles, style.to_u32()))) }
+}
+
+/// Puts one of many things into a map, in a new transaction if this one is full.
+fn Seeder.add_entry(mut s: Seeder, map: u32, key: str, value: bloodsheet.share.Any) {
+    s.doc.set_new(map, key, value)
+    s.room -= 1
+    if s.room > 0 { return }
+    let _ = s.doc.commit(.Untracked)
+    s.doc.begin()
+    s.room = ENTRIES_AT_ONCE
+}
+
+fn Seeder.add_sizes(mut s: Seeder, map: u32, sizes: std.BTreeMap<u32, f64>) { for (at, size) in sizes.entries_cloned() { s.add_entry(map, "$at", .Number(size)) } }
+
+/// The maps of a sheet with an entry for each column, row or cell.
+@derive(Copy)
+struct SheetMaps { col_widths: u32, contents: u32, row_heights: u32, styles: u32 }
+
+fn add_frame(mut doc: bloodsheet.share.Doc, map: u32, sheet: bloodsheet.model.Sheet, styles: bloodsheet.model.Styles) -> SheetMaps {
+    let col_widths = doc.set_nested(map, COL_WIDTHS, .Map)
+    let contents = doc.set_nested(map, CONTENTS, .Map)
+    if sheet.row_styles.len() > 0 { doc.set(map, ROW_STYLES, shared_row_styles(sheet.row_styles)) }
+    if sheet.col_styles.len() > 0 { doc.set(map, COL_STYLES, shared_col_styles(sheet.col_styles)) }
+    doc.set(map, FROZEN, shared_pane(sheet.frozen))
+    doc.set(map, LINKS, .Text(links_json(sheet.hyperlinks)))
+    if sheet.auto_filter is .Some(_) { doc.set(map, FILTER, .Text(filter_json(sheet.auto_filter))) }
+    if sheet.conditional_formats.len() > 0 { doc.set(map, RULES, .Text(formats_json(styles, sheet.conditional_formats))) }
+    doc.set(map, CHARTS, .Text(charts_json(sheet.charts)))
+    doc.set(map, MERGES, shared_merges(sheet.merges))
+    doc.set(map, NAME, .Text(sheet.name.clone()))
+    SheetMaps { col_widths, contents, row_heights: doc.set_nested(map, ROW_HEIGHTS, .Map), styles: doc.set_nested(map, STYLES, .Map) }
+}
+
+/// A cell and its key, in the order of the keys.
+@derive(Copy)
+struct KeyedCell { row: u64, cell: u64 }
+
+/// The cells of a sheet in the order of their keys, which are compared as texts.
+fn keyed_cells(sheet: bloodsheet.model.Sheet) -> Vec<KeyedCell> {
+    let rows: Vec<(str, u64)> = []
+    for i in 0..sheet.rows.len() { rows.push(("${sheet.rows[i].row}:", i)) }
+    rows.sort_by({ a, b => a.0.cmp(b.0) })
+    let cells: Vec<KeyedCell> = []
+    for (_, row) in rows {
+        let cols: Vec<(str, u64)> = []
+        for i in 0..sheet.rows[row].cells.len() { cols.push(("${sheet.rows[row].cells[i].col}", i)) }
+        cols.sort_by({ a, b => a.0.cmp(b.0) })
+        for (_, cell) in cols { cells.push(KeyedCell { row, cell }) }
+    }
+    cells
+}
+
+fn Seeder.add_sheet(mut s: Seeder, sheets: u32, key: str, sheet: bloodsheet.model.Sheet, book: bloodsheet.model.Workbook) {
+    let map = s.doc.set_nested(sheets, key, .Map)
+    let maps = add_frame(mut s.doc, map, sheet, book.styles)
+    let cells = keyed_cells(sheet)
+    s.add_sizes(maps.col_widths, sheet.col_widths)
+    for at in cells {
+        let cell = sheet.rows[at.row].cells[at.cell]
+        if shared_content(cell, book) is .Some(content) { s.add_entry(maps.contents, cell_key(sheet.rows[at.row].row, cell.col), content) }
+    }
+    s.add_sizes(maps.row_heights, sheet.row_heights)
+    for at in cells {
+        let cell = sheet.rows[at.row].cells[at.cell]
+        if cell.style is .Some(style) { s.add_entry(maps.styles, cell_key(sheet.rows[at.row].row, cell.col), .Text(s.styles[style.to_u64()].clone())) }
+    }
+}
