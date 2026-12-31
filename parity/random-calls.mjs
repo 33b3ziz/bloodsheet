@@ -10,6 +10,10 @@ const COLUMNS = 14
 
 const a1 = ({ row, col }) => `${letters(col)}${row + 1}`
 
+const TITLES = [null, '', 'Sales', 'A & <b>', 'zwei\nZeilen', ' _x0041_ ']
+const ODD_REFERENCES = ['A1:A5', '=Nowhere!$A$1:$A$4', '', '#REF!', 'SUM(A1:A3)', '[0]!nope', "'", '1:3', '$B:$B']
+const EDGES = ['left', 'top', 'right', 'bottom']
+
 class CallMaker {
   constructor(random, book) {
     this.random = random
@@ -17,6 +21,7 @@ class CallMaker {
     this.sheets = book.sheetCount()
     this.names = JSON.parse(book.sheetInfoJson()).sheetNames
     this.changes = changeMaker(random, { only: process.env.CHANGES?.split(',') })
+    this.charts = Array.from({ length: this.sheets }, (_, sheet) => JSON.parse(book.chartsJson(sheet)))
     this.words = ['a', 'e', '1', '0', '.', 'er', 'TRUE', '#', ' ']
   }
 
@@ -141,9 +146,56 @@ class CallMaker {
     this.random.pick(makers)()
   }
 
+  /** A chart, mostly one that is there. */
+  chart() {
+    const known = this.charts.flatMap((charts, sheet) => charts.map((chart) => ({ sheet, chart: chart.index, id: chart.id, series: chart.series.length })))
+    return known.length === 0 || this.happens(0.03) ? { sheet: this.sheet(), chart: this.random.whole(3), id: 'xl/drawings/drawing1.xml#7', series: 1 } : this.random.pick(known)
+  }
+
+  reference() {
+    if (this.happens(0.12)) return this.random.pick(ODD_REFERENCES)
+    const name = this.random.pick(this.names)
+    const row = this.random.whole(ROWS)
+    const col = this.random.whole(COLUMNS)
+    const end = this.happens(0.05) ? { row: row + 3, col: col + 2 } : this.happens(0.7) ? { row: row + this.random.whole(9), col } : { row, col: col + this.random.whole(9) }
+    const fixed = (at) => `$${letters(at.col)}$${at.row + 1}`
+    const sheet = /^[A-Za-z_]+$/.test(name) && this.happens(0.7) ? name : `'${name.replaceAll("'", "''")}'`
+    return `${this.happens(0.2) ? '=' : ''}${sheet}!${fixed({ row, col })}:${fixed(end)}`
+  }
+
+  chartEdit() {
+    const { sheet, chart, series } = this.chart()
+    if (this.happens(0.3)) return { sheet, chart, action: 'set_chart_title', title: this.random.pick(TITLES) }
+    const edit = { sheet, chart, action: 'set_series', series: this.happens(0.03) ? series : this.random.whole(Math.max(series, 1)) }
+    if (this.happens(0.4)) edit.name = this.happens(0.5) ? { text: this.random.pick(TITLES) ?? 'x' } : { ref: this.reference() }
+    if (this.happens(0.4)) edit.categories = this.reference()
+    if (this.happens(0.6)) edit.values = this.reference()
+    return edit
+  }
+
+  pixels() {
+    return this.happens(0.3) ? 0 : Math.round((this.random.random() - 0.4) * (this.happens(0.1) ? 40_000 : 1_600)) / 4
+  }
+
+  /** Changes to charts, in books that have any. */
+  chartMakers() {
+    if (this.charts.every((charts) => charts.length === 0)) return {}
+    const json = JSON.stringify
+    const dragged = (moves) => {
+      const { sheet, id } = this.chart()
+      return [json({ sheet, chart: id, ...moves, ...this.protection() })]
+    }
+    return {
+      editChartsJson: () => [json(this.some(2, () => this.chartEdit()))],
+      moveChartJson: () => dragged({ dx: this.pixels(), dy: this.pixels() }),
+      resizeChartJson: () => dragged(Object.fromEntries(EDGES.filter(() => this.happens(0.5)).map((edge) => [edge, this.pixels()]))),
+    }
+  }
+
   edit() {
     const json = JSON.stringify
     const makers = {
+      ...this.chartMakers(),
       editCellJson: () => [json({ ...this.located(), input: this.random.pick(INPUTS), ...this.protection() })],
       editCellsJson: () => [json({ sheet: this.sheet(), edits: this.some(4, () => this.typed()), ...this.protection() })],
       applyOpsJson: () => [json({ ops: this.some(2, () => this.change()) })],
@@ -188,6 +240,9 @@ class CallMaker {
       calculationStatusJson: () => [],
       readCellsJson: () => [json({ ranges: [this.target(), ...(this.happens(0.3) ? [this.target()] : [])], ...(this.happens(0.4) ? { include: ['input'] } : {}) })],
       findTextJson: () => [json(this.found())],
+      chartsJson: () => [this.sheet()],
+      chartAtPointJson: () => [json({ viewport: this.viewport(), x: this.random.whole(900), y: this.random.whole(700) })],
+      displayListForJson: () => [this.sheet(), json(this.viewport())],
     }
     const name = this.random.pick(Object.keys(makers))
     return [name, ...makers[name]()]
@@ -197,5 +252,6 @@ class CallMaker {
 /** Calls of which `editShare` of all change the workbook. */
 export function randomCalls(random, book, count, editShare) {
   const maker = new CallMaker(random, book)
-  return Array.from({ length: count }, () => (random.random() < editShare ? maker.edit() : maker.call()))
+  const calls = Array.from({ length: count }, () => (random.random() < editShare ? maker.edit() : maker.call()))
+  return editShare > 0 ? [...calls, ['saveBytes']] : calls
 }

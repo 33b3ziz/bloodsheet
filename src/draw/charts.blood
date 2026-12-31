@@ -87,10 +87,7 @@ fn Frame.drawings(mut f: Frame, book: bloodsheet.model.Workbook, viewport: blood
     let left = MOST_STROKES
     for i in 0..sheet.charts.len() {
         let chart = sheet.charts[i]
-        let .Some(own) = placed(chart.placement, f.grid, freeze) else { continue }
-        let .Some((place, clip)) = own.in_window(f.grid, viewport, freeze) else { continue }
-        let rect = place.rect()
-        if !are_finite([rect.x, rect.y, rect.w, rect.h]) { continue }
+        let (place, own) = region_of(chart, f.grid, viewport, freeze) ?? continue
         if left == 0 { fail TooManyStrokes {} }
         for picture in mut waiting {
             let below = sheet.pictures[picture.index]
@@ -98,8 +95,8 @@ fn Frame.drawings(mut f: Frame, book: bloodsheet.model.Workbook, viewport: blood
             f.canvas.picture(picture, below.part)
             picture.is_drawn = true
         }
-        let (label, is_placeholder) = f.chart(charts.space_for(book, f.sheet, i), place, clip, mut left)?
-        f.regions.push(ChartRegion { id: chart.id(), label, is_placeholder, rect, clip, can_move: !(chart.placement is .Absolute { .. }), can_resize: chart.placement is .Between { .. } })
+        let (label, is_placeholder) = f.chart(charts.space_for(book, f.sheet, i), place, own.clip, mut left)?
+        f.regions.push(ChartRegion { label, is_placeholder, ..own })
     }
     for picture in waiting { if !picture.is_drawn { f.canvas.picture(picture, sheet.pictures[picture.index].part) } }
 }
@@ -165,16 +162,43 @@ fn Frame.chart_regions(mut f: Frame) {
     let regions = std.mem.replace(mut f.regions, [])
     f.canvas.json.key("charts")
     f.canvas.json.open('[')
-    for own in regions {
-        f.canvas.json.open('{')
-        f.canvas.word("id", own.id)
-        f.canvas.word("label", own.label)
-        f.canvas.mark_if("placeholder", own.is_placeholder)
-        f.canvas.rect("rect", own.rect)
-        f.canvas.rect("clip", own.clip)
-        f.canvas.json.key("movable"); f.canvas.json.flag(own.can_move)
-        f.canvas.json.key("resizable"); f.canvas.json.flag(own.can_resize)
-        f.canvas.json.close('}')
-    }
+    for own in regions { f.canvas.region(own) }
     f.canvas.json.close(']')
+}
+
+fn Canvas.region(mut c: Canvas, own: ChartRegion) {
+    c.json.open('{')
+    c.word("id", own.id)
+    c.word("label", own.label)
+    c.mark_if("placeholder", own.is_placeholder)
+    c.rect("rect", own.rect)
+    c.rect("clip", own.clip)
+    c.json.key("movable"); c.json.flag(own.can_move)
+    c.json.key("resizable"); c.json.flag(own.can_resize)
+    c.json.close('}')
+}
+
+/// The chart on top at a point in the window, in JSON.
+pub fn region_at(book: bloodsheet.model.Workbook, request: Request, grid: bloodsheet.layout.Grid, x: f32, y: f32) -> Option<str> {
+    if !are_finite([x, y]) { return .None }
+    let rows = request.window(book, grid).rows
+    let viewport = request.viewport
+    if rows.is_cut { viewport.height = rows.drawn_end() }
+    let freeze = Freeze { rows: rows.frozen, cols: request.window(book, grid).cols.frozen }
+    let charts = book.sheets[request.sheet.to_u64()].charts
+    for i in 0..charts.len() {
+        let (_, own) = region_of(charts[charts.len() - 1 - i], grid, viewport, freeze) ?? continue
+        if x < own.clip.x || x >= own.clip.x + own.clip.w || y < own.clip.y || y >= own.clip.y + own.clip.h { continue }
+        let canvas = Canvas {}
+        canvas.region(own)
+        return .Some(canvas.json.text_of())
+    }
+    .None
+}
+
+fn region_of(chart: bloodsheet.model.Chart, grid: bloodsheet.layout.Grid, viewport: bloodsheet.layout.Viewport, freeze: Freeze) -> Option<(Place, ChartRegion)> {
+    let (place, clip) = placed(chart.placement, grid, freeze)?.in_window(grid, viewport, freeze)?
+    let rect = place.rect()
+    if !are_finite([rect.x, rect.y, rect.w, rect.h]) { return .None }
+    .Some((place, ChartRegion { id: chart.id(), label: "", is_placeholder: false, rect, clip, can_move: !(chart.placement is .Absolute { .. }), can_resize: chart.placement is .Between { .. } }))
 }

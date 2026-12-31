@@ -1,0 +1,101 @@
+/// Changes to charts: what they are about, and where they are.
+namespace bloodsheet.edit
+
+pub struct ChartChange {
+    pub sheet: u32
+    /// Which of the sheet's charts it is.
+    pub chart: u64
+    pub edit: bloodsheet.chart.ChartEdit
+}
+
+/// Changes charts, all of them or none.
+pub fn Session.change_charts(mut s: Session, changes: Vec<ChartChange>) fails { BadEdit } {
+    let steps: Vec<Restore> = []
+    for i in 0..changes.len() {
+        try { s.change_chart(changes[i], mut steps)? } catch { BadEdit { reason } => {
+            let _ = s.put_back(steps)
+            fail BadEdit { reason: "edits[$i]: $reason; no chart edits were applied" }
+        } }
+    }
+    if s.record(steps) { s.report.changed.clear() }
+}
+
+/// The bytes of a picture, if some sheet shows it.
+pub fn Session.picture_bytes(s: Session, part: str) -> Option<Vec<u8>> {
+    let wanted = std.text.ascii_lower_str(part)
+    if wanted.starts_with("/") { wanted = wanted[1..].clone() }
+    for sheet in s.book.sheets { for picture in sheet.pictures { if std.text.ascii_lower_str(picture.part) == wanted { return s.part_bytes(wanted) } } }
+    .None
+}
+
+fn Session.part_bytes(s: Session, part: str) -> Option<Vec<u8>> {
+    try {
+        let package = bloodsheet.read.Package.open(s.source.view_of())?
+        let at = package.find(part) ?? return .None
+        .Some(package.bytes(at)?)
+    } catch { bloodsheet.read.BadWorkbook { reason: _ } => .None }
+}
+
+fn Session.change_chart(mut s: Session, change: ChartChange, mut steps: Vec<Restore>) fails { BadEdit } {
+    s.check_sheet(change.sheet)?
+    let sheet = change.sheet.to_u64()
+    s.check_charts_editable(sheet)?
+    let charts = s.book.sheets[sheet].charts
+    if change.chart >= charts.len() { fail BadEdit { reason: "chart ${change.chart} is out of range; valid chart indices: ${std.text.join(["$i" for i in 0..charts.len()], ", ")}" } }
+    let chart = charts[change.chart].clone()
+    let places = s.places_of_part(chart.part)
+    if places > 1 { fail BadEdit { reason: "chart part ${chart.part} is shared by $places anchors; choose a chart with an unshared part from the chart list" } }
+    let text = bloodsheet.chart.current_text(chart, s.book, sheet) ?? fail BadEdit { reason: "chart part ${chart.part} has no source" }
+    let edited = try { bloodsheet.chart.edited_text(text, change.edit, s.book, sheet)? } catch { bloodsheet.chart.BadChart { reason } => { fail BadEdit { reason } } }
+    let place = s.frame(change.sheet, mut steps)?
+    s.book.sheets[place].charts[change.chart].references = bloodsheet.chart.references_in(edited) ?? []
+    s.book.sheets[place].charts[change.chart].source = .Some(edited)
+}
+
+fn Session.check_charts_editable(s: Session, sheet: u64) fails { BadEdit } {
+    let own = s.book.sheets[sheet]
+    let is_allowed = match own.facts.kind {
+        .Worksheet | .Chartsheet => !own.facts.is_protected()
+        _ => false
+    }
+    if !is_allowed { fail BadEdit { reason: "sheet ${own.name} does not allow chart edits; choose an unprotected worksheet or chartsheet from the sheet list" } }
+}
+
+/// How many times a part is used for a chart.
+fn Session.places_of_part(s: Session, part: str) -> u64 {
+    let count: u64 = 0
+    for sheet in s.book.sheets { for chart in sheet.charts { if std.text.ascii_lower_str(chart.part) == std.text.ascii_lower_str(part) { count += 1 } } }
+    count
+}
+
+/// The chart called `id` on a sheet, if drawings of the sheet can be moved.
+pub fn Session.movable_chart(s: Session, sheet: u32, id: str, protection: Protection) -> bloodsheet.model.Chart fails { BadEdit } {
+    s.check_sheet(sheet)?
+    s.check_drawings_movable(sheet.to_u64(), protection)?
+    for chart in s.book.sheets[sheet.to_u64()].charts { if chart.id() == id { return chart.clone() } }
+    fail BadEdit { reason: "no chart frame on this sheet is named $id" }
+}
+
+fn Session.check_drawings_movable(s: Session, sheet: u64, protection: Protection) fails { BadEdit } {
+    let own = s.book.sheets[sheet]
+    if protection == .Respected && own.facts.is_protected() { fail BadEdit { reason: "sheet ${bloodsheet.model.quoted(own.name)} is protected" } }
+}
+
+/// The changes that put a chart somewhere else. Sheets that share the drawing it is in all have
+/// to follow.
+pub fn Session.placing(s: Session, id: str, placement: bloodsheet.model.Placement, protection: Protection) -> Vec<Edit> fails { BadEdit } {
+    let edits: Vec<Edit> = []
+    for i in 0..s.book.sheets.len() {
+        for chart in s.book.sheets[i].charts {
+            if chart.id() != id { continue }
+            s.check_drawings_movable(i, protection)?
+            edits.push(.PlaceChart { sheet: i.to_u32(), id: id.clone(), placement })
+        }
+    }
+    edits
+}
+
+fn Session.place_chart(mut s: Session, sheet: u32, id: str, placement: bloodsheet.model.Placement, mut steps: Vec<Restore>) fails { BadEdit } {
+    let place = s.frame(sheet, mut steps)?
+    for chart in mut s.book.sheets[place].charts { if chart.id() == id { chart.placement = placement } }
+}

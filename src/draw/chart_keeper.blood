@@ -20,9 +20,8 @@ fn ChartKeeper.space_for(mut keeper: ChartKeeper, book: bloodsheet.model.Workboo
 fn read_space(book: bloodsheet.model.Workbook, sheet: u64, at: u64) -> Option<bloodsheet.chart.ChartSpace> {
     let chart = book.sheets[sheet].charts[at]
     let file = book.chart_sources.get_cloned(chart.part)?
-    let fresh = bloodsheet.chart.refreshed_part(file.xml, chart, book, sheet)
-    let theme = book.styles.palette.theme
-    let space = if fresh is .Some(part) { bloodsheet.chart.read_chart(part, file.overlay, theme) } else { bloodsheet.chart.read_chart(file.xml.view_of(), file.overlay, theme) }
+    let text = bloodsheet.chart.drawn_text(chart, book, sheet)?
+    let space = bloodsheet.chart.read_chart(text, file.overlay, book.styles.palette.theme)
     if space is .Some(own) && own.can_be_drawn() {
         let ready = own.clone()
         ready.prepare()

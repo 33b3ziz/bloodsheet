@@ -168,64 +168,11 @@ fn followed_breaks(part: [u8], trail: Trail, is_row: bool) -> Option<Vec<u8>> fa
     }
 }
 
-/// How far into a row or column a corner of a drawing is, and which one.
-@derive(Copy)
-struct Corner {
-    index: u32
-    has_moved_in: bool = false
-}
-
 /// Where a corner of a drawing goes. In place of a deleted row or column it sticks to the next.
-fn Trail.corner(trail: Trail, index: u32, is_row: bool) -> Corner {
-    let own = Corner { index }
-    for shift in trail.shifts {
-        if shift.is_row != is_row { continue }
-        if shift.index(own.index) is .Some(new) { own.index = new } else { own = Corner { index: shift.at, has_moved_in: true } }
-    }
+fn Trail.corner(trail: Trail, index: u32, is_row: bool) -> u32 {
+    let own = index
+    for shift in trail.shifts { if shift.is_row == is_row { own = shift.index(own) ?? shift.at } }
     own
-}
-
-/// Drawings move and stretch with the cells they stand on, unless they are told not to.
-fn followed_drawing(part: [u8], trail: Trail) -> Option<Vec<u8>> fails { bloodsheet.read.BadWorkbook } {
-    if trail.shifts.len() == 0 { return .None }
-    let r = bloodsheet.read.Reader.over(part)
-    let c = Copier {}
-    let is_fixed = false
-    let keeps_size = false
-    // How far the first corner went, for drawings that keep their size.
-    let gone: [i64; 2] = [0, 0]
-    let is_end = false
-    let corner = Corner { index: 0 }
-    loop {
-        match r.next()? {
-            .Open => {
-                if r.depth == 2 {
-                    let way = r.attribute_or("editAs", "twoCell")?
-                    is_fixed = way == "absolute"
-                    keeps_size = way == "oneCell"
-                }
-                if r.depth == 3 { is_end = r.is("to") }
-                let is_corner = r.depth == 4 && !is_fixed && (r.is("col") || r.is("row") || r.is("colOff") || r.is("rowOff"))
-                if !is_corner || r.is_empty_tag { continue }
-                let is_row = r.is("row") || r.is("rowOff")
-                let is_offset = r.is("colOff") || r.is("rowOff")
-                let (_, start) = r.span()
-                let text = r.inner_text()?.trim().clone()
-                let (end, _) = r.span()
-                if is_offset {
-                    if corner.has_moved_in && text != "0" { c.replace(part, start, end, "0") }
-                    continue
-                }
-                let index = bloodsheet.read.whole_number(text) ?? continue
-                let axis: u64 = if is_row { 1 } else { 0 }
-                corner = if is_end && keeps_size { Corner { index: std.num.max(index.to_i64() + gone[axis], 0).to_u32() } } else { trail.corner(index, is_row) }
-                if !is_end { gone[axis] = corner.index.to_i64() - index.to_i64() }
-                if corner.index != index { c.replace(part, start, end, "${corner.index}") }
-            }
-            .Done => return c.finish(part)
-            _ => ()
-        }
-    }
 }
 
 /// The old kind of drawing that shows comments says for each which cell it is about.
@@ -242,7 +189,7 @@ fn followed_notes(part: [u8], trail: Trail) -> Option<Vec<u8>> fails { bloodshee
         let (_, start) = r.span()
         let text = r.inner_text()?.trim().clone()
         let (end, _) = r.span()
-        let new = if is_anchor { trail.note_anchor(text) } else if bloodsheet.read.whole_number(text) is .Some(index) { "${trail.corner(index, is_row).index}" } else { text.clone() }
+        let new = if is_anchor { trail.note_anchor(text) } else if bloodsheet.read.whole_number(text) is .Some(index) { "${trail.corner(index, is_row)}" } else { text.clone() }
         if new != text { c.replace(part, start, end, new) }
     }
 }
@@ -253,6 +200,6 @@ const ANCHOR_NUMBERS: u64 = 8
 fn Trail.note_anchor(trail: Trail, anchor: str) -> str {
     let numbers: Vec<str> = [number.trim().clone() for number in anchor.split(",")]
     if numbers.len() != ANCHOR_NUMBERS { return anchor.clone() }
-    for i in [0u64, 2, 4, 6] { if bloodsheet.read.whole_number(numbers[i]) is .Some(index) { numbers[i] = "${trail.corner(index, i % 4 == 2).index}" } }
+    for i in [0u64, 2, 4, 6] { if bloodsheet.read.whole_number(numbers[i]) is .Some(index) { numbers[i] = "${trail.corner(index, i % 4 == 2)}" } }
     std.text.join(numbers, ", ")
 }

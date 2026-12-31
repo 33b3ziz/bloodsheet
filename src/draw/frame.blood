@@ -177,13 +177,10 @@ fn Frame.draw(mut f: Frame, book: bloodsheet.model.Workbook, viewport: bloodshee
     for i in 0..f.anchors.len() { f.cell_text(book, f.anchors[i]) }
     f.link_labels(book)
     let shown = viewport
-    if f.rows.is_cut { shown.height = f.drawn_height() }
+    if f.rows.is_cut { shown.height = f.rows.drawn_end() }
     f.drawings(book, shown, mut charts)?
     f.dividers(shown)
 }
-
-/// How far down there are rows, where not all are drawn.
-fn Frame.drawn_height(f: Frame) -> f32 { if f.rows.tracks.len() == 0 { 0.0 } else { f.rows.tracks[f.rows.tracks.len() - 1].end } }
 
 /// The lines between what is frozen and what scrolls.
 fn Frame.dividers(mut f: Frame, viewport: bloodsheet.layout.Viewport) {

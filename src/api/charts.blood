@@ -1,0 +1,143 @@
+/// Calls about charts and pictures.
+namespace bloodsheet.api
+
+/// The charts of a sheet, with what they are about.
+fn Document.charts_of(d: Document, sheet: u32) -> str fails { BadRequest } {
+    let place = d.sheet_at(sheet)?
+    let charts = d.session.book.sheets[place].charts
+    let json = JsonWriter {}
+    json.open('[')
+    for i in 0..charts.len() {
+        let chart = charts[i]
+        json.open('{')
+        json.key("id"); json.text(chart.id())
+        json.key("index"); json.whole(i.to_u32())
+        json.key("part"); json.text(chart.part)
+        json.key("anchorRange"); json.text_or_nothing(range_under(chart.placement))
+        let problem: Option<str> = .None
+        let facts = try { d.facts_of(chart, place)? } catch { bloodsheet.chart.BadChart { reason } => {
+            problem = .Some(reason)
+            bloodsheet.chart.ChartFacts { kinds: "" }
+        } }
+        json.key("editable"); json.flag(problem is .None)
+        json.key("error"); json.text_or_nothing(problem)
+        json.chart_facts(facts)
+        json.close('}')
+    }
+    json.close(']')
+    json.text_of()
+}
+
+fn Document.facts_of(d: Document, chart: bloodsheet.model.Chart, sheet: u64) -> bloodsheet.chart.ChartFacts fails { bloodsheet.chart.BadChart } {
+    let text = bloodsheet.chart.current_text(chart, d.session.book, sheet) ?? fail bloodsheet.chart.BadChart { reason: "chart part ${chart.part} has no source" }
+    bloodsheet.chart.chart_facts(text, d.session.book, sheet)?
+}
+
+/// The cells a drawing is over, as far as it is tied to any.
+fn range_under(placement: bloodsheet.model.Placement) -> Option<str> {
+    match placement {
+        .Between { from, to, .. } => .Some(bloodsheet.model.CellRange.between(bloodsheet.model.CellRef { row: from.row, col: from.col }, bloodsheet.model.CellRef { row: to.row, col: to.col }).a1())
+        .At { from, .. } => .Some(bloodsheet.model.CellRef { row: from.row, col: from.col }.a1())
+        .Absolute { .. } => .None
+    }
+}
+
+fn JsonWriter.chart_facts(mut json: JsonWriter, facts: bloodsheet.chart.ChartFacts) {
+    json.key("type"); json.text(facts.kinds)
+    json.key("title"); json.text_or_nothing(facts.title)
+    json.key("autoTitle"); json.flag(facts.has_own_title)
+    json.key("richTitle"); json.flag(facts.is_title_mixed)
+    json.key("series")
+    json.open('[')
+    for i in 0..facts.series.len() {
+        let own = facts.series[i]
+        json.open('{')
+        json.key("index"); json.whole(i.to_u32())
+        json.key("name"); json.text_or_nothing(own.name)
+        json.key("nameRef"); json.text_or_nothing(own.name_formula)
+        json.key("categoryRef"); json.text_or_nothing(own.category_formula)
+        json.key("valueRef"); json.text_or_nothing(own.value_formula)
+        json.close('}')
+    }
+    json.close(']')
+}
+
+const MOST_CHART_EDITS: u64 = 32
+
+fn Document.edit_charts(mut d: Document, list: std.json.Value) -> str fails { BadRequest } {
+    if list.len() == 0 || list.len() > MOST_CHART_EDITS { fail refused_edit("edits must contain 1 to $MOST_CHART_EDITS chart edits") }
+    let changes: Vec<bloodsheet.edit.ChartChange> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(item) { changes.push(read_chart_change(item)?) } }
+    let before = d.session.changes
+    try { d.session.change_charts(changes)? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_edit(reason) } }
+    d.outcome(before, [])
+}
+
+fn read_chart_change(json: std.json.Value) -> bloodsheet.edit.ChartChange fails { BadRequest } {
+    let edit: bloodsheet.chart.ChartEdit = match text_field(json, "action")? {
+        "set_chart_title" => {
+            if json.get_view("title") is .None { fail bad("no title") }
+            .SetTitle { title: text_if(json, "title") }
+        }
+        "set_series" => .SetSeries { series: whole_field(json, "series")?.to_u64(), name: read_series_name(json)?, categories: text_if(json, "categories"), values: text_if(json, "values") }
+        name => fail bad("there is no change to charts called $name")
+    }
+    bloodsheet.edit.ChartChange { sheet: whole_field(json, "sheet")?, chart: whole_field(json, "chart")?.to_u64(), edit }
+}
+
+fn read_series_name(json: std.json.Value) -> Option<bloodsheet.chart.NewName> fails { BadRequest } {
+    let .Some(name) = json.get_view("name") else { return .None }
+    if name.is_null() { return .None }
+    if text_if(name, "text") is .Some(text) { return .Some(.Text { text }) }
+    .Some(.Reference { formula: text_field(name, "ref")? })
+}
+
+fn Document.move_chart(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
+    let (sheet, chart) = d.dragged_chart(args)?
+    let at = d.lay_out(sheet)
+    let new = bloodsheet.draw.moved_placement(chart.placement, d.laid_out[at].grid, small_field(args, "dx")?.to_f64(), small_field(args, "dy")?.to_f64())
+    d.place_chart(chart.id(), new ?? fail refused_edit("chart ${chart.id()} is pinned to the sheet and cannot be moved"), args)?
+}
+
+fn Document.resize_chart(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
+    let (sheet, chart) = d.dragged_chart(args)?
+    let edges = bloodsheet.draw.EdgeMoves { left: small_or_zero(args, "left"), top: small_or_zero(args, "top"), right: small_or_zero(args, "right"), bottom: small_or_zero(args, "bottom") }
+    let at = d.lay_out(sheet)
+    let new = bloodsheet.draw.resized_placement(chart.placement, d.laid_out[at].grid, edges) ?? fail refused_edit(match chart.placement {
+        .Absolute { .. } => "chart ${chart.id()} is pinned to the sheet and cannot be resized"
+        .At { .. } => "chart ${chart.id()} cannot be resized: a one-cell extent is not written back"
+        .Between { .. } => "chart ${chart.id()} cannot be resized to that size"
+    })
+    d.place_chart(chart.id(), new, args)?
+}
+
+fn small_or_zero(json: std.json.Value, key: str) -> f32 { (number_if(json, key) ?? 0.0).to_f32() }
+
+fn Document.dragged_chart(d: Document, args: std.json.Value) -> (u32, bloodsheet.model.Chart) fails { BadRequest } {
+    let sheet = whole_field(args, "sheet")?
+    let id = text_field(args, "chart")?
+    try { (sheet, d.session.movable_chart(sheet, id, protection_field(args)?)?) } catch {
+        bloodsheet.edit.BadEdit { reason } => { fail refused_edit(reason) }
+        BadRequest { reason } => { fail BadRequest { reason } }
+    }
+}
+
+fn Document.place_chart(mut d: Document, id: str, placement: bloodsheet.model.Placement, args: std.json.Value) -> str fails { BadRequest } {
+    let protection = protection_field(args)?
+    let edits = try { d.session.placing(id, placement, protection)? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_edit(reason) } }
+    d.make(edits)?
+}
+
+/// The chart at a point in the window.
+fn Document.chart_at_point(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
+    let .Some(window) = args.get_view("viewport") else { fail bad("no viewport") }
+    let viewport = read_viewport(window)?
+    let sheet = d.session.book.active_sheet
+    let at = d.lay_out(sheet)
+    bloodsheet.draw.region_at(d.session.book, bloodsheet.draw.Request { sheet, viewport, most_cells: MOST_SHOWN_CELLS }, d.laid_out[at].grid, small_field(args, "x")?, small_field(args, "y")?) ?? "null"
+}
+
+/// The bytes of a picture that is drawn on some sheet.
+pub fn Document.media(d: Document, part: str) -> Vec<u8> fails { BadRequest } {
+    d.session.picture_bytes(part) ?? fail BadRequest { reason: "no picture draws $part" }
+}

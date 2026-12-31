@@ -1,0 +1,127 @@
+/// Writes back charts, and where drawings are.
+namespace bloodsheet.write
+
+const COMPATIBILITY_NAMES: str = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+
+/// Where a drawing goes that nobody but the cells under it moved. None if it can't.
+fn Trail.placement(trail: Trail, placement: bloodsheet.model.Placement) -> Option<bloodsheet.model.Placement> {
+    let own = placement
+    for shift in trail.shifts { own = shift.placement(own)? }
+    .Some(own)
+}
+
+/// Where the drawings of a sheet are now.
+fn Changes.write_drawings(mut changes: Changes, package: bloodsheet.read.Package, path: str, relations: std.BTreeMap<str, bloodsheet.read.Relation>, trail: Trail, before: bloodsheet.model.Sheet, after: bloodsheet.model.Sheet) fails { bloodsheet.read.BadWorkbook } {
+    if trail.shifts.len() == 0 && !has_moved_charts(before, after) { return }
+    for (_, relation) in relations.entries_cloned() {
+        if relation.is_external || !relation.is_kind("drawing") { continue }
+        let .Some(at) = package.find(bloodsheet.read.resolved(bloodsheet.read.folder_of(path), relation.target)) else { continue }
+        let name = package.name(at)
+        if changes.written.contains(name) { continue }
+        if placed_drawing(package.bytes(at)?.view_of(), name, after, trail)? is .Some(text) { changes.written.insert(name, std.bytes.of_str(text)) }
+    }
+}
+
+fn has_moved_charts(before: bloodsheet.model.Sheet, after: bloodsheet.model.Sheet) -> bool {
+    if before.charts.len() != after.charts.len() { return true }
+    for i in 0..after.charts.len() { if before.charts[i].placement != after.charts[i].placement { return true } }
+    false
+}
+
+fn placed_drawing(part: [u8], name: str, sheet: bloodsheet.model.Sheet, trail: Trail) -> Option<str> fails { bloodsheet.read.BadWorkbook } {
+    let tree = bloodsheet.read.Tree.of(part)?
+    let splices: Vec<bloodsheet.read.Splice> = []
+    let places = tree.places()
+    for i in 0..places.len() {
+        let .Some(old) = tree.placement(places[i]) else { continue }
+        let new = trail.placement(old) ?? old
+        for chart in sheet.charts { if chart.place == i && chart.drawing == name { new = chart.placement } }
+        tree.move_place(places[i], old, new, mut splices)
+    }
+    for at in tree.children(bloodsheet.read.ROOT) {
+        if !tree.is(at, COMPATIBILITY_NAMES, "AlternateContent") { continue }
+        for branch in tree.children(at) { for place in tree.children(branch) { if tree.placement(place) is .Some(old) { tree.move_place(place, old, trail.placement(old) ?? old, mut splices) } } }
+    }
+    if splices.len() == 0 { return .None }
+    std.slice.sort_by(mut splices, { a, b => if a.start < b.start { .Less } else { .Greater } })
+    .Some(tree.spliced(splices))
+}
+
+fn bloodsheet.read.Tree.move_place(tree: bloodsheet.read.Tree, at: u64, old: bloodsheet.model.Placement, new: bloodsheet.model.Placement, mut splices: Vec<bloodsheet.read.Splice>) {
+    match new {
+        .Between { from, to, .. } => {
+            let .Between { from: old_from, to: old_to, .. } = old else { return }
+            tree.move_corner(tree.child(at, "from"), old_from, from, mut splices)
+            tree.move_corner(tree.child(at, "to"), old_to, to, mut splices)
+        }
+        .At { from, .. } => {
+            let .At { from: old_from, .. } = old else { return }
+            tree.move_corner(tree.child(at, "from"), old_from, from, mut splices)
+        }
+        .Absolute { .. } => ()
+    }
+}
+
+/// Writes only the numbers that are different, unless one of them isn't there yet.
+fn bloodsheet.read.Tree.move_corner(tree: bloodsheet.read.Tree, corner: Option<u64>, old: bloodsheet.model.CornerCell, new: bloodsheet.model.CornerCell, mut splices: Vec<bloodsheet.read.Splice>) {
+    let .Some(at) = corner else { return }
+    if old == new { return }
+    let numbers = corner_numbers(new)
+    let before = corner_numbers(old)
+    let changed: Vec<bloodsheet.read.Splice> = []
+    let is_missing = false
+    for i in 0..numbers.len() {
+        if numbers[i].1 == before[i].1 { continue }
+        if tree.child(at, numbers[i].0) is .Some(own) && tree.content_span(own) is .Some((start, end)) { changed.push(bloodsheet.read.Splice { start, end, content: "${numbers[i].1}" }) } else { is_missing = true }
+    }
+    if !is_missing { for own in changed { splices.push(own.clone()) }; return }
+    let p = tree.elements[at].prefix
+    if tree.content_span(at) is .Some((start, end)) { splices.push(bloodsheet.read.Splice { start, end, content: std.text.join(["<$p${own.0}>${own.1}</$p${own.0}>" for own in numbers], "") }) }
+}
+
+fn corner_numbers(corner: bloodsheet.model.CornerCell) -> [(str, i64); 4] { [("col", corner.col.to_i64()), ("colOff", corner.col_offset), ("row", corner.row.to_i64()), ("rowOff", corner.row_offset)] }
+
+/// Writes every chart that was changed, or whose cells were. Gives the parts it took care of.
+fn Changes.write_charts(mut changes: Changes, package: bloodsheet.read.Package, before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook) -> Vec<str> fails { bloodsheet.read.BadWorkbook, CantSave } {
+    let done: Vec<str> = []
+    for sheet in after.sheets {
+        for chart in sheet.charts {
+            if done.contains(chart.part) { continue }
+            done.push(chart.part.clone())
+            let .Some(at) = package.find(chart.part) else { continue }
+            let .Some(text) = saved_chart(chart.part, before, after)? else { continue }
+            let part = std.bytes.of_str(text)
+            if part != package.bytes(at)? { changes.written.insert(package.name(at), part) }
+        }
+    }
+    done
+}
+
+/// The text of a chart's part. All sheets that show it have to mean the same by it.
+fn saved_chart(part: str, before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook) -> Option<str> fails { CantSave } {
+    let first: Option<(str, str)> = .None
+    let fresh: Option<str> = .None
+    let is_agreed = true
+    for i in 0..after.sheets.len() {
+        for chart in after.sheets[i].charts {
+            if chart.part != part { continue }
+            let .Some(text) = bloodsheet.chart.current_text(chart, after, i) else { return .None }
+            if first is .Some(known) && known.0 != text {
+                fail CantSave { reason: "$part is anchored by both sheet ${known.1} and sheet ${after.sheets[i].name}, which no longer agree on what it holds, and one part cannot carry both" }
+            }
+            let own = bloodsheet.chart.saved_text(text, chart_before(chart, after.sheets[i].origin, before), after, before, i) ?? text.clone()
+            if fresh is .Some(known) && known != own { is_agreed = false }
+            fresh = .Some(own)
+            first = .Some((text, after.sheets[i].name.clone()))
+        }
+    }
+    if is_agreed { fresh } else { .Some((first?).0) }
+}
+
+/// The chart as the file has it. A changed one is compared with how it was changed.
+fn chart_before(chart: bloodsheet.model.Chart, origin: Option<u32>, before: bloodsheet.model.Workbook) -> bloodsheet.chart.ChartBefore {
+    let sheet: Option<u64> = if origin is .Some(own) { .Some(own.to_u64()) } else { .None }
+    if chart.source is .Some(text) { return bloodsheet.chart.ChartBefore { references: bloodsheet.chart.references_in(text) ?? [], sheet, is_edited: true } }
+    if sheet is .Some(at) { for own in before.sheets[at].charts { if own.id() == chart.id() { return bloodsheet.chart.ChartBefore { references: own.references.clone(), sheet, is_edited: false } } } }
+    bloodsheet.chart.ChartBefore { references: chart.references.clone(), sheet, is_edited: false }
+}

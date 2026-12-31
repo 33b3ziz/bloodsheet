@@ -43,7 +43,8 @@ fn tree_if_fine(part: [u8]) -> Option<Tree> { try { .Some(Tree.of(part)?) } catc
 
 fn Package.relations_if_fine(p: Package, name: str) -> std.BTreeMap<str, Relation> { try { p.relations(name)? } catch { BadWorkbook { reason: _ } => std.BTreeMap.new() } }
 
-fn DrawingPart.places(part: DrawingPart) -> Vec<u64> { [at for at in part.tree.children(ROOT) if part.tree.is_place(at)] }
+/// Every place for a drawing in a part.
+pub fn Tree.places(tree: Tree) -> Vec<u64> { [at for at in tree.children(ROOT) if tree.is_place(at)] }
 
 fn Tree.is_place(tree: Tree, at: u64) -> bool {
     let name = tree.elements[at].name
@@ -58,7 +59,7 @@ fn DrawingPart.target(part: DrawingPart, id: Option<str>, kind: str) -> Option<s
 }
 
 fn Package.read_charts(p: Package, part: DrawingPart, mut sheet: bloodsheet.model.Sheet, mut book: bloodsheet.model.Workbook) fails { BadWorkbook } {
-    let places = part.places()
+    let places = part.tree.places()
     let placements: Vec<bloodsheet.model.Placement> = []
     // One place that makes no sense makes all of the drawing's charts doubtful.
     for at in places { placements.push(part.tree.placement(at) ?? return) }
@@ -76,7 +77,7 @@ fn Package.read_charts(p: Package, part: DrawingPart, mut sheet: bloodsheet.mode
         if !book.chart_sources.contains_str(name) { let _ = book.chart_sources.put(name.clone(), bloodsheet.model.ChartSource { xml, overlay: p.overlay_of(name, tree)? }) }
         sheet.charts.push(bloodsheet.model.Chart {
             part: name, drawing: part.name.clone(), place: i, placement: placements[i]
-            references: [bloodsheet.model.ChartReference { use: site.use, formula: site.formula.clone() } for site in sites]
+            references: references_of(sites)
         })
     }
 }
@@ -97,7 +98,8 @@ fn Tree.chart_in(tree: Tree, at: u64) -> Option<u64> {
     .None
 }
 
-fn Tree.placement(tree: Tree, at: u64) -> Option<bloodsheet.model.Placement> {
+/// Where a place is.
+pub fn Tree.placement(tree: Tree, at: u64) -> Option<bloodsheet.model.Placement> {
     match tree.elements[at].name {
         "twoCellAnchor" => .Some(.Between { from: tree.corner(tree.child(at, "from")?)?, to: tree.corner(tree.child(at, "to")?)?, anchoring: anchoring_of(tree.attribute(at, "editAs") ?? "twoCell")? })
         "oneCellAnchor" => {
@@ -141,7 +143,7 @@ fn Tree.offset(tree: Tree, at: u64, name: str) -> Option<i64> { if tree.child(at
 
 fn read_pictures(part: DrawingPart, mut sheet: bloodsheet.model.Sheet) {
     let tree = part.tree
-    let places = part.places()
+    let places = part.tree.places()
     for i in 0..std.num.min(places.len(), MOST_PLACES) {
         if sheet.pictures.len() >= MOST_PLACES { return }
         let .Some(picture) = tree.child_from(places[i], DRAWING_NAMES, "pic") else { continue }
@@ -153,11 +155,6 @@ fn read_pictures(part: DrawingPart, mut sheet: bloodsheet.model.Sheet) {
         let crop = if tree.child(fill, "srcRect") is .Some(own) { tree.crop(own) } else { bloodsheet.model.PictureCrop {} }
         sheet.pictures.push(bloodsheet.model.Picture { part: target, drawing: part.name.clone(), place: i, placement, crop })
     }
-}
-
-fn Tree.child_from(tree: Tree, at: u64, space: str, name: str) -> Option<u64> {
-    for child in tree.children(at) { if tree.is(child, space, name) { return .Some(child) } }
-    .None
 }
 
 fn Tree.is_hidden(tree: Tree, picture: u64) -> bool {

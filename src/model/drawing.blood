@@ -29,6 +29,38 @@ pub enum Placement {
     Absolute { x: i64, y: i64, width: i64, height: i64 }
 }
 
+/// Where a corner goes. In place of a deleted row or column it sticks to the next.
+fn Shift.corner(shift: Shift, corner: CornerCell) -> Option<CornerCell> {
+    let index = if shift.is_row { corner.row } else { corner.col }
+    let place = shift.index(index) ?? if shift.is_insert { return .None } else { shift.at }
+    .Some(if shift.is_row { CornerCell { row: place, ..corner } } else { CornerCell { col: place, ..corner } })
+}
+
+/// Drawings move and stretch with the cells they stand on, unless they are told not to. None if
+/// one would leave the sheet.
+pub fn Shift.placement(shift: Shift, placement: Placement) -> Option<Placement> {
+    match placement {
+        .Absolute { .. } => .Some(placement)
+        .At { from, width, height } => .Some(.At { from: shift.corner(from)?, width, height })
+        .Between { from, to, anchoring } => {
+            match anchoring {
+                .Nothing => .Some(placement)
+                .BothCells => .Some(.Between { from: shift.corner(from)?, to: shift.corner(to)?, anchoring })
+                .FirstCell => {
+                    let moved = shift.corner(from)?
+                    .Some(.Between { from: moved, to: CornerCell { row: carried(to.row, from.row, moved.row, MAX_ROWS)?, col: carried(to.col, from.col, moved.col, MAX_COLS)?, ..to }, anchoring })
+                }
+            }
+        }
+    }
+}
+
+/// Where `index` goes when it stays as far from `from` as it was, which goes to `to`.
+fn carried(index: u32, from: u32, to: u32, limit: u32) -> Option<u32> {
+    let place = index.to_i64() + to.to_i64() - from.to_i64()
+    if place >= 0 && place < limit.to_i64() { .Some(place.to_u32()) } else { .None }
+}
+
 /// What a chart's reference to cells is for.
 @derive(Copy, Eq)
 pub enum ReferenceUse {

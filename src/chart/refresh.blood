@@ -7,26 +7,34 @@ const CHART_EX_NAMES: str = "http://schemas.microsoft.com/office/drawing/2014/ch
 /// Charts with any of these get their values from somewhere else.
 const FOREIGN_WORDS: [str; 4] = ["pivotSource", "externalData", "sqref", "chartex"]
 
-/// The chart's part with the current values of its cells, as far as they can be told. `sheet` is
-/// where the chart is.
-pub fn refreshed_part(xml: Vec<u8>, chart: bloodsheet.model.Chart, book: bloodsheet.model.Workbook, sheet: u64) -> Option<str> {
-    let source = std.text.from_utf8_lossy(xml.view_of())
-    for word in FOREIGN_WORDS { if source.contains(word) { return .None } }
-    let tree = tree_of(xml.view_of())?
+/// A chart whose caches can be brought up to date.
+struct Refreshable {
+    tree: bloodsheet.read.Tree
+    sites: Vec<bloodsheet.read.ReferenceSite>
+}
+
+fn Refreshable.of(text: str) -> Option<Refreshable> {
+    for word in FOREIGN_WORDS { if text.contains(word) { return .None } }
+    let tree = tree_of(text)?
     if !tree.is(bloodsheet.read.ROOT, bloodsheet.read.CHART_NAMES, "chartSpace") || has_foreign_references(tree) { return .None }
     let sites = bloodsheet.read.drawn_reference_sites(tree)
-    if sites.len() > MOST_REFRESHED_REFERENCES { return .None }
-    let is_moved = sites.len() == chart.references.len()
+    if sites.len() > MOST_REFRESHED_REFERENCES { .None } else { .Some(Refreshable { tree, sites }) }
+}
+
+/// The text of a chart with the current values of its cells, as far as they can be told. `sheet`
+/// is where the chart is.
+pub fn refreshed_text(text: str, book: bloodsheet.model.Workbook, sheet: u64) -> Option<str> {
+    let own = Refreshable.of(text)?
     let refresh = Refresh {}
-    for i in 0..sites.len() { refresh.take(sites[i], if is_moved { chart.references[i].formula } else { sites[i].formula }, book, sheet) }
+    for site in own.sites { refresh.take(site, site.formula, book, sheet) }
     let splices = refresh.kept()
-    if splices.len() == 0 { .None } else { .Some(tree.spliced(splices)) }
+    if splices.len() == 0 { .None } else { .Some(own.tree.spliced(splices)) }
 }
 
 fn has_foreign_references(tree: bloodsheet.read.Tree) -> bool {
     for i in 0..tree.elements.len() {
         let name = tree.elements[i].name
-        if name == "sqref" || (name == "f" && !tree.is_from(i, bloodsheet.read.CHART_NAMES)) || tree.is_from(i, CHART_EX_NAMES) { return true }
+        if name == "sqref" || (tree.is_from(i, bloodsheet.read.CHART_NAMES) && (name == "pivotSource" || name == "externalData")) || (name == "f" && !tree.is_from(i, bloodsheet.read.CHART_NAMES)) || tree.is_from(i, CHART_EX_NAMES) { return true }
     }
     false
 }
@@ -37,7 +45,7 @@ struct FreshCache {
 }
 
 struct Refresh {
-    room: u64 = MOST_REFRESHED
+    maker: CacheMaker = CacheMaker { use: .Drawing, room: MOST_REFRESHED }
     caches: Vec<FreshCache> = []
     /// Series with something that can't be told. All of what they remember stays.
     declined: std.Map<u64, bool> = std.Map.new()
@@ -45,53 +53,28 @@ struct Refresh {
 
 fn Refresh.take(mut refresh: Refresh, site: bloodsheet.read.ReferenceSite, formula: str, book: bloodsheet.model.Workbook, sheet: u64) {
     let .Some(cache) = site.cache else { return }
-    let markup = refresh.markup(cache, formula, book, sheet)
+    refresh.put(site, cache, refresh.markup(cache, formula, book, sheet))
+}
+
+/// Notes what a cache is to hold, or that this can't be told.
+fn Refresh.put(mut refresh: Refresh, site: bloodsheet.read.ReferenceSite, cache: bloodsheet.read.ChartCache, markup: Option<str>) {
     if markup is .Some(content) && cache.span is .Some(span) {
         let tag = "${cache.prefix}${cache.name}"
-        refresh.caches.push(FreshCache { series: site.series, splice: bloodsheet.read.Splice { start: span.0, end: span.1, content: if cache.is_made { "<$tag>$content</$tag>" } else { content } } })
+        refresh.caches.push(FreshCache { series: site.series, splice: bloodsheet.read.Splice { start: span.0, end: span.1, content: if cache.is_made { "<$tag>$content</$tag>" } else { content.clone() } } })
     } else if site.series is .Some(series) { let _ = refresh.declined.put(series, true) }
 }
 
-fn Refresh.kept(mut refresh: Refresh) -> Vec<bloodsheet.read.Splice> {
-    let splices: Vec<bloodsheet.read.Splice> = [own.splice.clone() for own in refresh.caches if !(own.series is .Some(series) && refresh.declined.contains(series))]
+fn Refresh.kept(mut refresh: Refresh) -> Vec<bloodsheet.read.Splice> { in_order([own.splice.clone() for own in refresh.caches if !(own.series is .Some(series) && refresh.declined.contains(series))]) }
+
+fn in_order(move splices: Vec<bloodsheet.read.Splice>) -> Vec<bloodsheet.read.Splice> {
     std.slice.sort_by(mut splices, { a, b => if a.start < b.start { .Less } else if a.start > b.start { .Greater } else { .Equal } })
     splices
 }
 
 fn Refresh.markup(mut refresh: Refresh, cache: bloodsheet.read.ChartCache, formula: str, book: bloodsheet.model.Workbook, sheet: u64) -> Option<str> {
-    if cache.name == "multiLvlStrCache" || cache.has_more { return .None }
-    let values = referred_values(formula, book, sheet, refresh.room)?
-    refresh.room -= values.len()
-    if cache.points > 0 && all_empty(values) { return .None }
-    let points: Vec<Option<str>> = [point_value(value, cache.is_numeric, book) for value in values]
-    if has_gap(points) { return .None }
-    let prefix = cache.prefix
-    let out = if cache.format_code is .Some(code) { "<${prefix}formatCode>${bloodsheet.write.content_markup(code)}</${prefix}formatCode>" } else { "" }
-    out.push("<${prefix}ptCount val=\"${values.len()}\"/>")
-    for i in 0..points.len() { if points[i] is .Some(text) { out.push("<${prefix}pt idx=\"$i\"><${prefix}v>${bloodsheet.write.content_markup(text)}</${prefix}v></${prefix}pt>") } }
-    .Some(out)
-}
-
-fn all_empty(values: Vec<bloodsheet.model.Value>) -> bool {
-    for value in values { if value != .Empty { return false } }
-    true
-}
-
-/// Whether a point without a value comes before one with a value.
-fn has_gap(points: Vec<Option<str>>) -> bool {
-    let is_missing = false
-    for point in points { if point is .None { is_missing = true } else if is_missing { return true } }
-    false
-}
-
-fn point_value(value: bloodsheet.model.Value, is_numeric: bool, book: bloodsheet.model.Workbook) -> Option<str> {
-    match value {
-        .Empty => .None
-        .Number { value: number } => .Some(if number.is_finite() { bloodsheet.edit.plain_digits(number) } else { "0" })
-        .Text { id } => if is_numeric { .None } else { .Some(book.texts[id.to_u64()].clone()) }
-        .Bool { value: is_true } => if is_numeric { .None } else { .Some(if is_true { "TRUE" } else { "FALSE" }) }
-        .Error { kind } => if is_numeric { .None } else { .Some(kind.text()) }
-    }
+    let cells = refresh.maker.cells(formula, book, sheet)?
+    refresh.maker.room -= cells.len()
+    refresh.maker.content(cache, cells, CacheOrder { keeps_known: true }, book)
 }
 
 /// A range of cells on a sheet.
@@ -99,19 +82,6 @@ fn point_value(value: bloodsheet.model.Value, is_numeric: bool, book: bloodsheet
 struct Referred {
     sheet: u64
     range: bloodsheet.model.CellRange
-}
-
-/// The values in the one row or column a formula refers to.
-fn referred_values(formula: str, book: bloodsheet.model.Workbook, sheet: u64, room: u64) -> Option<Vec<bloodsheet.model.Value>> {
-    let trimmed = formula.trim()
-    if trimmed == "" || trimmed == "#REF!" { return .Some([]) }
-    let place = referred(trimmed, book, sheet)?
-    let range = place.range
-    if range.start.row != range.end.row && range.start.col != range.end.col { return .None }
-    if range.area() > room { return .None }
-    let values: Vec<bloodsheet.model.Value> = []
-    for row in range.start.row..range.end.row + 1 { for col in range.start.col..range.end.col + 1 { values.push(if book.sheets[place.sheet].cell(row, col) is .Some(cell) { cell.value } else { .Empty }) } }
-    .Some(values)
 }
 
 /// Where a formula that is nothing but a range on some sheet of the workbook leads.

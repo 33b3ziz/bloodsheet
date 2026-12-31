@@ -92,7 +92,7 @@ fn Edit.worksheet(edit: Edit) -> Option<u32> {
         .SetCell { sheet, .. } | .SetColumnWidth { sheet, .. } | .SetRowHeight { sheet, .. } | .HideColumn { sheet, .. } | .HideRow { sheet, .. } | .Freeze { sheet, .. } => .Some(sheet)
         .SetLink { sheet, .. } | .RemoveLink { sheet, .. } | .Merge { sheet, .. } | .Unmerge { sheet, .. } | .ChangeLook { sheet, .. } | .CopyLooks { sheet, .. } | .ChangeFormat { sheet, .. } => .Some(sheet)
         .ShiftCells { sheet, .. } | .SetFilter { sheet, .. } | .AddRule { sheet, .. } | .RemoveRule { sheet, .. } | .AddTable { sheet, .. } | .Fill { sheet, .. } | .MoveCells { sheet, .. } => .Some(sheet)
-        .SetName { .. } | .RemoveName { .. } | .AddSheet { .. } | .MoveSheet { .. } | .RemoveSheet { .. } | .RenameSheet { .. } => .None
+        .SetName { .. } | .RemoveName { .. } | .AddSheet { .. } | .MoveSheet { .. } | .RemoveSheet { .. } | .RenameSheet { .. } | .PlaceChart { .. } => .None
     }
 }
 

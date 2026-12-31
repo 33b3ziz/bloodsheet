@@ -160,6 +160,29 @@ pub fn Tree.first_deep(tree: Tree, at: u64, name: str) -> Option<u64> {
     .None
 }
 
+/// The same, from one namespace only.
+pub fn Tree.first_deep_from(tree: Tree, at: u64, space: str, name: str) -> Option<u64> {
+    for i in at..tree.elements[at].past { if tree.is(i, space, name) { return .Some(i) } }
+    .None
+}
+
+/// The first element directly in `at` that has this name in this namespace.
+pub fn Tree.child_from(tree: Tree, at: u64, space: str, name: str) -> Option<u64> {
+    for child in tree.children(at) { if tree.is(child, space, name) { return .Some(child) } }
+    .None
+}
+
+/// An element as it is written.
+pub fn Tree.markup(tree: Tree, at: u64) -> str { tree.source[tree.elements[at].start..tree.elements[at].end].clone() }
+
+/// An element as it is written, with something else in it.
+pub fn Tree.markup_with(tree: Tree, at: u64, content: str) -> str {
+    let element = tree.elements[at]
+    let tag = tree.source[element.start..element.inside].clone()
+    if !element.is_empty_tag { return "$tag$content${tree.source[element.inside_end..element.end]}" }
+    "${std.text.strip_suffix(tag, "/>") ?? tag}>$content</${element.prefix}${element.name}>"
+}
+
 pub fn Tree.is_from(tree: Tree, at: u64, space: str) -> bool { if tree.elements[at].space is .Some(own) { tree.spaces[own.to_u64()] == space } else { false } }
 
 /// Whether an element has this name in this namespace.

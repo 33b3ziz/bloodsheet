@@ -35,8 +35,10 @@ export function ownAnswers(engine, file, calls) {
   return lines.trimEnd().split('\n').map((line) => JSON.parse(line))
 }
 
+const read = (answer) => (answer instanceof Uint8Array ? Buffer.from(answer).toString('base64') : JSON.parse(answer ?? 'null'))
+
 /** What the reference answers. */
-export const askReference = (book, [name, ...args]) => attempt(() => JSON.parse(book[name](...args) ?? 'null'))
+export const askReference = (book, [name, ...args]) => attempt(() => read(book[name](...args)))
 
 /** The same value however its keys are ordered, without what differs between any two documents. */
 export function plain(value) {
@@ -46,9 +48,19 @@ export function plain(value) {
   return Object.fromEntries(keys.map((key) => [key, plain(value[key])]))
 }
 
+const SHOWN = 160
+
+/** The part of a text around where it differs from another. */
+function around(text, other) {
+  if (typeof text !== 'string' || typeof other !== 'string') return JSON.stringify(text)?.slice(0, SHOWN)
+  let at = 0
+  while (at < text.length && text[at] === other[at]) at++
+  return JSON.stringify(text.slice(Math.max(at - SHOWN / 2, 0), at + SHOWN / 2))
+}
+
 /** Where two values first differ. */
 export function difference(a, b, path = '') {
-  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return Object.is(a, b) || a === b ? undefined : `${path || 'all'}: ${JSON.stringify(a)?.slice(0, 160)} / ${JSON.stringify(b)?.slice(0, 160)}`
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return Object.is(a, b) || a === b ? undefined : `${path || 'all'}: ${around(a, b)} / ${around(b, a)}`
   for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
     const own = difference(a[key], b[key], `${path}.${key}`)
     if (own) return own

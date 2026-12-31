@@ -114,6 +114,20 @@ pub fn content_markup(text: str) -> str {
     std.bytes.Bytes.into_str_lossy(out)
 }
 
+/// The same for text that is no text of Excel's, such as formulas, where `_x0041_` means itself.
+pub fn plain_markup(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\r", "&#13;") }
+
+/// Whether XML can hold every letter of `text`.
+pub fn is_xml_text(text: str) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        let letter = std.text.decode_char(text, at)
+        if !is_writable(letter.c) && letter.c != '\r' { return false }
+        at += letter.len
+    }
+    true
+}
+
 const LAST_WRITABLE: u32 = 0xFFFD
 const LAST_SHORT: u32 = 0xFFFF
 
@@ -162,6 +176,9 @@ fn patched_tag(source: [u8], patches: Vec<Patch>) -> Vec<u8> {
     out.push_bytes(source[at..])
     std.bytes.Bytes.into_vec(out)
 }
+
+/// The opening tag `source` with another value for one attribute.
+pub fn tag_with(source: str, name: str, value: str) -> str { std.text.from_utf8_lossy(patched_tag(source, [Patch { name: name.clone(), value: .Some(value.clone()) }]).view_of()) }
 
 fn is_blank(byte: u8) -> bool { byte == ' ' || byte == '\n' || byte == '\t' || byte == '\r' }
 

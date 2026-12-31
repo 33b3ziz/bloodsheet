@@ -15,13 +15,11 @@ their formulas, changes cells and how they look, and saves them.
 | Links, tables, column and row sizes | read, checked against the original |
 | The API's reading calls: cells, selections, searches, layout, status | done, checked against the original |
 | The API's editing calls: typing, changes in batches, filling, moving, formats and copies of them, undo | done, checked against the original |
-| Charts and pictures | read, drawn and kept up to date |
-| Page setup | not started |
+| Charts: titles, series, moving, resizing, following rows and columns, saving | done, checked against the original |
 | Calculating formulas | done, checked against the original |
 | Typing into cells, styles, number formats, sizes, hiding, merges, links, names, frozen panes, new and moved sheets, undo | done, checked against the original |
 | Inserting and deleting rows and columns, deleting and renaming sheets, table headers | done, checked against the original |
 | Filters, conditional formats, new tables, filling and moving ranges | done, checked against the original |
-| Changing charts, copying formats | not started |
 | Saving without losing anything the engine doesn't know | done for everything that can be changed |
 | Drawing sheets: cells, borders, tables, formatted text, links | done, checked against the original |
 | Drawing conditional formats | done, checked against the original (no data bars and icons, as there) |
@@ -40,6 +38,7 @@ blood test src/engine_tests.blood
 blood test src/calc_tests.blood
 blood test src/edit_tests.blood
 blood test src/drawing_tests.blood
+blood test src/chart_tests.blood
 blood build src/main.blood -o build/bloodsheet --release
 
 build/bloodsheet calculate book.xlsx  # works out all formulas, and prints the cells as JSON
@@ -104,6 +103,8 @@ node parity/speed.mjs build/bloodsheet /tmp/speed 20000
 - Conditional formats and page breaks move along with rows and columns. The original leaves them
   where they were. It also refuses to insert or delete rows when any formula names a table, `A1#`
   or a range across sheets, and loses array formulas when a deletion is taken back.
+- Pictures return to their place when the deletion of their columns is taken back. The original
+  leaves them where the deletion put them.
 
 ## License
 

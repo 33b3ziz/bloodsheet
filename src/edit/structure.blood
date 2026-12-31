@@ -76,6 +76,12 @@ fn Session.follow(mut s: Session, change: bloodsheet.model.Move) {
             }
         }
         for j in 0..s.book.sheets[i].hyperlinks.len() { s.book.sheets[i].hyperlinks[j].location = followed_location(s.book.sheets[i].hyperlinks[j].location, change, owner, sheets) }
+        for j in 0..s.book.sheets[i].charts.len() {
+            for k in 0..s.book.sheets[i].charts[j].references.len() {
+                let formula = s.book.sheets[i].charts[j].references[k].formula.clone()
+                if bloodsheet.formula.followed(formula, change, .Some(owner.clone()), sheets) is .Some(own) { s.book.sheets[i].charts[j].references[k].formula = own }
+            }
+        }
         for j in 0..s.book.sheets[i].conditional_formats.len() {
             for k in 0..s.book.sheets[i].conditional_formats[j].rules.len() {
                 for l in 0..s.book.sheets[i].conditional_formats[j].rules[k].formulas.len() {
@@ -182,7 +188,11 @@ fn check_room(sheet: bloodsheet.model.Sheet, shift: bloodsheet.model.Shift) fail
     }
     for range in sheet.merges { if shift.range(range) is .None { fail no_room(shift) } }
     for link in sheet.hyperlinks { if shift.range(link.range) is .None { fail no_room(shift) } }
+    for chart in sheet.charts { if shift.placement(chart.placement) is .None { fail leaves_sheet(chart.part) } }
+    for picture in sheet.pictures { if shift.placement(picture.placement) is .None { fail leaves_sheet(picture.part) } }
 }
+
+fn leaves_sheet(part: str) -> BadEdit { BadEdit { reason: "the anchor of $part would leave the sheet grid" } }
 
 /// Tables move along and grow with new rows, but their columns can't come and go yet.
 fn Session.shifted_tables(s: Session, sheet: u32, shift: bloodsheet.model.Shift) -> Vec<bloodsheet.model.Table> fails { BadEdit } {
@@ -214,6 +224,8 @@ fn shift_sheet(mut sheet: bloodsheet.model.Sheet, shift: bloodsheet.model.Shift)
         if ranges.len() > 0 { formats.push(bloodsheet.model.ConditionalFormat { ranges, ..format.clone() }) }
     }
     sheet.conditional_formats = formats
+    for chart in mut sheet.charts { chart.placement = shift.placement(chart.placement) ?? chart.placement }
+    for picture in mut sheet.pictures { picture.placement = shift.placement(picture.placement) ?? picture.placement }
     if sheet.auto_filter is .Some(filter) { sheet.auto_filter = shifted_filter(filter.clone(), shift) }
 }
 

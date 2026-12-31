@@ -26,7 +26,10 @@ pub fn Engine.note_followed(mut e: Engine, old: u32, new: u32) { e.followed.push
 
 /// Whether formulas have to be worked out because the workbook's formats have other currency
 /// signs in them than last time.
-pub fn Engine.has_new_money(e: Engine, book: bloodsheet.model.Workbook) -> bool { e.calc.cells.len() > 0 && money_signs(book) != e.calc.money }
+pub fn Engine.has_new_money(e: Engine, book: bloodsheet.model.Workbook) -> bool { money_signs(book) != e.calc.money }
+
+/// Remembers which currency signs a workbook has whose formulas are worked out already.
+pub fn Engine.note_money(mut e: Engine, book: bloodsheet.model.Workbook) { e.calc.money = money_signs(book) }
 
 /// Works out every formula.
 pub fn Engine.calculate(mut e: Engine, mut book: bloodsheet.model.Workbook, options: CalcOptions) -> Report {
@@ -47,7 +50,7 @@ pub fn Engine.follow(mut e: Engine, mut book: bloodsheet.model.Workbook, touched
     let had_money = e.calc.money.clone()
     e.begin(mut book, options)
     let pass = Pass {}
-    let is_open = if e.calc.money != had_money && had_money.len() > 0 { std.Vec.filled(e.network.readers.nodes(), true) } else { e.reached_from(touched, filled_before) }
+    let is_open = if e.calc.money != had_money { std.Vec.filled(e.network.readers.nodes(), true) } else { e.reached_from(touched, filled_before) }
     e.open_kept(mut pass, mut is_open)
     e.run(mut pass, is_open)
     e.finish(mut book)

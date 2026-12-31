@@ -40,6 +40,9 @@ pub struct Axis {
     pub is_cut: bool = false
 }
 
+/// How far there are rows or columns, where not all are drawn.
+pub fn Axis.drawn_end(axis: Axis) -> f32 { if axis.tracks.len() == 0 { 0.0 } else { axis.tracks[axis.tracks.len() - 1].end } }
+
 /// What to lay out along one direction.
 @derive(Copy)
 struct AxisInput {

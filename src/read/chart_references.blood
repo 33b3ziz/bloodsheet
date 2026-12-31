@@ -33,6 +33,9 @@ pub fn reference_sites(tree: Tree) -> Vec<ReferenceSite> { sites_of(tree, false)
 /// The same as `reference_sites`, with caches for a chart that comes without any.
 pub fn drawn_reference_sites(tree: Tree) -> Vec<ReferenceSite> { sites_of(tree, !has_caches(tree)) }
 
+/// What of `sites` is kept to have the references follow the cells.
+pub fn references_of(sites: Vec<ReferenceSite>) -> Vec<bloodsheet.model.ChartReference> { [bloodsheet.model.ChartReference { use: site.use, formula: site.formula.clone() } for site in sites] }
+
 fn has_caches(tree: Tree) -> bool {
     for own in tree.elements { if own.name.ends_with("Cache") || own.name.ends_with("Lit") { return true } }
     false

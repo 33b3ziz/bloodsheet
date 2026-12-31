@@ -1,0 +1,80 @@
+/// Where a chart is after someone dragged it, or one of its edges.
+namespace bloodsheet.draw
+
+const NO_FREEZE: Freeze = Freeze { rows: 0, cols: 0 }
+
+/// How far each edge of a chart is dragged, in pixels.
+@derive(Copy)
+pub struct EdgeMoves {
+    pub left: f32 = 0.0
+    pub top: f32 = 0.0
+    pub right: f32 = 0.0
+    pub bottom: f32 = 0.0
+}
+
+/// The size of the whole sheet.
+fn sheet_extent(grid: bloodsheet.layout.Grid) -> (f64, f64) { (grid.cols.start(bloodsheet.model.MAX_COLS).to_f64(), grid.rows.start(bloodsheet.model.MAX_ROWS).to_f64()) }
+
+/// The chart moved by some pixels, but not off the sheet. None if it can't be moved.
+pub fn moved_placement(placement: bloodsheet.model.Placement, grid: bloodsheet.layout.Grid, by_x: f64, by_y: f64) -> Option<bloodsheet.model.Placement> {
+    if placement is .Absolute { .. } || !std.f64.is_finite(by_x) || !std.f64.is_finite(by_y) { return .None }
+    let place = placed(placement, grid, NO_FREEZE)?.place
+    let (width, height) = sheet_extent(grid)
+    let x = std.f64.clamp(place.x + by_x, 0.0, std.f64.max(width - place.w, 0.0))
+    let y = std.f64.clamp(place.y + by_y, 0.0, std.f64.max(height - place.h, 0.0))
+    let from = corner_at(x, y, grid)?
+    match placement {
+        .Between { anchoring, .. } => .Some(.Between { from, to: corner_at(x + place.w, y + place.h, grid)?, anchoring })
+        .At { width: own_width, height: own_height, .. } => .Some(.At { from, width: own_width, height: own_height })
+        .Absolute { .. } => .None
+    }
+}
+
+fn corner_at(x: f64, y: f64, grid: bloodsheet.layout.Grid) -> Option<bloodsheet.model.CornerCell> {
+    let (small_x, small_y) = (x.to_f32(), y.to_f32())
+    if !are_finite([small_x, small_y]) { return .None }
+    let col = std.num.min(grid.cols.at(small_x), bloodsheet.model.MAX_COLS - 1)
+    let row = std.num.min(grid.rows.at(small_y), bloodsheet.model.MAX_ROWS - 1)
+    .Some(bloodsheet.model.CornerCell { col, col_offset: pixels_to_emu(x - grid.cols.start(col).to_f64()), row, row_offset: pixels_to_emu(y - grid.rows.start(row).to_f64()) })
+}
+
+fn pixels_to_emu(pixels: f64) -> i64 { std.num.max(std.f64.round(pixels / PIXELS_IN_POINT * EMU_IN_POINT).to_i64(), 0) }
+
+/// The chart with its edges moved. None if it can't be resized.
+pub fn resized_placement(placement: bloodsheet.model.Placement, grid: bloodsheet.layout.Grid, edges: EdgeMoves) -> Option<bloodsheet.model.Placement> {
+    let .Between { from, to, anchoring } = placement else { return .None }
+    if !are_finite([edges.left, edges.top, edges.right, edges.bottom]) { return .None }
+    if edges.left == 0.0 && edges.top == 0.0 && edges.right == 0.0 && edges.bottom == 0.0 { return .Some(placement) }
+    let place = placed(placement, grid, NO_FREEZE)?.place
+    let (width, height) = sheet_extent(grid)
+    let (left, right) = moved_edges(place.x, place.x + place.w, width, edges.left.to_f64(), edges.right.to_f64())
+    let (top, bottom) = moved_edges(place.y, place.y + place.h, height, edges.top.to_f64(), edges.bottom.to_f64())
+    let start = corner_at(left, top, grid)?
+    let end = corner_at(right, bottom, grid)?
+    let cols = kept_ends(((from.col, from.col_offset), (to.col, to.col_offset)), ((start.col, start.col_offset), (end.col, end.col_offset)), left == place.x, right == place.x + place.w)
+    let rows = kept_ends(((from.row, from.row_offset), (to.row, to.row_offset)), ((start.row, start.row_offset), (end.row, end.row_offset)), top == place.y, bottom == place.y + place.h)
+    .Some(.Between {
+        from: bloodsheet.model.CornerCell { col: cols.0.0, col_offset: cols.0.1, row: rows.0.0, row_offset: rows.0.1 }
+        to: bloodsheet.model.CornerCell { col: cols.1.0, col_offset: cols.1.1, row: rows.1.0, row_offset: rows.1.1 }
+        anchoring
+    })
+}
+
+/// Ends that didn't move stay exactly as they were written, unless that turns them around.
+priv fn kept_ends(old: ((u32, i64), (u32, i64)), new: ((u32, i64), (u32, i64)), is_start_still: bool, is_end_still: bool) -> ((u32, i64), (u32, i64)) {
+    let start = if is_start_still { old.0 } else { new.0 }
+    let end = if is_end_still { old.1 } else { new.1 }
+    if end.0 > start.0 || (end.0 == start.0 && end.1 > start.1) { (start, end) } else { new }
+}
+
+const SMALLEST_CHART: f64 = 1.0
+
+fn moved_edges(start: f64, end: f64, extent: f64, by_start: f64, by_end: f64) -> (f64, f64) {
+    let first = std.f64.clamp(start + by_start, 0.0, extent)
+    let last = std.f64.clamp(end + by_end, 0.0, extent)
+    if last - first >= SMALLEST_CHART { return (first, last) }
+    if by_start != 0.0 && by_end == 0.0 { first = last - SMALLEST_CHART } else { last = first + SMALLEST_CHART }
+    if last > extent { last = extent; first = std.f64.max(last - SMALLEST_CHART, 0.0) }
+    if first < 0.0 { first = 0.0; last = std.f64.min(SMALLEST_CHART, extent) }
+    (first, last)
+}

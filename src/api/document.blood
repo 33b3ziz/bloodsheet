@@ -82,6 +82,13 @@ pub fn Document.call(mut d: Document, call: Call, now: f64) -> str fails { BadRe
         "visibleMergedRangesJson" => d.visible_merged_ranges(call.whole(1)?, call.json(2)?)?
         "displayListJson" => d.display_list(d.session.book.active_sheet, call.json(1)?)?
         "displayListForJson" => d.display_list(call.whole(1)?, call.json(2)?)?
+        "chartsJson" => d.charts_of(call.whole(1)?)?
+        "editChartsJson" => d.edit_charts(call.json(1)?)?
+        "moveChartJson" => d.move_chart(call.json(1)?)?
+        "resizeChartJson" => d.resize_chart(call.json(1)?)?
+        "chartAtPointJson" => d.chart_at_point(call.json(1)?)?
+        "mediaBytes" => as_text(d.media(call.text(1)?)?)
+        "saveBytes" => as_text(d.saved()?)
         "displayListCellLimit" => "$MOST_SHOWN_CELLS"
         "historyStateJson" => d.history_state()
         "listDefinedNamesJson" => d.defined_names(call.json(1)?)?
@@ -109,6 +116,17 @@ pub fn Document.call(mut d: Document, call: Call, now: f64) -> str fails { BadRe
         "translateFormulasJson" => translate_formulas(call.json(1)?)?
         "documentVersion" => "\"${d.version()}\""
         name => fail bad("there is no call $name")
+    }
+}
+
+/// Bytes in JSON.
+fn as_text(bytes: Vec<u8>) -> str { "\"${std.enc.base64_str(bytes, .Standard)}\"" }
+
+/// The workbook as a file.
+pub fn Document.saved(d: Document) -> Vec<u8> fails { BadRequest } {
+    try { d.session.save()? } catch {
+        bloodsheet.read.BadWorkbook { reason } => { fail BadRequest { reason } }
+        bloodsheet.write.CantSave { reason } => { fail BadRequest { reason } }
     }
 }
 

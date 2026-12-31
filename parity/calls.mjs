@@ -8,12 +8,21 @@ import { complain, wrongCount } from './engines.mjs'
 import { askReference, attempt, difference, openReference, ownAnswers, plain } from './answers.mjs'
 import { randomSource } from './random.mjs'
 import { randomCalls } from './random-calls.mjs'
+import { unzip } from './sheet-writer.mjs'
 
 const [engine, seed, count, ...files] = process.argv.slice(2)
 const only = process.env.ONLY?.split(',')
 const editShare = Number(process.env.EDITS ?? 0)
 /** Calls after which two workbooks aren't the same any more if one of them refuses. */
-const EDITING = /^(edit|apply|fill|move|patch|set|undo|redo)/
+const EDITING = /^(edit|apply|fill|move|resize|patch|set|undo|redo)/
+
+/** What of a saved file is compared. */
+const SAVED = /^xl\/(charts|drawings)\/[^/]+$/
+
+const savedParts = (bytes) => Object.fromEntries(Object.entries(unzip(Buffer.from(bytes, 'base64'))).filter(([name]) => SAVED.test(name)))
+/** The original takes quotes away that a sheet's name doesn't need when it rewrites a formula. */
+const withoutNeedlessQuotes = (value) => JSON.parse(JSON.stringify(value ?? null).replaceAll(/'([A-Za-z_]+)'!/g, '$1!').replaceAll(/(\$[A-Z]+\$\d+):\1(?!\d)/g, '$1'))
+const comparable = (name, answer) => withoutNeedlessQuotes(name === 'saveBytes' ? savedParts(answer) : plain(answer))
 
 const reasons = new Map()
 /** What only this engine can do. */
@@ -50,7 +59,7 @@ for (const [index, file] of files.entries()) {
       if (EDITING.test(name)) break
       continue
     }
-    const where = difference(plain(ours), plain(theirs.answer))
+    const where = difference(comparable(name, ours), comparable(name, theirs.answer))
     if (!where) {
       same++
       continue

@@ -35,7 +35,8 @@ pub fn save_workbook(source: [u8], book: bloodsheet.model.Workbook) -> Vec<u8> f
         } else { ids.push(.Some(changes.write_new_sheet(package, book, i, book_relations, mut added, mut used)?)) }
     }
     changes.write_tables(package, paths, book)?
-    changes.follow_sources(package, book.moves)?
+    let charts = changes.write_charts(package, before, book)?
+    changes.follow_sources(package, book.moves, charts)?
     changes.write_headers(package, before, book)?
     changes.write_styles(package, before, book, book_relations, mut added)?
     if package.find(bloodsheet.read.WORKBOOK_PART) is .Some(at) && workbook_part(package.bytes(at)?, before, book, ids)? is .Some(part) { changes.written.insert(package.name(at), part) }
@@ -53,6 +54,7 @@ fn Changes.write_sheet(mut changes: Changes, package: bloodsheet.read.Package, p
     let relations = package.relations(path)?
     if sheet_part(package.bytes(at)?, before, after, pair, trail, relations, mut added)? is .Some(part) { changes.written.insert(package.name(at), part) }
     if added.len() > 0 { changes.write_relations(package, path, added, [])? }
+    changes.write_drawings(package, path, relations, trail, before.sheets[pair.before], after.sheets[pair.after])?
     if trail.moves.len() > 0 { changes.follow_related(package, path, relations, trail)? }
 }
 
@@ -63,7 +65,6 @@ fn Changes.follow_related(mut changes: Changes, package: bloodsheet.read.Package
         let .Some(at) = package.find(bloodsheet.read.resolved(bloodsheet.read.folder_of(path), relation.target)) else { continue }
         let is_text = relation.is_kind("comments") || relation.is_kind("threadedComment") || relation.is_kind("table") || relation.is_kind("pivotTable")
         let new: Option<Vec<u8>> = if is_text { followed_part(package.bytes(at)?.view_of(), trail)? }
-            else if relation.is_kind("drawing") { followed_drawing(package.bytes(at)?.view_of(), trail)? }
             else if relation.is_kind("vmlDrawing") { followed_notes(package.bytes(at)?.view_of(), trail)? }
             else { .None }
         if new is .Some(part) { changes.written.insert(package.name(at), part) }
@@ -201,15 +202,16 @@ fn table_part(table: bloodsheet.model.Table, id: u32) -> Vec<u8> {
     m.finish()
 }
 
-/// Charts and pivot tables name the sheets they take their data from.
-fn Changes.follow_sources(mut changes: Changes, package: bloodsheet.read.Package, moves: Vec<bloodsheet.model.MoveRecord>) fails { bloodsheet.read.BadWorkbook } {
+/// Charts and pivot tables name the sheets they take their data from. The parts in `done` are
+/// written already.
+fn Changes.follow_sources(mut changes: Changes, package: bloodsheet.read.Package, moves: Vec<bloodsheet.model.MoveRecord>, done: Vec<str>) fails { bloodsheet.read.BadWorkbook } {
     if moves.len() == 0 { return }
     let trail = trail_of(moves, .None)
     let entries = package.archive.entries()
     for i in 0..entries.len() {
         let name = std.text.ascii_lower_str(entries[i].path)
         let is_source = name.starts_with("xl/charts/") || name.starts_with("xl/chartex/") || name.starts_with("xl/pivotcache/pivotcachedefinition")
-        if !is_source || !name.ends_with(".xml") { continue }
+        if !is_source || !name.ends_with(".xml") || done.contains(package.name(i)) { continue }
         if followed_part(package.bytes(i)?.view_of(), trail)? is .Some(part) { changes.written.insert(package.name(i), part) }
     }
 }

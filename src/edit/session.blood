@@ -50,6 +50,7 @@ pub enum Edit {
     AddTable { sheet: u32, table: NewTable }
     Fill { sheet: u32, source: bloodsheet.model.CellRange, target: bloodsheet.model.CellRange }
     MoveCells { sheet: u32, source: bloodsheet.model.CellRange, target: bloodsheet.model.CellRef }
+    PlaceChart { sheet: u32, id: str, placement: bloodsheet.model.Placement }
 }
 
 /// How to put things back the way they were. Doing so gives the way forward again.
@@ -79,7 +80,11 @@ pub struct Session {
     redo_steps: Vec<Vec<Restore>> = []
 }
 
-pub fn Session.start(move opened: bloodsheet.calc.Calculated, move source: Vec<u8>, calculation: bloodsheet.calc.CalcOptions) -> Session { Session { book: opened.book, report: opened.report, engine: opened.engine, source, calculation } }
+pub fn Session.start(move opened: bloodsheet.calc.Calculated, move source: Vec<u8>, calculation: bloodsheet.calc.CalcOptions) -> Session {
+    let engine = opened.engine
+    engine.note_money(opened.book)
+    Session { book: opened.book, report: opened.report, engine, source, calculation }
+}
 
 pub fn Session.save(s: Session) -> Vec<u8> fails { bloodsheet.read.BadWorkbook, bloodsheet.write.CantSave } { bloodsheet.write.save_workbook(s.source.view_of(), s.book)? }
 
@@ -243,7 +248,7 @@ fn frame_of(sheet: bloodsheet.model.Sheet) -> bloodsheet.model.Sheet {
         conditional_formats: sheet.conditional_formats.clone(), auto_filter: sheet.auto_filter.clone(), merges: sheet.merges.clone()
         col_widths: sheet.col_widths.clone(), row_heights: sheet.row_heights.clone(), hidden_col_widths: sheet.hidden_col_widths.clone()
         hidden_row_heights: sheet.hidden_row_heights.clone(), format: sheet.format, col_styles: sheet.col_styles.clone()
-        row_styles: sheet.row_styles.clone(), arrays: sheet.arrays.clone()
+        row_styles: sheet.row_styles.clone(), arrays: sheet.arrays.clone(), charts: sheet.charts.clone(), pictures: sheet.pictures.clone()
     }
 }
 
@@ -290,7 +295,7 @@ fn Session.is_same_value(s: Session, a: bloodsheet.model.Value, b: bloodsheet.mo
 }
 
 fn is_same_frame(a: bloodsheet.model.Sheet, b: bloodsheet.model.Sheet) -> bool {
-    a.frozen == b.frozen && a.hyperlinks == b.hyperlinks && a.conditional_formats == b.conditional_formats && a.auto_filter == b.auto_filter && a.merges == b.merges
+    a.frozen == b.frozen && a.hyperlinks == b.hyperlinks && a.conditional_formats == b.conditional_formats && a.auto_filter == b.auto_filter && a.merges == b.merges && a.charts == b.charts && a.pictures == b.pictures
         && a.col_widths.entries_cloned() == b.col_widths.entries_cloned() && a.row_heights.entries_cloned() == b.row_heights.entries_cloned()
         && a.hidden_col_widths.entries_cloned() == b.hidden_col_widths.entries_cloned() && a.hidden_row_heights.entries_cloned() == b.hidden_row_heights.entries_cloned()
 }
