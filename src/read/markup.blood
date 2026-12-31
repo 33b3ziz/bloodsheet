@@ -125,6 +125,15 @@ pub fn Reader.raw(r: Reader, name: str) -> Option<[u8]> {
     .Some(attribute.raw_value(buffer))
 }
 
+/// Every attribute of the tag just read.
+pub fn Reader.attributes(r: Reader) -> Vec<XmlAttribute> fails { BadWorkbook } {
+    let buffer = r.scanner.buffer()
+    let found: Vec<XmlAttribute> = []
+    let left = r.token.attrs(buffer)
+    while left.next(buffer) is .Some(own) { found.push(XmlAttribute { name: std.text.from_utf8_lossy(own.qualified(buffer)), value: unescaped(own.raw_value(buffer), .Attribute)? }) }
+    found
+}
+
 pub fn Reader.attribute_count(r: Reader) -> u64 { r.token.attr_count }
 
 pub fn Reader.attribute(r: Reader, name: str) -> Option<str> fails { BadWorkbook } {

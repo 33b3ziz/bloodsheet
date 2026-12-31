@@ -1,0 +1,89 @@
+/// Charts and pictures, which lie over the cells of a sheet.
+namespace bloodsheet.model
+
+/// A point inside a cell. The offsets are in EMU, of which an inch has 914,400.
+@derive(Copy, Eq)
+pub struct CornerCell {
+    pub col: u32
+    pub col_offset: i64
+    pub row: u32
+    pub row_offset: i64
+}
+
+/// What happens to a drawing between two cells when rows or columns come or go.
+@derive(Copy, Eq)
+pub enum Anchoring {
+    /// It moves and gets larger or smaller with both cells.
+    BothCells
+    /// It only moves.
+    FirstCell
+    /// It stays where it is.
+    Nothing
+}
+
+/// Where a drawing is.
+@derive(Copy, Eq)
+pub enum Placement {
+    Between { from: CornerCell, to: CornerCell, anchoring: Anchoring }
+    At { from: CornerCell, width: i64, height: i64 }
+    Absolute { x: i64, y: i64, width: i64, height: i64 }
+}
+
+/// What a chart's reference to cells is for.
+@derive(Copy, Eq)
+pub enum ReferenceUse {
+    SeriesName
+    Categories
+    Values
+    BubbleSizes
+    Title
+    DataLabels
+    Other
+}
+
+@derive(Eq)
+pub struct ChartReference {
+    pub use: ReferenceUse
+    pub formula: str
+}
+
+@derive(Eq)
+pub struct Chart {
+    /// The part of the file that describes it.
+    pub part: str
+    /// The part that places it, and which of the places in there is its.
+    pub drawing: str
+    pub place: u64
+    pub placement: Placement
+    pub references: Vec<ChartReference>
+    /// The whole description, once it was changed.
+    pub source: Option<str> = .None
+}
+
+pub fn Chart.id(chart: Chart) -> str { "${chart.drawing}#${chart.place}" }
+
+/// How much of a picture is cut off at each side, in 100,000ths. Below 0 there is room around it.
+@derive(Copy, Eq)
+pub struct PictureCrop {
+    pub left: i64 = 0
+    pub top: i64 = 0
+    pub right: i64 = 0
+    pub bottom: i64 = 0
+}
+
+@derive(Eq)
+pub struct Picture {
+    /// The part with the picture itself.
+    pub part: str
+    pub drawing: str
+    pub place: u64
+    pub placement: Placement
+    pub crop: PictureCrop
+}
+
+/// What the file has about a chart.
+pub struct ChartSource {
+    pub xml: Vec<u8>
+    /// What is drawn over the chart.
+    pub overlay: Option<Vec<u8>>
+}

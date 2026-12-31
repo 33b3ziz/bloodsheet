@@ -1,0 +1,312 @@
+/// Pies and doughnuts, flat or leaning back.
+namespace bloodsheet.chart
+
+/// How much of the room a pie takes, and how much of that when labels may stand around it.
+const PIE_SHARE: f64 = 0.45
+const LABELED_SHARE: f64 = 0.865
+/// How high the edge of a leaning pie is, in radii.
+const EDGE_SHARE: f64 = 0.25
+const MOST_WALLED_SLICES: u64 = 4096
+const THINNEST_EDGE: f64 = 0.1
+const USUAL_HOLE: f64 = 50.0
+const DEGREES_IN_HALF: f64 = 180.0
+const WHOLE_TURN: f64 = 360.0
+const SLICE_CORNERS: f64 = 48.0
+
+/// The shape of a pie. Without a lean, `flat` is 1 and `wall` is 0.
+@derive(Copy)
+struct Pie {
+    center: (f64, f64)
+    radius: f64
+    /// The radius before room was made for the lean.
+    flat_radius: f64
+    hole: Option<f64>
+    /// How much lower it looks than it is wide.
+    flat: f64 = 1.0
+    /// How high its edge is, in radii.
+    wall: f64 = 0.0
+    leans: bool = false
+}
+
+@derive(Copy)
+struct Slice {
+    index: u64
+    from: f64
+    to: f64
+    center: (f64, f64)
+}
+
+/// The values that get a slice.
+fn slice_values(series: Series, most: u64) -> Vec<(u64, f64)> {
+    let values: Vec<(u64, f64)> = []
+    for i in 0..std.num.min(std.num.max(series.values.len(), series.points.len()), MOST_SCANNED) {
+        if values.len() == most { break }
+        let value = series.value(i)
+        if value > 0.0 { values.push((i, value)) }
+    }
+    values
+}
+
+fn radians(degrees: f64) -> f64 { degrees * (HALF_CIRCLE / DEGREES_IN_HALF) }
+
+fn ChartSpace.draw_pie(space: ChartSpace, mut pen: bloodsheet.draw.Pen, family: Family, room: PlotArea) {
+    let group = space.groups[family.group]
+    if group.series.len() == 0 { return }
+    let series = group.series[0]
+    let values = slice_values(series, pen.strokes_left())
+    let total: f64 = 0.0
+    for (_, value) in values { total += value }
+    if total <= 0.0 || !total.is_finite() { return }
+    let start = -QUARTER_CIRCLE + radians(std.f64.rem_euclid(finite_or(group.first_angle, 0.0), WHOLE_TURN))
+    let pie = space.pie_in(family, room, values, total, start)
+    let slices: Vec<Slice> = []
+    let angle = start
+    for (index, value) in values {
+        let sweep = (value / total) * CIRCLE
+        let middle = if pie.leans { (angle + (angle + sweep)) / 2.0 } else { angle + sweep / 2.0 }
+        slices.push(Slice { index, from: angle, to: angle + sweep, center: pie.pulled(middle, series.explosion(index)) })
+        angle += sweep
+    }
+    if pie.leans {
+        pie.draw_walls(mut pen, slices, series)
+        for slice in slices { pie.draw_slice(mut pen, slice, series.point_ink(slice.index)) }
+    }
+    angle = start
+    for i in 0..slices.len() {
+        let sweep = (values[i].1 / total) * CIRCLE
+        if !pie.leans { pie.draw_slice(mut pen, slices[i], series.point_ink(slices[i].index)) }
+        space.slice_label(mut pen, Spot { family, series: 0, index: slices[i].index }, pie, (angle + sweep / 2.0, sweep), total)
+        angle += sweep
+    }
+}
+
+/// The center of a slice that is pulled out by `explosion` percent of the radius.
+fn Pie.pulled(pie: Pie, middle: f64, explosion: f64) -> (f64, f64) {
+    let offset = pie.radius * explosion / PERCENT
+    (pie.center.0 + offset * bloodsheet.maths.cos(middle), pie.center.1 + offset * bloodsheet.maths.sin(middle) * pie.flat)
+}
+
+fn ChartSpace.pie_in(space: ChartSpace, family: Family, room: PlotArea, values: Vec<(u64, f64)>, total: f64, start: f64) -> Pie {
+    let group = space.groups[family.group]
+    let extent = std.f64.min(room.w, room.h)
+    let radius = std.f64.max(extent * PIE_SHARE, std.f64.max(std.f64.min(10.0, extent / 2.0), 0.0))
+    if space.has_outside_labels(family, values, total) { radius = radius * LABELED_SHARE }
+    let pie = Pie { center: (room.x + room.w / 2.0, room.y + room.h / 2.0), radius, flat_radius: radius, hole: .None }
+    if group.kind == .Pie && group.tilt is .Some(tilt) && tilt.is_finite() {
+        let lean = radians(std.f64.clamp(tilt, 10.0, 90.0))
+        pie.leans = true
+        pie.flat = bloodsheet.maths.sin(lean)
+        pie.wall = EDGE_SHARE * bloodsheet.maths.cos(lean)
+        pie.radius = pie.leaning_radius(group.series[0], room, values, total, start)
+        pie.center = (pie.center.0, room.y + (room.h - pie.radius * pie.wall) / 2.0)
+    }
+    if group.kind == .Doughnut { pie.hole = .Some(pie.radius * std.f64.clamp(finite_or(group.hole_size, USUAL_HOLE), 1.0, 90.0) / PERCENT) }
+    pie
+}
+
+/// Whether any label may stand around the pie.
+fn ChartSpace.has_outside_labels(space: ChartSpace, family: Family, values: Vec<(u64, f64)>, total: f64) -> bool {
+    let series = space.groups[family.group].series[0]
+    for (index, _) in values {
+        let spot = Spot { family, series: 0, index }
+        if !space.may_have_label(spot) { return false }
+        if series.label_look(index) is .Some(look) && !(look.place is (.BestFit | .OutsideEnd)) { continue }
+        if space.label_text(spot, total) is .Some(text) && text.trim() != "" { return true }
+    }
+    false
+}
+
+/// How large a leaning pie can be, together with the slices pulled out of it.
+fn Pie.leaning_radius(pie: Pie, series: Series, room: PlotArea, values: Vec<(u64, f64)>, total: f64, start: f64) -> f64 {
+    let extent = std.f64.min(room.w, room.h)
+    let radius = pie.radius * std.f64.min(std.f64.min(room.w, room.h / (pie.flat + pie.wall / 2.0)) / extent, 1.0)
+    let angle = start
+    for (index, value) in values {
+        let sweep = (value / total) * CIRCLE
+        let middle = angle + sweep / 2.0
+        let out = series.explosion(index) / PERCENT
+        let across = 1.0 + out * bloodsheet.maths.cos(middle).abs()
+        let down = pie.flat * (1.0 + out * bloodsheet.maths.sin(middle).abs()) + pie.wall / 2.0
+        radius = std.f64.min(std.f64.min(radius, room.w / 2.0 / across), room.h / 2.0 / down)
+        angle += sweep
+    }
+    radius
+}
+
+/// A place on the edge of a slice, or on that of its hole.
+fn Pie.edge(pie: Pie, center: (f64, f64), radius: f64, angle: f64) -> (f64, f64) { (center.0 + radius * bloodsheet.maths.cos(angle), center.1 + radius * bloodsheet.maths.sin(angle) * pie.flat) }
+
+fn slice_steps(from: f64, to: f64) -> u64 { std.f64.max(((to - from).abs() / CIRCLE * SLICE_CORNERS).ceil(), 2.0).to_u64() }
+
+fn Pie.draw_slice(pie: Pie, mut pen: bloodsheet.draw.Pen, slice: Slice, ink: Ink) {
+    let steps = slice_steps(slice.from, slice.to)
+    let corners: Vec<(f64, f64)> = []
+    let hole = pie.hole ?? 0.0
+    if hole <= 0.0 { corners.push(slice.center) }
+    corners.push(pie.edge(slice.center, pie.radius, slice.from))
+    for i in 1..=steps { corners.push(pie.edge(slice.center, pie.radius, slice.angle_at(i, steps))) }
+    if hole > 0.0 {
+        corners.push(pie.edge(slice.center, hole, slice.to))
+        for i in 0..steps { corners.push(pie.edge(slice.center, hole, slice.angle_at(steps - 1 - i, steps))) }
+    }
+    pen.outline(outline_of(corners), ink, .Some(bloodsheet.draw.PenLine { ink: PAPER_INK, width: 1.0 }))
+}
+
+fn Slice.angle_at(slice: Slice, step: u64, steps: u64) -> f64 { slice.from + (slice.to - slice.from) * step.to_f64() / steps.to_f64() }
+
+/// A piece of the edge of a leaning pie.
+struct Wall {
+    /// The nearer it is, the later it is drawn.
+    nearness: f64
+    slice: u64
+    corners: Vec<(f64, f64)>
+}
+
+/// What stands below a line at the top.
+fn walled(move top: Vec<(f64, f64)>, depth: f64) -> Vec<(f64, f64)> {
+    let count = top.len()
+    for i in 0..count {
+        let corner = top[count - 1 - i]
+        top.push((corner.0, corner.1 + depth))
+    }
+    top
+}
+
+fn Pie.draw_walls(pie: Pie, mut pen: bloodsheet.draw.Pen, slices: Vec<Slice>, series: Series) {
+    let depth = pie.radius * pie.wall
+    if depth <= THINNEST_EDGE || slices.len() > MOST_WALLED_SLICES { return }
+    let walls: Vec<Wall> = []
+    for i in 0..slices.len() { pie.add_walls(slices, i, depth, mut walls) }
+    std.slice.sort_by(mut walls, { a, b => if a.nearness < b.nearness { .Less } else if a.nearness > b.nearness { .Greater } else { .Equal } })
+    for wall in walls { pen.outline(outline_of(wall.corners), series.point_ink(slices[wall.slice].index).shaded(), .None) }
+}
+
+fn Pie.add_walls(pie: Pie, slices: Vec<Slice>, i: u64, depth: f64, mut walls: Vec<Wall>) {
+    let slice = slices[i]
+    let next = (i + 1) % slices.len()
+    if slice.center != slices[next].center {
+        // The cut between two slices shows the side of the one behind.
+        let behind = if bloodsheet.maths.cos(slice.to) > 0.0 { i } else { next }
+        let center = slices[behind].center
+        walls.push(Wall { nearness: bloodsheet.maths.sin(slice.to), slice: behind, corners: walled([center, pie.edge(center, pie.radius, slice.to)], depth) })
+    }
+    let steps = slice_steps(slice.from, slice.to)
+    let first: u64 = 0
+    while first < steps {
+        let last = first
+        while last < steps && bloodsheet.maths.sin((slice.angle_at(last, steps) + slice.angle_at(last + 1, steps)) / 2.0) > 0.0 { last += 1 }
+        if first < last {
+            let top: Vec<(f64, f64)> = []
+            let nearness: f64 = -1.0
+            for step in first..=last {
+                top.push(pie.edge(slice.center, pie.radius, slice.angle_at(step, steps)))
+                nearness = std.f64.max(nearness, bloodsheet.maths.sin(slice.angle_at(step, steps)))
+            }
+            walls.push(Wall { nearness, slice: i, corners: walled(top, depth) })
+        }
+        first = last + 1
+    }
+}
+
+const SLICE_LINE: f64 = 0.34
+const SLICE_HEIGHT: f64 = 1.22
+
+/// Labels a slice. `span` is the angle of its middle and how far it goes.
+fn ChartSpace.slice_label(space: ChartSpace, mut pen: bloodsheet.draw.Pen, spot: Spot, pie: Pie, span: (f64, f64), total: f64) {
+    if !space.may_have_label(spot) { return }
+    let .Some(text) = space.label_text(spot, total) else { return }
+    let series = space.groups[spot.family.group].series[spot.series]
+    let look = series.label_look(spot.index)
+    let lettering = space.label_lettering(look)
+    let lines: Vec<str> = [first_letters(line.trim(), MOST_LETTERS) for line in text.split("\n")]
+    let width: f64 = 1.0
+    if !pen.is_done() { for line in lines { width = std.f64.max(width, lettering.width(line)) } }
+    let step = lettering.size * LABEL_LINE
+    let spread = step * (lines.len() - 1).to_f64()
+    let key = if look is .Some(own) && own.shows_key { KEY_ROOM } else { 0.0 }
+    let place = if look is .Some(own) { own.place } else { LabelPlace.BestFit }
+    let half = ((width + key) / 2.0, (lettering.size * SLICE_HEIGHT + spread) / 2.0)
+    let (across, down) = pie.label_center(place, half, span)
+    let center = pie.pulled(span.0, series.explosion(spot.index))
+    let left = center.0 + across - (width + key) / 2.0 + key
+    let line_y = center.1 + down + lettering.size * SLICE_LINE
+    space.label_key(mut pen, look, series.point_ink(spot.index), (left, line_y))
+    for i in 0..lines.len() { pen.text(lines[i], left, line_y - spread / 2.0 + step * i.to_f64(), width, lettering, .Center) }
+}
+
+/// Where the center of a label is, seen from the center of its slice. `half` is half its size.
+fn Pie.label_center(pie: Pie, place: LabelPlace, half: (f64, f64), span: (f64, f64)) -> (f64, f64) {
+    if pie.leans { return pie.leaning_label(place, half, span) }
+    let reach = if pie.hole is .Some(hole) { (pie.radius + hole) / 2.0 } else { label_reach(place, pie.radius, half, span) }
+    (reach * bloodsheet.maths.cos(span.0), reach * bloodsheet.maths.sin(span.0))
+}
+
+const INSIDE_GAP: f64 = 10.0
+const BEST_FIT_GAP: f64 = 7.0
+const OUTSIDE_GAP: f64 = 4.0
+const OUTSIDE_RADIUS_GAP: f64 = 0.04
+/// How often the place of a label is halved in on.
+const HALVINGS: u32 = 64
+
+/// How far from the center the center of a label is. It goes as far out as it can, or right around the pie.
+fn label_reach(place: LabelPlace, radius: f64, half: (f64, f64), span: (f64, f64)) -> f64 {
+    if place == .Center { return radius / 2.0 }
+    let (sin, cos) = (bloodsheet.maths.sin(span.0), bloodsheet.maths.cos(span.0))
+    let target = std.f64.max(radius - (if place == .InsideEnd { INSIDE_GAP } else { BEST_FIT_GAP }), 0.0)
+    let low: f64 = 0.0
+    let high = radius
+    for _ in 0..HALVINGS {
+        let middle = (low + high) / 2.0
+        if farthest_corner(middle, (sin, cos), half) > target { high = middle } else { low = middle }
+    }
+    let inside = (low + high) / 2.0
+    let fits = farthest_corner(inside, (sin, cos), half) <= target + 0.5 && fits_slice(inside, (sin, cos), half, span)
+    if place == .InsideEnd || (place != .OutsideEnd && fits) { return inside }
+    let clear = radius + OUTSIDE_GAP + OUTSIDE_RADIUS_GAP * radius
+    low = 0.0
+    high = clear + half.0 + half.1
+    for _ in 0..HALVINGS {
+        let middle = (low + high) / 2.0
+        let nearest = bloodsheet.maths.hypot(std.f64.max(middle * cos.abs() - half.0, 0.0), std.f64.max(middle * sin.abs() - half.1, 0.0))
+        if nearest < clear { low = middle } else { high = middle }
+    }
+    (low + high) / 2.0
+}
+
+fn farthest_corner(reach: f64, toward: (f64, f64), half: (f64, f64)) -> f64 { bloodsheet.maths.hypot(reach * toward.1.abs() + half.0, reach * toward.0.abs() + half.1) }
+
+/// Whether all corners of a label are inside its slice.
+fn fits_slice(reach: f64, toward: (f64, f64), half: (f64, f64), span: (f64, f64)) -> bool {
+    if span.1 >= CIRCLE - HAIR { return true }
+    let (sin, cos) = toward
+    if !(reach * cos.abs() > half.0 || reach * sin.abs() > half.1) { return false }
+    let corners: [(f64, f64); 4] = [(-half.0, -half.1), (-half.0, half.1), (half.0, -half.1), (half.0, half.1)]
+    for (x, y) in corners {
+        let angle = bloodsheet.maths.atan2(reach * sin + y, reach * cos + x) - span.0
+        if bloodsheet.maths.atan2(bloodsheet.maths.sin(angle), bloodsheet.maths.cos(angle)).abs() > span.1 / 2.0 { return false }
+    }
+    true
+}
+
+/// Where a label goes on or around a leaning pie.
+fn Pie.leaning_label(pie: Pie, place: LabelPlace, half: (f64, f64), span: (f64, f64)) -> (f64, f64) {
+    let (sin, cos) = (bloodsheet.maths.sin(span.0), bloodsheet.maths.cos(span.0))
+    let radius = pie.radius
+    let reach = label_reach(place, radius, half, span)
+    if reach > radius && label_reach(place, pie.flat_radius, half, span) <= pie.flat_radius { reach = label_reach(.InsideEnd, radius, half, span) }
+    let across = reach * cos
+    if reach <= radius { return (across, reach * sin * pie.flat) }
+    let gap = OUTSIDE_GAP + OUTSIDE_RADIUS_GAP * radius
+    let beside = across.abs() - half.0
+    // How much of the label is above or below the pie rather than beside it.
+    let over = unit(1.0 - (beside - radius) / gap)
+    let along = reach * sin.abs()
+    if along > half.1 {
+        let clear = radius + gap
+        let inner = std.f64.max(beside, 0.0)
+        let rim = std.f64.max(clear * clear - inner * inner, 0.0).sqrt()
+        along += std.f64.max(rim + half.1 / pie.flat - along, 0.0) * over
+    }
+    let under = if sin > 0.0 { radius * pie.wall * over } else { 0.0 }
+    (across, std.f64.copysign(along, sin) * pie.flat + under)
+}

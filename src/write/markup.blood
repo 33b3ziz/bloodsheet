@@ -92,6 +92,28 @@ fn with_x_escapes(text: str) -> str {
     std.bytes.Bytes.into_str_lossy(out)
 }
 
+/// Text as it stands between tags.
+pub fn content_markup(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16)
+    let at: u64 = 0
+    while at < text.len() {
+        let letter = std.text.decode_char(text, at)
+        match letter.c {
+            '&' => out.push_bytes("&amp;")
+            '<' => out.push_bytes("&lt;")
+            '>' => out.push_bytes("&gt;")
+            '\r' => out.push_bytes("&#13;")
+            _ => {
+                if text.byte(at) == '_' && bloodsheet.read.is_x_escape(text, at) { out.push_bytes("_x005F_") }
+                else if is_writable(letter.c) { out.push_bytes(text[at..at + letter.len]) }
+                else { push_x_escape(mut out, letter.c) }
+            }
+        }
+        at += letter.len
+    }
+    std.bytes.Bytes.into_str_lossy(out)
+}
+
 const LAST_WRITABLE: u32 = 0xFFFD
 const LAST_SHORT: u32 = 0xFFFF
 

@@ -1,0 +1,32 @@
+/// Keeps charts once they are read, since reading them takes longer than drawing them.
+namespace bloodsheet.draw
+
+pub struct ChartKeeper {
+    /// By sheet and place in the sheet.
+    spaces: std.Map<(u64, u64), Option<bloodsheet.chart.ChartSpace>> = std.Map.new()
+}
+
+/// Forgets everything, because something in the workbook changed.
+pub fn ChartKeeper.clear(mut keeper: ChartKeeper) { keeper.spaces.clear() }
+
+/// The chart, ready to be drawn, or nothing if it can't be read.
+fn ChartKeeper.space_for(mut keeper: ChartKeeper, book: bloodsheet.model.Workbook, sheet: u64, chart: u64) -> Option<bloodsheet.chart.ChartSpace> {
+    if keeper.spaces.get_cloned((sheet, chart)) is .Some(known) { return known }
+    let space = read_space(book, sheet, chart)
+    let _ = keeper.spaces.put((sheet, chart), space.clone())
+    space
+}
+
+fn read_space(book: bloodsheet.model.Workbook, sheet: u64, at: u64) -> Option<bloodsheet.chart.ChartSpace> {
+    let chart = book.sheets[sheet].charts[at]
+    let file = book.chart_sources.get_cloned(chart.part)?
+    let fresh = bloodsheet.chart.refreshed_part(file.xml, chart, book, sheet)
+    let theme = book.styles.palette.theme
+    let space = if fresh is .Some(part) { bloodsheet.chart.read_chart(part, file.overlay, theme) } else { bloodsheet.chart.read_chart(file.xml.view_of(), file.overlay, theme) }
+    if space is .Some(own) && own.can_be_drawn() {
+        let ready = own.clone()
+        ready.prepare()
+        return .Some(ready)
+    }
+    space
+}

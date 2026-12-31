@@ -15,7 +15,8 @@ their formulas, changes cells and how they look, and saves them.
 | Links, tables, column and row sizes | read, checked against the original |
 | The API's reading calls: cells, selections, searches, layout, status | done, checked against the original |
 | The API's editing calls: typing, changes in batches, filling, moving, formats and copies of them, undo | done, checked against the original |
-| Charts, pictures, page setup | not started |
+| Charts and pictures | read, drawn and kept up to date |
+| Page setup | not started |
 | Calculating formulas | done, checked against the original |
 | Typing into cells, styles, number formats, sizes, hiding, merges, links, names, frozen panes, new and moved sheets, undo | done, checked against the original |
 | Inserting and deleting rows and columns, deleting and renaming sheets, table headers | done, checked against the original |
@@ -24,7 +25,8 @@ their formulas, changes cells and how they look, and saves them.
 | Saving without losing anything the engine doesn't know | done for everything that can be changed |
 | Drawing sheets: cells, borders, tables, formatted text, links | done, checked against the original |
 | Drawing conditional formats | done, checked against the original (no data bars and icons, as there) |
-| Drawing charts, pictures, printed pages | not started |
+| Drawing charts of all kinds with their shapes, and pictures | done, checked against the original |
+| Drawing printed pages | not started |
 | Text and Markdown export | not started |
 | Working together on one sheet | not started |
 | WebAssembly build and the JavaScript package | not started |
@@ -37,6 +39,7 @@ blood lint
 blood test src/engine_tests.blood
 blood test src/calc_tests.blood
 blood test src/edit_tests.blood
+blood test src/drawing_tests.blood
 blood build src/main.blood -o build/bloodsheet --release
 
 build/bloodsheet calculate book.xlsx  # works out all formulas, and prints the cells as JSON
@@ -77,6 +80,8 @@ EDITS=0.5 node parity/calls.mjs build/bloodsheet 1 40 /tmp/books/*.xlsx  # half 
 # What sheets look like
 node parity/drawings.mjs build/bloodsheet 1 6 /tmp/looks/*.xlsx
 node parity/random-rules.mjs /tmp/rules 1 100 && node parity/drawings.mjs build/bloodsheet 1 3 /tmp/rules/*.xlsx
+node parity/random-charts.mjs /tmp/charts 1 100 && node parity/drawings.mjs build/bloodsheet 1 3 /tmp/charts/*.xlsx
+node parity/named-shapes.mjs build/bloodsheet /tmp/shapes rightArrow star5 cloudCallout
 
 # How long both take
 node parity/speed.mjs build/bloodsheet /tmp/speed 20000

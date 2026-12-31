@@ -1,0 +1,84 @@
+/// Points and bubbles, which have a value in both directions.
+namespace bloodsheet.chart
+
+/// The labels of the values from left to right.
+fn ChartSpace.x_labels(space: ChartSpace, mut pen: bloodsheet.draw.Pen, family: Family, plot: PlotArea, scale: Scale) {
+    if space.hides_labels(family.x_axis) || !space.has_any_point(family) { return }
+    let look = space.text.settled(LABEL_SIZE)
+    let y = if space.has_far_labels(family.x_axis, family.axis, false) { look.line_above(plot.y) } else { look.line_below(plot.bottom()) }
+    for (value, text) in space.value_labels(scale, family.x_axis) {
+        if pen.is_done() { return }
+        let width = look.roomy_width(text)
+        pen.text(text, scale.x(plot, value) - width, y, width * 2.0, look, .Center)
+    }
+}
+
+fn ChartSpace.has_any_point(space: ChartSpace, family: Family) -> bool {
+    for series in space.groups[family.group].series {
+        for i in 0..std.num.min(series.x_values.len(), MOST_SCANNED) { if series.position(i) is .Some(_) { return true } }
+    }
+    false
+}
+
+fn ChartSpace.draw_points(space: ChartSpace, mut pen: bloodsheet.draw.Pen, family: Family, plot: PlotArea) {
+    let group = space.groups[family.group]
+    if space.category_count(family) == 0 { return }
+    space.draw_axes(mut pen, family, plot)
+    let up = space.value_scale(family)
+    let across = space.across_scale(family, plot.w)
+    space.x_labels(mut pen, family, plot, across)
+    for at in 0..group.series.len() {
+        let series = group.series[at]
+        let marker = if group.has_scatter_markers { series.marker_for(at) } else { Marker.Nothing }
+        let size = if marker == .Nothing { 0.0 } else { series.marker_width() }
+        let width: Option<f64> = if group.has_scatter_lines { series.line_width() } else { .None }
+        let before: Option<(f64, f64)> = .None
+        for i in 0..std.num.min(series.length(), MOST_SCANNED) {
+            if pen.is_done() { return }
+            let .Some((x, y)) = series.position(i) else {
+                before = .None
+                continue
+            }
+            let here = (across.x(plot, x), up.y(plot, y))
+            if width is .Some(own) && before is .Some(from) { pen.line(from, here, bloodsheet.draw.PenLine { ink: series.ink, width: own }) }
+            marker.draw(mut pen, here, series.marker_width(), series.point_ink(i))
+            space.marker_label(mut pen, Spot { family, series: at, index: i }, here, size)
+            before = .Some(here)
+        }
+    }
+}
+
+const LARGEST_BUBBLE: f64 = 0.125
+
+fn ChartSpace.draw_bubbles(space: ChartSpace, mut pen: bloodsheet.draw.Pen, family: Family, plot: PlotArea) {
+    let group = space.groups[family.group]
+    if space.category_count(family) == 0 { return }
+    space.draw_axes(mut pen, family, plot)
+    let up = space.value_scale(family)
+    let across = space.across_scale(family, plot.w)
+    space.x_labels(mut pen, family, plot, across)
+    let largest = largest_bubble(group)
+    let most = std.f64.min(plot.w, plot.h) * LARGEST_BUBBLE * (std.f64.clamp(finite_or(group.bubble_scale, PERCENT), 0.0, 300.0) / PERCENT)
+    for at in 0..group.series.len() {
+        let series = group.series[at]
+        for i in 0..std.num.min(series.length(), MOST_SCANNED) {
+            if pen.is_done() { return }
+            let .Some((x, y)) = series.position(i) else { continue }
+            let size = series.bubble(i)
+            if size <= 0.0 || largest <= 0.0 { continue }
+            let ratio = unit(size / largest)
+            let radius = std.f64.max(most * (if group.is_sized_by_width { ratio } else { ratio.sqrt() }), 1.0)
+            let center = (across.x(plot, x), up.y(plot, y))
+            pen.outline(circle(center, radius), series.point_ink(i), .Some(bloodsheet.draw.PenLine { ink: PAPER_INK, width: 1.0 }))
+            space.point_label(mut pen, Spot { family, series: at, index: i }, LabelRoom { x: center.0, y: center.1, width: LABEL_ROOM, side: .Start })
+        }
+    }
+}
+
+fn largest_bubble(group: Group) -> f64 {
+    let largest: f64 = 0.0
+    for series in group.series {
+        for i in 0..std.num.min(series.length(), MOST_SCANNED) { if series.position(i) is .Some(_) { largest = std.f64.max(largest, series.bubble(i)) } }
+    }
+    largest
+}

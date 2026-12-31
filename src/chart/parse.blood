@@ -1,0 +1,384 @@
+/// Reads a chart from its part of the file.
+namespace bloodsheet.chart
+
+const MOST_POINTS: u64 = 100_000
+const MOST_GROUPS: u64 = 64
+const MOST_AXES: u64 = 128
+const MOST_CHART_SERIES: u64 = 1024
+const MOST_CHART_POINTS: u64 = 200_000
+const MOST_AXIS_IDS: u64 = 16
+const MOST_GRADIENT_STOPS: u64 = 10
+/// How far a pie leans back unless it is said.
+const USUAL_TILT: f64 = 15.0
+
+struct ChartReader {
+    tree: bloodsheet.read.Tree
+    theme: [u32; 12]
+    /// How much may still be read.
+    series_left: u64 = MOST_CHART_SERIES
+    points_left: u64 = MOST_CHART_POINTS
+    omitted_series: u64 = 0
+    omitted_points: u64 = 0
+    /// Whether something of the current series was left out.
+    is_cut: bool = false
+}
+
+/// The chart in `part`, or nothing if there is none this can read.
+pub fn read_chart(part: [u8], overlay: Option<Vec<u8>>, theme: [u32; 12]) -> Option<ChartSpace> {
+    let r = ChartReader { tree: tree_of(part)?, theme }
+    if r.tree.first_deep(bloodsheet.read.ROOT, "surface3DChart") is .Some(_) { return .None }
+    let space = r.space()?
+    r.drop_depth_axes(mut space)
+    if overlay is .Some(shapes) { space.shapes = read_shapes(shapes.view_of(), theme) }
+    .Some(space)
+}
+
+fn tree_of(part: [u8]) -> Option<bloodsheet.read.Tree> { try { .Some(bloodsheet.read.Tree.of(part)?) } catch { bloodsheet.read.BadWorkbook { reason: _ } => .None } }
+
+/// The name of an element without telling three dimensions from two.
+fn ChartReader.plot_name(r: ChartReader, at: u64) -> str { r.tree.elements[at].name.replace("3DChart", "Chart") }
+
+fn ChartReader.kind_of(r: ChartReader, at: u64) -> Option<PlotKind> {
+    match r.plot_name(at) {
+        "barChart" => .Some(if r.setting(at, "barDir") == .Some("bar") { .Bar } else { .Column })
+        "lineChart" => .Some(.Line)
+        "pieChart" => .Some(.Pie)
+        "doughnutChart" => .Some(.Doughnut)
+        "areaChart" => .Some(.Area)
+        "scatterChart" => .Some(.Scatter)
+        "radarChart" => .Some(.Radar)
+        "stockChart" => .Some(.Stock)
+        "bubbleChart" => .Some(.Bubble)
+        "ofPieChart" => .Some(.PieOfPie)
+        "surfaceChart" => .Some(.Surface)
+        _ => .None
+    }
+}
+
+/// The value an element is there for.
+fn ChartReader.value_of(r: ChartReader, at: u64) -> Option<str> {
+    let own = r.tree.attribute(at, "val")
+    if own is .None { r.tree.attribute(at, "c:val") } else { own }
+}
+
+/// The value of the element called `name` in `at`.
+fn ChartReader.setting(r: ChartReader, at: u64, name: str) -> Option<str> { r.value_of(r.tree.child(at, name)?) }
+
+fn ChartReader.number_setting(r: ChartReader, at: u64, name: str) -> Option<f64> { chart_number(r.setting(at, name)?) }
+
+/// A setting that is on or off, or neither.
+fn ChartReader.switch_setting(r: ChartReader, at: u64, name: str) -> Option<bool> { switch_of(r.setting(at, name)?) }
+
+fn switch_of(text: str) -> Option<bool> { if text == "1" || text == "true" { .Some(true) } else if text == "0" || text == "false" { .Some(false) } else { .None } }
+
+fn is_off(text: Option<str>) -> bool { if text is .Some(own) { own == "0" || own == "false" } else { false } }
+
+/// A number, which may also be written with another base.
+fn chart_number(text: str) -> Option<f64> {
+    let digits = text.trim()
+    if digits == "" { return .None }
+    let base: u64 = if digits.starts_with("0x") || digits.starts_with("0X") { 16 } else if digits.starts_with("0b") || digits.starts_with("0B") { 2 } else if digits.starts_with("0o") || digits.starts_with("0O") { 8 } else { 10 }
+    let value = if base == 10 { bloodsheet.read.any_number(digits)? } else { digits_in(digits[2..], base)?.to_f64() }
+    if value.is_finite() { .Some(value) } else { .None }
+}
+
+fn digits_in(digits: str, base: u64) -> Option<u64> {
+    if digits.len() == 0 { return .None }
+    let value: u64 = 0
+    for i in 0..digits.len() {
+        let digit = std.enc.HEX_VALUES[digits.byte(i).to_u64()].to_u64()
+        if digit >= base || value > (0xffff_ffff_ffff_ffff - digit) / base { return .None }
+        value = value * base + digit
+    }
+    .Some(value)
+}
+
+fn index_of(text: Option<str>) -> Option<u64> {
+    let digits = text?.trim()
+    for i in 0..digits.len() { if !std.text.is_ascii_digit(digits.byte(i)) { return .None } }
+    let bytes: [u8] = digits
+    .Some(bloodsheet.read.whole_number(bytes)?.to_u64())
+}
+
+fn unless_empty(text: str) -> Option<str> { if text == "" { .None } else { .Some(text.clone()) } }
+
+fn ChartReader.space(mut r: ChartReader) -> Option<ChartSpace> {
+    let root = bloodsheet.read.ROOT
+    let plot_area = r.tree.first_deep(root, "plotArea")?
+    let plots: Vec<u64> = []
+    let spare: Vec<u64> = []
+    for child in r.tree.children(plot_area) { if r.kind_of(child) is .Some(_) { if plots.len() < MOST_GROUPS { plots.push(child) } else { spare.push(child) } } }
+    if plots.len() == 0 { return .None }
+    for plot in spare { for series in r.tree.children_named(plot, "ser") { r.omit(series) } }
+    let labels: Vec<Option<LabelSet>> = []
+    let groups: Vec<Group> = []
+    let series_labels: Vec<Vec<Option<LabelSet>>> = []
+    for plot in plots {
+        let own: Vec<Option<LabelSet>> = []
+        let group = r.group(plot, mut own)?
+        if r.tree.elements[plot].name == "pie3DChart" { r.lean(root, mut group) }
+        series_labels.push(own)
+        labels.push(r.label_set(r.tree.child(plot, "dLbls")))
+        groups.push(group)
+    }
+    for i in 0..plots.len() { r.color_points(plots[i], mut groups[i]) }
+    for i in 0..groups.len() { for j in 0..groups[i].series.len() { groups[i].series[j].take_labels(series_labels[i][j], labels[i]) } }
+    let axes = r.axes(plot_area, groups)
+    let title = r.title(root)
+    .Some(ChartSpace {
+        title: r.rich_text(title), legend: r.legend(root), axes, groups
+        text: r.look_in(r.tree.child(root, "txPr"))
+        title_text: r.title_look(title)
+        fill: r.fill(r.tree.child(root, "spPr"))
+        plot_place: r.plot_place(plot_area)
+        omitted_series: r.omitted_series, omitted_points: r.omitted_points
+    })
+}
+
+/// How a pie with depth is turned and leans back.
+fn ChartReader.lean(r: ChartReader, root: u64, mut group: Group) {
+    let view = r.tree.child_if(r.tree.child(root, "chart"), "view3D")
+    group.tilt = .Some(USUAL_TILT)
+    group.first_angle = .None
+    let .Some(own) = view else { return }
+    group.tilt = .Some(r.number_setting(own, "rotX") ?? USUAL_TILT)
+    group.first_angle = r.number_setting(own, "rotY")
+}
+
+/// The first title that isn't one of an axis.
+fn ChartReader.title(r: ChartReader, root: u64) -> Option<u64> {
+    let at = root
+    while at < r.tree.elements.len() {
+        let name = r.tree.elements[at].name
+        if name == "title" { return .Some(at) }
+        at = if name == "plotArea" { r.tree.elements[at].past } else { at + 1 }
+    }
+    .None
+}
+
+fn ChartReader.plot_place(r: ChartReader, plot_area: u64) -> Option<Share> {
+    let layout = r.tree.child_if(r.tree.child(plot_area, "layout"), "manualLayout")?
+    if r.setting(layout, "layoutTarget") != .Some("inner") || r.setting(layout, "xMode") != .Some("edge") || r.setting(layout, "yMode") != .Some("edge") { return .None }
+    let place = Share { x: r.part_setting(layout, "x")?, y: r.part_setting(layout, "y")?, w: r.part_setting(layout, "w")?, h: r.part_setting(layout, "h")? }
+    if place.w > 0.0 && place.h > 0.0 && place.x >= 0.0 && place.x <= 1.0 && place.y >= 0.0 && place.y <= 1.0 { .Some(place) } else { .None }
+}
+
+fn ChartReader.part_setting(r: ChartReader, at: u64, name: str) -> Option<f64> {
+    let bytes: [u8] = r.setting(at, name)?
+    let value = bloodsheet.read.any_number(bytes)?
+    if value.is_finite() { .Some(value) } else { .None }
+}
+
+/// All the text in an element that is made of paragraphs or refers to a cell.
+fn ChartReader.rich_text(r: ChartReader, at: Option<u64>) -> Option<str> {
+    let parent = at?
+    if r.tree.first_deep(parent, "rich") is .Some(rich) {
+        let text = ""
+        for i in rich..r.tree.elements[rich].past { if r.tree.elements[i].name == "t" { text.push(r.tree.text(i)) } }
+        if text.trim() != "" { return .Some(text.trim()) }
+    }
+    unless_empty(r.plain_text(r.tree.first_deep(parent, "v")?))
+}
+
+/// The text of a cell as a chart remembers it.
+fn ChartReader.plain_text(r: ChartReader, at: u64) -> str { bloodsheet.read.without_x_escapes(r.tree.text(at)).trim() }
+
+fn ChartReader.group(mut r: ChartReader, plot: u64, mut labels: Vec<Option<LabelSet>>) -> Option<Group> {
+    let kind = r.kind_of(plot)?
+    let axis_ids: Vec<str> = []
+    for axis in r.tree.children_named(plot, "axId") { if axis_ids.len() < MOST_AXIS_IDS && r.value_of(axis) is .Some(id) && id != "" { axis_ids.push(id) } }
+    let stacking: Stacking = match r.setting(plot, "grouping") ?? "" { "stacked" => .Stacked, "percentStacked" => .Percent, _ => .Apart }
+    let series = r.all_series(plot, mut labels)
+    let scatter = r.setting(plot, "scatterStyle") ?? ""
+    .Some(Group {
+        kind, stacking, series, axis_ids
+        overlap: r.number_setting(plot, "overlap")
+        gap: r.number_setting(plot, "gapWidth")
+        varies_colors: r.varies_colors(plot)
+        first_angle: r.number_setting(plot, "firstSliceAng")
+        hole_size: r.number_setting(plot, "holeSize")
+        has_scatter_lines: scatter != "marker" && scatter != "none"
+        has_scatter_markers: scatter != "line" && scatter != "smooth" && scatter != "none"
+        radar_style: match r.setting(plot, "radarStyle") ?? "" { "standard" => .Plain, "filled" => .Filled, _ => .Marked }
+        bubble_scale: r.number_setting(plot, "bubbleScale")
+        is_sized_by_width: r.setting(plot, "sizeRepresents") == .Some("w")
+        is_wireframe: r.switch_setting(plot, "wireframe") == .Some(true)
+        has_high_low_lines: r.tree.child(plot, "hiLowLines") is .Some(_)
+        has_up_down_bars: r.tree.child(plot, "upDownBars") is .Some(_)
+        hides_markers: r.switch_setting(plot, "marker") == .Some(false)
+    })
+}
+
+fn ChartReader.varies_colors(r: ChartReader, plot: u64) -> bool { !is_off(r.setting(plot, "varyColors")) }
+
+/// Whether each point gets a color of its own.
+fn ChartReader.colors_points(r: ChartReader, plot: u64) -> bool {
+    if !r.varies_colors(plot) { return false }
+    match r.plot_name(plot) {
+        "pieChart" | "doughnutChart" | "ofPieChart" => true
+        "barChart" => r.tree.children_named(plot, "ser").len() == 1
+        _ => false
+    }
+}
+
+/// Gives the points of a chart whose colors vary the ones they have by themselves.
+fn ChartReader.color_points(mut r: ChartReader, plot: u64, mut group: Group) {
+    if !r.colors_points(plot) { return }
+    let elements = r.tree.children_named(plot, "ser")
+    for i in 0..group.series.len() { if r.own_fill(elements[i]) is .None { r.color_series_points(mut group.series[i]) } }
+}
+
+fn ChartReader.color_series_points(mut r: ChartReader, mut series: Series) {
+    let known: std.Map<u64, bool> = std.Map.new()
+    for point in series.points { let _ = known.put(point.index ?? return, true) }
+    let room = r.points_left
+    let count: u64 = 0
+    for i in 0..series.values.len() { if series.values[i].is_finite() { count += 1 } }
+    room = std.num.min(room, count)
+    let added: u64 = 0
+    for i in 0..series.values.len() {
+        if added == room { break }
+        if !series.values[i].is_finite() || known.contains(i) { continue }
+        series.points.push(Point { index: .Some(i), ink: .Some(series_ink(i)) })
+        added += 1
+    }
+    r.points_left = r.points_left - added
+}
+
+fn ChartReader.legend(r: ChartReader, root: u64) -> Option<Legend> {
+    let at = r.tree.first_deep(root, "legend")?
+    let is_over_plot = if r.tree.child(at, "overlay") is .Some(overlay) { !is_off(r.value_of(overlay)) } else { false }
+    let place: LegendPlace = match r.setting(at, "legendPos") ?? "" { "l" => .Left, "t" => .Top, "b" => .Bottom, "tr" => .TopRight, _ => .Right }
+    .Some(Legend { place, is_over_plot, text: r.look_in(r.tree.child(at, "txPr")) })
+}
+
+fn ChartReader.axes(r: ChartReader, plot_area: u64, groups: Vec<Group>) -> Vec<ChartAxis> {
+    let axes: Vec<ChartAxis> = []
+    for at in r.tree.children(plot_area) {
+        let kind: AxisKind = match r.tree.elements[at].name { "catAx" => .Category, "dateAx" => .Date, "valAx" => .Value, "serAx" => .Series, _ => continue }
+        if axes.len() == MOST_AXES { break }
+        let axis = r.axis(at, kind)
+        if kind == .Value && r.is_source_linked(at) && linked_format(axis, groups) is .Some(code) { axis.format = .Some(code) }
+        axes.push(axis)
+    }
+    axes
+}
+
+/// Whether numbers are shown the way their cells show them.
+fn ChartReader.is_source_linked(r: ChartReader, at: u64) -> bool {
+    let .Some(format) = r.tree.child(at, "numFmt") else { return false }
+    (r.tree.attribute(format, "sourceLinked") ?? "") is ("1" | "true")
+}
+
+fn linked_format(axis: ChartAxis, groups: Vec<Group>) -> Option<str> {
+    let id = axis.id.clone()?
+    for group in groups {
+        if !group.axis_ids.contains(id) { continue }
+        let is_across = (group.kind == .Scatter || group.kind == .Bubble) && group.axis_ids[0] == id
+        if group.stacking == .Percent || is_across || group.series.len() == 0 { return .None }
+        return group.series[0].value_format.clone()
+    }
+    .None
+}
+
+fn ChartReader.format_of(r: ChartReader, at: u64) -> Option<str> { .Some(bloodsheet.read.without_x_escapes(r.tree.attribute(r.tree.child(at, "numFmt")?, "formatCode")?)) }
+
+fn ChartReader.axis(r: ChartReader, at: u64, kind: AxisKind) -> ChartAxis {
+    let axis = ChartAxis {
+        kind
+        id: r.setting(at, "axId")
+        title: r.rich_text(r.tree.child(at, "title"))
+        is_hidden: r.setting(at, "delete") == .Some("1")
+        side: match r.setting(at, "axPos") ?? "" { "l" => .Some(.Left), "r" => .Some(.Right), "t" => .Some(.Top), "b" => .Some(.Bottom), _ => .None }
+        crossed_id: r.setting(at, "crossAx")
+        is_on_marks: r.setting(at, "crossBetween") == .Some("midCat")
+        major_unit: r.number_setting(at, "majorUnit")
+        minor_unit: r.number_setting(at, "minorUnit")
+        format: r.format_of(at)
+        major_mark: match r.setting(at, "majorTickMark") ?? "" { "in" => .Inside, "out" => .Outside, "cross" => .Across, _ => .Nothing }
+        labels: match r.setting(at, "tickLblPos") ?? "" { "none" => .Nowhere, "low" => .Low, "high" => .High, _ => .Beside }
+        text: r.look_in(r.tree.child(at, "txPr"))
+        line: r.line(r.tree.child(at, "spPr"))
+    }
+    if r.tree.child(at, "scaling") is .Some(scaling) {
+        axis.least = r.number_setting(scaling, "min")
+        axis.most = r.number_setting(scaling, "max")
+        axis.log_base = r.number_setting(scaling, "logBase")
+        axis.is_reversed = r.setting(scaling, "orientation") == .Some("maxMin")
+    }
+    if r.tree.child(at, "majorGridlines") is .Some(lines) {
+        axis.has_major_gridlines = true
+        axis.major_gridline = r.line(r.tree.child(lines, "spPr"))
+    }
+    if r.tree.child(at, "minorGridlines") is .Some(lines) {
+        axis.has_minor_gridlines = true
+        axis.minor_gridline = r.line(r.tree.child(lines, "spPr"))
+    }
+    axis
+}
+
+/// The color something is filled with, wherever in its properties it is said.
+fn ChartReader.own_fill(r: ChartReader, at: u64) -> Option<Ink> { r.ink_in(r.tree.first_deep(r.tree.child(at, "spPr")?, "solidFill")?) }
+
+fn ChartReader.fill(r: ChartReader, properties: Option<u64>) -> Option<Fill> {
+    let at = properties?
+    if r.tree.child(at, "noFill") is .Some(_) { return .Some(.Nothing) }
+    if r.tree.child(at, "solidFill") is .Some(solid) { return .Some(known_fill(r.ink_in(solid))) }
+    if r.tree.child(at, "gradFill") is .Some(gradient) { return .Some(known_fill(r.gradient_ink(gradient))) }
+    if r.tree.child(at, "pattFill") is .Some(pattern) {
+        let front = r.ink_if(r.tree.child(pattern, "fgClr"))
+        let back = r.ink_if(r.tree.child(pattern, "bgClr"))
+        let .Some(first) = front else { return .Some(known_fill(back)) }
+        let .Some(second) = back else { return .Some(known_fill(front)) }
+        return .Some(.Plain { ink: blended(first, second) ?? first })
+    }
+    if r.tree.child(at, "blipFill") is .Some(_) || r.tree.child(at, "grpFill") is .Some(_) { .Some(.Unknown) } else { .None }
+}
+
+fn known_fill(ink: Option<Ink>) -> Fill { if ink is .Some(own) { .Plain { ink: own } } else { .Unknown } }
+
+fn ChartReader.ink_if(r: ChartReader, at: Option<u64>) -> Option<Ink> { r.ink_in(at?) }
+
+fn ChartReader.gradient_ink(r: ChartReader, gradient: u64) -> Option<Ink> {
+    let inks: Vec<Ink> = []
+    for stop in r.tree.children_named(r.tree.child(gradient, "gsLst")?, "gs") { if inks.len() < MOST_GRADIENT_STOPS { inks.push(r.ink_in(stop)?) } }
+    if inks.len() == 0 { .None } else { .Some(mean_ink(inks)) }
+}
+
+fn ChartReader.line(r: ChartReader, properties: Option<u64>) -> Option<LineLook> {
+    let at = r.tree.child(properties?, "ln")?
+    .Some(LineLook { is_missing: r.tree.child(at, "noFill") is .Some(_), ink: r.ink_if(r.tree.child(at, "solidFill")), width: chart_number(r.tree.attribute(at, "w") ?? "") })
+}
+
+/// Drops the third axis of charts that only have depth because of how they are drawn.
+fn ChartReader.drop_depth_axes(r: ChartReader, mut space: ChartSpace) {
+    let .Some(plot_area) = r.tree.child_if(r.tree.child(bloodsheet.read.ROOT, "chart"), "plotArea") else { return }
+    let plots: Vec<u64> = [at for at in r.tree.children(plot_area) if r.tree.elements[at].name.ends_with("Chart")]
+    if plots.len() != space.groups.len() { return }
+    for i in 0..plots.len() {
+        let has_depth = r.tree.elements[plots[i]].name is ("bar3DChart" | "line3DChart" | "area3DChart")
+        if !has_depth || space.groups[i].axis_ids.len() != 3 { continue }
+        let depth = AxisName.of(space.groups[i].axis_ids[2])
+        let is_only_depth = true
+        for axis in space.axes { if axis.id is .Some(id) && AxisName.of(id) == depth && axis.kind != .Series { is_only_depth = false } }
+        if is_only_depth { space.groups[i].axis_ids.truncate(2) }
+    }
+}
+
+/// The name of an axis. Numbers are the same however they are written.
+@derive(Eq)
+struct AxisName {
+    text: str
+}
+
+fn AxisName.of(id: str) -> AxisName {
+    let text = id.trim()
+    let is_negative = text.starts_with("-")
+    let digits = if is_negative || text.starts_with("+") { text[1..].clone() } else { text.clone() }
+    if digits == "" { return AxisName { text } }
+    for i in 0..digits.len() { if !std.text.is_ascii_digit(digits.byte(i)) { return AxisName { text } } }
+    let start: u64 = 0
+    while start + 1 < digits.len() && digits.byte(start) == '0' { start += 1 }
+    let bare = digits[start..].clone()
+    AxisName { text: if is_negative && bare != "0" { "-$bare" } else { bare } }
+}

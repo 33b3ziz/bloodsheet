@@ -109,6 +109,7 @@ pub struct Stroke {
     pub width: f32
     pub color: u32
     pub style: Option<bloodsheet.model.LineStyle> = .None
+    pub clip: Option<Rect> = .None
 }
 
 fn Canvas.line(mut c: Canvas, from: (f32, f32), to: (f32, f32), stroke: Stroke) {
@@ -124,6 +125,7 @@ fn Canvas.line(mut c: Canvas, from: (f32, f32), to: (f32, f32), stroke: Stroke) 
         // A double line is two rails with a gap between them.
         if style == .Double { c.length("rail", stroke.width / 3.0) }
     }
+    if stroke.clip is .Some(own) { c.rect("clip", own) }
     c.end()
 }
 

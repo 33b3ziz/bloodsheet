@@ -1,0 +1,332 @@
+/// The outlines of plates: rectangles with something done to their corners or sides.
+/// They follow the measures the format gives them, under the names it uses.
+namespace bloodsheet.chart
+
+fn corner_tabs_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let dx = bloodsheet.maths.hypot(w, h) / 20.0
+    let path = path_in(frame)
+    path.corners([(0.0, 0.0), (dx, 0.0), (0.0, dx)])
+    path.close()
+    path.corners([(0.0, h - dx), (dx, h), (0.0, h)])
+    path.close()
+    path.corners([(w - dx, 0.0), (w, 0.0), (w, dx)])
+    path.close()
+    path.corners([(w, h - dx), (w, h), (w - dx, h)])
+    path.close()
+    path.steps
+}
+
+fn diag_stripe_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let a = std.f64.clamp(part(0.5), 0.0, 100000.0)
+    let x2 = w * a / 100000.0
+    let y2 = h * a / 100000.0
+    let path = path_in(frame)
+    path.corners([(0.0, y2), (x2, 0.0), (w, 0.0), (0.0, h)])
+    path.close()
+    path.steps
+}
+
+fn frame_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let x1 = std.f64.clamp(part(0.125), 0.0, 50000.0)
+    let x4 = w - x1
+    let y4 = h - x1
+    let path = path_in(frame)
+    path.corners([(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)])
+    path.close()
+    path.corners([(x1, x1), (x1, y4), (x4, y4), (x4, x1)])
+    path.close()
+    path.steps
+}
+
+fn funnel_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let (wd2, hd4) = (w / 2.0, h / 4.0)
+    let d = 100000.0 / 20.0
+    let rw2 = wd2 - d
+    let rh2 = hd4 - d
+    let ang = turned(480000.0)
+    let t1 = wd2 * bloodsheet.maths.cos(ang)
+    let t2 = hd4 * bloodsheet.maths.sin(ang)
+    let da = bloodsheet.maths.atan2(t2, t1)
+    let st1 = HALF_CIRCLE - da
+    let (dx1, dy1) = elliptical_point(st1, wd2, hd4, frame)
+    let (x1, y1) = (w / 2.0 + dx1, hd4 + dy1)
+    let (rw3, rh3) = (wd2 / 4.0, hd4 / 4.0)
+    let (dx3, dy3) = elliptical_point(da, rw3, rh3, frame)
+    let (x3, y2) = (w / 2.0 + dx3, h - rh3 + dy3)
+    let x2 = wd2 - rw2
+    let path = path_in(frame)
+    path.start(x1, y1)
+    path.arc(wd2, hd4, st1, HALF_CIRCLE + 2.0 * da)
+    path.line(x3, y2)
+    path.arc(rw3, rh3, da, HALF_CIRCLE - 2.0 * da)
+    path.close()
+    path.start(x2, hd4)
+    path.arc(rw2, rh2, HALF_CIRCLE, -CIRCLE)
+    path.close()
+    path.steps
+}
+
+fn half_frame_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let max_adj2 = 100000.0 * w / 100000.0
+    let a2 = std.f64.clamp(part(0.33333), 0.0, std.f64.max(max_adj2, 0.0))
+    let x1 = a2
+    let g1 = h * x1 / std.f64.max(w, SMALLEST)
+    let g2 = h - g1
+    let max_adj1 = 100000.0 * g2 / 100000.0
+    let a1 = std.f64.clamp(part(0.33333), 0.0, std.f64.max(max_adj1, 0.0))
+    let y1 = a1
+    let dx2 = y1 * w / std.f64.max(h, SMALLEST)
+    let x2 = w - dx2
+    let dy2 = x1 * h / std.f64.max(w, SMALLEST)
+    let y2 = h - dy2
+    let path = path_in(frame)
+    path.corners([(0.0, 0.0), (w, 0.0), (x2, y1), (x1, y1), (x1, y2), (0.0, h)])
+    path.close()
+    path.steps
+}
+
+fn non_isosceles_trapezoid_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let w = frame.w
+    let max_adj = 50000.0 * w / 100000.0
+    let a1 = std.f64.clamp(part(0.25), 0.0, std.f64.max(max_adj, 0.0))
+    let a2 = std.f64.clamp(part(0.25), 0.0, std.f64.max(max_adj, 0.0))
+    let x2 = a1
+    let x3 = w - a2
+    let path = path_in(frame)
+    path.corners([(0.0, frame.h), (x2, 0.0), (x3, 0.0), (w, frame.h)])
+    path.close()
+    path.steps
+}
+
+fn plaque_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let a = std.f64.clamp(part(0.16667), 0.0, 50000.0)
+    let x1 = 100000.0 * a / 100000.0
+    let x2 = w - x1
+    let y2 = h - x1
+    let path = path_in(frame)
+    path.start(0.0, x1)
+    path.arc(x1, x1, QUARTER_CIRCLE, -QUARTER_CIRCLE)
+    path.line(x2, 0.0)
+    path.arc(x1, x1, HALF_CIRCLE, -QUARTER_CIRCLE)
+    path.line(w, y2)
+    path.arc(x1, x1, THREE_QUARTERS_OF_CIRCLE, -QUARTER_CIRCLE)
+    path.line(x1, h)
+    path.arc(x1, x1, 0.0, -QUARTER_CIRCLE)
+    path.close()
+    path.steps
+}
+
+fn plaque_tabs_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let dx = bloodsheet.maths.hypot(w, h) / 20.0
+    let path = path_in(frame)
+    path.corners([(0.0, 0.0), (dx, 0.0)])
+    path.arc(dx, dx, 0.0, QUARTER_CIRCLE)
+    path.close()
+    path.start(0.0, h - dx)
+    path.arc(dx, dx, THREE_QUARTERS_OF_CIRCLE, QUARTER_CIRCLE)
+    path.line(0.0, h)
+    path.close()
+    path.corners([(w, 0.0), (w, dx)])
+    path.arc(dx, dx, QUARTER_CIRCLE, QUARTER_CIRCLE)
+    path.close()
+    path.start(w - dx, h)
+    path.arc(dx, dx, HALF_CIRCLE, QUARTER_CIRCLE)
+    path.line(w, h)
+    path.close()
+    path.steps
+}
+
+fn round1_rect_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let dx1 = std.f64.clamp(part(0.16667), 0.0, 50000.0)
+    let x1 = w - dx1
+    let path = path_in(frame)
+    path.corners([(0.0, 0.0), (x1, 0.0)])
+    path.arc(dx1, dx1, THREE_QUARTERS_OF_CIRCLE, QUARTER_CIRCLE)
+    path.lines([(w, h), (0.0, h)])
+    path.close()
+    path.steps
+}
+
+fn round2_diag_rect_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let x1 = std.f64.clamp(part(0.16667), 0.0, 50000.0)
+    let y1 = h - x1
+    let a = std.f64.clamp(part(0.0), 0.0, 50000.0)
+    let x2 = w - a
+    let path = path_in(frame)
+    path.corners([(x1, 0.0), (x2, 0.0)])
+    path.arc(a, a, THREE_QUARTERS_OF_CIRCLE, QUARTER_CIRCLE)
+    path.line(w, y1)
+    path.arc(x1, x1, 0.0, QUARTER_CIRCLE)
+    path.line(a, h)
+    path.arc(a, a, QUARTER_CIRCLE, QUARTER_CIRCLE)
+    path.line(0.0, x1)
+    path.arc(x1, x1, HALF_CIRCLE, QUARTER_CIRCLE)
+    path.close()
+    path.steps
+}
+
+fn round2_same_rect_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let tx1 = std.f64.clamp(part(0.16667), 0.0, 50000.0)
+    let tx2 = w - tx1
+    let bx1 = std.f64.clamp(part(0.0), 0.0, 50000.0)
+    let by1 = h - bx1
+    let path = path_in(frame)
+    path.corners([(tx1, 0.0), (tx2, 0.0)])
+    path.arc(tx1, tx1, THREE_QUARTERS_OF_CIRCLE, QUARTER_CIRCLE)
+    path.line(w, by1)
+    path.arc(bx1, bx1, 0.0, QUARTER_CIRCLE)
+    path.line(bx1, h)
+    path.arc(bx1, bx1, QUARTER_CIRCLE, QUARTER_CIRCLE)
+    path.line(0.0, tx1)
+    path.arc(tx1, tx1, HALF_CIRCLE, QUARTER_CIRCLE)
+    path.close()
+    path.steps
+}
+
+fn snip1_rect_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let dx1 = std.f64.clamp(part(0.16667), 0.0, 50000.0)
+    let x1 = w - dx1
+    let path = path_in(frame)
+    path.corners([(0.0, 0.0), (x1, 0.0), (w, dx1), (w, h), (0.0, h)])
+    path.close()
+    path.steps
+}
+
+fn snip2_diag_rect_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let lx1 = std.f64.clamp(part(0.0), 0.0, 50000.0)
+    let lx2 = w - lx1
+    let ly1 = h - lx1
+    let rx1 = std.f64.clamp(part(0.16667), 0.0, 50000.0)
+    let rx2 = w - rx1
+    let ry1 = h - rx1
+    let path = path_in(frame)
+    path.corners([(lx1, 0.0), (rx2, 0.0), (w, rx1), (w, ly1), (lx2, h), (rx1, h), (0.0, ry1), (0.0, lx1)])
+    path.close()
+    path.steps
+}
+
+fn snip2_same_rect_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let tx1 = std.f64.clamp(part(0.16667), 0.0, 50000.0)
+    let tx2 = w - tx1
+    let bx1 = std.f64.clamp(part(0.0), 0.0, 50000.0)
+    let bx2 = w - bx1
+    let by1 = h - bx1
+    let path = path_in(frame)
+    path.corners([(tx1, 0.0), (tx2, 0.0), (w, tx1), (w, by1), (bx2, h), (bx1, h), (0.0, by1), (0.0, tx1)])
+    path.close()
+    path.steps
+}
+
+fn snip_round_rect_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let a1 = std.f64.clamp(part(0.16667), 0.0, 50000.0)
+    let a2 = std.f64.clamp(part(0.16667), 0.0, 50000.0)
+    let x1 = a1
+    let dx2 = a2
+    let x2 = w - dx2
+    let path = path_in(frame)
+    path.corners([(x1, 0.0), (x2, 0.0), (w, dx2), (w, h), (0.0, h), (0.0, x1)])
+    path.arc(x1, x1, HALF_CIRCLE, QUARTER_CIRCLE)
+    path.close()
+    path.steps
+}
+
+fn square_tabs_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let dx = bloodsheet.maths.hypot(w, h) / 20.0
+    let path = path_in(frame)
+    path.corners([(0.0, 0.0), (dx, 0.0), (dx, dx), (0.0, dx)])
+    path.close()
+    path.corners([(0.0, h - dx), (dx, h - dx), (dx, h), (0.0, h)])
+    path.close()
+    path.corners([(w - dx, 0.0), (w, 0.0), (w, dx), (w - dx, dx)])
+    path.close()
+    path.corners([(w - dx, h - dx), (w, h - dx), (w, h), (w - dx, h)])
+    path.close()
+    path.steps
+}
+
+/// How much longer the diagonal of a square is than its sides.
+const DIAGONAL: f64 = 1.4142135623730951
+
+fn teardrop_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let a = std.f64.clamp(part(1.0), 0.0, 200000.0)
+    let tw = w / 2.0 * DIAGONAL
+    let th = h / 2.0 * DIAGONAL
+    let sw = tw * a / 100000.0
+    let sh = th * a / 100000.0
+    let dx1 = sw * bloodsheet.maths.cos(turned(2700000.0))
+    let dy1 = sh * bloodsheet.maths.sin(turned(2700000.0))
+    let x1 = w / 2.0 + dx1
+    let y1 = h / 2.0 - dy1
+    let x2 = (w / 2.0 + x1) / 2.0
+    let y2 = (h / 2.0 + y1) / 2.0
+    let path = path_in(frame)
+    path.start(0.0, h / 2.0)
+    path.arc(w / 2.0, h / 2.0, HALF_CIRCLE, QUARTER_CIRCLE)
+    path.curve(x2, 0.0, x1, y1)
+    path.curve(w, y2, w, h / 2.0)
+    path.arc(w / 2.0, h / 2.0, 0.0, QUARTER_CIRCLE)
+    path.arc(w / 2.0, h / 2.0, QUARTER_CIRCLE, QUARTER_CIRCLE)
+    path.close()
+    path.steps
+}
+
+fn wedge_rect_callout_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let adj1 = part(-0.20833)
+    let adj2 = part(0.625)
+    let dx_pos = w * adj1 / 100000.0
+    let dy_pos = h * adj2 / 100000.0
+    let x_pos = w / 2.0 + dx_pos
+    let y_pos = h / 2.0 + dy_pos
+    let dq = ratio(dx_pos * h, w)
+    let ady = dy_pos.abs()
+    let adq = dq.abs()
+    let dz = ady - adq
+    let xg1 = if dx_pos > 0.0 { 7.0 } else { 2.0 }
+    let xg2 = if dx_pos > 0.0 { 10.0 } else { 5.0 }
+    let x1 = w * xg1 / 12.0
+    let x2 = w * xg2 / 12.0
+    let yg1 = if dy_pos > 0.0 { 7.0 } else { 2.0 }
+    let yg2 = if dy_pos > 0.0 { 10.0 } else { 5.0 }
+    let y1 = h * yg1 / 12.0
+    let y2 = h * yg2 / 12.0
+    let t1 = if dx_pos > 0.0 { 0.0 } else { x_pos }
+    let xl = if dz > 0.0 { 0.0 } else { t1 }
+    let t2 = if dy_pos > 0.0 { x1 } else { x_pos }
+    let xt = if dz > 0.0 { t2 } else { x1 }
+    let t3 = if dx_pos > 0.0 { x_pos } else { w }
+    let xr = if dz > 0.0 { w } else { t3 }
+    let t4 = if dy_pos > 0.0 { x_pos } else { x1 }
+    let xb = if dz > 0.0 { t4 } else { x1 }
+    let t5 = if dx_pos > 0.0 { y1 } else { y_pos }
+    let yl = if dz > 0.0 { y1 } else { t5 }
+    let t6 = if dy_pos > 0.0 { 0.0 } else { y_pos }
+    let yt = if dz > 0.0 { t6 } else { 0.0 }
+    let t7 = if dx_pos > 0.0 { y_pos } else { y1 }
+    let yr = if dz > 0.0 { y1 } else { t7 }
+    let t8 = if dy_pos > 0.0 { y_pos } else { h }
+    let yb = if dz > 0.0 { t8 } else { h }
+    let path = path_in(frame)
+    path.corners([
+        (0.0, 0.0), (x1, 0.0), (xt, yt), (x2, 0.0), (w, 0.0), (w, y1), (xr, yr), (w, y2), (w, h), (x2, h), (xb, yb),
+        (x1, h), (0.0, h), (0.0, y2), (xl, yl), (0.0, y1)
+    ])
+    path.close()
+    path.steps
+}

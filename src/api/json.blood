@@ -59,3 +59,18 @@ pub fn JsonWriter.texts(mut json: JsonWriter, values: Vec<str>) {
     for value in values { json.text(value) }
     json.close(']')
 }
+
+/// A place to go back to.
+@derive(Copy)
+pub struct JsonMark {
+    length: u64
+    needs_comma: bool
+}
+
+pub fn JsonWriter.mark(json: JsonWriter) -> JsonMark { JsonMark { length: json.out.len(), needs_comma: json.needs_comma } }
+
+/// Drops everything written since `mark`.
+pub fn JsonWriter.go_back(mut json: JsonWriter, mark: JsonMark) {
+    json.out.truncate(mark.length)
+    json.needs_comma = mark.needs_comma
+}

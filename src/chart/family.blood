@@ -1,0 +1,247 @@
+/// The series of a chart that are drawn the same way, and the axes they go by.
+namespace bloodsheet.chart
+
+/// The most values to look through for one thing.
+const MOST_SCANNED: u64 = 200_000
+/// The most corners of one shape.
+const MOST_CORNERS: u64 = 8192
+
+/// Where the values are drawn.
+@derive(Copy)
+struct PlotArea {
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+    /// The room left of it that belongs to it.
+    gutter: f64 = 0.0
+}
+
+fn PlotArea.right(plot: PlotArea) -> f64 { plot.x + plot.w }
+fn PlotArea.bottom(plot: PlotArea) -> f64 { plot.y + plot.h }
+
+/// A group, with the places of its axes in the chart.
+@derive(Copy)
+struct Family {
+    group: u64
+    /// The axis for the values.
+    axis: Option<u64> = .None
+    /// The horizontal axis of points and bubbles.
+    x_axis: Option<u64> = .None
+    category_axis: Option<u64> = .None
+    /// Whether its values go by another axis than those of the first group.
+    is_secondary: bool = false
+    hides_category_labels: bool = false
+}
+
+fn ChartSpace.families(space: ChartSpace) -> Vec<Family> {
+    let primary = space.first_value_axis()
+    let families: Vec<Family> = []
+    for i in 0..space.groups.len() {
+        let (x_axis, axis) = space.value_axes(space.groups[i])
+        let is_secondary = if axis is .Some(own) && primary is .Some(first) { space.axes[own].id != space.axes[first].id } else { false }
+        families.push(Family { group: i, axis, x_axis, category_axis: space.category_axis(space.groups[i]), is_secondary })
+    }
+    let main_category = main_category_axis(families)
+    let is_governed = if main_category is .Some(at) { space.axes[at].is_hidden || space.axes[at].labels != .Beside } else { false }
+    for i in 0..families.len() {
+        let own = families[i].category_axis
+        families[i].hides_category_labels = families[i].is_secondary && is_governed && (own is .None || own == main_category)
+    }
+    families
+}
+
+fn main_category_axis(families: Vec<Family>) -> Option<u64> {
+    for family in families { if !family.is_secondary && family.category_axis is .Some(_) { return family.category_axis } }
+    .None
+}
+
+/// The axis called `id`, if just one is.
+fn ChartSpace.axis_called(space: ChartSpace, id: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..space.axes.len() {
+        if space.axes[i].id is .Some(own) && own == id {
+            if found is .Some(_) { return .None }
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+fn ChartSpace.value_axis_called(space: ChartSpace, id: str) -> Option<u64> {
+    let at = space.axis_called(id)?
+    if space.axes[at].kind == .Value { .Some(at) } else { .None }
+}
+
+fn Group.has_points(group: Group) -> bool { group.kind == .Scatter || group.kind == .Bubble }
+
+/// The horizontal axis for values, if the group has points, and the other one.
+fn ChartSpace.value_axes(space: ChartSpace, group: Group) -> (Option<u64>, Option<u64>) {
+    let ids = group.axis_ids.view_of()
+    if group.has_points() {
+        let x: Option<u64> = if ids.len() > 0 { space.value_axis_called(ids[0]) } else { .None }
+        let y: Option<u64> = if ids.len() > 1 { space.value_axis_called(ids[1]) } else { .None }
+        return if ids.len() > 1 && ids[0] == ids[1] { (.None, .None) } else { (x, y) }
+    }
+    let found: Option<u64> = .None
+    for id in ids {
+        let .Some(at) = space.value_axis_called(id) else { continue }
+        if found is .Some(_) { return (.None, .None) }
+        found = .Some(at)
+    }
+    (.None, found)
+}
+
+fn ChartSpace.first_value_axis(space: ChartSpace) -> Option<u64> { if space.groups.len() == 0 { .None } else { space.value_axes(space.groups[0]).1 } }
+
+fn ChartSpace.category_axis(space: ChartSpace, group: Group) -> Option<u64> {
+    let found: Option<u64> = .None
+    for id in group.axis_ids {
+        let .Some(at) = space.axis_called(id) else { continue }
+        if space.axes[at].kind != .Category && space.axes[at].kind != .Date { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(at)
+    }
+    found
+}
+
+/// The value axis of the first group with bars, or without, that isn't that of the first group.
+fn ChartSpace.other_value_axis(space: ChartSpace, has_bars: bool) -> Option<u64> {
+    let first = space.first_value_axis()?
+    for group in space.groups {
+        if (group.kind == .Bar) != has_bars { continue }
+        if space.value_axes(group).1 is .Some(at) && space.axes[at].id != space.axes[first].id { return .Some(at) }
+    }
+    .None
+}
+
+fn ChartSpace.has_bar_category_title(space: ChartSpace) -> bool {
+    for group in space.groups { if group.kind == .Bar && space.has_title(space.category_axis(group)) { return true } }
+    false
+}
+
+fn ChartSpace.has_title(space: ChartSpace, axis: Option<u64>) -> bool { space.title_of(axis) != "" }
+
+fn ChartSpace.title_of(space: ChartSpace, axis: Option<u64>) -> str {
+    let .Some(at) = axis else { return "" }
+    space.axes[at].title.clone() ?? ""
+}
+
+fn ChartSpace.kind_of(space: ChartSpace, family: Family) -> PlotKind { space.groups[family.group].kind }
+
+/// Whether its values go from left to right.
+fn ChartSpace.lies(space: ChartSpace, family: Family) -> bool { space.kind_of(family) == .Bar }
+
+fn ChartSpace.stacking_of(space: ChartSpace, family: Family) -> Stacking { space.groups[family.group].stacking }
+
+fn PlotKind.has_axes(kind: PlotKind) -> bool { !(kind is (.Pie | .Doughnut | .PieOfPie | .Radar)) }
+
+fn ChartSpace.look_of(space: ChartSpace, axis: Option<u64>) -> Lettering {
+    let own = if axis is .Some(at) { space.axes[at].text.clone() } else { TextLook {} }
+    own.over(space.text).settled(LABEL_SIZE)
+}
+
+fn ChartSpace.is_reversed(space: ChartSpace, axis: Option<u64>) -> bool { if axis is .Some(at) { space.axes[at].is_reversed } else { false } }
+
+fn ChartSpace.hides_labels(space: ChartSpace, axis: Option<u64>) -> bool { if axis is .Some(at) { space.axes[at].is_hidden || space.axes[at].labels == .Nowhere } else { false } }
+
+/// Whether the labels of an axis are at the far side of the plot. `crossing` is the other axis.
+fn ChartSpace.has_far_labels(space: ChartSpace, axis: Option<u64>, crossing: Option<u64>, otherwise: bool) -> bool {
+    let .Some(at) = axis else { return otherwise }
+    match space.axes[at].labels {
+        .Low => space.is_reversed(crossing)
+        .High => !space.is_reversed(crossing)
+        .Beside | .Nowhere => otherwise
+    }
+}
+
+fn ChartSpace.category_count(space: ChartSpace, family: Family) -> u64 {
+    let count: u64 = 0
+    for series in space.groups[family.group].series { count = std.num.max(count, series.length()) }
+    count
+}
+
+fn ChartSpace.scanned_categories(space: ChartSpace, family: Family) -> u64 { std.num.min(space.category_count(family), MOST_SCANNED) }
+
+fn ChartSpace.category(space: ChartSpace, family: Family, index: u64) -> str {
+    for series in space.groups[family.group].series { if index < series.categories.len() { return series.categories[index].clone() } }
+    "${index + 1}"
+}
+
+/// Where a category comes when all are counted from the left or the top.
+fn ChartSpace.category_place(space: ChartSpace, family: Family, index: u64, count: u64) -> u64 {
+    if space.is_reversed(family.category_axis) == space.lies(family) { return index }
+    if index + 1 >= count { 0 } else { count - 1 - index }
+}
+
+/// What the values of a category add up to, all taken as positive.
+fn ChartSpace.category_total(space: ChartSpace, family: Family, index: u64) -> f64 {
+    let total: f64 = 0.0
+    for series in space.groups[family.group].series { total += series.value(index).abs() }
+    total
+}
+
+/// From where to where each series goes in a category.
+fn ChartSpace.spans(space: ChartSpace, family: Family, category: u64, mut spans: Vec<(f64, f64)>) {
+    spans.clear()
+    let stacking = space.stacking_of(family)
+    let total = if stacking == .Percent { space.category_total(family, category) } else { 0.0 }
+    let positive: f64 = 0.0
+    let negative: f64 = 0.0
+    for series in space.groups[family.group].series {
+        let value = series.value(category)
+        if stacking == .Percent { value = if total > 0.0 { value / total } else { 0.0 } }
+        if stacking == .Apart { spans.push((0.0, value)) }
+        else if value < 0.0 {
+            spans.push((negative, negative + value))
+            negative += value
+        } else {
+            spans.push((positive, positive + value))
+            positive += value
+        }
+    }
+}
+
+/// The value at `index`, unless there is a gap.
+fn Series.known_value(s: Series, index: u64) -> Option<f64> { if index < s.values.len() && s.values[index].is_finite() { .Some(s.values[index]) } else { .None } }
+
+fn Series.value(s: Series, index: u64) -> f64 { s.known_value(index) ?? 0.0 }
+
+/// Where a point is, for series that have both coordinates.
+fn Series.position(s: Series, index: u64) -> Option<(f64, f64)> {
+    if index >= s.x_values.len() || !s.x_values[index].is_finite() { return .None }
+    .Some((s.x_values[index], s.known_value(index)?))
+}
+
+fn Series.point_ink(s: Series, index: u64) -> Ink { if s.point_at(index) is .Some(at) { s.points[at].ink ?? s.ink } else { s.ink } }
+
+const USUAL_MARKER: f64 = 7.0
+const MARKER_CYCLE: [Marker; 8] = [.Diamond, .Square, .Triangle, .Cross, .Star, .Dot, .Plus, .Dash]
+
+/// In pixels.
+fn Series.marker_width(s: Series) -> f64 { pixels(std.f64.clamp(s.marker_size ?? USUAL_MARKER, 2.0, 72.0)) }
+
+/// The marker for its points, given which series it is.
+fn Series.marker_for(s: Series, at: u64) -> Marker { if s.marker == .Automatic { MARKER_CYCLE[at % MARKER_CYCLE.len()] } else { s.marker } }
+
+fn Series.bubble(s: Series, index: u64) -> f64 { if index < s.bubble_sizes.len() && s.bubble_sizes[index].is_finite() { std.f64.max(s.bubble_sizes[index], 0.0) } else { 0.0 } }
+
+const MOST_EXPLOSION: f64 = 400.0
+
+fn Series.explosion(s: Series, index: u64) -> f64 {
+    let .Some(at) = s.point_at(index) else { return 0.0 }
+    if s.points[at].explosion is .Some(own) && own.is_finite() { std.f64.clamp(own, 0.0, MOST_EXPLOSION) } else { 0.0 }
+}
+
+const EMU_IN_PIXEL: f64 = 9525.0
+const WIDEST_LINE: f64 = 16.0
+const USUAL_SERIES_LINE: f64 = 2.0
+
+/// In pixels.
+fn LineLook.pixels(line: LineLook, usual: f64) -> f64 { if line.width is .Some(own) && own.is_finite() { std.f64.clamp(own / EMU_IN_PIXEL, 1.0, WIDEST_LINE) } else { usual } }
+
+/// The width of the line between its points, unless there is none.
+fn Series.line_width(s: Series) -> Option<f64> {
+    let .Some(line) = s.line else { return .Some(USUAL_SERIES_LINE) }
+    if line.is_missing { .None } else { .Some(line.pixels(USUAL_SERIES_LINE)) }
+}

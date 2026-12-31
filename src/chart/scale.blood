@@ -1,0 +1,335 @@
+/// Works out how far an axis goes and where its marks are.
+namespace bloodsheet.chart
+
+const MOST_MARKS: f64 = 64.0
+const LARGEST: f64 = 1.7976931348623157e308
+const SMALLEST: f64 = 2.2250738585072014e-308
+/// How much room is left past the values.
+const PADDING: f64 = 0.05
+/// Lengths this close to a mark reach it.
+const HAIR: f64 = 1e-9
+
+@derive(Copy)
+struct Scale {
+    least: f64
+    most: f64
+    unit: f64
+    log_base: Option<f64>
+    is_reversed: bool
+    is_percent: bool = false
+}
+
+/// How far along the axis a value is, from 0 to 1 for those on it.
+fn Scale.fraction(s: Scale, value: f64) -> f64 {
+    let raw = if s.log_base is .Some(base) && base > 1.0 && s.least > 0.0 && s.most > s.least {
+        let start = logarithm(s.least, base)
+        (logarithm(std.f64.max(value, s.least), base) - start) / (logarithm(s.most, base) - start)
+    } else if !(s.most - s.least).is_finite() { (value * 0.5 - s.least * 0.5) / (s.most * 0.5 - s.least * 0.5) } else { (value - s.least) / (s.most - s.least) }
+    if raw.is_finite() { raw } else { 0.0 }
+}
+
+fn logarithm(value: f64, base: f64) -> f64 { bloodsheet.maths.log(std.f64.max(value, SMALLEST), base) }
+
+fn Scale.ratio(s: Scale, value: f64) -> f64 {
+    let fraction = unit(s.fraction(value))
+    if s.is_reversed { 1.0 - fraction } else { fraction }
+}
+
+fn Scale.y(s: Scale, plot: PlotArea, value: f64) -> f64 { plot.y + (1.0 - s.ratio(value)) * plot.h }
+fn Scale.x(s: Scale, plot: PlotArea, value: f64) -> f64 { plot.x + s.ratio(value) * plot.w }
+
+/// Where the bottom of areas is.
+fn Scale.base_value(s: Scale) -> f64 { std.f64.clamp(0.0, s.least, s.most) }
+
+fn Scale.show(s: Scale, value: f64, format: Option<str>) -> str { shown_with(value, format) ?? (if s.is_percent { percent_text(value) } else { plain_number(value) }) }
+
+fn if_finite(value: Option<f64>) -> Option<f64> { if value is .Some(own) && own.is_finite() { value } else { .None } }
+
+fn if_positive(value: Option<f64>) -> Option<f64> { if value is .Some(own) && own.is_finite() && own > 0.0 { value } else { .None } }
+
+/// A step that gives round numbers.
+fn round_step(rough: f64) -> f64 {
+    if rough <= 0.0 || !rough.is_finite() { return 1.0 }
+    let decade = bloodsheet.maths.pow(10.0, bloodsheet.maths.log10(rough).floor())
+    let scaled = rough / decade * (1.0 - HAIR)
+    let step = (if scaled <= 1.0 { 1.0 } else if scaled <= 2.0 { 2.0 } else if scaled <= 5.0 { 5.0 } else { 10.0 }) * decade
+    if step > 0.0 && step.is_finite() { step } else { 1.0 }
+}
+
+/// The step Excel takes for a range of values.
+fn usual_step(range: f64) -> f64 {
+    if !range.is_finite() || range <= 0.0 { return 1.0 }
+    let major = bloodsheet.maths.pow(10.0, bloodsheet.maths.log10(range).round() - 1.0)
+    let steps = range / major
+    if steps >= 20.0 { major * 5.0 } else if steps >= 10.0 { major * 2.0 } else { major }
+}
+
+const LABEL_PITCH: f64 = 20.0
+
+/// How many steps there is room for.
+fn steps_in(extent: f64) -> f64 {
+    let steps = extent / LABEL_PITCH
+    if steps.is_finite() { std.f64.clamp(steps, 2.0, 12.0) } else { 4.0 }
+}
+
+fn stepped_down(value: f64, step: f64) -> f64 { stepped(value, (value / step + HAIR).floor() * step, step) }
+fn stepped_up(value: f64, step: f64) -> f64 { stepped(value, (value / step - HAIR).ceil() * step, step) }
+
+fn stepped(value: f64, rounded: f64, step: f64) -> f64 { if !(value / step).is_finite() || !rounded.is_finite() { value } else if rounded == 0.0 { 0.0 } else { rounded } }
+
+/// What the axis says about its own range.
+@derive(Copy)
+struct Pins {
+    least: Option<f64> = .None
+    most: Option<f64> = .None
+    log_base: Option<f64> = .None
+    major_unit: Option<f64> = .None
+    is_reversed: bool = false
+}
+
+fn ChartSpace.pins(space: ChartSpace, axis: Option<u64>) -> Pins {
+    let .Some(at) = axis else { return Pins {} }
+    let own = space.axes[at]
+    Pins { least: own.least, most: own.most, log_base: own.log_base, major_unit: own.major_unit, is_reversed: own.is_reversed }
+}
+
+fn Pins.base_for(pins: Pins, least: f64) -> Option<f64> { if pins.log_base is .Some(base) && base > 1.0 && base.is_finite() && least > 0.0 { pins.log_base } else { .None } }
+
+/// The scale for the values of one family.
+fn ChartSpace.value_scale(space: ChartSpace, family: Family) -> Scale {
+    let stacking = space.groups[family.group].stacking
+    let (least, most) = match stacking {
+        .Percent => space.percent_range(family)
+        .Stacked => space.stacked_range(family)
+        .Apart => space.plain_range(family)
+    }
+    let pins = space.pins(family.axis)
+    let is_percent = stacking == .Percent
+    let data = (least, most)
+    let least_pin = if_finite(pins.least)
+    let most_pin = if_finite(pins.most)
+    least = least_pin ?? least
+    most = most_pin ?? most
+    if !(most - least).is_finite() { return pins.huge_scale(data, .None, is_percent) }
+    if most <= least { most = least + 1.0 }
+    if !(most - least).is_finite() || most <= least {
+        least = 0.0
+        most = 1.0
+    }
+    let log_base = pins.base_for(least)
+    let padding = (most - least) * PADDING
+    if log_base is .None {
+        if most_pin is .None && most > 0.0 { most += padding }
+        if least_pin is .None && least < 0.0 { least -= padding }
+    }
+    if !(most - least).is_finite() { return pins.huge_scale(data, .None, is_percent) }
+    let step = if_positive(pins.major_unit) ?? usual_step(most - least)
+    if log_base is .None {
+        if least_pin is .None { least = stepped_down(least, step) }
+        if most_pin is .None { most = stepped_up(most, step) }
+    }
+    Scale { least, most, unit: step, log_base, is_reversed: pins.is_reversed, is_percent }
+}
+
+fn clamped(value: f64) -> f64 { std.f64.clamp(value, -LARGEST, LARGEST) }
+
+/// A scale for values so large, small or alike that the usual way fails. `steps` is how many steps
+/// fit across, for the horizontal axis of points.
+fn Pins.huge_scale(pins: Pins, data: (f64, f64), steps: Option<f64>, is_percent: bool) -> Scale {
+    let least: f64 = 0.0
+    let most: f64 = 1.0
+    if !data.0.is_nan() && !data.1.is_nan() {
+        least = clamped(data.0)
+        most = clamped(data.1)
+    }
+    let least_pin = if_finite(pins.least)
+    let most_pin = if_finite(pins.most)
+    least = least_pin ?? least
+    most = most_pin ?? most
+    let is_across = steps is .Some(_)
+    if most <= least {
+        if least_pin is .Some(_) && most_pin is .Some(_) { most = least }
+        else if least_pin is .Some(_) { most = std.f64.min(least + growth(least, least + 1.0, is_across), LARGEST) }
+        else if most_pin is .Some(_) { least = std.f64.max(most - growth(most, most - 1.0, is_across), -LARGEST) }
+        else if !is_across && (least + 1.0).is_finite() && least + 1.0 > least { most = least + 1.0 }
+        else {
+            least = std.f64.min(least, 0.0)
+            most = std.f64.max(most, 0.0)
+            if most <= least { most = least + 1.0 }
+        }
+    }
+    let log_base = pins.base_for(least)
+    if !is_across && log_base is .None {
+        let span = most - least
+        let padding = if span.is_finite() { span * PADDING } else { (most * 0.5 - least * 0.5) * (2.0 * PADDING) }
+        if most_pin is .None && most > 0.0 { most = std.f64.min(most + padding, LARGEST) }
+        if least_pin is .None && least < 0.0 { least = std.f64.max(least - padding, -LARGEST) }
+    }
+    let step = if_positive(pins.major_unit) ?? huge_step(least, most, steps)
+    let (exact_least, exact_most) = (least, most)
+    if log_base is .None {
+        if least_pin is .None { least = stepped_down(least, step) }
+        if most_pin is .None { most = stepped_up(most, step) }
+    }
+    if most <= least && exact_most > exact_least {
+        least = exact_least
+        most = exact_most
+    }
+    Scale { least, most, unit: step, log_base, is_reversed: pins.is_reversed, is_percent }
+}
+
+/// How far to go past an edge when all values are the same.
+fn growth(edge: f64, shifted: f64, is_across: bool) -> f64 { if !is_across && shifted != edge { 1.0 } else { std.f64.max(edge.abs(), 1.0) * PADDING } }
+
+fn huge_step(least: f64, most: f64, steps: Option<f64>) -> f64 {
+    let span = most - least
+    if span.is_finite() { return step_for(span, steps) }
+    std.f64.min(step_for(most * 0.5 - least * 0.5, steps) * 2.0, LARGEST)
+}
+
+fn step_for(span: f64, steps: Option<f64>) -> f64 { if steps is .Some(count) { round_step(span / count) } else { usual_step(span) } }
+
+/// The values with a mark, given the axis' own unit.
+fn Scale.marks(s: Scale, unit: Option<f64>) -> Vec<f64> {
+    if s.log_marks() is .Some(marks) { return marks }
+    let span = s.most - s.least
+    let is_huge = !span.is_finite()
+    let step = if_positive(unit) ?? s.unit
+    if step.is_finite() && step > 0.0 {
+        let steps = (if is_huge { (s.most * 0.5 - s.least * 0.5) / (step * 0.5) } else { span / step }).floor()
+        if steps >= 1.0 && steps < MOST_MARKS {
+            let marks = if is_huge { s.huge_marks(step) } else { s.even_marks(step) }
+            if marks.len() >= 2 { return marks }
+        }
+    }
+    let marks: Vec<f64> = []
+    for i in 0..4 {
+        let fraction = i.to_f64() / 4.0
+        let value = if is_huge { (s.least * 0.5 + (s.most * 0.5 - s.least * 0.5) * fraction) * 2.0 } else { s.least + span * i.to_f64() / 4.0 }
+        if !is_huge || s.most <= s.least || marks.len() == 0 || marks[marks.len() - 1] != value { marks.push(value) }
+    }
+    if !is_huge || s.most <= s.least || marks[marks.len() - 1] != s.most { marks.push(s.most) }
+    marks
+}
+
+fn Scale.log_marks(s: Scale) -> Option<Vec<f64>> {
+    let base = s.log_base?
+    let first = bloodsheet.maths.log(s.least, base).ceil()
+    let last = bloodsheet.maths.log(s.most, base).floor()
+    if !(last >= first && last - first < MOST_MARKS) { return .None }
+    let marks: Vec<f64> = []
+    for i in 0..(last - first).to_u64() + 1 {
+        let value = bloodsheet.maths.pow(base, first + i.to_f64())
+        if value.is_finite() { marks.push(value) }
+    }
+    if marks.len() >= 2 { .Some(marks) } else { .None }
+}
+
+fn Scale.even_marks(s: Scale, step: f64) -> Vec<f64> {
+    let marks: Vec<f64> = []
+    for i in 0..MOST_MARKS.to_u64() {
+        let value = s.least + step * i.to_f64()
+        if !value.is_finite() || value > s.most + step * HAIR { break }
+        marks.push(value)
+    }
+    marks
+}
+
+fn Scale.huge_marks(s: Scale, step: f64) -> Vec<f64> {
+    let marks: Vec<f64> = []
+    for i in 0..MOST_MARKS.to_u64() {
+        let value = (s.least * 0.5 + (step * 0.5) * i.to_f64()) * 2.0
+        if !value.is_finite() || value > std.f64.min(s.most + step * HAIR, LARGEST) || (marks.len() > 0 && value <= marks[marks.len() - 1]) { break }
+        marks.push(value)
+    }
+    marks
+}
+
+/// The least and the most that the values of a category add up to.
+fn ChartSpace.stacked_range(space: ChartSpace, family: Family) -> (f64, f64) {
+    let least: f64 = 0.0
+    let most: f64 = 0.0
+    for i in 0..space.scanned_categories(family) {
+        let negative: f64 = 0.0
+        let positive: f64 = 0.0
+        for series in space.groups[family.group].series {
+            let value = series.value(i)
+            if value < 0.0 { negative += value } else { positive += value }
+        }
+        least = std.f64.min(least, negative)
+        most = std.f64.max(most, positive)
+    }
+    (least, most)
+}
+
+fn ChartSpace.percent_range(space: ChartSpace, family: Family) -> (f64, f64) {
+    let least: f64 = 0.0
+    let most: f64 = 0.0
+    for i in 0..space.scanned_categories(family) {
+        let negative: f64 = 0.0
+        let total: f64 = 0.0
+        for series in space.groups[family.group].series {
+            let value = series.value(i)
+            total += value.abs()
+            if value < 0.0 { negative += value }
+        }
+        if total > 0.0 {
+            least = std.f64.min(least, negative / total)
+            most = std.f64.max(most, 1.0 + negative / total)
+        }
+    }
+    (least, if most > 0.0 { most } else { 1.0 })
+}
+
+fn ChartSpace.plain_range(space: ChartSpace, family: Family) -> (f64, f64) {
+    let least: f64 = 0.0
+    let most: f64 = 0.0
+    let left = MOST_SCANNED
+    for series in space.groups[family.group].series {
+        let count = std.num.min(std.num.max(series.values.len(), series.points.len()), left)
+        left -= count
+        for i in 0..count {
+            least = std.f64.min(least, series.value(i))
+            most = std.f64.max(most, series.value(i))
+        }
+    }
+    (least, most)
+}
+
+/// The scale for the horizontal axis of points and bubbles.
+fn ChartSpace.across_scale(space: ChartSpace, family: Family, width: f64) -> Scale {
+    let pins = space.pins(family.x_axis)
+    let least: f64 = std.f64.INFINITY
+    let most: f64 = std.f64.NEG_INFINITY
+    let is_seen = false
+    let left = MOST_SCANNED
+    for series in space.groups[family.group].series {
+        let count = std.num.min(std.num.min(series.x_values.len(), series.values.len()), left)
+        left -= if pins.least is .None || pins.most is .None { count } else { std.num.min(series.x_values.len(), left) }
+        for i in 0..count {
+            let .Some(at) = series.position(i) else { continue }
+            is_seen = true
+            least = std.f64.min(least, at.0)
+            most = std.f64.max(most, at.0)
+        }
+    }
+    let is_constant = is_seen && least == most
+    if !is_seen {
+        least = 0.0
+        most = 1.0
+    }
+    least = if_finite(pins.least) ?? least
+    most = if_finite(pins.most) ?? most
+    if !(most - least).is_finite() || (is_constant && pins.least is .None && pins.most is .None) { return pins.huge_scale((least, most), .Some(steps_in(width)), false) }
+    if most <= least {
+        least = std.f64.min(least, 0.0)
+        most = least + 1.0
+    }
+    let log_base = pins.base_for(least)
+    let step = if_positive(pins.major_unit) ?? round_step((most - least) / steps_in(width))
+    if log_base is .None {
+        if pins.least is .None { least = stepped_down(least, step) }
+        if pins.most is .None { most = stepped_up(most, step) }
+    }
+    Scale { least, most, unit: step, log_base, is_reversed: pins.is_reversed }
+}

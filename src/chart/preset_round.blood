@@ -1,0 +1,216 @@
+/// The outlines of round shapes whose measures count in the shorter side.
+namespace bloodsheet.chart
+
+fn donut_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (x, y) = (frame.w / 2.0, frame.h / 2.0)
+    let width = 0.25
+    let path = path_in(frame)
+    path.start(0.0, y)
+    path.arc(x, y, HALF_CIRCLE, CIRCLE)
+    path.close()
+    path.start(width, y)
+    path.arc(x - width, y - width, HALF_CIRCLE, -CIRCLE)
+    path.close()
+    path.steps
+}
+
+/// How far a stretched circle reaches in the direction `angle`.
+fn polar_radius(across: f64, down: f64, angle: f64) -> f64 {
+    let extent = bloodsheet.maths.hypot(down * bloodsheet.maths.cos(angle), across * bloodsheet.maths.sin(angle))
+    if extent > 0.0 { across * down / extent } else { 0.0 }
+}
+
+fn no_smoking_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (x, y) = (frame.w / 2.0, frame.h / 2.0)
+    let width = 0.1875
+    let (across, down) = (x - width, y - width)
+    let diagonal = bloodsheet.maths.atan2(frame.h, frame.w)
+    let half_gap = bloodsheet.maths.atan2(width / 2.0, polar_radius(across, down, diagonal))
+    let from = diagonal - half_gap
+    let sweep = 2.0 * half_gap - HALF_CIRCLE
+    let reach = polar_radius(across, down, from)
+    let (dx, dy) = (reach * bloodsheet.maths.cos(from), reach * bloodsheet.maths.sin(from))
+    let path = path_in(frame)
+    path.start(0.0, y)
+    path.arc(x, y, HALF_CIRCLE, CIRCLE)
+    path.close()
+    path.start(x + dx, y + dy)
+    path.arc(across, down, from, sweep)
+    path.close()
+    path.start(x - dx, y - dy)
+    path.arc(across, down, from - HALF_CIRCLE, sweep)
+    path.close()
+    path.steps
+}
+
+fn folded_corner_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let fold = ROUND_CORNER
+    let (x, y) = (w - fold, h - fold)
+    let path = path_in(frame)
+    path.corners([(0.0, 0.0), (w, 0.0), (w, y), (x, h), (0.0, h)])
+    path.close()
+    path.corners([(x, h), (x + fold / 5.0, y + fold / 5.0), (w, y)])
+    path.close()
+    path.steps
+}
+
+fn bent_arrow_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let (width, half_head): (f64, f64) = (0.25, 0.25)
+    let beside = half_head - width / 2.0
+    let neck = w - 0.25
+    let bend = std.f64.clamp(0.4375, 0.0, std.f64.max(std.f64.min(neck, h - beside), 0.0))
+    let inner = std.f64.max(bend - width, 0.0)
+    let below = beside + width
+    let path = path_in(frame)
+    path.corners([(0.0, h), (0.0, beside + bend)])
+    path.arc(bend, bend, HALF_CIRCLE, QUARTER_CIRCLE)
+    path.lines([(neck, beside), (neck, 0.0), (w, half_head), (neck, below + beside), (neck, below), (width + inner, below)])
+    path.arc(inner, inner, THREE_QUARTERS_OF_CIRCLE, -QUARTER_CIRCLE)
+    path.line(width, h)
+    path.close()
+    path.steps
+}
+
+fn ribbon_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let (eighth, fold) = (w / 8.0, w / 32.0)
+    let left = w / 4.0
+    let right = w - left
+    let down = h * ROUND_CORNER
+    let round = down / 4.0
+    let bottom = h - down
+    let path = path_in(frame)
+    path.corners([(0.0, 0.0), (left + eighth - fold, 0.0)])
+    path.arc(fold, round, THREE_QUARTERS_OF_CIRCLE, HALF_CIRCLE)
+    path.line(left + fold, down / 2.0)
+    path.arc(fold, round, THREE_QUARTERS_OF_CIRCLE, -HALF_CIRCLE)
+    path.line(right - fold, down)
+    path.arc(fold, round, QUARTER_CIRCLE, -HALF_CIRCLE)
+    path.line(right - eighth + fold, down / 2.0)
+    path.arc(fold, round, QUARTER_CIRCLE, HALF_CIRCLE)
+    path.lines([(w, 0.0), (w - eighth, bottom / 2.0), (w, bottom), (right, bottom), (right, h - round)])
+    path.arc(fold, round, 0.0, QUARTER_CIRCLE)
+    path.line(left + fold, h)
+    path.arc(fold, round, QUARTER_CIRCLE, QUARTER_CIRCLE)
+    path.lines([(left, bottom), (0.0, bottom), (eighth, bottom / 2.0)])
+    path.close()
+    path.steps
+}
+
+fn ellipse_ribbon_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let (middle, eighth) = (w / 2.0, w / 8.0)
+    let left = w / 4.0
+    let inner = left + eighth
+    let sag = h * 0.125
+    let depth = h * 0.25
+    let slope = 4.0 * sag / w
+    let tail = slope * (left - left * left / w)
+    let front = tail + depth - sag
+    let front_pull = 3.0 * sag + depth - sag - tail - sag
+    let rest = h - depth
+    let side = (sag * 14.0 / 16.0 + rest) / 2.0
+    let fall = slope * (inner - inner * inner / w)
+    let path = path_in(frame)
+    path.start(0.0, 0.0)
+    path.curve(inner / 2.0, slope * inner / 2.0, inner, fall)
+    path.line(left, front)
+    path.curve(middle, front_pull, w - left, front)
+    path.line(w - inner, fall)
+    path.curve(w - inner / 2.0, slope * inner / 2.0, w, 0.0)
+    path.lines([(w - eighth, side), (w, rest)])
+    path.curve(w - left / 2.0, slope * left / 2.0 + rest, w - left, tail + rest)
+    path.line(w - left, front + rest)
+    path.curve(middle, front_pull + rest, left, front + rest)
+    path.line(left, tail + rest)
+    path.curve(left / 2.0, slope * left / 2.0 + rest, 0.0, rest)
+    path.line(eighth, side)
+    path.close()
+    path.steps
+}
+
+const CLOUD_SIDE: f64 = 43200.0
+/// Width, height, begin and sweep of the arcs of a cloud.
+const CLOUD_ARCS: [(f64, f64, f64, f64); 11] = [
+    (6753.0, 9190.0, -11429249.0, 7426832.0), (5333.0, 7267.0, -8646143.0, 5396714.0), (4365.0, 5945.0, -8748475.0, 5983381.0),
+    (4857.0, 6595.0, -7859164.0, 7034504.0), (5333.0, 7273.0, -4722533.0, 6541615.0), (6775.0, 9220.0, -2776035.0, 7816140.0),
+    (5785.0, 7867.0, 37501.0, 6842000.0), (6752.0, 9215.0, 1347096.0, 6910353.0), (7720.0, 10543.0, 3974558.0, 4542661.0),
+    (4360.0, 5918.0, -16496525.0, 8804134.0), (4345.0, 5945.0, -14809710.0, 9151131.0),
+]
+/// Where a note points to, from its middle, in shares of its size.
+const POINTS_TO: (f64, f64) = (-0.20833, 0.625)
+/// The radii of the bubbles of a thought.
+const SMALL_BUBBLE: f64 = 0.027777777777777776
+const MIDDLE_BUBBLE: f64 = 0.05555555555555555
+const LARGE_BUBBLE: f64 = 0.08333333333333333
+const BUBBLE_ROOM: f64 = 0.3055555555555556
+const LAST_BUBBLE_GAP: f64 = 0.2222222222222222
+
+fn cloud_callout_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let cloud = path_in(ShapeFrame { w: CLOUD_SIDE, h: CLOUD_SIDE })
+    cloud.start(3900.0, 14370.0)
+    for (across, down, from, sweep) in CLOUD_ARCS { cloud.arc(across, down, turned(from), turned(sweep)) }
+    cloud.close()
+    let path = ShapePath { frame, steps: cloud.steps, at: (0.0, 0.0) }
+    let (x, y) = (frame.w / 2.0, frame.h / 2.0)
+    let away = (frame.w * POINTS_TO.0, frame.h * POINTS_TO.1)
+    let tip = (x + away.0, y + away.1)
+    let pointer = bloodsheet.maths.atan2(away.1, away.0)
+    let edge = bloodsheet.maths.atan2(x * bloodsheet.maths.sin(pointer), y * bloodsheet.maths.cos(pointer))
+    let back = (x + x * bloodsheet.maths.cos(edge) - tip.0, y + y * bloodsheet.maths.sin(edge) - tip.1)
+    let span = bloodsheet.maths.hypot(back.0, back.1)
+    let third = (span - BUBBLE_ROOM) / 3.0
+    let bubbles: [(f64, f64); 3] = [(0.0, SMALL_BUBBLE), (third + LARGE_BUBBLE, MIDDLE_BUBBLE), (LAST_BUBBLE_GAP + 2.0 * third, LARGE_BUBBLE)]
+    for (distance, radius) in bubbles {
+        path.start(tip.0 + distance * ratio(back.0, span) + radius, tip.1 + distance * ratio(back.1, span))
+        path.arc(radius, radius, 0.0, CIRCLE)
+        path.close()
+    }
+    path.steps
+}
+
+/// Half the width of what points out of a round note, in the parts of a degree the format counts.
+const HALF_TAIL: f64 = 660000.0
+
+fn wedge_ellipse_callout_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (x, y) = (frame.w / 2.0, frame.h / 2.0)
+    let away = (frame.w * POINTS_TO.0, frame.h * POINTS_TO.1)
+    let pointer = bloodsheet.maths.atan2(away.1 * frame.w, away.0 * frame.h)
+    let gap = turned(HALF_TAIL)
+    let from = (x * bloodsheet.maths.cos(pointer + gap), y * bloodsheet.maths.sin(pointer + gap))
+    let to = (x * bloodsheet.maths.cos(pointer - gap), y * bloodsheet.maths.sin(pointer - gap))
+    let first = bloodsheet.maths.atan2(from.1, from.0)
+    let last = bloodsheet.maths.atan2(to.1, to.0)
+    let path = path_in(frame)
+    path.corners([(x + away.0, y + away.1), (x + from.0, y + from.1)])
+    path.arc(x, y, first, if last > first { last - first } else { last - first + CIRCLE })
+    path.close()
+    path.steps
+}
+
+/// The note points down and to the left, so its tail leaves the lower or the left side.
+fn wedge_round_rect_callout_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let away = (w * POINTS_TO.0, h * POINTS_TO.1)
+    let tip = (w / 2.0 + away.0, h / 2.0 + away.1)
+    let is_below = away.1.abs() - (away.0 * h / w).abs() > 0.0
+    let (x1, x2) = (w * 2.0 / 12.0, w * 5.0 / 12.0)
+    let (y1, y2) = (h * 7.0 / 12.0, h * 10.0 / 12.0)
+    let below = if is_below { tip } else { (x1, h) }
+    let left: (f64, f64) = if is_below { (0.0, y1) } else { tip }
+    let round = ROUND_CORNER
+    let path = path_in(frame)
+    path.start(0.0, round)
+    path.arc(round, round, HALF_CIRCLE, QUARTER_CIRCLE)
+    path.lines([(x1, 0.0), (x1, 0.0), (x2, 0.0), (w - round, 0.0)])
+    path.arc(round, round, THREE_QUARTERS_OF_CIRCLE, QUARTER_CIRCLE)
+    path.lines([(w, y1), (w, y1), (w, y2), (w, h - round)])
+    path.arc(round, round, 0.0, QUARTER_CIRCLE)
+    path.lines([(x2, h), below, (x1, h), (round, h)])
+    path.arc(round, round, QUARTER_CIRCLE, QUARTER_CIRCLE)
+    path.lines([(0.0, y2), left, (0.0, y1)])
+    path.close()
+    path.steps
+}

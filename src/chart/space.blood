@@ -1,0 +1,367 @@
+/// What a chart shows, as its part of the file describes it.
+namespace bloodsheet.chart
+
+@derive(Copy, Eq)
+pub enum PlotKind {
+    Column
+    Bar
+    Line
+    Pie
+    Doughnut
+    PieOfPie
+    Area
+    Scatter
+    Radar
+    Stock
+    Bubble
+    Surface
+}
+
+/// How the values of several series share a category.
+@derive(Copy, Eq)
+pub enum Stacking {
+    Apart
+    Stacked
+    Percent
+}
+
+/// How text looks. What is left open comes from what it is in.
+@derive(Eq)
+pub struct TextLook {
+    pub font: Option<str> = .None
+    pub points: Option<f64> = .None
+    pub is_bold: Option<bool> = .None
+    pub is_italic: Option<bool> = .None
+    pub ink: Option<Ink> = .None
+    /// Between letters, in points.
+    pub spacing: Option<f64> = .None
+}
+
+fn either<T: std.Clone>(first: Option<T>, second: Option<T>) -> Option<T> { if first is .None { second.clone() } else { first.clone() } }
+
+/// This look, with what it leaves open taken from `base`.
+pub fn TextLook.over(look: TextLook, base: TextLook) -> TextLook {
+    TextLook {
+        font: either(look.font, base.font)
+        points: either(look.points, base.points)
+        is_bold: either(look.is_bold, base.is_bold)
+        is_italic: either(look.is_italic, base.is_italic)
+        ink: either(look.ink, base.ink)
+        spacing: either(look.spacing, base.spacing)
+    }
+}
+
+@derive(Copy, Eq)
+pub struct LineLook {
+    pub is_missing: bool = false
+    pub ink: Option<Ink> = .None
+    /// In EMU.
+    pub width: Option<f64> = .None
+}
+
+@derive(Copy, Eq)
+pub enum Fill {
+    Nothing
+    Plain { ink: Ink }
+    /// Filled with something that isn't a color.
+    Unknown
+}
+
+/// Parts of a whole.
+@derive(Copy, Eq)
+pub struct Share {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+@derive(Copy, Eq)
+pub enum LegendPlace {
+    Left
+    Right
+    Top
+    Bottom
+    TopRight
+}
+
+pub struct Legend {
+    pub place: LegendPlace
+    /// Whether it lies over the plot instead of beside it.
+    pub is_over_plot: bool
+    pub text: TextLook
+}
+
+/// Where the label of a point goes.
+@derive(Copy, Eq)
+pub enum LabelPlace {
+    BestFit
+    Center
+    InsideEnd
+    InsideBase
+    OutsideEnd
+    Above
+    Below
+    Left
+    Other
+}
+
+/// What a label shows and how, as far as it is said at one place.
+pub struct LabelRules {
+    pub is_deleted: Option<bool> = .None
+    pub shows_value: Option<bool> = .None
+    pub shows_category: Option<bool> = .None
+    pub shows_series: Option<bool> = .None
+    pub shows_percent: Option<bool> = .None
+    pub shows_key: Option<bool> = .None
+    pub shows_bubble_size: Option<bool> = .None
+    pub separator: Option<str> = .None
+    pub place: Option<LabelPlace> = .None
+    pub format: Option<str> = .None
+    pub is_source_linked: bool = false
+    pub text: TextLook = TextLook {}
+}
+
+/// A piece of a label: text, or something to be filled in.
+pub enum LabelPiece {
+    Text { text: str }
+    Field { name: str }
+}
+
+pub struct PointRules {
+    pub index: Option<u64>
+    pub text: Option<str>
+    pub pieces: Option<Vec<LabelPiece>>
+    pub rules: LabelRules
+}
+
+/// The labels of a series or a whole group, and those of single points.
+pub struct LabelSet {
+    pub rules: LabelRules
+    pub points: Vec<PointRules> = []
+}
+
+/// What a label shows once all places are taken together.
+pub struct LabelLook {
+    pub shows_value: bool = false
+    pub shows_category: bool = false
+    pub shows_series: bool = false
+    pub shows_percent: bool = false
+    pub shows_key: bool = false
+    pub shows_bubble_size: bool = false
+    pub separator: Option<str> = .None
+    pub place: LabelPlace = .BestFit
+    pub format: Option<str> = .None
+    pub text: TextLook = TextLook {}
+}
+
+pub fn LabelLook.shows_anything(look: LabelLook) -> bool { look.shows_value || look.shows_category || look.shows_series || look.shows_percent || look.shows_bubble_size }
+
+@derive(Copy, Eq)
+pub enum Marker {
+    Automatic
+    Nothing
+    Circle
+    Dash
+    Diamond
+    Dot
+    Plus
+    Square
+    Star
+    Triangle
+    Cross
+}
+
+/// A point that differs from the rest of its series.
+pub struct Point {
+    /// Without one, it stands for all points.
+    pub index: Option<u64>
+    pub ink: Option<Ink> = .None
+    /// How far a slice is pulled out, in percent.
+    pub explosion: Option<f64> = .None
+    pub label: Option<str> = .None
+    pub pieces: Option<Vec<LabelPiece>> = .None
+    pub look: Option<LabelLook> = .None
+}
+
+pub struct Series {
+    pub name: Option<str> = .None
+    pub categories: Vec<str> = []
+    /// A gap is not a number.
+    pub values: Vec<f64> = []
+    pub x_values: Vec<f64> = []
+    pub bubble_sizes: Vec<f64> = []
+    pub ink: Ink
+    pub points: Vec<Point> = []
+    pub marker: Marker = .Automatic
+    pub marker_size: Option<f64> = .None
+    pub look: Option<LabelLook> = .None
+    pub line: Option<LineLook> = .None
+    pub value_format: Option<str> = .None
+    /// The first point that stands for all.
+    wildcard: Option<u64> = .None
+    /// The other points in order, each with its place in `points`.
+    places: Vec<(u64, u64)> = []
+}
+
+/// How many values it has of the kind it has most of.
+pub fn Series.length(s: Series) -> u64 { std.num.max(std.num.max(s.categories.len(), s.values.len()), std.num.max(s.x_values.len(), s.bubble_sizes.len())) }
+
+@derive(Copy, Eq)
+pub enum RadarStyle {
+    Marked
+    Plain
+    Filled
+}
+
+/// Series that are drawn the same way along the same axes.
+pub struct Group {
+    pub kind: PlotKind
+    pub stacking: Stacking
+    pub series: Vec<Series> = []
+    pub axis_ids: Vec<str> = []
+    /// How much columns lie over each other, and the gap between categories, in percent.
+    pub overlap: Option<f64> = .None
+    pub gap: Option<f64> = .None
+    pub varies_colors: bool = true
+    pub first_angle: Option<f64> = .None
+    pub hole_size: Option<f64> = .None
+    /// How far a pie leans back, in degrees.
+    pub tilt: Option<f64> = .None
+    pub has_scatter_lines: bool = true
+    pub has_scatter_markers: bool = true
+    pub radar_style: RadarStyle = .Marked
+    pub bubble_scale: Option<f64> = .None
+    /// Whether the width of a bubble tells its size rather than its area.
+    pub is_sized_by_width: bool = false
+    pub is_wireframe: bool = false
+    pub has_high_low_lines: bool = false
+    pub has_up_down_bars: bool = false
+    pub hides_markers: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum AxisKind {
+    Category
+    Value
+    Date
+    Series
+}
+
+@derive(Copy, Eq)
+pub enum AxisSide {
+    Left
+    Right
+    Top
+    Bottom
+}
+
+@derive(Copy, Eq)
+pub enum AxisLabels {
+    Beside
+    Nowhere
+    Low
+    High
+}
+
+@derive(Copy, Eq)
+pub enum TickMark {
+    Nothing
+    Inside
+    Outside
+    Across
+}
+
+pub struct ChartAxis {
+    pub id: Option<str> = .None
+    pub kind: AxisKind
+    pub title: Option<str> = .None
+    pub least: Option<f64> = .None
+    pub most: Option<f64> = .None
+    pub log_base: Option<f64> = .None
+    pub is_reversed: bool = false
+    pub is_hidden: bool = false
+    pub side: Option<AxisSide> = .None
+    pub crossed_id: Option<str> = .None
+    /// Whether values stand on the marks rather than between them.
+    pub is_on_marks: bool = false
+    pub major_unit: Option<f64> = .None
+    pub minor_unit: Option<f64> = .None
+    pub format: Option<str> = .None
+    pub major_mark: TickMark = .Nothing
+    pub labels: AxisLabels = .Beside
+    pub has_major_gridlines: bool = false
+    pub has_minor_gridlines: bool = false
+    pub major_gridline: Option<LineLook> = .None
+    pub minor_gridline: Option<LineLook> = .None
+    pub text: TextLook = TextLook {}
+    pub line: Option<LineLook> = .None
+}
+
+/// Where a shape over the chart is.
+@derive(Copy, Eq)
+pub enum ShapePlace {
+    Between { x: f64, y: f64, to_x: f64, to_y: f64 }
+    At { x: f64, y: f64, width: f64, height: f64 }
+}
+
+@derive(Copy, Eq)
+pub enum TextSide {
+    Start
+    Center
+    End
+}
+
+@derive(Copy, Eq)
+pub enum TextHeight {
+    Top
+    Center
+    Bottom
+}
+
+pub struct ShapeRun {
+    pub text: str
+    pub look: TextLook
+}
+
+pub struct ShapeParagraph {
+    pub side: TextSide
+    pub look: TextLook
+    pub runs: Vec<ShapeRun>
+}
+
+/// The text in a shape.
+pub struct ShapeText {
+    pub paragraphs: Vec<ShapeParagraph>
+    pub height: TextHeight
+    /// The room left free at the left, the top, the right and the bottom, in EMU.
+    pub insets: [f64; 4]
+    pub is_wrapped: bool
+}
+
+/// Something drawn over a chart.
+pub struct Shape {
+    pub place: ShapePlace
+    /// The part of the place it takes up when it is in a group.
+    pub bounds: Option<Share>
+    pub geometry: Option<str>
+    pub fill: Option<Fill>
+    pub line: Option<LineLook>
+    pub text: Option<ShapeText>
+}
+
+pub struct ChartSpace {
+    pub title: Option<str> = .None
+    pub legend: Option<Legend> = .None
+    pub groups: Vec<Group> = []
+    pub axes: Vec<ChartAxis> = []
+    pub text: TextLook = TextLook {}
+    pub title_text: TextLook = TextLook {}
+    pub fill: Option<Fill> = .None
+    /// Where the plot goes when someone placed it.
+    pub plot_place: Option<Share> = .None
+    pub shapes: Vec<Shape> = []
+    /// What was too much to read.
+    pub omitted_series: u64 = 0
+    pub omitted_points: u64 = 0
+}

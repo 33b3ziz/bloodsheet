@@ -71,11 +71,13 @@ export function unzip(bytes) {
  * `styles` and `theme` replace those parts' insides, `names` holds `<definedName>` tags and
  * `settings` the tags before the sheets and after the names, as `[before, after]`.
  *
+ * `extra` holds more parts by name, and `types` the tags that say what they are.
+ *
  * Each of `sheets` has a `name` and `rows`, the inside of `<sheetData>`. `head` and `tail` stand
  * before and after the cells, `links` holds the sheet's own `<Relationship>` tags, `tables` whole
  * `<table>` tags and `state` whether it is hidden. Without `sheets` there is one, made of the rest.
  */
-export function workbook({ codes = [], items = [], date1904 = false, styles, theme, names = '', settings = ['', ''], sheets, ...only }) {
+export function workbook({ codes = [], items = [], date1904 = false, styles, theme, names = '', settings = ['', ''], extra = {}, types: moreTypes = '', sheets, ...only }) {
   const all = sheets ?? [{ name: 'Data', ...only }]
   const type = (part, kind) =>
     `<Override PartName="/xl/${part}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.${kind}+xml"/>`
@@ -97,7 +99,7 @@ export function workbook({ codes = [], items = [], date1904 = false, styles, the
   })
   const tags = all.map(({ name, state }, i) => `<sheet name="${escapeXml(name)}" sheetId="${i + 1}"${state ? ` state="${state}"` : ''} r:id="rId${i + 4}"/>`)
   return zip({
-    '[Content_Types].xml': `${HEAD}<Types xmlns="${PACKAGE}/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>${type('workbook', 'sheet.main')}${types.join('')}${type('styles', 'styles')}${type('sharedStrings', 'sharedStrings')}</Types>`,
+    '[Content_Types].xml': `${HEAD}<Types xmlns="${PACKAGE}/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>${type('workbook', 'sheet.main')}${types.join('')}${type('styles', 'styles')}${type('sharedStrings', 'sharedStrings')}${moreTypes}</Types>`,
     '_rels/.rels': `${HEAD}<Relationships xmlns="${PACKAGE}/relationships">${relation(1, 'officeDocument', 'xl/workbook.xml')}</Relationships>`,
     'xl/workbook.xml': `${HEAD}<workbook ${NS} xmlns:r="${REL}">${date1904 ? '<workbookPr date1904="1"/>' : ''}${settings[0]}<sheets>${tags.join('')}</sheets>${names && `<definedNames>${names}</definedNames>`}${settings[1]}</workbook>`,
     'xl/_rels/workbook.xml.rels': `${HEAD}<Relationships xmlns="${PACKAGE}/relationships">${relation(1, 'styles', 'styles.xml')}${relation(2, 'sharedStrings', 'sharedStrings.xml')}${theme ? relation(3, 'theme', 'theme/theme1.xml') : ''}${all.map((_, i) => relation(i + 4, 'worksheet', `worksheets/sheet${i + 1}.xml`)).join('')}</Relationships>`,
@@ -105,5 +107,6 @@ export function workbook({ codes = [], items = [], date1904 = false, styles, the
     'xl/sharedStrings.xml': `${HEAD}<sst ${NS}>${items.map((item) => `<si>${item}</si>`).join('')}</sst>`,
     ...(theme && { 'xl/theme/theme1.xml': `${HEAD}<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="T"><a:themeElements>${theme}</a:themeElements></a:theme>` }),
     ...parts,
+    ...extra,
   })
 }

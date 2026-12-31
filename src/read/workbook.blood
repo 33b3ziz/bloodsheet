@@ -83,11 +83,14 @@ fn Package.read_sheet(p: Package, name: str, path: str, found: Option<u64>, rela
     // Sheets that hold only a chart have no cells.
     if relation is .Some(own) && own.kind is .Some(_) && !own.is_kind("worksheet") {
         let facts = if found is .Some(place) { read_facts(p.bytes(place)?.view_of())? } else { bloodsheet.model.SheetFacts {} }
-        return bloodsheet.model.Sheet { name: name.clone(), facts }
+        let sheet = bloodsheet.model.Sheet { name: name.clone(), facts }
+        p.read_drawings(path, p.relations(path)?, mut sheet, mut book)?
+        return sheet
     }
     let .Some(place) = found else { fail BadWorkbook { reason: "The file has no $path" } }
     let relations = p.relations(path)?
     let sheet = read_worksheet(p.bytes(place)?.view_of(), name.clone(), relations, mut book)?
+    p.read_drawings(path, relations, mut sheet, mut book)?
     let used: std.Map<u64, bool> = std.Map.new()
     for (_, own) in relations.entries_cloned() {
         if own.is_external || !own.is_kind("table") { continue }

@@ -1,0 +1,128 @@
+/// Lays out a chart and draws all of it.
+namespace bloodsheet.chart
+
+/// The least size of a plot, whatever is around it.
+const LEAST_PLOT: f64 = 24.0
+/// The room above the plot for the title of an axis.
+const AXIS_HEADER: f64 = 18.0
+const TITLE_ASCENT: f64 = 0.95
+/// Sizes further from 0 than this are cut.
+const FARTHEST: f64 = 1e9
+
+fn ChartSpace.has_chart_title(space: ChartSpace) -> bool { if space.title is .Some(title) { title != "" } else { false } }
+
+fn tamed(value: f64) -> f64 { if value.is_finite() { std.f64.clamp(value, -FARTHEST, FARTHEST) } else { 0.0 } }
+
+/// Draws the chart in the room for it.
+pub fn ChartSpace.draw(space: ChartSpace, mut pen: bloodsheet.draw.Pen, place: Share) {
+    let room = Share { x: tamed(place.x), y: tamed(place.y), w: tamed(place.w), h: tamed(place.h) }
+    if space.fill is .Some(fill) { if fill is .Plain { ink } { pen.rect(room.x, room.y, room.w, room.h, ink) } else if fill is .Unknown { pen.rect(room.x, room.y, room.w, room.h, PAPER_INK) } }
+    else { pen.rect(room.x, room.y, room.w, room.h, PAPER_INK) }
+    let title_height = space.draw_title(mut pen, room)
+    let families = space.families()
+    let layout = space.layout(families, room, title_height)
+    for family in families {
+        if pen.is_done() { break }
+        space.draw_family(mut pen, family, layout)
+    }
+    if layout.legend is .Some(legend) { legend.draw(mut pen) }
+    draw_shapes(mut pen, space.shapes, room)
+}
+
+/// Writes the title and tells how much room it took.
+fn ChartSpace.draw_title(space: ChartSpace, mut pen: bloodsheet.draw.Pen, room: Share) -> f64 {
+    if !space.has_chart_title() { return PAD }
+    let look = space.title_text.over(space.text)
+    if look.is_bold is .None { look.is_bold = .Some(true) }
+    let lettering = look.settled(TITLE_SIZE)
+    lettering.size = std.f64.min(lettering.size, std.f64.max((room.h / 2.0 - PAD - BAND_GAP) / TITLE_LINE, 1.0))
+    pen.text(space.title.clone() ?? "", room.x + PAD, room.y + PAD + TITLE_ASCENT * lettering.size, std.f64.max(room.w - 2.0 * PAD, 0.0), lettering, .Center)
+    PAD + TITLE_LINE * lettering.size + BAND_GAP
+}
+
+struct PlotLayout {
+    legend: Option<LegendBox>
+    plot: PlotArea
+    /// All the room between the title and the legend, for charts without axes.
+    middle: PlotArea
+}
+
+fn ChartSpace.all_bands(space: ChartSpace, families: Vec<Family>, width: f64) -> Bands {
+    let main_category = main_category_axis(families)
+    let all: Option<Bands> = .None
+    for family in families {
+        if !space.kind_of(family).has_axes() { continue }
+        if space.bands(family, width, main_category) is .Some(own) { all = .Some(if all is .Some(others) { others.joined(own) } else { own }) }
+    }
+    all ?? Bands {}
+}
+
+/// Whether the labels of a second value axis are along it.
+fn ChartSpace.has_labels_beside(space: ChartSpace, axis: Option<u64>) -> bool { if axis is .Some(at) { space.axes[at].labels == .Beside } else { false } }
+
+fn ChartSpace.second_room(space: ChartSpace, families: Vec<Family>) -> f64 {
+    if !space.has_labels_beside(space.other_value_axis(false)) { return 0.0 }
+    let room = SECOND_AXIS_ROOM
+    for family in families { if family.is_secondary && !space.lies(family) { room = std.f64.max(room, space.second_axis_room(family)) } }
+    room
+}
+
+/// Whether the labels of a second value axis were measured.
+fn ChartSpace.measures_second(space: ChartSpace, families: Vec<Family>) -> bool {
+    if !space.has_labels_beside(space.other_value_axis(false)) { return false }
+    for family in families { if family.is_secondary && !space.lies(family) && !space.hides_labels(family.axis) { return true } }
+    false
+}
+
+fn ChartSpace.layout(space: ChartSpace, families: Vec<Family>, room: Share, title_height: f64) -> PlotLayout {
+    let bands = space.all_bands(families, room.w)
+    let header = if space.has_bar_category_title() || space.has_labels_beside(space.other_value_axis(true)) { AXIS_HEADER } else { 0.0 }
+    let takes_room = if space.legend is .Some(legend) { !legend.is_over_plot } else { true }
+    let has_axes = false
+    for family in families { if space.kind_of(family).has_axes() { has_axes = true } }
+    let floor: Option<f64> = if !takes_room { .None } else if has_axes { .Some(LEAST_PLOT + header + bands.top + bands.bottom) } else { .Some(LEAST_PLOT + PAD) }
+    let legend = space.legend_box(room, title_height, floor)
+    let place = if space.legend is .Some(own) { own.place } else { LegendPlace.Right }
+    let sides = space.legend_sides(legend, room, takes_room)
+    let legend_height = if takes_room && legend is .Some(own) && own.lies { own.h } else { 0.0 }
+    let legend_width = legend_height > 0.0
+    let above = if legend_width && place == .Top { legend_height + BAND_GAP } else { 0.0 }
+    let below = if legend_width && place == .Bottom { legend_height + BAND_GAP } else { 0.0 }
+    let second = space.second_room(families)
+    let right_margin = if sides.1 > 0.0 { bands.overhang } else { PAD + bands.right }
+    let middle_w = std.f64.max(room.w - sides.0 - sides.1, 0.0)
+    let is_measured = bands.is_measured || space.measures_second(families) || (legend is .Some(own) && own.is_measured)
+    let gutter = if is_measured { std.f64.min(bands.left, std.f64.max(middle_w - right_margin - second - LEAST_PLOT, 0.0)) } else { bands.left }
+    let middle_y = room.y + title_height + above
+    let middle_end = if !legend_width { room.y + room.h } else if place == .Bottom { room.y + room.h - PAD - legend_height - BAND_GAP } else { room.y + room.h - PAD }
+    let middle = PlotArea { x: room.x + std.f64.min(sides.0, room.w), y: middle_y, w: middle_w, h: std.f64.max(middle_end - middle_y, 0.0) }
+    if space.plot_place is .Some(own) {
+        let plot = PlotArea { x: room.x + own.x * room.w, y: room.y + own.y * room.h, w: std.f64.max(own.w * room.w, LEAST_PLOT), h: std.f64.max(own.h * room.h, LEAST_PLOT), gutter }
+        return PlotLayout { legend, plot, middle }
+    }
+    let y = std.f64.min(middle_y + header + bands.top, room.y + room.h)
+    let plot = PlotArea { x: room.x + sides.0 + gutter, y, w: std.f64.max(middle_w - gutter - right_margin - second, LEAST_PLOT), h: std.f64.max(room.y + room.h - below - bands.bottom - y, 0.0), gutter }
+    PlotLayout { legend, plot, middle }
+}
+
+/// The room a legend takes at the left and at the right.
+fn ChartSpace.legend_sides(space: ChartSpace, legend: Option<LegendBox>, room: Share, takes_room: bool) -> (f64, f64) {
+    let .Some(own) = legend else { return (0.0, 0.0) }
+    if own.lies || !takes_room || own.rows.len() == 0 { return (0.0, 0.0) }
+    let is_left = if space.legend is .Some(named) { named.place == .Left } else { false }
+    if is_left { (own.x + own.w + own.look.size - room.x, 0.0) } else { (0.0, room.x + room.w - own.x + own.look.size) }
+}
+
+fn ChartSpace.draw_family(space: ChartSpace, mut pen: bloodsheet.draw.Pen, family: Family, layout: PlotLayout) {
+    match space.kind_of(family) {
+        .Pie | .Doughnut | .PieOfPie => space.draw_pie(mut pen, family, layout.middle)
+        .Line => space.draw_lines(mut pen, family, layout.plot)
+        .Area => space.draw_areas(mut pen, family, layout.plot)
+        .Scatter => space.draw_points(mut pen, family, layout.plot)
+        .Bubble => space.draw_bubbles(mut pen, family, layout.plot)
+        .Radar => space.draw_web(mut pen, family, layout.middle)
+        .Stock => space.draw_prices(mut pen, family, layout.plot)
+        .Surface => space.draw_surface(mut pen, family, layout.plot)
+        .Column | .Bar => space.draw_bars(mut pen, family, layout.plot)
+    }
+}

@@ -108,6 +108,8 @@ pub struct Sheet {
     pub row_styles: std.BTreeMap<u32, u32> = std.BTreeMap.new()
     /// The range each array formula fills, by the row and column of its cell.
     pub arrays: std.BTreeMap<(u32, u32), CellRange> = std.BTreeMap.new()
+    pub charts: Vec<Chart> = []
+    pub pictures: Vec<Picture> = []
 }
 
 @derive(Eq)
@@ -151,6 +153,8 @@ pub struct Workbook {
     /// The runs of the texts that have some, by their place in `texts`.
     pub rich_texts: std.Map<u32, Vec<RichRun>> = std.Map.new()
     pub formulas: Vec<str> = []
+    /// What the file has about its charts, by the name of their part.
+    pub chart_sources: std.Map<str, ChartSource> = std.Map.new()
     /// What happened to sheets, rows and columns since the file was read.
     pub moves: Vec<MoveRecord> = []
 }

@@ -1,0 +1,316 @@
+/// Draws axes, and works out how much room they need.
+namespace bloodsheet.chart
+
+const AXIS_INK: Ink = Ink { rgb: 0x666666 }
+const GRID_INK: Ink = Ink { rgb: 0xd9d9d9 }
+const PAPER_INK: Ink = Ink { rgb: 0xffffff }
+const MAJOR_LINE: f64 = 0.5
+const MINOR_LINE: f64 = 0.25
+
+/// Room left free at the edge of a chart and around its plot.
+const PAD: f64 = 9.5
+const INSET: f64 = 4.6
+/// The room at the left and below without labels.
+const BARE: f64 = PAD + INSET
+/// The height of an axis title, in sizes of its letters.
+const AXIS_TITLE: f64 = 1.4
+
+/// The room for axes around the plot.
+@derive(Copy)
+struct Bands {
+    left: f64 = BARE
+    top: f64 = INSET
+    right: f64 = INSET
+    bottom: f64 = BARE
+    /// How far labels reach over the right edge of the plot.
+    overhang: f64 = 0.0
+    /// Whether any text was measured.
+    is_measured: bool = false
+}
+
+fn Bands.joined(a: Bands, b: Bands) -> Bands {
+    Bands {
+        left: std.f64.max(a.left, b.left), top: std.f64.max(a.top, b.top)
+        right: std.f64.max(a.right, b.right), bottom: std.f64.max(a.bottom, b.bottom)
+        overhang: std.f64.max(a.overhang, b.overhang), is_measured: a.is_measured || b.is_measured
+    }
+}
+
+/// What text stands along the axes of a family.
+struct AxisTexts {
+    /// How wide the labels for the values are.
+    value_widths: Vec<f64> = []
+    value_look: Lettering
+    categories: Vec<str> = []
+    category_look: Lettering
+    has_x_labels: bool = false
+    /// The room for titles.
+    value_title: f64 = 0.0
+    category_title: f64 = 0.0
+}
+
+/// The labels of the values along an axis, with the values.
+fn ChartSpace.value_labels(space: ChartSpace, scale: Scale, axis: Option<u64>) -> Vec<(f64, str)> {
+    let unit: Option<f64> = if axis is .Some(at) { space.axes[at].major_unit } else { .None }
+    let format: Option<str> = if axis is .Some(at) { space.axes[at].format.clone() } else { .None }
+    [(value, scale.show(value, format)) for value in scale.marks(unit)]
+}
+
+fn ChartSpace.axis_texts(space: ChartSpace, family: Family, main_category: Option<u64>) -> AxisTexts {
+    let has_points = space.groups[family.group].has_points()
+    let has_values = !space.hides_labels(family.axis) && (!family.is_secondary || space.has_placed_labels(family.axis))
+    let has_own_categories = !family.hides_category_labels && family.category_axis is .Some(_) && (main_category is .None || family.category_axis != main_category) && space.category_count(family) > 0
+    let has_categories = !has_points && !space.hides_labels(family.category_axis) && (!family.is_secondary || has_own_categories)
+    let texts = AxisTexts {
+        value_look: space.look_of(family.axis), category_look: space.look_of(family.category_axis)
+        has_x_labels: has_points && !space.hides_labels(family.x_axis)
+    }
+    if has_values {
+        for (_, label) in space.value_labels(space.value_scale(family), family.axis) { texts.value_widths.push(texts.value_look.roomy_width(label)) }
+    }
+    if has_categories { texts.categories = [space.category(family, i) for i in 0..space.scanned_categories(family)] }
+    if !family.is_secondary {
+        let title = AXIS_TITLE * texts.value_look.size
+        if space.has_title(family.axis) { texts.value_title = title }
+        if space.has_title(family.category_axis) { texts.category_title = title }
+    }
+    texts
+}
+
+/// Whether the labels of an axis are at a side of the plot rather than along the axis.
+fn ChartSpace.has_placed_labels(space: ChartSpace, axis: Option<u64>) -> bool { if axis is .Some(at) { space.axes[at].labels is (.Low | .High) } else { false } }
+
+/// The room for labels below the plot.
+fn Lettering.hung(l: Lettering, lines: u64) -> f64 { PAD + l.gap() + l.size * (1.0 + LABEL_LINE * (std.num.max(lines, 1) - 1).to_f64()) }
+
+fn line_count(text: str) -> u64 {
+    let count: u64 = 1
+    for i in 0..text.len() { if text.byte(i) == '\n' { count += 1 } }
+    count
+}
+
+fn AxisTexts.widest_category(texts: AxisTexts) -> f64 {
+    let widest: f64 = 0.0
+    for label in texts.categories { for line in label.split("\n") { widest = std.f64.max(widest, texts.category_look.roomy_width(line.trim())) } }
+    widest
+}
+
+fn AxisTexts.most_lines(texts: AxisTexts) -> u64 {
+    let most: u64 = 0
+    for label in texts.categories { most = std.num.max(most, line_count(label)) }
+    most
+}
+
+fn AxisTexts.widest_value(texts: AxisTexts) -> f64 {
+    let widest: f64 = 0.0
+    for width in texts.value_widths { widest = std.f64.max(widest, width) }
+    widest
+}
+
+/// The room the axes of a family need, or nothing if they are labeled elsewhere.
+fn ChartSpace.bands(space: ChartSpace, family: Family, width: f64, main_category: Option<u64>) -> Option<Bands> {
+    let texts = space.axis_texts(family, main_category)
+    if family.is_secondary && texts.value_widths.len() == 0 && !texts.has_x_labels && texts.categories.len() == 0 { return .None }
+    let bands = if space.lies(family) { texts.lying_bands() } else { space.standing_bands(family, texts, width) }
+    bands.is_measured = texts.value_widths.len() > 0 || texts.has_x_labels || (space.lies(family) && texts.categories.len() > 0)
+    space.turn_bands(family, texts, mut bands)
+    .Some(bands)
+}
+
+fn AxisTexts.lying_bands(texts: AxisTexts) -> Bands {
+    let count = texts.value_widths.len()
+    let overhang = if count == 0 { 0.0 } else { texts.value_widths[count - 1] / 2.0 }
+    Bands {
+        left: texts.category_title + (if texts.categories.len() == 0 { BARE } else { PAD + texts.widest_category() + texts.category_look.gap() })
+        right: INSET + overhang
+        bottom: texts.value_title + (if count == 0 { BARE } else { texts.value_look.hung(1) })
+        overhang
+    }
+}
+
+fn ChartSpace.standing_bands(space: ChartSpace, family: Family, texts: AxisTexts, width: f64) -> Bands {
+    let overhang: f64 = 0.0
+    if texts.has_x_labels {
+        let labels = space.value_labels(space.across_scale(family, width), family.x_axis)
+        if labels.len() > 0 { overhang = space.text.settled(LABEL_SIZE).roomy_width(labels[labels.len() - 1].1) / 2.0 }
+    }
+    let has_values = texts.value_widths.len() > 0
+    let below = if texts.has_x_labels { space.text.settled(LABEL_SIZE).hung(1) } else if texts.categories.len() == 0 { BARE } else { texts.category_look.hung(texts.most_lines()) }
+    Bands {
+        left: texts.value_title + (if has_values { PAD + texts.widest_value() + texts.value_look.gap() } else { BARE })
+        top: if has_values { std.f64.max(INSET, 0.5 * texts.value_look.size - 0.7) } else { INSET }
+        right: INSET + overhang
+        bottom: texts.category_title + below
+        overhang
+    }
+}
+
+/// Moves the room for labels to the other side of the plot where they are there.
+fn ChartSpace.turn_bands(space: ChartSpace, family: Family, texts: AxisTexts, mut bands: Bands) {
+    let across = if family.x_axis is .Some(_) { family.x_axis } else { family.category_axis }
+    let has_far_categories = space.has_far_labels(across, family.axis, false) && (texts.categories.len() > 0 || (texts.has_x_labels && !space.lies(family)))
+    let has_far_values = space.has_far_labels(family.axis, across, family.is_secondary) && texts.value_widths.len() > 0
+    let (moves_left, moves_bottom) = if space.lies(family) { (has_far_categories, has_far_values) } else { (has_far_values, has_far_categories) }
+    let (left_title, bottom_title) = if space.lies(family) { (texts.category_title, texts.value_title) } else { (texts.value_title, texts.category_title) }
+    if moves_left {
+        let room = std.f64.max(bands.left - left_title - BARE, 0.0)
+        bands.left -= room
+        bands.right += room
+        bands.overhang += room
+    }
+    if moves_bottom {
+        let room = std.f64.max(bands.bottom - bottom_title - BARE, 0.0)
+        bands.bottom -= room
+        bands.top += room
+    }
+}
+
+/// The room for a second value axis at the right when its labels are along it.
+const SECOND_AXIS_ROOM: f64 = 38.0
+
+fn ChartSpace.second_axis_room(space: ChartSpace, family: Family) -> f64 {
+    if family.axis is .Some(at) && space.axes[at].labels == .Nowhere { return 0.0 }
+    if space.hides_labels(family.axis) { return SECOND_AXIS_ROOM }
+    let look = space.look_of(family.axis)
+    let room = SECOND_AXIS_ROOM
+    for (_, label) in space.value_labels(space.value_scale(family), family.axis) { room = std.f64.max(room, look.roomy_width(label) + look.gap()) }
+    room
+}
+
+/// The line of an axis, unless it has none.
+fn ChartSpace.axis_line(space: ChartSpace, axis: Option<u64>) -> Option<bloodsheet.draw.PenLine> {
+    let usual = bloodsheet.draw.PenLine { ink: AXIS_INK, width: 1.0 }
+    let .Some(at) = axis else { return .Some(usual) }
+    let .Some(line) = space.axes[at].line else { return .Some(usual) }
+    if line.is_missing { .None } else { .Some(bloodsheet.draw.PenLine { ink: line.ink ?? AXIS_INK, width: line.pixels(1.0) }) }
+}
+
+/// How far a tick reaches outside and inside of its axis.
+fn tick_reach(mark: TickMark) -> Option<(f64, f64)> {
+    match mark {
+        .Nothing => .None
+        .Inside => .Some((0.0, TICK_LENGTH))
+        .Outside => .Some((TICK_LENGTH, 0.0))
+        .Across => .Some((TICK_LENGTH / 2.0, TICK_LENGTH / 2.0))
+    }
+}
+
+fn is_drawn(line: Option<LineLook>) -> bool { if line is .Some(own) { !own.is_missing } else { true } }
+
+/// Along which axis something goes in the plot, and where.
+fn PlotArea.gridline(plot: PlotArea, mut pen: bloodsheet.draw.Pen, lies: bool, at: f64, width: f64) {
+    let line = bloodsheet.draw.PenLine { ink: GRID_INK, width }
+    if lies { pen.line((at, plot.y), (at, plot.bottom()), line) } else { pen.line((plot.x, at), (plot.right(), at), line) }
+}
+
+fn Scale.place(s: Scale, plot: PlotArea, lies: bool, value: f64) -> f64 { if lies { s.x(plot, value) } else { s.y(plot, value) } }
+
+/// Draws gridlines, the labels of the values, the lines of the axes and their titles.
+fn ChartSpace.draw_axes(space: ChartSpace, mut pen: bloodsheet.draw.Pen, family: Family, plot: PlotArea) {
+    let lies = space.lies(family)
+    let scale = space.value_scale(family)
+    if family.axis is .Some(at) && space.axes[at].has_minor_gridlines && is_drawn(space.axes[at].minor_gridline) && space.axes[at].minor_unit is .Some(unit) {
+        for value in scale.marks(.Some(unit)) { plot.gridline(mut pen, lies, scale.place(plot, lies, value), MINOR_LINE) }
+    }
+    let look = space.look_of(family.axis)
+    let marks = space.value_labels(scale, family.axis)
+    let has_gridlines = if family.axis is .Some(at) { space.axes[at].has_major_gridlines && is_drawn(space.axes[at].major_gridline) } else { true }
+    for i in 0..marks.len() {
+        if pen.is_done() { return }
+        let mark = marks[marks.len() - 1 - i]
+        let at = scale.place(plot, lies, mark.0)
+        if has_gridlines { plot.gridline(mut pen, lies, at, MAJOR_LINE) }
+        space.value_mark(mut pen, family, plot, look, mark.1, at)
+    }
+    space.axis_lines(mut pen, family, plot)
+    if !family.is_secondary { space.axis_titles(mut pen, family, plot, look) }
+}
+
+/// The label and the tick of a value that is at `at`.
+fn ChartSpace.value_mark(space: ChartSpace, mut pen: bloodsheet.draw.Pen, family: Family, plot: PlotArea, look: Lettering, text: str, at: f64) {
+    if family.axis is .Some(own) && space.axes[own].is_hidden { return }
+    let lies = space.lies(family)
+    if !space.hides_labels(family.axis) {
+        let across = if family.x_axis is .Some(_) { family.x_axis } else { family.category_axis }
+        let is_far = space.has_far_labels(family.axis, across, family.is_secondary)
+        let width = look.roomy_width(text)
+        if lies { pen.text(text, at - width, if is_far { look.line_above(plot.y) } else { look.line_below(plot.bottom()) }, width * 2.0, look, .Center) }
+        else if is_far { pen.text(text, plot.right() + look.gap(), look.line_around(at), width, look, .Start) }
+        else { pen.text(text, plot.x - look.gap() - width, look.line_around(at), width, look, .End) }
+    }
+    let mark = if family.axis is .Some(own) { space.axes[own].major_mark } else { TickMark.Nothing }
+    let .Some((outer, inner)) = tick_reach(mark) else { return }
+    let outward: f64 = if lies == family.is_secondary { -1.0 } else { 1.0 }
+    let edge = if lies { if family.is_secondary { plot.y } else { plot.bottom() } } else if family.is_secondary { plot.right() } else { plot.x }
+    let (near, far) = (edge + outward * outer, edge - outward * inner)
+    let line = bloodsheet.draw.PenLine { ink: AXIS_INK, width: 1.0 }
+    if lies { pen.line((at, near), (at, far), line) } else { pen.line((near, at), (far, at), line) }
+}
+
+fn ChartSpace.axis_lines(space: ChartSpace, mut pen: bloodsheet.draw.Pen, family: Family, plot: PlotArea) {
+    let lies = space.lies(family)
+    if family.is_secondary {
+        if space.axis_line(family.axis) is .Some(line) {
+            if lies { pen.line((plot.x, plot.y), (plot.right(), plot.y), line) } else { pen.line((plot.right(), plot.y), (plot.right(), plot.bottom()), line) }
+        }
+        return
+    }
+    let (left, below) = if lies { (family.category_axis, family.axis) } else { (family.axis, family.category_axis) }
+    if space.axis_line(left) is .Some(line) { pen.line((plot.x, plot.y), (plot.x, plot.bottom()), line) }
+    if space.axis_line(below) is .Some(line) { pen.line((plot.x, plot.bottom()), (plot.right(), plot.bottom()), line) }
+}
+
+/// Titles are written above the axis at the left and below the one at the bottom.
+fn ChartSpace.axis_titles(space: ChartSpace, mut pen: bloodsheet.draw.Pen, family: Family, plot: PlotArea, look: Lettering) {
+    let lies = space.lies(family)
+    let across = if family.x_axis is .Some(_) { family.x_axis } else { family.category_axis }
+    let (below_axis, other) = if lies { (family.axis, family.category_axis) } else { (across, family.axis) }
+    let below = plot.bottom() + look.size
+    if !space.hides_labels(below_axis) && !space.has_far_labels(below_axis, other, false) {
+        let labels = if lies { look.clone() } else { space.look_of(family.category_axis) }
+        below = plot.bottom() + (labels.gap() + labels.size) + look.size
+    }
+    let value_title = space.title_of(family.axis)
+    let category_title = space.title_of(family.category_axis)
+    if lies {
+        pen.text(value_title, plot.x, below, plot.w, look, .Start)
+        plot.left_title(mut pen, category_title, look)
+    } else {
+        plot.left_title(mut pen, value_title, look)
+        pen.text(category_title, plot.x, below, plot.w, look, .Start)
+    }
+}
+
+fn PlotArea.left_title(plot: PlotArea, mut pen: bloodsheet.draw.Pen, title: str, look: Lettering) { pen.text(title, plot.x - plot.gutter + 4.0, plot.y - 5.0, plot.w + plot.gutter - 4.0, look, .Start) }
+
+/// The first line of the label of a category.
+fn ChartSpace.category_line(space: ChartSpace, family: Family, plot: PlotArea, look: Lettering, lines: u64) -> f64 {
+    if space.has_far_labels(family.category_axis, family.axis, false) { look.line_above(plot.y) - LABEL_LINE * look.size * (std.num.max(lines, 1) - 1).to_f64() } else { look.line_below(plot.bottom()) }
+}
+
+/// Where a category is along the plot.
+fn ChartSpace.category_x(space: ChartSpace, family: Family, plot: PlotArea, index: u64, count: u64) -> f64 {
+    let place = space.category_place(family, index, count).to_f64()
+    let is_on_marks = if family.axis is .Some(at) { space.axes[at].is_on_marks } else { false }
+    if is_on_marks { plot.x + plot.w * place / std.num.max(count - std.num.min(count, 1), 1).to_f64() } else { plot.x + plot.w * (place + 0.5) / std.num.max(count, 1).to_f64() }
+}
+
+const NARROWEST_LABEL: f64 = 32.0
+
+/// The labels of the categories below lines and areas.
+fn ChartSpace.category_labels(space: ChartSpace, mut pen: bloodsheet.draw.Pen, family: Family, plot: PlotArea, count: u64) {
+    if family.hides_category_labels || space.hides_labels(family.category_axis) { return }
+    let look = space.look_of(family.category_axis)
+    let slot = std.f64.max(plot.w / std.num.max(count, 1).to_f64(), NARROWEST_LABEL)
+    for i in 0..count {
+        if pen.is_done() { return }
+        let label = space.category(family, i)
+        let x = space.category_x(family, plot, i, count) - slot / 2.0
+        let y = space.category_line(family, plot, look, line_count(label))
+        let line: f64 = 0.0
+        for text in label.split("\n") {
+            pen.text(text.trim(), x, y + look.size * LABEL_LINE * line, slot, look, .Center)
+            line += 1.0
+        }
+    }
+}

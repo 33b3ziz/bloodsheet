@@ -1,0 +1,163 @@
+/// Brings the values a chart remembers up to date with the cells it refers to.
+namespace bloodsheet.chart
+
+const MOST_REFRESHED: u64 = 4096
+const MOST_REFRESHED_REFERENCES: u64 = 256
+const CHART_EX_NAMES: str = "http://schemas.microsoft.com/office/drawing/2014/chartex"
+/// Charts with any of these get their values from somewhere else.
+const FOREIGN_WORDS: [str; 4] = ["pivotSource", "externalData", "sqref", "chartex"]
+
+/// The chart's part with the current values of its cells, as far as they can be told. `sheet` is
+/// where the chart is.
+pub fn refreshed_part(xml: Vec<u8>, chart: bloodsheet.model.Chart, book: bloodsheet.model.Workbook, sheet: u64) -> Option<str> {
+    let source = std.text.from_utf8_lossy(xml.view_of())
+    for word in FOREIGN_WORDS { if source.contains(word) { return .None } }
+    let tree = tree_of(xml.view_of())?
+    if !tree.is(bloodsheet.read.ROOT, bloodsheet.read.CHART_NAMES, "chartSpace") || has_foreign_references(tree) { return .None }
+    let sites = bloodsheet.read.drawn_reference_sites(tree)
+    if sites.len() > MOST_REFRESHED_REFERENCES { return .None }
+    let is_moved = sites.len() == chart.references.len()
+    let refresh = Refresh {}
+    for i in 0..sites.len() { refresh.take(sites[i], if is_moved { chart.references[i].formula } else { sites[i].formula }, book, sheet) }
+    let splices = refresh.kept()
+    if splices.len() == 0 { .None } else { .Some(tree.spliced(splices)) }
+}
+
+fn has_foreign_references(tree: bloodsheet.read.Tree) -> bool {
+    for i in 0..tree.elements.len() {
+        let name = tree.elements[i].name
+        if name == "sqref" || (name == "f" && !tree.is_from(i, bloodsheet.read.CHART_NAMES)) || tree.is_from(i, CHART_EX_NAMES) { return true }
+    }
+    false
+}
+
+struct FreshCache {
+    series: Option<u64>
+    splice: bloodsheet.read.Splice
+}
+
+struct Refresh {
+    room: u64 = MOST_REFRESHED
+    caches: Vec<FreshCache> = []
+    /// Series with something that can't be told. All of what they remember stays.
+    declined: std.Map<u64, bool> = std.Map.new()
+}
+
+fn Refresh.take(mut refresh: Refresh, site: bloodsheet.read.ReferenceSite, formula: str, book: bloodsheet.model.Workbook, sheet: u64) {
+    let .Some(cache) = site.cache else { return }
+    let markup = refresh.markup(cache, formula, book, sheet)
+    if markup is .Some(content) && cache.span is .Some(span) {
+        let tag = "${cache.prefix}${cache.name}"
+        refresh.caches.push(FreshCache { series: site.series, splice: bloodsheet.read.Splice { start: span.0, end: span.1, content: if cache.is_made { "<$tag>$content</$tag>" } else { content } } })
+    } else if site.series is .Some(series) { let _ = refresh.declined.put(series, true) }
+}
+
+fn Refresh.kept(mut refresh: Refresh) -> Vec<bloodsheet.read.Splice> {
+    let splices: Vec<bloodsheet.read.Splice> = [own.splice.clone() for own in refresh.caches if !(own.series is .Some(series) && refresh.declined.contains(series))]
+    std.slice.sort_by(mut splices, { a, b => if a.start < b.start { .Less } else if a.start > b.start { .Greater } else { .Equal } })
+    splices
+}
+
+fn Refresh.markup(mut refresh: Refresh, cache: bloodsheet.read.ChartCache, formula: str, book: bloodsheet.model.Workbook, sheet: u64) -> Option<str> {
+    if cache.name == "multiLvlStrCache" || cache.has_more { return .None }
+    let values = referred_values(formula, book, sheet, refresh.room)?
+    refresh.room -= values.len()
+    if cache.points > 0 && all_empty(values) { return .None }
+    let points: Vec<Option<str>> = [point_value(value, cache.is_numeric, book) for value in values]
+    if has_gap(points) { return .None }
+    let prefix = cache.prefix
+    let out = if cache.format_code is .Some(code) { "<${prefix}formatCode>${bloodsheet.write.content_markup(code)}</${prefix}formatCode>" } else { "" }
+    out.push("<${prefix}ptCount val=\"${values.len()}\"/>")
+    for i in 0..points.len() { if points[i] is .Some(text) { out.push("<${prefix}pt idx=\"$i\"><${prefix}v>${bloodsheet.write.content_markup(text)}</${prefix}v></${prefix}pt>") } }
+    .Some(out)
+}
+
+fn all_empty(values: Vec<bloodsheet.model.Value>) -> bool {
+    for value in values { if value != .Empty { return false } }
+    true
+}
+
+/// Whether a point without a value comes before one with a value.
+fn has_gap(points: Vec<Option<str>>) -> bool {
+    let is_missing = false
+    for point in points { if point is .None { is_missing = true } else if is_missing { return true } }
+    false
+}
+
+fn point_value(value: bloodsheet.model.Value, is_numeric: bool, book: bloodsheet.model.Workbook) -> Option<str> {
+    match value {
+        .Empty => .None
+        .Number { value: number } => .Some(if number.is_finite() { bloodsheet.edit.plain_digits(number) } else { "0" })
+        .Text { id } => if is_numeric { .None } else { .Some(book.texts[id.to_u64()].clone()) }
+        .Bool { value: is_true } => if is_numeric { .None } else { .Some(if is_true { "TRUE" } else { "FALSE" }) }
+        .Error { kind } => if is_numeric { .None } else { .Some(kind.text()) }
+    }
+}
+
+/// A range of cells on a sheet.
+@derive(Copy)
+struct Referred {
+    sheet: u64
+    range: bloodsheet.model.CellRange
+}
+
+/// The values in the one row or column a formula refers to.
+fn referred_values(formula: str, book: bloodsheet.model.Workbook, sheet: u64, room: u64) -> Option<Vec<bloodsheet.model.Value>> {
+    let trimmed = formula.trim()
+    if trimmed == "" || trimmed == "#REF!" { return .Some([]) }
+    let place = referred(trimmed, book, sheet)?
+    let range = place.range
+    if range.start.row != range.end.row && range.start.col != range.end.col { return .None }
+    if range.area() > room { return .None }
+    let values: Vec<bloodsheet.model.Value> = []
+    for row in range.start.row..range.end.row + 1 { for col in range.start.col..range.end.col + 1 { values.push(if book.sheets[place.sheet].cell(row, col) is .Some(cell) { cell.value } else { .Empty }) } }
+    .Some(values)
+}
+
+/// Where a formula that is nothing but a range on some sheet of the workbook leads.
+fn referred(formula: str, book: bloodsheet.model.Workbook, sheet: u64) -> Option<Referred> {
+    let (name, area) = sheet_and_area(formula)?
+    let at = sheet
+    if name is .Some(own) { at = sheet_named(book, own)? }
+    let bytes: [u8] = area
+    .Some(Referred { sheet: at, range: range_in(bytes)? })
+}
+
+fn range_in(area: [u8]) -> Option<bloodsheet.model.CellRange> { try { .Some(bloodsheet.model.CellRange.parse(area)?) } catch { bloodsheet.model.BadAddress { .. } => .None } }
+
+fn sheet_named(book: bloodsheet.model.Workbook, name: str) -> Option<u64> {
+    for i in 0..book.sheets.len() { if std.text.ascii_lower_str(book.sheets[i].name) == std.text.ascii_lower_str(name) { return .Some(i) } }
+    .None
+}
+
+fn is_expression(text: str) -> bool { text.contains(",") || text.contains("(") || text.contains("[") }
+
+fn is_sheet_name(name: str) -> bool { name != "" && !name.contains(":") && !name.contains("[") && !name.contains("/") && !name.contains("\\") }
+
+/// The sheet a reference names, if any, and the cells on it.
+fn sheet_and_area(formula: str) -> Option<(Option<str>, str)> {
+    if !formula.starts_with("'") {
+        if is_expression(formula) { return .None }
+        let mark = formula.find("!") ?? return .Some((.None, formula.clone()))
+        let name = formula[0..mark].clone()
+        return if is_sheet_name(name) { .Some((.Some(name), formula[mark + 1..].clone())) } else { .None }
+    }
+    let name = ""
+    let at: u64 = 1
+    while at < formula.len() {
+        if formula.byte(at) == '\'' {
+            if at + 1 < formula.len() && formula.byte(at + 1) == '\'' {
+                name.push("'")
+                at += 2
+                continue
+            }
+            let rest = formula[at + 1..].clone()
+            if !rest.starts_with("!") || !is_sheet_name(name) || is_expression(rest) { return .None }
+            return .Some((.Some(name), rest[1..].clone()))
+        }
+        let next = at + std.text.decode_char(formula, at).len
+        name.push(formula[at..next])
+        at = next
+    }
+    .None
+}

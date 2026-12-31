@@ -1,0 +1,262 @@
+/// Shapes drawn over a chart, and the text in them.
+namespace bloodsheet.chart
+
+/// 11 points, in pixels.
+const SHAPE_TEXT_SIZE: f64 = 14.666666666666666
+const SHAPE_TEXT_INK: Ink = Ink { rgb: 0 }
+const NO_INK: Ink = Ink { rgb: 0xffffff, alpha: .Some(0) }
+const USUAL_SHAPE: str = "rect"
+
+fn draw_shapes(mut pen: bloodsheet.draw.Pen, shapes: Vec<Shape>, chart: Share) {
+    for shape in shapes {
+        if pen.is_done() { return }
+        let .Some(room) = shape.room(chart) else { continue }
+        shape.draw_body(mut pen, room)
+        if shape.text is .Some(text) { text.draw(mut pen, room) }
+    }
+}
+
+/// Where a shape is in the chart.
+fn Shape.room(shape: Shape, chart: Share) -> Option<Share> {
+    let room = match shape.place {
+        .Between { x, y, to_x, to_y } => Share { x: chart.x + x * chart.w, y: chart.y + y * chart.h, w: (to_x - x) * chart.w, h: (to_y - y) * chart.h }
+        .At { x, y, width, height } => Share { x: chart.x + x * chart.w, y: chart.y + y * chart.h, w: width / EMU_IN_PIXEL, h: height / EMU_IN_PIXEL }
+    }
+    if shape.bounds is .Some(own) { room = Share { x: room.x + own.x * room.w, y: room.y + own.y * room.h, w: own.w * room.w, h: own.h * room.h } }
+    let sides: [f64; 4] = [room.x, room.y, room.w, room.h]
+    for side in sides { if !(side.abs() <= FARTHEST) { return .None } }
+    if room.w > 0.0 && room.h > 0.0 { .Some(room) } else { .None }
+}
+
+fn Shape.draw_body(shape: Shape, mut pen: bloodsheet.draw.Pen, room: Share) {
+    let fill: Option<Ink> = if shape.fill is .Some(own) && own is .Plain { ink } { .Some(ink) } else { .None }
+    let line: Option<bloodsheet.draw.PenLine> = if shape.line is .Some(own) && !own.is_missing && own.ink is .Some(ink) { .Some(bloodsheet.draw.PenLine { ink, width: own.pixels(1.0) }) } else { .None }
+    if fill is .None && line is .None { return }
+    let .Some(outline) = preset_outline(shape.geometry.clone() ?? USUAL_SHAPE.clone(), room.w / room.h) else { return }
+    pen.outline([step.stretched(room) for step in outline], fill ?? NO_INK, line)
+}
+
+/// Text of one look in a line.
+struct TextPiece {
+    text: str
+    look: Lettering
+    width: f64
+}
+
+struct TextLine {
+    pieces: Vec<TextPiece> = []
+    width: f64 = 0.0
+    size: f64
+    side: TextSide
+}
+
+/// A place in a line: the piece, and how far into it.
+@derive(Copy, Eq)
+struct LinePlace {
+    piece: u64
+    at: u64
+}
+
+const LINE_START: LinePlace = LinePlace { piece: 0, at: 0 }
+
+fn TextLine.end(line: TextLine) -> LinePlace {
+    let count = line.pieces.len()
+    if count == 0 { LINE_START } else { LinePlace { piece: count - 1, at: line.pieces[count - 1].text.len() } }
+}
+
+/// Takes out what follows `from` as a line of its own.
+fn TextLine.carry(mut line: TextLine, from: LinePlace) -> TextLine {
+    let kept: Vec<TextPiece> = []
+    let next = TextLine { size: line.size, side: line.side }
+    let pieces = std.mem.replace(mut line.pieces, [])
+    let index: u64 = 0
+    for piece in move pieces {
+        let start = if index < from.piece { piece.text.len() } else if index == from.piece { from.at } else { 0 }
+        if start > 0 { kept.push(TextPiece { text: piece.text[0..start].clone(), look: piece.look.clone(), width: piece.look.typical_width(piece.text[0..start]) }) }
+        if start < piece.text.len() { next.pieces.push(TextPiece { text: piece.text[start..].clone(), look: piece.look.clone(), width: piece.look.typical_width(piece.text[start..]) }) }
+        index += 1
+    }
+    line.pieces = kept
+    line.width = pieces_width(line.pieces)
+    next.width = pieces_width(next.pieces)
+    next
+}
+
+fn pieces_width(pieces: Vec<TextPiece>) -> f64 {
+    let width: f64 = 0.0
+    for piece in pieces { width += piece.width }
+    width
+}
+
+fn TextLine.add(mut line: TextLine, text: str, look: Lettering) {
+    let width = look.typical_width(text)
+    line.width += width
+    let count = line.pieces.len()
+    if count > 0 && line.pieces[count - 1].look == look {
+        line.pieces[count - 1].text.push(text)
+        line.pieces[count - 1].width += width
+        return
+    }
+    line.pieces.push(TextPiece { text: text.clone(), look: look.clone(), width })
+}
+
+/// Drops spaces at the end and takes on the size of the largest letters.
+fn finished(move line: TextLine) -> TextLine {
+    let largest: Option<f64> = .None
+    for piece in line.pieces { largest = .Some(std.f64.max(largest ?? piece.look.size, piece.look.size)) }
+    line.size = largest ?? line.size
+    while line.pieces.len() > 0 {
+        let last = line.pieces.len() - 1
+        let kept = trimmed_end(line.pieces[last].text)
+        if kept == 0 {
+            line.width -= line.pieces[last].width
+            line.pieces.truncate(last)
+            continue
+        }
+        if kept < line.pieces[last].text.len() {
+            let text = line.pieces[last].text[0..kept].clone()
+            let width = line.pieces[last].look.typical_width(text)
+            line.width -= line.pieces[last].width - width
+            line.pieces[last].text = text
+            line.pieces[last].width = width
+        }
+        break
+    }
+    line
+}
+
+/// How long the text is without spaces at its end.
+fn trimmed_end(text: str) -> u64 {
+    let end: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let letter = std.text.decode_char(text, at)
+        at += letter.len
+        if !std.text.is_whitespace(letter.c) { end = at }
+    }
+    end
+}
+
+/// Cuts text into words, each with the space that follows it.
+fn words_of(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let letter = std.text.decode_char(text, at)
+        at += letter.len
+        if std.text.is_whitespace(letter.c) {
+            words.push(text[start..at].clone())
+            start = at
+        }
+    }
+    if start < text.len() { words.push(text[start..].clone()) }
+    words
+}
+
+fn shape_lettering(look: TextLook) -> Lettering { look.over(TextLook { ink: .Some(SHAPE_TEXT_INK) }).settled(SHAPE_TEXT_SIZE) }
+
+/// Lays out text in lines, given how wide they may be.
+struct TextLayout {
+    lines: Vec<TextLine> = []
+    line: TextLine
+    /// Where a word began that may go on in the next run.
+    word: Option<LinePlace> = .None
+    width: f64
+    is_wrapped: bool
+}
+
+fn TextLayout.break_line(mut layout: TextLayout, size: f64) {
+    let side = layout.line.side
+    layout.lines.push(finished(std.mem.replace(mut layout.line, TextLine { size, side })))
+    layout.word = .None
+}
+
+fn TextLayout.add_word(mut layout: TextLayout, word: str, look: Lettering) {
+    let kept = trimmed_end(word)
+    let start = layout.word ?? layout.line.end()
+    if layout.is_wrapped && kept > 0 && start != LINE_START && layout.line.width + look.typical_width(word[0..kept]) > layout.width {
+        let next = layout.line.carry(start)
+        layout.lines.push(finished(std.mem.replace(mut layout.line, next)))
+        start = LINE_START
+    }
+    layout.word = if kept == word.len() { .Some(start) } else { .None }
+    layout.line.add(word, look)
+}
+
+fn ShapeText.lines(text: ShapeText, width: f64) -> Vec<TextLine> {
+    let lines: Vec<TextLine> = []
+    for paragraph in text.paragraphs {
+        let size = shape_lettering(paragraph.look).size
+        let layout = TextLayout { line: TextLine { size, side: paragraph.side }, width, is_wrapped: text.is_wrapped }
+        for run in paragraph.runs {
+            let look = shape_lettering(run.look)
+            let is_first = true
+            for part in run.text.split("\n") {
+                if !is_first { layout.break_line(size) }
+                is_first = false
+                for word in words_of(part) { layout.add_word(word, look) }
+            }
+        }
+        layout.break_line(size)
+        for line in move layout.lines { lines.push(line) }
+    }
+    lines
+}
+
+/// Where the text starts along one side, and how much room it has.
+fn inset(start: f64, end: f64, length: f64) -> (f64, f64) {
+    let total = start + end
+    if total > length { (length * (start / total), 0.0) } else { (start, length - total) }
+}
+
+fn ShapeText.draw(text: ShapeText, mut pen: bloodsheet.draw.Pen, room: Share) {
+    let (left, w) = inset(text.insets[0] / EMU_IN_PIXEL, text.insets[2] / EMU_IN_PIXEL, room.w)
+    let (above, h) = inset(text.insets[1] / EMU_IN_PIXEL, text.insets[3] / EMU_IN_PIXEL, room.h)
+    let inner = Share { x: room.x + left, y: room.y + above, w, h }
+    let lines = text.lines(w)
+    let height: f64 = 0.0
+    for line in lines { height += TITLE_LINE * line.size }
+    let top = match text.height {
+        .Top => inner.y
+        .Center => inner.y + (inner.h - height) / 2.0
+        .Bottom => inner.y + inner.h - height
+    }
+    if inner.h == 0.0 && lines.len() > 0 {
+        let first = top + TITLE_ASCENT * lines[0].size
+        top += std.f64.clamp(first, room.y, room.y + room.h) - first
+    }
+    for line in lines {
+        line.draw(mut pen, inner, top + TITLE_ASCENT * line.size)
+        top += TITLE_LINE * line.size
+    }
+}
+
+fn TextLine.draw(line: TextLine, mut pen: bloodsheet.draw.Pen, room: Share, y: f64) {
+    let width = std.f64.max(room.w, line.width + SLACK)
+    let x = match line.side {
+        .Start => room.x
+        .Center => room.x + (room.w - width) / 2.0
+        .End => room.x + room.w - width
+    }
+    if line.pieces.len() == 1 && letter_count(line.pieces[0].text) <= MOST_LETTERS {
+        let piece = line.pieces[0]
+        if line.side == .End { pen.text(piece.text, room.x + room.w - piece.width, y, piece.width, piece.look, .End) } else { pen.text(piece.text, x, y, width, piece.look, line.side) }
+        return
+    }
+    let at = match line.side {
+        .Start => x
+        .Center => x + (width - line.width) / 2.0
+        .End => x + width - line.width
+    }
+    for piece in line.pieces {
+        let rest = piece.text.clone()
+        while rest != "" {
+            let part = first_letters(rest, MOST_LETTERS)
+            let advance = if part.len() == piece.text.len() { piece.width } else { piece.look.typical_width(part) }
+            pen.text(part, at, y, std.f64.max(x + width - at, advance), piece.look, .Start)
+            at += advance
+            rest = rest[part.len()..].clone()
+        }
+    }
+}

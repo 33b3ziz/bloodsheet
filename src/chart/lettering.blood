@@ -1,0 +1,144 @@
+/// How letters in charts look and how much room they take. Widths are guesses, since only the
+/// viewer has the fonts.
+namespace bloodsheet.chart
+
+const USUAL_FONT: str = "Calibri, sans-serif"
+const LABEL_SIZE: f64 = 10.0
+const TITLE_SIZE: f64 = 13.0
+const LARGEST_SIZE: f64 = 400.0
+const TEXT_INK: Ink = Ink { rgb: 0x222222 }
+/// A point is this many pixels.
+const PIXELS_IN_POINTS: (f64, f64) = (4.0, 3.0)
+
+/// Room added to guessed widths, so that text isn't cut off.
+const SLACK: f64 = 13.0
+/// The most letters written at once.
+pub const MOST_LETTERS: u64 = 120
+
+/// The look of letters once everything about it is known.
+@derive(Eq)
+pub struct Lettering {
+    /// In pixels.
+    pub size: f64
+    pub family: str
+    pub is_bold: bool = false
+    pub is_italic: bool = false
+    /// Between letters, in pixels.
+    pub spacing: f64 = 0.0
+    pub ink: Ink
+}
+
+fn pixels(points: f64) -> f64 { points * PIXELS_IN_POINTS.0 / PIXELS_IN_POINTS.1 }
+
+/// What the look comes to when nothing else says more. `size` is in pixels.
+fn TextLook.settled(look: TextLook, size: f64) -> Lettering {
+    let spacing = if look.spacing is .Some(own) && own.is_finite() { std.f64.clamp(pixels(own), -LARGEST_SIZE, LARGEST_SIZE) } else { 0.0 }
+    let family = look.font.clone() ?? ""
+    Lettering {
+        size: if look.points is .Some(own) && own.is_finite() && own > 0.0 { std.f64.clamp(pixels(own), 1.0, LARGEST_SIZE) } else { size }
+        family: if family == "" { USUAL_FONT.clone() } else { family }
+        is_bold: look.is_bold ?? false
+        is_italic: look.is_italic ?? false
+        spacing
+        ink: look.ink ?? TEXT_INK
+    }
+}
+
+/// Lines of a label are this many sizes apart.
+const LABEL_LINE: f64 = 1.2
+const TICK_LENGTH: f64 = 7.0
+const LABEL_GAP: f64 = 0.6
+
+/// How far labels stay away from their axis.
+fn Lettering.gap(l: Lettering) -> f64 { TICK_LENGTH + LABEL_GAP * l.size }
+/// The line to write on below `edge`.
+fn Lettering.line_below(l: Lettering, edge: f64) -> f64 { edge + l.gap() + 0.75 * l.size }
+/// The line to write on so that `middle` is the middle of the letters.
+fn Lettering.line_around(l: Lettering, middle: f64) -> f64 { middle + 0.25 * l.size }
+fn Lettering.line_above(l: Lettering, edge: f64) -> f64 { edge - l.gap() - 0.25 * l.size }
+
+const HALF_WIDE: f64 = 0.5
+const WIDE: f64 = 1.0
+
+/// How wide text is, taking every letter for half as wide as it is high.
+fn Lettering.width(l: Lettering, text: str) -> f64 {
+    let count = letter_count(text).to_f64()
+    l.width_of(HALF_WIDE * count, count)
+}
+
+fn Lettering.width_of(l: Lettering, ems: f64, count: f64) -> f64 { std.f64.max(ems * l.size + std.f64.max(count - 1.0, 0.0) * l.spacing, 0.0) }
+
+/// How wide text is, going by the widths of Calibri.
+fn Lettering.typical_width(l: Lettering, text: str) -> f64 {
+    let ems: f64 = 0.0
+    let count: f64 = 0.0
+    let at: u64 = 0
+    while at < text.len() {
+        let letter = std.text.decode_char(text, at)
+        at += letter.len
+        count += 1.0
+        ems += typical_advance(letter.c)
+    }
+    l.width_of(ems, count)
+}
+
+fn Lettering.roomy_width(l: Lettering, text: str) -> f64 { l.typical_width(text) + SLACK }
+
+const FIRST_ADVANCE: u32 = 0x20
+const LAST_ADVANCE: u32 = 0x7e
+/// How wide the letters from a space to a tilde are, in thousandths of the size.
+const ADVANCES: [u16; 95] = [
+    226, 326, 401, 498, 507, 715, 682, 220, 303, 303, 498, 498, 250, 306, 252, 386, 507, 507, 507,
+    507, 507, 507, 507, 507, 507, 507, 268, 268, 498, 498, 498, 464, 894, 578, 544, 533, 615, 488,
+    460, 631, 623, 252, 319, 520, 420, 855, 646, 662, 516, 673, 543, 460, 488, 642, 568, 890, 519,
+    488, 468, 306, 386, 306, 498, 498, 291, 479, 526, 423, 526, 498, 305, 470, 526, 230, 240, 454,
+    230, 799, 526, 528, 526, 526, 348, 391, 335, 526, 452, 715, 433, 452, 395, 314, 460, 314, 498,
+]
+
+/// Letters as wide as they are high, mostly Chinese, Japanese and Korean ones.
+const WIDE_LETTERS: [(u32, u32); 8] = [
+    (0x1100, 0x115f), (0x2e80, 0xa4cf), (0xac00, 0xd7a3), (0xf900, 0xfaff),
+    (0xfe30, 0xfe4f), (0xff00, 0xff60), (0xffe0, 0xffe6), (0x20000, 0x3fffd),
+]
+
+fn typical_advance(letter: u32) -> f64 {
+    if letter >= FIRST_ADVANCE && letter <= LAST_ADVANCE { return std.f64.max(ADVANCES[(letter - FIRST_ADVANCE).to_u64()].to_f64() / 1000.0, HALF_WIDE) }
+    for (first, last) in WIDE_LETTERS { if letter >= first && letter <= last { return WIDE } }
+    HALF_WIDE
+}
+
+/// Text cut into lines no wider than `width`, after spaces where there are any.
+fn Lettering.wrapped(l: Lettering, text: str, width: f64) -> Vec<str> {
+    let rest = first_letters(text, MOST_LETTERS)
+    let lines: Vec<str> = []
+    while rest != "" && l.width(rest) > width {
+        let end = l.end_within(rest, width)
+        let split = after_last_space(rest[0..end]) ?? end
+        lines.push(rest[0..split].clone())
+        rest = rest[split..].clone()
+    }
+    if rest != "" || lines.len() == 0 { lines.push(rest) }
+    lines
+}
+
+/// How much of the text fits, at least one letter.
+fn Lettering.end_within(l: Lettering, text: str, width: f64) -> u64 {
+    let end: u64 = 0
+    while end < text.len() {
+        let next = end + std.text.decode_char(text, end).len
+        if end > 0 && l.width(text[0..next]) > width { break }
+        end = next
+    }
+    end
+}
+
+fn after_last_space(text: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let at: u64 = 0
+    while at < text.len() {
+        let letter = std.text.decode_char(text, at)
+        at += letter.len
+        if std.text.is_whitespace(letter.c) { found = .Some(at) }
+    }
+    found
+}

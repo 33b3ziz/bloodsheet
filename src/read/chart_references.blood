@@ -1,0 +1,171 @@
+/// Finds where a chart refers to cells, and what it remembers of them.
+namespace bloodsheet.read
+
+/// The values of cells as a chart last saw them.
+pub struct ChartCache {
+    /// `numCache`, `strCache` or `multiLvlStrCache`.
+    pub name: str
+    pub is_numeric: bool
+    pub prefix: str
+    /// Where its content is in the source. None for `<a/>`.
+    pub span: Option<(u64, u64)>
+    pub format_code: Option<str>
+    /// Whether there is something in it that would be lost if it was written anew.
+    pub has_more: bool
+    pub has_point_formats: bool
+    pub points: u64
+    /// Whether the file has none, and it is only made to draw the chart.
+    pub is_made: bool
+}
+
+/// One reference in a chart.
+pub struct ReferenceSite {
+    pub use: bloodsheet.model.ReferenceUse
+    pub formula: str
+    pub span: Option<(u64, u64)>
+    pub cache: Option<ChartCache>
+    /// Which series it belongs to.
+    pub series: Option<u64>
+}
+
+pub fn reference_sites(tree: Tree) -> Vec<ReferenceSite> { sites_of(tree, false) }
+
+/// The same as `reference_sites`, with caches for a chart that comes without any.
+pub fn drawn_reference_sites(tree: Tree) -> Vec<ReferenceSite> { sites_of(tree, !has_caches(tree)) }
+
+fn has_caches(tree: Tree) -> bool {
+    for own in tree.elements { if own.name.ends_with("Cache") || own.name.ends_with("Lit") { return true } }
+    false
+}
+
+struct SiteWalk {
+    makes_caches: bool
+    sites: Vec<ReferenceSite> = []
+    series_count: u64 = 0
+}
+
+/// Where a walk through a chart is.
+@derive(Copy)
+struct SitePlace {
+    use: bloodsheet.model.ReferenceUse = .Other
+    series: Option<u64> = .None
+    depth: u32 = 0
+    /// Whether everything around is what a series usually is in.
+    is_usual: bool = true
+}
+
+fn sites_of(tree: Tree, makes_caches: bool) -> Vec<ReferenceSite> {
+    let walk = SiteWalk { makes_caches }
+    walk.visit(tree, ROOT, SitePlace {})
+    walk.sites
+}
+
+fn SiteWalk.visit(mut walk: SiteWalk, tree: Tree, at: u64, place: SitePlace) {
+    let name = tree.elements[at].name
+    let is_chart = tree.is_from(at, CHART_NAMES)
+    let use = use_of(name) ?? place.use
+    if is_chart && name == "f" {
+        walk.sites.push(ReferenceSite { use, formula: tree.text(at).trim(), span: tree.content_span(at), cache: .None, series: place.series })
+        return
+    }
+    let series = place.series
+    if is_chart && name == "ser" {
+        series = .Some(walk.series_count)
+        walk.series_count += 1
+    }
+    let inner = SitePlace { use, series, depth: place.depth + 1, is_usual: place.is_usual && is_chart && is_usual_step(place.depth, name) }
+    let is_slot = walk.makes_caches && place.is_usual && place.depth == SLOT_DEPTH && is_chart && is_data_slot(name)
+    let before = walk.sites.len()
+    for child in tree.children(at) {
+        let start = walk.sites.len()
+        walk.visit(tree, child, inner)
+        if is_slot && walk.sites.len() == start + 1 && walk.sites[start].cache is .None { walk.sites[start].cache = tree.made_cache(child, name == "cat") }
+    }
+    if walk.sites.len() != before + 1 { return }
+    let .Some(formula) = tree.child(at, "f") else { return }
+    if tree.is_from(formula, CHART_NAMES) && tree.cache_in(at) is .Some(own) { walk.sites[before].cache = .Some(own.clone()) }
+}
+
+/// How deep the data of a series is.
+const SLOT_DEPTH: u32 = 5
+
+fn is_usual_step(depth: u32, name: str) -> bool {
+    match depth {
+        0 => name == "chartSpace"
+        1 => name == "chart"
+        2 => name == "plotArea"
+        3 => name.ends_with("Chart")
+        4 => name == "ser"
+        _ => false
+    }
+}
+
+fn is_data_slot(name: str) -> bool { name == "tx" || name == "cat" || name == "val" || name == "xVal" || name == "yVal" || name == "bubbleSize" }
+
+fn use_of(name: str) -> Option<bloodsheet.model.ReferenceUse> {
+    match name {
+        "tx" => .Some(.SeriesName)
+        "cat" | "xVal" => .Some(.Categories)
+        "val" | "yVal" => .Some(.Values)
+        "bubbleSize" => .Some(.BubbleSizes)
+        "title" => .Some(.Title)
+        "dLbls" => .Some(.DataLabels)
+        _ => .None
+    }
+}
+
+/// Where what is in an element stands in the source, if it has room for anything.
+pub fn Tree.content_span(tree: Tree, at: u64) -> Option<(u64, u64)> {
+    let element = tree.elements[at]
+    if element.is_empty_tag { .None } else { .Some((element.inside, element.inside_end)) }
+}
+
+/// A cache to put behind the only thing in a reference.
+fn Tree.made_cache(tree: Tree, at: u64, is_category: bool) -> Option<ChartCache> {
+    let children = tree.children(at)
+    if children.len() != 1 || !tree.is(children[0], CHART_NAMES, "f") { return .None }
+    let name = if tree.is(at, CHART_NAMES, "numRef") { "numCache" } else if tree.is(at, CHART_NAMES, "strRef") { "strCache" } else { return .None }
+    let (_, end) = tree.content_span(at)?
+    .Some(ChartCache { is_numeric: name == "numCache" && !is_category, name, prefix: tree.elements[at].prefix.clone(), span: .Some((end, end)), format_code: .None, has_more: false, has_point_formats: false, points: 0, is_made: true })
+}
+
+fn Tree.cache_in(tree: Tree, reference: u64) -> Option<ChartCache> {
+    for at in tree.children(reference) {
+        let name = tree.elements[at].name
+        if !tree.is_from(at, CHART_NAMES) || (name != "numCache" && name != "strCache" && name != "multiLvlStrCache") { continue }
+        let points: Vec<u64> = [child for child in tree.children(at) if tree.is(child, CHART_NAMES, "pt")]
+        let has_point_formats = false
+        for point in points { if tree.attribute(point, "formatCode") is .Some(_) { has_point_formats = true } }
+        let format_code: Option<str> = if tree.child(at, "formatCode") is .Some(own) { .Some(without_x_escapes(tree.text(own))) } else { .None }
+        return .Some(ChartCache {
+            name: name.clone(), is_numeric: name == "numCache", prefix: tree.elements[at].prefix.clone(), span: tree.content_span(at), format_code
+            has_more: !tree.is_plain_cache(at), has_point_formats, points: points.len(), is_made: false
+        })
+    }
+    .None
+}
+
+fn Tree.is_plain_cache(tree: Tree, cache: u64) -> bool {
+    let is_numeric = tree.elements[cache].name == "numCache"
+    for at in tree.children(cache) {
+        if !tree.is_from(at, CHART_NAMES) { return false }
+        let is_plain = match tree.elements[at].name {
+            "formatCode" => tree.elements[at].attributes.len() == 0
+            "ptCount" => tree.has_only(at, "val", "")
+            "pt" => tree.has_only(at, "idx", if is_numeric { "formatCode" } else { "" }) && tree.has_plain_value(at)
+            _ => false
+        }
+        if !is_plain { return false }
+    }
+    true
+}
+
+fn Tree.has_only(tree: Tree, at: u64, first: str, second: str) -> bool {
+    for own in tree.elements[at].attributes { if own.name != first && (second == "" || own.name != second) { return false } }
+    true
+}
+
+fn Tree.has_plain_value(tree: Tree, point: u64) -> bool {
+    for at in tree.children(point) { if !tree.is(at, CHART_NAMES, "v") || tree.elements[at].attributes.len() > 0 { return false } }
+    true
+}

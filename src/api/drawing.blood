@@ -5,10 +5,10 @@ fn Document.display_list(mut d: Document, sheet: u32, request: std.json.Value) -
     let viewport = try { read_viewport(request)? } catch { BadRequest { reason } => { fail BadRequest { reason: "bad viewport: $reason" } } }
     let _ = d.sheet_at(sheet)?
     let wanted = bloodsheet.draw.Request { sheet, viewport, most_cells: MOST_SHOWN_CELLS }
-    d.drawn(mut wanted)
+    d.drawn(mut wanted)?
 }
 
-fn Document.drawn(mut d: Document, mut request: bloodsheet.draw.Request) -> str {
+fn Document.drawn(mut d: Document, mut request: bloodsheet.draw.Request) -> str fails { BadRequest } {
     let at = d.lay_out(request.sheet)
     if d.session.book.sheets[request.sheet.to_u64()].conditional_formats.len() > 0 {
         let window = request.window(d.session.book, d.laid_out[at].grid)
@@ -18,10 +18,13 @@ fn Document.drawn(mut d: Document, mut request: bloodsheet.draw.Request) -> str 
     let kept = bloodsheet.draw.Kept {
         grid: std.mem.replace(mut d.laid_out[at].grid, bloodsheet.layout.Grid.none())
         display: std.mem.replace(mut d.display, bloodsheet.format.Display {})
+        charts: std.mem.replace(mut d.charts, bloodsheet.draw.ChartKeeper {})
     }
     let json = JsonWriter {}
-    bloodsheet.draw.draw_sheet(d.session.book, mut request, mut kept, mut json)
+    let is_drawn = try { bloodsheet.draw.draw_sheet(d.session.book, mut request, mut kept, mut json)?; true } catch { bloodsheet.draw.TooManyStrokes {} => false }
     std.mem.swap(mut d.laid_out[at].grid, mut kept.grid)
     std.mem.swap(mut d.display, mut kept.display)
+    std.mem.swap(mut d.charts, mut kept.charts)
+    if !is_drawn { fail BadRequest { reason: "chart rendering exceeds the ${bloodsheet.draw.MOST_STROKES}-operation frame limit" } }
     json.text_of()
 }

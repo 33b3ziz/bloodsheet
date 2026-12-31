@@ -1,0 +1,231 @@
+/// Lines, areas, webs, prices and surfaces.
+namespace bloodsheet.chart
+
+fn ChartSpace.draw_lines(space: ChartSpace, mut pen: bloodsheet.draw.Pen, family: Family, plot: PlotArea) {
+    let count = space.category_count(family)
+    let group = space.groups[family.group]
+    if count == 0 || group.series.len() == 0 { return }
+    space.draw_axes(mut pen, family, plot)
+    let scale = space.value_scale(family)
+    space.category_labels(mut pen, family, plot, count)
+    let spans: Vec<(f64, f64)> = []
+    for at in 0..group.series.len() {
+        let series = group.series[at]
+        let marker = if group.hides_markers { Marker.Nothing } else { series.marker_for(at) }
+        let size = if marker == .Nothing { 0.0 } else { series.marker_width() }
+        let width = series.line_width()
+        let before: Option<(f64, f64)> = .None
+        for i in 0..count {
+            if pen.is_done() { return }
+            let value = series.value(i)
+            if group.stacking != .Apart {
+                space.spans(family, i, mut spans)
+                value = spans[at].1
+            }
+            let here = (space.category_x(family, plot, i, count), scale.y(plot, value))
+            if width is .Some(own) && before is .Some(from) { pen.line(from, here, bloodsheet.draw.PenLine { ink: series.ink, width: own }) }
+            marker.draw(mut pen, here, series.marker_width(), series.point_ink(i))
+            space.marker_label(mut pen, Spot { family, series: at, index: i }, here, size)
+            before = .Some(here)
+        }
+    }
+}
+
+const AREA_EDGE: f64 = 1.5
+const LABEL_LIFT: f64 = 3.0
+
+fn ChartSpace.draw_areas(space: ChartSpace, mut pen: bloodsheet.draw.Pen, family: Family, plot: PlotArea) {
+    let count = space.category_count(family)
+    let group = space.groups[family.group]
+    if count == 0 || group.series.len() == 0 { return }
+    space.draw_axes(mut pen, family, plot)
+    let scale = space.value_scale(family)
+    space.category_labels(mut pen, family, plot, count)
+    let spans: Vec<(f64, f64)> = []
+    for at in 0..group.series.len() {
+        if pen.is_done() { return }
+        let series = group.series[at]
+        let upper: Vec<(f64, f64)> = []
+        let lower: Vec<(f64, f64)> = []
+        for i in 0..std.num.min(count, MOST_CORNERS) {
+            let (base, top) = (scale.base_value(), series.value(i))
+            if group.stacking != .Apart {
+                space.spans(family, i, mut spans)
+                base = spans[at].0
+                top = spans[at].1
+            }
+            let x = space.category_x(family, plot, i, count)
+            upper.push((x, scale.y(plot, top)))
+            lower.push((x, scale.y(plot, base)))
+        }
+        let corners = upper.clone()
+        for i in 0..lower.len() { corners.push(lower[lower.len() - 1 - i]) }
+        pen.outline(outline_of(corners), series.ink, .None)
+        for i in 1..upper.len() {
+            if pen.is_done() { return }
+            pen.line(upper[i - 1], upper[i], bloodsheet.draw.PenLine { ink: series.ink, width: AREA_EDGE })
+        }
+        for i in 0..upper.len() { space.point_label(mut pen, Spot { family, series: at, index: i }, LabelRoom { x: upper[i].0, y: upper[i].1 - LABEL_LIFT, width: LABEL_ROOM, side: .Start }) }
+    }
+}
+
+/// Everything about where a web is.
+@derive(Copy)
+struct Web {
+    center: (f64, f64)
+    radius: f64
+    spokes: u64
+    scale: Scale
+}
+
+fn ChartSpace.web_point(space: ChartSpace, web: Web, family: Family, index: u64, value: f64) -> (f64, f64) {
+    let angle = -QUARTER_CIRCLE + CIRCLE * space.category_place(family, index, web.spokes).to_f64() / web.spokes.to_f64()
+    around(web.center, web.radius * web.scale.ratio(value), angle)
+}
+
+/// Joins the points, and the last with the first where there are more than two.
+fn draw_ring(mut pen: bloodsheet.draw.Pen, ring: Vec<(f64, f64)>, line: bloodsheet.draw.PenLine) {
+    for i in 0..ring.len() {
+        if ring.len() <= 2 && i + 1 == ring.len() { return }
+        if pen.is_done() { return }
+        pen.line(ring[i], ring[(i + 1) % ring.len()], line)
+    }
+}
+
+const WEB_LABEL_ROOM: f64 = 32.0
+const WEB_LABEL_REACH: f64 = 1.1
+
+fn ChartSpace.draw_web(space: ChartSpace, mut pen: bloodsheet.draw.Pen, family: Family, room: PlotArea) {
+    let count = space.category_count(family)
+    if count == 0 || space.groups[family.group].series.len() == 0 { return }
+    let extent = std.f64.min(room.w, room.h)
+    let web = Web {
+        center: (room.x + room.w * 0.38, room.y + room.h * 0.5)
+        radius: std.f64.max(extent * 0.34, std.f64.max(std.f64.min(6.0, extent / 2.0), 0.0))
+        spokes: std.num.min(count, MOST_CORNERS), scale: space.value_scale(family)
+    }
+    let has_rings = if family.axis is .Some(at) { is_drawn(space.axes[at].major_gridline) } else { true }
+    let unit: Option<f64> = if family.axis is .Some(at) { space.axes[at].major_unit } else { .None }
+    for value in web.scale.marks(unit) {
+        if !has_rings || pen.is_done() || web.scale.ratio(value) <= 0.0 { continue }
+        draw_ring(mut pen, [space.web_point(web, family, i, value) for i in 0..web.spokes], bloodsheet.draw.PenLine { ink: GRID_INK, width: MAJOR_LINE })
+    }
+    let look = space.text.settled(LABEL_SIZE)
+    for i in 0..web.spokes {
+        if pen.is_done() { return }
+        let end = space.web_point(web, family, i, web.scale.most)
+        pen.line(web.center, end, bloodsheet.draw.PenLine { ink: AXIS_INK, width: MAJOR_LINE })
+        pen.text(space.category(family, i), web.center.0 + (end.0 - web.center.0) * WEB_LABEL_REACH - WEB_LABEL_ROOM / 2.0, web.center.1 + (end.1 - web.center.1) * WEB_LABEL_REACH, WEB_LABEL_ROOM, look, .Start)
+    }
+    for at in 0..space.groups[family.group].series.len() {
+        if pen.is_done() { return }
+        space.web_series(mut pen, web, family, at)
+    }
+}
+
+fn ChartSpace.web_series(space: ChartSpace, mut pen: bloodsheet.draw.Pen, web: Web, family: Family, at: u64) {
+    let style = space.groups[family.group].radar_style
+    let series = space.groups[family.group].series[at]
+    let ring: Vec<(f64, f64)> = [space.web_point(web, family, i, series.value(i)) for i in 0..web.spokes]
+    if style == .Filled { pen.outline(outline_of(ring), series.ink, .None) }
+    else if series.line_width() is .Some(width) { draw_ring(mut pen, ring, bloodsheet.draw.PenLine { ink: series.ink, width }) }
+    let marker = series.marker_for(at)
+    for i in 0..ring.len() {
+        if pen.is_done() { return }
+        if style == .Marked { marker.draw(mut pen, ring[i], series.marker_width(), series.point_ink(i)) }
+        space.point_label(mut pen, Spot { family, series: at, index: i }, LabelRoom { x: ring[i].0, y: ring[i].1 - 4.0, width: LABEL_ROOM, side: .Start })
+    }
+}
+
+/// Which series tells what about prices.
+@derive(Copy)
+struct PriceRoles {
+    open: Option<u64>
+    high: u64
+    low: u64
+    close: u64
+}
+
+fn price_roles(count: u64) -> Option<PriceRoles> {
+    if count < 3 { return .None }
+    if count == 3 { return .Some(PriceRoles { open: .None, high: 0, low: 1, close: 2 }) }
+    .Some(PriceRoles { open: .Some(count - 4), high: count - 3, low: count - 2, close: count - 1 })
+}
+
+fn ChartSpace.draw_prices(space: ChartSpace, mut pen: bloodsheet.draw.Pen, family: Family, plot: PlotArea) {
+    let group = space.groups[family.group]
+    let .Some(roles) = price_roles(group.series.len()) else { return space.draw_lines(mut pen, family, plot) }
+    let count = space.category_count(family)
+    if count == 0 { return }
+    space.draw_axes(mut pen, family, plot)
+    let scale = space.value_scale(family)
+    let room = space.bar_room(family, count, plot.w)
+    let look = space.text.settled(LABEL_SIZE)
+    let has_labels = !family.hides_category_labels && !space.hides_labels(family.category_axis)
+    let line = bloodsheet.draw.PenLine { ink: AXIS_INK, width: 1.0 }
+    let tick = std.f64.clamp(room.slot * 0.25, 1.0, 12.0)
+    for i in 0..count {
+        if pen.is_done() { return }
+        let slot = room.slot * space.category_place(family, i, count).to_f64()
+        let center = plot.x + slot + room.slot / 2.0
+        if has_labels { pen.text(space.category(family, i), plot.x + slot + 2.0, space.category_line(family, plot, look, 1), room.slot - 4.0, look, .Start) }
+        if group.has_high_low_lines || roles.open is .None { pen.line((center, scale.y(plot, group.series[roles.high].value(i))), (center, scale.y(plot, group.series[roles.low].value(i))), line) }
+        let close = group.series[roles.close].value(i)
+        let close_y = scale.y(plot, close)
+        if roles.open is .Some(first) {
+            let open = group.series[first].value(i)
+            let open_y = scale.y(plot, open)
+            if group.has_up_down_bars { draw_price_bar(mut pen, (center - tick, tick * 2.0), (open_y, close_y), close >= open); continue }
+            pen.line((center - tick, open_y), (center, open_y), line)
+        }
+        pen.line((center, close_y), (center + tick, close_y), line)
+    }
+}
+
+/// A bar from the first price to the last. It is empty when the price rose.
+fn draw_price_bar(mut pen: bloodsheet.draw.Pen, across: (f64, f64), ends: (f64, f64), rose: bool) {
+    let top = std.f64.min(ends.0, ends.1)
+    pen.rect(across.0, top, across.1, std.f64.max((ends.0 - ends.1).abs(), 1.0), if rose { PAPER_INK } else { AXIS_INK })
+    if rose { pen.line((across.0, top), (across.0, std.f64.max(ends.0, ends.1)), bloodsheet.draw.PenLine { ink: AXIS_INK, width: 1.0 }) }
+}
+
+/// From low to high.
+const HEIGHT_INKS: [u32; 8] = [0x264478, 0x4472c4, 0x5b9bd5, 0x70ad47, 0xa9d18e, 0xffc000, 0xed7d31, 0x9e480e]
+const MOST_CELLS: u64 = 16_384
+const SURFACE_LABEL: f64 = 38.0
+
+fn height_ink(ratio: f64) -> Ink { Ink { rgb: HEIGHT_INKS[(unit(ratio) * (HEIGHT_INKS.len() - 1).to_f64()).round().to_u64()] } }
+
+/// A surface, seen from above.
+fn ChartSpace.draw_surface(space: ChartSpace, mut pen: bloodsheet.draw.Pen, family: Family, plot: PlotArea) {
+    let group = space.groups[family.group]
+    let count = space.category_count(family)
+    let rows = group.series.len()
+    if count == 0 || rows == 0 { return }
+    let axis = bloodsheet.draw.PenLine { ink: AXIS_INK, width: 1.0 }
+    pen.line((plot.x, plot.y), (plot.x, plot.bottom()), axis)
+    pen.line((plot.x, plot.bottom()), (plot.right(), plot.bottom()), axis)
+    let scale = space.value_scale(family)
+    let columns = std.num.min(count, MOST_CELLS / rows)
+    let w = plot.w / std.num.max(columns, 1).to_f64()
+    let h = plot.h / rows.to_f64()
+    let look = space.text.settled(LABEL_SIZE)
+    let line = bloodsheet.draw.PenLine { ink: AXIS_INK, width: MAJOR_LINE }
+    for row in 0..rows {
+        if pen.is_done() { return }
+        let y = plot.bottom() - h * (row + 1).to_f64()
+        for column in 0..columns {
+            let x = plot.x + w * space.category_place(family, column, columns).to_f64()
+            if group.is_wireframe {
+                pen.line((x, y), (x + w, y), line)
+                pen.line((x, y), (x, y + h), line)
+            } else { pen.rect(x, y, w, h, height_ink(scale.fraction(group.series[row].value(column)))) }
+        }
+        pen.text(group.series[row].name.clone() ?? "", plot.x - SURFACE_LABEL, y + h * 0.6, SURFACE_LABEL - 2.0, look, .Start)
+    }
+    if family.hides_category_labels || space.hides_labels(family.category_axis) { return }
+    for column in 0..columns {
+        if pen.is_done() { return }
+        pen.text(space.category(family, column), plot.x + w * space.category_place(family, column, columns).to_f64() + 2.0, space.category_line(family, plot, look, 1), w - 4.0, look, .Start)
+    }
+}

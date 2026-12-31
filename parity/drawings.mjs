@@ -28,11 +28,22 @@ function note(kind, example) {
   kinds.set(kind, [...(kinds.get(kind) ?? []), example])
 }
 
+/** What rounding may change in the last digits of a place. */
+const ROUNDING = 1e-9
+
+/** Whether both draw the same, but for the rounding of places. */
+function isNear(a, b) {
+  if (typeof a === 'number' && typeof b === 'number') return Math.abs(a - b) <= ROUNDING * Math.max(1, Math.abs(a))
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return a === b
+  const keys = Object.keys(a)
+  return keys.length === Object.keys(b).length && keys.every((key) => isNear(a[key], b[key]))
+}
+
 /** The first command that differs, as its kind and an example. */
 function differentCommand(theirs, ours) {
   for (let i = 0; i < Math.max(theirs.length, ours.length); i++) {
     const [their, our] = [plain(theirs[i]), plain(ours[i])]
-    if (text(their) === text(our)) continue
+    if (text(their) === text(our) || isNear(their, our)) continue
     const kind = their && our && their.op === our.op ? `${their.op} ${difference(our, their)?.split(':')[0]}` : `${our?.op} instead of ${their?.op}`
     return [kind, `#${i}\n     theirs ${text(their)}\n     ours   ${text(our)}`]
   }

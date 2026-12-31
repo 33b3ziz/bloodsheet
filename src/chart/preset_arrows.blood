@@ -1,0 +1,473 @@
+/// The outlines of arrows, and of notes that end in one.
+/// They follow the measures the format gives them, under the names it uses.
+namespace bloodsheet.chart
+
+fn bent_up_arrow_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let a1 = std.f64.clamp(part(0.25), 0.0, 50000.0)
+    let a2 = std.f64.clamp(part(0.25), 0.0, 50000.0)
+    let a3 = std.f64.clamp(part(0.25), 0.0, 50000.0)
+    let y1 = a3
+    let x1 = w - a2 * 2.0
+    let x3 = w - a2
+    let dx2 = a1 / 2.0
+    let x2 = x3 - dx2
+    let x4 = x3 + dx2
+    let y2 = h - a1
+    let path = path_in(frame)
+    path.corners([(0.0, y2), (x2, y2), (x2, y1), (x1, y1), (x3, 0.0), (w, y1), (x4, y1), (x4, h), (0.0, h)])
+    path.close()
+    path.steps
+}
+
+fn down_arrow_callout_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let adj1 = part(0.25)
+    let adj2 = part(0.25)
+    let adj3 = part(0.25)
+    let adj4 = part(0.64977)
+    let max_adj2 = 50000.0 * w / 100000.0
+    let a2 = std.f64.clamp(adj2, 0.0, std.f64.max(max_adj2, 0.0))
+    let max_adj1 = a2 * 2.0
+    let a1 = std.f64.clamp(adj1, 0.0, std.f64.max(max_adj1, 0.0))
+    let max_adj3 = 100000.0 * h / 100000.0
+    let a3 = std.f64.clamp(adj3, 0.0, std.f64.max(max_adj3, 0.0))
+    let q2 = ratio(a3 * 100000.0, h)
+    let max_adj4 = 100000.0 - q2
+    let a4 = std.f64.clamp(adj4, 0.0, std.f64.max(max_adj4, 0.0))
+    let dx1 = a2
+    let dx2 = a1 / 2.0
+    let x1 = w / 2.0 - dx1
+    let x2 = w / 2.0 - dx2
+    let x3 = w / 2.0 + dx2
+    let x4 = w / 2.0 + dx1
+    let y1 = h * a4 / 100000.0
+    let y2 = h - a3
+    let path = path_in(frame)
+    path.corners([(0.0, 0.0), (w, 0.0), (w, y1), (x3, y1), (x3, y2), (x4, y2), (w / 2.0, h), (x1, y2), (x2, y2), (x2, y1), (0.0, y1)])
+    path.close()
+    path.steps
+}
+
+fn left_arrow_callout_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let vc = frame.h / 2.0
+    let adj1 = part(0.25)
+    let adj2 = part(0.25)
+    let adj3 = part(0.25)
+    let adj4 = part(0.64977)
+    let max_adj2 = 50000.0 * frame.h / 100000.0
+    let a2 = std.f64.clamp(adj2, 0.0, std.f64.max(max_adj2, 0.0))
+    let max_adj1 = a2 * 2.0
+    let a1 = std.f64.clamp(adj1, 0.0, std.f64.max(max_adj1, 0.0))
+    let max_adj3 = 100000.0 * frame.w / 100000.0
+    let a3 = std.f64.clamp(adj3, 0.0, std.f64.max(max_adj3, 0.0))
+    let q2 = ratio(a3 * 100000.0, frame.w)
+    let max_adj4 = 100000.0 - q2
+    let a4 = std.f64.clamp(adj4, 0.0, std.f64.max(max_adj4, 0.0))
+    let dy1 = a2
+    let dy2 = a1 / 2.0
+    let y1 = vc - dy1
+    let y2 = vc - dy2
+    let y3 = vc + dy2
+    let y4 = vc + dy1
+    let x1 = a3
+    let dx2 = frame.w * a4 / 100000.0
+    let x2 = frame.w - dx2
+    let path = path_in(frame)
+    path.corners([
+        (0.0, vc), (x1, y1), (x1, y2), (x2, y2), (x2, 0.0), (frame.w, 0.0), (frame.w, frame.h), (x2, frame.h),
+        (x2, y3), (x1, y3), (x1, y4)
+    ])
+    path.close()
+    path.steps
+}
+
+fn left_right_arrow_callout_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let hc = frame.w / 2.0
+    let vc = frame.h / 2.0
+    let adj1 = part(0.25)
+    let adj2 = part(0.25)
+    let adj3 = part(0.25)
+    let adj4 = part(0.48123)
+    let max_adj2 = 50000.0 * frame.h / 100000.0
+    let a2 = std.f64.clamp(adj2, 0.0, std.f64.max(max_adj2, 0.0))
+    let max_adj1 = a2 * 2.0
+    let a1 = std.f64.clamp(adj1, 0.0, std.f64.max(max_adj1, 0.0))
+    let max_adj3 = 50000.0 * frame.w / 100000.0
+    let a3 = std.f64.clamp(adj3, 0.0, std.f64.max(max_adj3, 0.0))
+    let q2 = ratio(a3 * 100000.0, hc)
+    let max_adj4 = 100000.0 - q2
+    let a4 = std.f64.clamp(adj4, 0.0, std.f64.max(max_adj4, 0.0))
+    let dy1 = a2
+    let dy2 = a1 / 2.0
+    let y1 = vc - dy1
+    let y2 = vc - dy2
+    let y3 = vc + dy2
+    let y4 = vc + dy1
+    let x1 = a3
+    let x4 = frame.w - x1
+    let dx2 = frame.w * a4 / 200000.0
+    let x2 = hc - dx2
+    let x3 = hc + dx2
+    let path = path_in(frame)
+    path.corners([
+        (0.0, vc), (x1, y1), (x1, y2), (x2, y2), (x2, 0.0), (x3, 0.0), (x3, y2), (x4, y2), (x4, y1), (frame.w, vc),
+        (x4, y4), (x4, y3), (x3, y3), (x3, frame.h), (x2, frame.h), (x2, y3), (x1, y3), (x1, y4)
+    ])
+    path.close()
+    path.steps
+}
+
+fn left_right_up_arrow_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let a2 = std.f64.clamp(part(0.25), 0.0, 50000.0)
+    let max_adj1 = a2 * 2.0
+    let a1 = std.f64.clamp(part(0.25), 0.0, std.f64.max(max_adj1, 0.0))
+    let max_adj3 = (100000.0 - max_adj1) / 2.0
+    let a3 = std.f64.clamp(part(0.25), 0.0, std.f64.max(max_adj3, 0.0))
+    let x1 = a3
+    let dx2 = a2
+    let x2 = w / 2.0 - dx2
+    let x5 = w / 2.0 + dx2
+    let dx3 = a1 / 2.0
+    let x3 = w / 2.0 - dx3
+    let x4 = w / 2.0 + dx3
+    let x6 = w - x1
+    let dy2 = a2 * 2.0
+    let y2 = h - dy2
+    let y4 = h - dx2
+    let y3 = y4 - dx3
+    let y5 = y4 + dx3
+    let path = path_in(frame)
+    path.corners([
+        (0.0, y4), (x1, y2), (x1, y3), (x3, y3), (x3, x1), (x2, x1), (w / 2.0, 0.0), (x5, x1), (x4, x1), (x4, y3),
+        (x6, y3), (x6, y2), (w, y4), (x6, h), (x6, y5), (x1, y5), (x1, h)
+    ])
+    path.close()
+    path.steps
+}
+
+fn left_up_arrow_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let a2 = std.f64.clamp(part(0.25), 0.0, 50000.0)
+    let max_adj1 = a2 * 2.0
+    let a1 = std.f64.clamp(part(0.25), 0.0, std.f64.max(max_adj1, 0.0))
+    let max_adj3 = 100000.0 - max_adj1
+    let a3 = std.f64.clamp(part(0.25), 0.0, std.f64.max(max_adj3, 0.0))
+    let x1 = a3
+    let dx2 = a2 * 2.0
+    let x2 = w - dx2
+    let y2 = h - dx2
+    let dx4 = a2
+    let x4 = w - dx4
+    let y4 = h - dx4
+    let dx3 = a1 / 2.0
+    let x3 = x4 - dx3
+    let x5 = x4 + dx3
+    let y3 = y4 - dx3
+    let y5 = y4 + dx3
+    let path = path_in(frame)
+    path.corners([(0.0, y4), (x1, y2), (x1, y3), (x3, y3), (x3, x1), (x2, x1), (x4, 0.0), (w, x1), (x5, x1), (x5, y5), (x1, y5), (x1, h)])
+    path.close()
+    path.steps
+}
+
+fn notched_right_arrow_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let a1 = std.f64.clamp(part(0.5), 0.0, 100000.0)
+    let a2 = std.f64.clamp(part(0.5), 0.0, w)
+    let dx2 = a2
+    let x2 = w - dx2
+    let dy1 = h * a1 / 200000.0
+    let y1 = h / 2.0 - dy1
+    let y2 = h / 2.0 + dy1
+    let x1 = dy1 * dx2 / (h / 2.0)
+    let path = path_in(frame)
+    path.corners([(0.0, y1), (x2, y1), (x2, 0.0), (w, h / 2.0), (x2, h), (x2, y2), (0.0, y2), (x1, h / 2.0)])
+    path.close()
+    path.steps
+}
+
+fn quad_arrow_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let adj1 = part(0.225)
+    let adj2 = part(0.225)
+    let adj3 = part(0.225)
+    let a2 = std.f64.clamp(adj2, 0.0, 50000.0)
+    let max_adj1 = a2 * 2.0
+    let a1 = std.f64.clamp(adj1, 0.0, std.f64.max(max_adj1, 0.0))
+    let q1 = 100000.0 - max_adj1
+    let max_adj3 = q1 / 2.0
+    let a3 = std.f64.clamp(adj3, 0.0, std.f64.max(max_adj3, 0.0))
+    let x1 = a3
+    let dx2 = a2
+    let x2 = w / 2.0 - dx2
+    let x5 = w / 2.0 + dx2
+    let dx3 = a1 / 2.0
+    let x3 = w / 2.0 - dx3
+    let x4 = w / 2.0 + dx3
+    let x6 = w - x1
+    let y1 = x1
+    let y2 = h / 2.0 - dx2
+    let y5 = h / 2.0 + dx2
+    let y3 = h / 2.0 - dx3
+    let y4 = h / 2.0 + dx3
+    let y6 = h - y1
+    let path = path_in(frame)
+    path.corners([
+        (0.0, h / 2.0), (x1, y2), (x1, y3), (x3, y3), (x3, y1), (x2, y1), (w / 2.0, 0.0), (x5, y1), (x4, y1), (x4, y3),
+        (x6, y3), (x6, y2), (w, h / 2.0), (x6, y5), (x6, y4), (x4, y4), (x4, y6), (x5, y6), (w / 2.0, h), (x2, y6),
+        (x3, y6), (x3, y4), (x1, y4), (x1, y5)
+    ])
+    path.close()
+    path.steps
+}
+
+fn quad_arrow_callout_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let hc = frame.w / 2.0
+    let vc = frame.h / 2.0
+    let adj1 = part(0.18515)
+    let adj2 = part(0.18515)
+    let adj3 = part(0.18515)
+    let adj4 = part(0.48123)
+    let a2 = std.f64.clamp(adj2, 0.0, 50000.0)
+    let max_adj1 = a2 * 2.0
+    let a1 = std.f64.clamp(adj1, 0.0, std.f64.max(max_adj1, 0.0))
+    let max_adj3 = 50000.0 - a2
+    let a3 = std.f64.clamp(adj3, 0.0, std.f64.max(max_adj3, 0.0))
+    let q2 = a3 * 2.0
+    let max_adj4 = 100000.0 - q2
+    let a4 = std.f64.clamp(adj4, a1, std.f64.max(max_adj4, a1))
+    let dx2 = a2
+    let dx3 = a1 / 2.0
+    let ah = a3
+    let dx1 = frame.w * a4 / 200000.0
+    let dy1 = frame.h * a4 / 200000.0
+    let x8 = frame.w - ah
+    let x2 = hc - dx1
+    let x7 = hc + dx1
+    let x3 = hc - dx2
+    let x6 = hc + dx2
+    let x4 = hc - dx3
+    let x5 = hc + dx3
+    let y8 = frame.h - ah
+    let y2 = vc - dy1
+    let y7 = vc + dy1
+    let y3 = vc - dx2
+    let y6 = vc + dx2
+    let y4 = vc - dx3
+    let y5 = vc + dx3
+    let path = path_in(frame)
+    path.corners([
+        (0.0, vc), (ah, y3), (ah, y4), (x2, y4), (x2, y2), (x4, y2), (x4, ah), (x3, ah), (hc, 0.0), (x6, ah), (x5, ah),
+        (x5, y2), (x7, y2), (x7, y4), (x8, y4), (x8, y3), (frame.w, vc), (x8, y6), (x8, y5), (x7, y5), (x7, y7),
+        (x5, y7), (x5, y8), (x6, y8), (hc, frame.h), (x3, y8), (x4, y8), (x4, y7), (x2, y7), (x2, y5), (ah, y5),
+        (ah, y6)
+    ])
+    path.close()
+    path.steps
+}
+
+fn right_arrow_callout_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let vc = frame.h / 2.0
+    let adj1 = part(0.25)
+    let adj2 = part(0.25)
+    let adj3 = part(0.25)
+    let adj4 = part(0.64977)
+    let max_adj2 = 50000.0 * frame.h / 100000.0
+    let a2 = std.f64.clamp(adj2, 0.0, std.f64.max(max_adj2, 0.0))
+    let max_adj1 = a2 * 2.0
+    let a1 = std.f64.clamp(adj1, 0.0, std.f64.max(max_adj1, 0.0))
+    let max_adj3 = 100000.0 * frame.w / 100000.0
+    let a3 = std.f64.clamp(adj3, 0.0, std.f64.max(max_adj3, 0.0))
+    let q2 = ratio(a3 * 100000.0, frame.w)
+    let max_adj4 = 100000.0 - q2
+    let a4 = std.f64.clamp(adj4, 0.0, std.f64.max(max_adj4, 0.0))
+    let dy1 = a2
+    let dy2 = a1 / 2.0
+    let y1 = vc - dy1
+    let y2 = vc - dy2
+    let y3 = vc + dy2
+    let y4 = vc + dy1
+    let dx3 = a3
+    let x3 = frame.w - dx3
+    let x2 = frame.w * a4 / 100000.0
+    let path = path_in(frame)
+    path.corners([(0.0, 0.0), (x2, 0.0), (x2, y2), (x3, y2), (x3, y1), (frame.w, vc), (x3, y4), (x3, y3), (x2, y3), (x2, frame.h), (0.0, frame.h)])
+    path.close()
+    path.steps
+}
+
+fn striped_right_arrow_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let a1 = std.f64.clamp(part(0.5), 0.0, 100000.0)
+    let a2 = std.f64.clamp(part(0.5), 0.0, 0.84375 * w)
+    let x4: f64 = 100000.0 * 5.0 / 32.0
+    let x5 = w - a2
+    let dy1 = h * a1 / 200000.0
+    let y1 = h / 2.0 - dy1
+    let y2 = h / 2.0 + dy1
+    let path = path_in(frame)
+    path.corners([(0.0, y1), (100000.0 / 32.0, y1), (100000.0 / 32.0, y2), (0.0, y2)])
+    path.close()
+    path.corners([(100000.0 / 16.0, y1), (100000.0 / 8.0, y1), (100000.0 / 8.0, y2), (100000.0 / 16.0, y2)])
+    path.close()
+    path.corners([(x4, y1), (x5, y1), (x5, 0.0), (w, h / 2.0), (x5, h), (x5, y2), (x4, y2)])
+    path.close()
+    path.steps
+}
+
+fn swoosh_arrow_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let adj1 = part(0.25)
+    let adj2 = part(0.16667)
+    let a1 = std.f64.clamp(adj1, 1.0, std.f64.max(75000.0, 1.0))
+    let max_adj2 = 70000.0 * w / 100000.0
+    let a2 = std.f64.clamp(adj2, 0.0, std.f64.max(max_adj2, 0.0))
+    let ad1 = h * a1 / 100000.0
+    let ad2 = 100000.0 * a2 / 100000.0
+    let x_b = w - ad2
+    let y_b = 100000.0 / 8.0
+    let alfa = 5400000.0 / 14.0
+    let dx0 = (100000.0 / 8.0) * bloodsheet.maths.tan(turned(alfa))
+    let x_c = x_b - dx0
+    let dx1 = ad1 * bloodsheet.maths.tan(turned(alfa))
+    let y_f = y_b + ad1
+    let x_f = x_b + dx1
+    let x_e = x_f + dx0
+    let y_e = y_f + (100000.0 / 8.0)
+    let dy2 = y_e
+    let dy22 = dy2 / 2.0
+    let dy3 = h / 20.0
+    let y_d = dy22 - dy3
+    let dy4 = h / 6.0
+    let y_p1 = h / 6.0 + dy4
+    let x_p1 = w / 6.0
+    let dy5 = h / 6.0 / 2.0
+    let y_p2 = y_f + dy5
+    let x_p2 = w / 4.0
+    let path = path_in(frame)
+    path.start(0.0, h)
+    path.curve(x_p1, y_p1, x_b, y_b)
+    path.lines([(x_c, 0.0), (w, y_d), (x_e, y_e), (x_f, y_f)])
+    path.curve(x_p2, y_p2, 0.0, h)
+    path.close()
+    path.steps
+}
+
+fn up_arrow_callout_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let adj1 = part(0.25)
+    let adj2 = part(0.25)
+    let adj3 = part(0.25)
+    let adj4 = part(0.64977)
+    let max_adj2 = 50000.0 * w / 100000.0
+    let a2 = std.f64.clamp(adj2, 0.0, std.f64.max(max_adj2, 0.0))
+    let max_adj1 = a2 * 2.0
+    let a1 = std.f64.clamp(adj1, 0.0, std.f64.max(max_adj1, 0.0))
+    let max_adj3 = 100000.0 * h / 100000.0
+    let a3 = std.f64.clamp(adj3, 0.0, std.f64.max(max_adj3, 0.0))
+    let q2 = ratio(a3 * 100000.0, h)
+    let max_adj4 = 100000.0 - q2
+    let a4 = std.f64.clamp(adj4, 0.0, std.f64.max(max_adj4, 0.0))
+    let dx1 = a2
+    let dx2 = a1 / 2.0
+    let x1 = w / 2.0 - dx1
+    let x2 = w / 2.0 - dx2
+    let x3 = w / 2.0 + dx2
+    let x4 = w / 2.0 + dx1
+    let y1 = a3
+    let dy2 = h * a4 / 100000.0
+    let y2 = h - dy2
+    let path = path_in(frame)
+    path.corners([(0.0, y2), (x2, y2), (x2, y1), (x1, y1), (w / 2.0, 0.0), (x4, y1), (x3, y1), (x3, y2), (w, y2), (w, h), (0.0, h)])
+    path.close()
+    path.steps
+}
+
+fn up_down_arrow_callout_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let hc = frame.w / 2.0
+    let vc = frame.h / 2.0
+    let adj1 = part(0.25)
+    let adj2 = part(0.25)
+    let adj3 = part(0.25)
+    let adj4 = part(0.48123)
+    let max_adj2 = 50000.0 * frame.w / 100000.0
+    let a2 = std.f64.clamp(adj2, 0.0, std.f64.max(max_adj2, 0.0))
+    let max_adj1 = a2 * 2.0
+    let a1 = std.f64.clamp(adj1, 0.0, std.f64.max(max_adj1, 0.0))
+    let max_adj3 = 50000.0 * frame.h / 100000.0
+    let a3 = std.f64.clamp(adj3, 0.0, std.f64.max(max_adj3, 0.0))
+    let q2 = ratio(a3 * 100000.0, vc)
+    let max_adj4 = 100000.0 - q2
+    let a4 = std.f64.clamp(adj4, 0.0, std.f64.max(max_adj4, 0.0))
+    let dx1 = a2
+    let dx2 = a1 / 2.0
+    let x1 = hc - dx1
+    let x2 = hc - dx2
+    let x3 = hc + dx2
+    let x4 = hc + dx1
+    let y1 = a3
+    let y4 = frame.h - y1
+    let dy2 = frame.h * a4 / 200000.0
+    let y2 = vc - dy2
+    let y3 = vc + dy2
+    let path = path_in(frame)
+    path.corners([
+        (0.0, y2), (x2, y2), (x2, y1), (x1, y1), (hc, 0.0), (x4, y1), (x3, y1), (x3, y2), (frame.w, y2), (frame.w, y3),
+        (x3, y3), (x3, y4), (x4, y4), (hc, frame.h), (x1, y4), (x2, y4), (x2, y3), (0.0, y3)
+    ])
+    path.close()
+    path.steps
+}
+
+fn uturn_arrow_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let (w, h) = (frame.w, frame.h)
+    let adj1 = part(0.25)
+    let adj2 = part(0.25)
+    let adj3 = part(0.25)
+    let adj4 = part(0.4375)
+    let adj5 = part(0.75)
+    let a2 = std.f64.clamp(adj2, 0.0, 25000.0)
+    let max_adj1 = a2 * 2.0
+    let a1 = std.f64.clamp(adj1, 0.0, std.f64.max(max_adj1, 0.0))
+    let q2 = ratio(a1 * 100000.0, h)
+    let q3 = 100000.0 - q2
+    let max_adj3 = q3 * h / 100000.0
+    let a3 = std.f64.clamp(adj3, 0.0, std.f64.max(max_adj3, 0.0))
+    let q1 = a3 + a1
+    let min_adj5 = ratio(q1 * 100000.0, h)
+    let a5 = std.f64.clamp(adj5, min_adj5, std.f64.max(100000.0_f64, min_adj5))
+    let th = a1
+    let aw2 = a2
+    let th2 = th / 2.0
+    let dh2 = aw2 - th2
+    let y5 = h * a5 / 100000.0
+    let ah = a3
+    let y4 = y5 - ah
+    let x9 = w - dh2
+    let bw = x9 / 2.0
+    let bs = std.f64.min(bw, y4)
+    let max_adj4 = bs
+    let a4 = std.f64.clamp(adj4, 0.0, std.f64.max(max_adj4, 0.0))
+    let bd = a4
+    let bd3 = bd - th
+    let bd2 = std.f64.max(bd3, 0.0)
+    let x3 = th + bd2
+    let x8 = w - aw2
+    let x6 = x8 - aw2
+    let x7 = x6 + dh2
+    let x4 = x9 - bd
+    let path = path_in(frame)
+    path.corners([(0.0, h), (0.0, bd)])
+    path.arc(bd, bd, HALF_CIRCLE, QUARTER_CIRCLE)
+    path.line(x4, 0.0)
+    path.arc(bd, bd, THREE_QUARTERS_OF_CIRCLE, QUARTER_CIRCLE)
+    path.lines([(x9, y4), (w, y4), (x8, y5), (x6, y4), (x7, y4), (x7, x3)])
+    path.arc(bd2, bd2, 0.0, -QUARTER_CIRCLE)
+    path.line(x3, th)
+    path.arc(bd2, bd2, THREE_QUARTERS_OF_CIRCLE, -QUARTER_CIRCLE)
+    path.line(th, h)
+    path.close()
+    path.steps
+}

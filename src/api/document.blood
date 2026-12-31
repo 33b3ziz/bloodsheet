@@ -13,6 +13,7 @@ pub struct Document {
     display: bloodsheet.format.Display = bloodsheet.format.Display {}
     /// How sheets that were asked about are laid out.
     laid_out: Vec<LaidOut> = []
+    charts: bloodsheet.draw.ChartKeeper = bloodsheet.draw.ChartKeeper {}
     /// Tells this document from all others.
     id: str
 }
@@ -133,6 +134,7 @@ fn Document.lay_out(mut d: Document, sheet: u32) -> u64 {
 /// Forgets what was worked out about sheets as they were.
 fn Document.note_changes(mut d: Document) {
     d.laid_out.clear()
+    d.charts.clear()
     d.session.engine.note_changes()
 }
 

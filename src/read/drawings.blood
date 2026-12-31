@@ -1,0 +1,173 @@
+/// Reads which charts and pictures lie over the cells of a sheet, and where.
+namespace bloodsheet.read
+
+const DRAWING_NAMES: str = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+pub const CHART_NAMES: str = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+const RELATION_SPACE: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+const MOST_PLACES: u64 = 4096
+const MOST_REFERENCES: u64 = 16_384
+
+/// A drawing part of a sheet.
+struct DrawingPart {
+    name: str
+    tree: Tree
+    relations: std.BTreeMap<str, Relation>
+}
+
+/// Reads the drawings of the sheet at `path` into `sheet`. What can't be read is left out, since
+/// a sheet is still of use without it.
+pub fn Package.read_drawings(p: Package, path: str, relations: std.BTreeMap<str, Relation>, mut sheet: bloodsheet.model.Sheet, mut book: bloodsheet.model.Workbook) fails { BadWorkbook } {
+    for part in p.drawing_parts(path, relations)? {
+        p.read_charts(part, mut sheet, mut book)?
+        read_pictures(part, mut sheet)
+    }
+}
+
+fn Package.drawing_parts(p: Package, path: str, relations: std.BTreeMap<str, Relation>) -> Vec<DrawingPart> fails { BadWorkbook } {
+    let parts: Vec<DrawingPart> = []
+    for (_, relation) in relations.entries_cloned() {
+        if relation.is_external || !relation.is_kind("drawing") { continue }
+        let .Some(at) = p.find(resolved(folder_of(path), relation.target)) else { continue }
+        let name = p.name(at)
+        let is_known = false
+        for part in parts { if part.name == name { is_known = true } }
+        if is_known { continue }
+        let .Some(tree) = tree_if_fine(p.bytes(at)?.view_of()) else { continue }
+        if !tree.is(ROOT, DRAWING_NAMES, "wsDr") { continue }
+        parts.push(DrawingPart { relations: p.relations_if_fine(name), name, tree })
+    }
+    parts
+}
+
+fn tree_if_fine(part: [u8]) -> Option<Tree> { try { .Some(Tree.of(part)?) } catch { BadWorkbook { reason: _ } => .None } }
+
+fn Package.relations_if_fine(p: Package, name: str) -> std.BTreeMap<str, Relation> { try { p.relations(name)? } catch { BadWorkbook { reason: _ } => std.BTreeMap.new() } }
+
+fn DrawingPart.places(part: DrawingPart) -> Vec<u64> { [at for at in part.tree.children(ROOT) if part.tree.is_place(at)] }
+
+fn Tree.is_place(tree: Tree, at: u64) -> bool {
+    let name = tree.elements[at].name
+    tree.is_from(at, DRAWING_NAMES) && (name == "twoCellAnchor" || name == "oneCellAnchor" || name == "absoluteAnchor")
+}
+
+/// The part an element's relation leads to.
+fn DrawingPart.target(part: DrawingPart, id: Option<str>, kind: str) -> Option<str> {
+    let relation = part.relations.get_cloned(id?)?
+    if relation.is_external || !relation.is_kind(kind) { return .None }
+    .Some(resolved(folder_of(part.name), relation.target))
+}
+
+fn Package.read_charts(p: Package, part: DrawingPart, mut sheet: bloodsheet.model.Sheet, mut book: bloodsheet.model.Workbook) fails { BadWorkbook } {
+    let places = part.places()
+    let placements: Vec<bloodsheet.model.Placement> = []
+    // One place that makes no sense makes all of the drawing's charts doubtful.
+    for at in places { placements.push(part.tree.placement(at) ?? return) }
+    if places.len() > MOST_PLACES { return }
+    for i in 0..places.len() {
+        let .Some(chart) = part.tree.chart_in(places[i]) else { continue }
+        let .Some(path) = part.target(part.tree.any_attribute(chart, "id"), "chart") else { continue }
+        let .Some(found) = p.find(path) else { continue }
+        let name = p.name(found)
+        let xml = p.bytes(found)?
+        let .Some(tree) = tree_if_fine(xml.view_of()) else { continue }
+        if !tree.is(ROOT, CHART_NAMES, "chartSpace") { continue }
+        let sites = reference_sites(tree)
+        if sites.len() > MOST_REFERENCES { continue }
+        if !book.chart_sources.contains_str(name) { let _ = book.chart_sources.put(name.clone(), bloodsheet.model.ChartSource { xml, overlay: p.overlay_of(name, tree)? }) }
+        sheet.charts.push(bloodsheet.model.Chart {
+            part: name, drawing: part.name.clone(), place: i, placement: placements[i]
+            references: [bloodsheet.model.ChartReference { use: site.use, formula: site.formula.clone() } for site in sites]
+        })
+    }
+}
+
+/// The part with what is drawn over a chart.
+fn Package.overlay_of(p: Package, name: str, tree: Tree) -> Option<Vec<u8>> fails { BadWorkbook } {
+    let .Some(at) = tree.child(ROOT, "userShapes") else { return .None }
+    let .Some(id) = tree.any_attribute(at, "id") else { return .None }
+    let .Some(relation) = p.relations_if_fine(name).get_cloned(id) else { return .None }
+    if relation.is_external || !relation.is_kind("chartUserShapes") { return .None }
+    let .Some(place) = p.find(resolved(folder_of(name), relation.target)) else { return .None }
+    .Some(p.bytes(place)?)
+}
+
+/// The first chart anywhere in a place.
+fn Tree.chart_in(tree: Tree, at: u64) -> Option<u64> {
+    for i in at..tree.elements[at].past { if tree.is(i, CHART_NAMES, "chart") { return .Some(i) } }
+    .None
+}
+
+fn Tree.placement(tree: Tree, at: u64) -> Option<bloodsheet.model.Placement> {
+    match tree.elements[at].name {
+        "twoCellAnchor" => .Some(.Between { from: tree.corner(tree.child(at, "from")?)?, to: tree.corner(tree.child(at, "to")?)?, anchoring: anchoring_of(tree.attribute(at, "editAs") ?? "twoCell")? })
+        "oneCellAnchor" => {
+            let (width, height) = tree.pair(tree.child(at, "ext")?, "cx", "cy")?
+            .Some(.At { from: tree.corner(tree.child(at, "from")?)?, width, height })
+        }
+        _ => {
+            let (x, y) = tree.pair(tree.child(at, "pos")?, "x", "y")?
+            let (width, height) = tree.pair(tree.child(at, "ext")?, "cx", "cy")?
+            .Some(.Absolute { x, y, width, height })
+        }
+    }
+}
+
+fn anchoring_of(name: str) -> Option<bloodsheet.model.Anchoring> {
+    match name {
+        "twoCell" => .Some(.BothCells)
+        "oneCell" => .Some(.FirstCell)
+        "absolute" => .Some(.Nothing)
+        _ => .None
+    }
+}
+
+fn Tree.pair(tree: Tree, at: u64, first: str, second: str) -> Option<(i64, i64)> { .Some((whole_text(tree.attribute(at, first)?)?, whole_text(tree.attribute(at, second)?)?)) }
+
+fn whole_text(text: str) -> Option<i64> { .Some(std.text.parse_i64(text.trim()) ?? return .None) }
+
+fn Tree.corner(tree: Tree, at: u64) -> Option<bloodsheet.model.CornerCell> {
+    .Some(bloodsheet.model.CornerCell {
+        col: tree.line_number(at, "col", bloodsheet.model.MAX_COLS)?, col_offset: tree.offset(at, "colOff")?
+        row: tree.line_number(at, "row", bloodsheet.model.MAX_ROWS)?, row_offset: tree.offset(at, "rowOff")?
+    })
+}
+
+fn Tree.line_number(tree: Tree, at: u64, name: str, limit: u32) -> Option<u32> {
+    let number = whole_text(tree.text(tree.child(at, name)?))?
+    if number >= 0 && number < limit.to_i64() { .Some(number.to_u32()) } else { .None }
+}
+
+fn Tree.offset(tree: Tree, at: u64, name: str) -> Option<i64> { if tree.child(at, name) is .Some(own) { whole_text(tree.text(own)) } else { .Some(0) } }
+
+fn read_pictures(part: DrawingPart, mut sheet: bloodsheet.model.Sheet) {
+    let tree = part.tree
+    let places = part.places()
+    for i in 0..std.num.min(places.len(), MOST_PLACES) {
+        if sheet.pictures.len() >= MOST_PLACES { return }
+        let .Some(picture) = tree.child_from(places[i], DRAWING_NAMES, "pic") else { continue }
+        if tree.is_hidden(picture) { continue }
+        let .Some(fill) = tree.child(picture, "blipFill") else { continue }
+        let .Some(image) = tree.child(fill, "blip") else { continue }
+        let .Some(target) = part.target(tree.any_attribute(image, "embed"), "image") else { continue }
+        let .Some(placement) = tree.placement(places[i]) else { continue }
+        let crop = if tree.child(fill, "srcRect") is .Some(own) { tree.crop(own) } else { bloodsheet.model.PictureCrop {} }
+        sheet.pictures.push(bloodsheet.model.Picture { part: target, drawing: part.name.clone(), place: i, placement, crop })
+    }
+}
+
+fn Tree.child_from(tree: Tree, at: u64, space: str, name: str) -> Option<u64> {
+    for child in tree.children(at) { if tree.is(child, space, name) { return .Some(child) } }
+    .None
+}
+
+fn Tree.is_hidden(tree: Tree, picture: u64) -> bool {
+    let .Some(at) = tree.child_if(tree.child(picture, "nvPicPr"), "cNvPr") else { return false }
+    let hidden = tree.any_attribute(at, "hidden") ?? ""
+    hidden == "1" || hidden == "true"
+}
+
+fn Tree.crop(tree: Tree, at: u64) -> bloodsheet.model.PictureCrop {
+    bloodsheet.model.PictureCrop { left: tree.inset(at, "l"), top: tree.inset(at, "t"), right: tree.inset(at, "r"), bottom: tree.inset(at, "b") }
+}
+
+fn Tree.inset(tree: Tree, at: u64, name: str) -> i64 { if tree.any_attribute(at, name) is .Some(text) { whole_text(text) ?? 0 } else { 0 } }

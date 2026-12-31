@@ -1,0 +1,180 @@
+/// Draws the charts and pictures over the cells of a sheet.
+namespace bloodsheet.draw
+
+/// A chart in the window, for a viewer that wants to select or move it.
+struct ChartRegion {
+    id: str
+    label: str
+    is_placeholder: bool
+    rect: Rect
+    clip: Rect
+    can_move: bool
+    can_resize: bool
+}
+
+/// A picture that is still to be drawn.
+@derive(Copy)
+struct WaitingPicture {
+    index: u64
+    rect: Rect
+    crop: Crop
+    clip: Rect
+    is_drawn: bool = false
+}
+
+/// What is cut off each side of a picture, as parts of the whole.
+@derive(Copy)
+struct Crop {
+    left: f32
+    top: f32
+    right: f32
+    bottom: f32
+}
+
+const CROP_UNITS: f32 = 100_000.0
+
+fn part_cut(units: i64) -> f32 { units.to_f32() / CROP_UNITS }
+
+/// Room around a picture is part of its place but isn't drawn.
+fn crop_in(crop: bloodsheet.model.PictureCrop, frame: Rect) -> Option<(Crop, Rect)> {
+    let (left, top, right, bottom) = (part_cut(crop.left), part_cut(crop.top), part_cut(crop.right), part_cut(crop.bottom))
+    let kept = (1.0 - left - right, 1.0 - top - bottom)
+    let cut = Crop { left: std.f32.max(left, 0.0), top: std.f32.max(top, 0.0), right: std.f32.max(right, 0.0), bottom: std.f32.max(bottom, 0.0) }
+    let shown = (1.0 - cut.left - cut.right, 1.0 - cut.top - cut.bottom)
+    if !(kept.0 > 0.0 && kept.1 > 0.0 && shown.0 > 0.0 && shown.1 > 0.0) { return .None }
+    let rect = Rect {
+        x: frame.x + std.f32.max(-left, 0.0) * frame.w / kept.0, y: frame.y + std.f32.max(-top, 0.0) * frame.h / kept.1
+        w: frame.w * shown.0 / kept.0, h: frame.h * shown.1 / kept.1
+    }
+    if are_finite([rect.x, rect.y, rect.w, rect.h]) { .Some((cut, rect)) } else { .None }
+}
+
+fn Canvas.picture(mut c: Canvas, picture: WaitingPicture, part: str) {
+    c.start("image")
+    c.sides(picture.rect)
+    c.word("assetId", part)
+    let crop = picture.crop
+    if crop.left != 0.0 || crop.top != 0.0 || crop.right != 0.0 || crop.bottom != 0.0 {
+        c.json.key("crop")
+        c.json.open('{')
+        c.part_if("left", crop.left)
+        c.part_if("top", crop.top)
+        c.part_if("right", crop.right)
+        c.part_if("bottom", crop.bottom)
+        c.json.close('}')
+    }
+    c.rect("clip", picture.clip)
+    c.end()
+}
+
+fn Canvas.part_if(mut c: Canvas, name: str, value: f32) {
+    if value == 0.0 { return }
+    c.json.key(name)
+    c.json.small(value)
+}
+
+/// There was more to draw than fits in one window.
+@derive(Copy)
+pub struct TooManyStrokes {}
+
+/// Everything over the cells: each chart over the pictures that are below it in the file, then
+/// the rest of the pictures.
+fn Frame.drawings(mut f: Frame, book: bloodsheet.model.Workbook, viewport: bloodsheet.layout.Viewport, mut charts: ChartKeeper) fails { TooManyStrokes } {
+    let sheet = book.sheets[f.sheet]
+    if sheet.charts.len() == 0 && sheet.pictures.len() == 0 { return }
+    let freeze = Freeze { rows: f.rows.frozen, cols: f.cols.frozen }
+    let waiting = f.waiting_pictures(book, viewport, freeze)
+    let left = MOST_STROKES
+    for i in 0..sheet.charts.len() {
+        let chart = sheet.charts[i]
+        let .Some(own) = placed(chart.placement, f.grid, freeze) else { continue }
+        let .Some((place, clip)) = own.in_window(f.grid, viewport, freeze) else { continue }
+        let rect = place.rect()
+        if !are_finite([rect.x, rect.y, rect.w, rect.h]) { continue }
+        if left == 0 { fail TooManyStrokes {} }
+        for picture in mut waiting {
+            let below = sheet.pictures[picture.index]
+            if picture.is_drawn || below.drawing != chart.drawing || below.place >= chart.place { continue }
+            f.canvas.picture(picture, below.part)
+            picture.is_drawn = true
+        }
+        let (label, is_placeholder) = f.chart(charts.space_for(book, f.sheet, i), place, clip, mut left)?
+        f.regions.push(ChartRegion { id: chart.id(), label, is_placeholder, rect, clip, can_move: !(chart.placement is .Absolute { .. }), can_resize: chart.placement is .Between { .. } })
+    }
+    for picture in waiting { if !picture.is_drawn { f.canvas.picture(picture, sheet.pictures[picture.index].part) } }
+}
+
+fn Frame.waiting_pictures(f: Frame, book: bloodsheet.model.Workbook, viewport: bloodsheet.layout.Viewport, freeze: Freeze) -> Vec<WaitingPicture> {
+    let waiting: Vec<WaitingPicture> = []
+    let pictures = book.sheets[f.sheet].pictures.view_of()
+    for i in 0..pictures.len() {
+        let .Some(own) = placed(pictures[i].placement, f.grid, freeze) else { continue }
+        let .Some((place, clip)) = own.in_window(f.grid, viewport, freeze) else { continue }
+        if crop_in(pictures[i].crop, place.rect()) is .Some((crop, rect)) { waiting.push(WaitingPicture { index: i, rect, crop, clip }) }
+    }
+    waiting
+}
+
+const NOT_SHOWN: str = "not shown"
+
+/// Draws one chart, or a placeholder if it can't be. Returns it in words.
+fn Frame.chart(mut f: Frame, space: Option<bloodsheet.chart.ChartSpace>, place: Place, clip: Rect, mut left: u64) -> (str, bool) fails { TooManyStrokes } {
+    let .Some(known) = space else {
+        f.chart_placeholder(place.rect(), clip, mut left)?
+        return ("Chart, $NOT_SHOWN", true)
+    }
+    let label = known.label()
+    let mark = f.canvas.json.mark()
+    if known.can_be_drawn() {
+        let pen = Pen { canvas: std.mem.replace(mut f.canvas, Canvas {}), clip, left }
+        known.draw(mut pen, bloodsheet.chart.Share { x: place.x, y: place.y, w: place.w, h: place.h })
+        std.mem.swap(mut f.canvas, mut pen.canvas)
+        left = pen.left
+        if pen.failure is .None { return (label, false) }
+        if pen.failure == .Some(.TooMuch) { fail TooManyStrokes {} }
+        f.canvas.json.go_back(mark)
+    }
+    f.chart_placeholder(place.rect(), clip, mut left)?
+    ("$label, $NOT_SHOWN", true)
+}
+
+const PLACEHOLDER_COLOR: u32 = 0xf2f2f2
+const PLACEHOLDER_EDGE: u32 = 0xbfbfbf
+const PLACEHOLDER_LINE: f32 = 1.0
+
+/// An empty frame where a chart would be.
+fn Frame.chart_placeholder(mut f: Frame, rect: Rect, clip: Rect, mut left: u64) fails { TooManyStrokes } {
+    if rect.w <= 0.0 || rect.h <= 0.0 { return }
+    if left == 0 { fail TooManyStrokes {} }
+    left -= 1
+    f.canvas.fill_rect(rect, PLACEHOLDER_COLOR, .Some(clip))
+    if rect.w <= PLACEHOLDER_LINE || rect.h <= PLACEHOLDER_LINE { return }
+    let inset = PLACEHOLDER_LINE / 2.0
+    let start = (rect.x + inset, rect.y + inset)
+    let end = (rect.x + rect.w - inset, rect.y + rect.h - inset)
+    let corners: [(f32, f32); 5] = [start, (end.0, start.1), end, (start.0, end.1), start]
+    for i in 0..4 {
+        if left == 0 { fail TooManyStrokes {} }
+        left -= 1
+        f.canvas.line(corners[i], corners[i + 1], Stroke { width: PLACEHOLDER_LINE, color: PLACEHOLDER_EDGE, clip: .Some(clip) })
+    }
+}
+
+fn Frame.chart_regions(mut f: Frame) {
+    if f.regions.len() == 0 { return }
+    let regions = std.mem.replace(mut f.regions, [])
+    f.canvas.json.key("charts")
+    f.canvas.json.open('[')
+    for own in regions {
+        f.canvas.json.open('{')
+        f.canvas.word("id", own.id)
+        f.canvas.word("label", own.label)
+        f.canvas.mark_if("placeholder", own.is_placeholder)
+        f.canvas.rect("rect", own.rect)
+        f.canvas.rect("clip", own.clip)
+        f.canvas.json.key("movable"); f.canvas.json.flag(own.can_move)
+        f.canvas.json.key("resizable"); f.canvas.json.flag(own.can_resize)
+        f.canvas.json.close('}')
+    }
+    f.canvas.json.close(']')
+}

@@ -1,0 +1,280 @@
+/// The outlines of the shapes that have a name, as they are before anyone pulls at their handles.
+namespace bloodsheet.chart
+
+/// How far the handles of a curve stand out for it to look like a quarter of a circle.
+const ROUND_PULL: f64 = 0.5522847498307936
+const ROUND_CORNER: f64 = 0.16667
+const CONNECTOR_BEND: f64 = 0.5
+
+/// The outline of a shape in a room that is 1 wide and 1 high. `aspect` is how much wider than
+/// high the real room is. None for shapes that aren't known, or that need more than one outline.
+fn preset_outline(name: str, aspect: f64) -> Option<Vec<bloodsheet.draw.Step>> {
+    if number_after(name, "star") is .Some(count) { return star_shape(count) }
+    if number_after(name, "bentConnector") is .Some(count) { return .Some(bent_connector(count)) }
+    if number_after(name, "curvedConnector") is .Some(count) { return .Some(curved_connector(count)) }
+    if straight_outline(name, aspect) is .Some(steps) { return .Some(steps) }
+    if round_outline(name, aspect) is .Some(steps) { return .Some(steps) }
+    measured_outline(name, shape_frame(aspect, SIDE_UNITS))
+}
+
+/// The number that ends a name.
+fn number_after(name: str, start: str) -> Option<u64> { if name.starts_with(start) { .Some(std.text.parse_u64(name[start.len()..name.len()]) ?? return .None) } else { .None } }
+
+/// The shapes that only have corners.
+fn straight_outline(name: str, aspect: f64) -> Option<Vec<bloodsheet.draw.Step>> {
+    let (wide, high) = (sides_wide(aspect), sides_high(aspect))
+    let corners: Vec<(f64, f64)> = match name {
+        "rect" | "textBox" | "actionButtonBlank" | "flowChartProcess" | "flowChartAlternateProcess" | "flowChartPredefinedProcess" | "flowChartInternalStorage" | "flowChartPreparation" | "flowChartMagneticTape" | "flowChartMagneticDisk" | "flowChartMagneticDrum" | "flowChartDisplay" => [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+        "triangle" | "isosTriangle" => [(0.5, 0.0), (1.0, 1.0), (0.0, 1.0)]
+        "rtTriangle" => [(0.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+        "diamond" | "flowChartDecision" => [(0.5, 0.0), (1.0, 0.5), (0.5, 1.0), (0.0, 0.5)]
+        "parallelogram" => leaning(0.25 / wide)
+        "flowChartInputOutput" | "flowChartManualInput" => leaning(0.25)
+        "flowChartManualOperation" => [(0.0, 0.0), (1.0, 0.0), (0.8, 1.0), (0.2, 1.0)]
+        "trapezoid" => [(0.25 / wide, 0.0), (1.0 - 0.25 / wide, 0.0), (1.0, 1.0), (0.0, 1.0)]
+        "plus" => cross(0.25 / wide, 0.25 / high)
+        "octagon" => cut_corners(0.29289 / wide, 0.29289 / high)
+        "hexagon" => six_corners(0.25 / wide)
+        "pentagon" | "flowChartOffpageConnector" => even_corners(5)
+        "heptagon" => even_corners(7)
+        "decagon" => even_corners(10)
+        "dodecagon" => even_corners(12)
+        "rightArrow" => arrow_corners(0.5 / wide)
+        "leftArrow" => [(1.0 - x, y) for (x, y) in arrow_corners(0.5 / wide)]
+        "upArrow" => [(y, 1.0 - x) for (x, y) in arrow_corners(0.5 / high)]
+        "downArrow" => [(y, x) for (x, y) in arrow_corners(0.5 / high)]
+        "leftRightArrow" => double_arrow()
+        "upDownArrow" => [(1.0 - y, x) for (x, y) in double_arrow()]
+        "chevron" => [(0.0, 0.0), (1.0 - 0.5 / wide, 0.0), (1.0, 0.5), (1.0 - 0.5 / wide, 1.0), (0.0, 1.0), (0.5 / wide, 0.5)]
+        "homePlate" => [(0.0, 0.0), (1.0 - 0.5 / wide, 0.0), (1.0, 0.5), (1.0 - 0.5 / wide, 1.0), (0.0, 1.0)]
+        "corner" => [(0.0, 0.0), (0.5 / wide, 0.0), (0.5 / wide, 1.0 - 0.5 / high), (1.0, 1.0 - 0.5 / high), (1.0, 1.0), (0.0, 1.0)]
+        "mathMultiply" => multiply_corners(wide, high)
+        "line" | "straightConnector1" => return .Some([.Move { x: 0.0, y: 0.0 }, .Line { x: 1.0, y: 1.0 }])
+        "lineInv" => return .Some([.Move { x: 0.0, y: 1.0 }, .Line { x: 1.0, y: 0.0 }])
+        _ => return .None
+    }
+    .Some(outline_of(corners))
+}
+
+/// The shapes that have something round.
+fn round_outline(name: str, aspect: f64) -> Option<Vec<bloodsheet.draw.Step>> {
+    let frame = shape_frame(aspect, 1.0)
+    let steps = match name {
+        "ellipse" | "flowChartConnector" => full_ellipse()
+        "roundRect" => rounded_rect(aspect, ROUND_CORNER)
+        "flowChartTerminator" => rounded_rect(aspect, 0.5)
+        "donut" => donut_shape(frame)
+        "noSmoking" => no_smoking_shape(frame)
+        "foldedCorner" => folded_corner_shape(frame)
+        "bentArrow" => bent_arrow_shape(frame)
+        "ribbon" => ribbon_shape(frame)
+        "ellipseRibbon" => ellipse_ribbon_shape(frame)
+        "cloudCallout" => cloud_callout_shape(frame)
+        "wedgeEllipseCallout" => wedge_ellipse_callout_shape(frame)
+        "wedgeRoundRectCallout" => wedge_round_rect_callout_shape(frame)
+        _ => return .None
+    }
+    .Some(steps)
+}
+
+/// The shapes whose measures count in parts of the shorter side.
+fn measured_outline(name: str, frame: ShapeFrame) -> Option<Vec<bloodsheet.draw.Step>> {
+    let steps = match name {
+        "circularArrow" => circular_arrow_shape(frame)
+        "leftCircularArrow" => left_circular_arrow_shape(frame)
+        "leftRightCircularArrow" => left_right_circular_arrow_shape(frame)
+        "bentUpArrow" => bent_up_arrow_shape(frame)
+        "blockArc" => block_arc_shape(frame)
+        "chord" => chord_shape(frame)
+        "cornerTabs" => corner_tabs_shape(frame)
+        "diagStripe" => diag_stripe_shape(frame)
+        "doubleWave" => double_wave_shape(frame)
+        "downArrowCallout" => down_arrow_callout_shape(frame)
+        "flowChartCollate" => flow_chart_collate_shape()
+        "flowChartDelay" => flow_chart_delay_shape(frame)
+        "flowChartDocument" => flow_chart_document_shape()
+        "flowChartExtract" => flow_chart_extract_shape()
+        "flowChartMerge" => flow_chart_merge_shape()
+        "flowChartOnlineStorage" => flow_chart_online_storage_shape()
+        "flowChartPunchedCard" => flow_chart_punched_card_shape()
+        "flowChartPunchedTape" => flow_chart_punched_tape_shape()
+        "frame" => frame_shape(frame)
+        "funnel" => funnel_shape(frame)
+        "gear6" => gear_shape(frame, 6, part(0.15), part(0.03526))
+        "gear9" => gear_shape(frame, 9, part(0.1), part(0.01763))
+        "halfFrame" => half_frame_shape(frame)
+        "heart" => heart_shape(frame)
+        "irregularSeal1" => irregular_seal1_shape()
+        "irregularSeal2" => irregular_seal2_shape()
+        "leftArrowCallout" => left_arrow_callout_shape(frame)
+        "leftRightArrowCallout" => left_right_arrow_callout_shape(frame)
+        "leftRightUpArrow" => left_right_up_arrow_shape(frame)
+        "leftUpArrow" => left_up_arrow_shape(frame)
+        "lightningBolt" => lightning_bolt_shape()
+        "mathDivide" => math_divide_shape(frame)
+        "mathEqual" => math_equal_shape(frame)
+        "mathMinus" => math_minus_shape(frame)
+        "mathNotEqual" => math_not_equal_shape(frame)
+        "mathPlus" => math_plus_shape(frame)
+        "moon" => moon_shape(frame)
+        "nonIsoscelesTrapezoid" => non_isosceles_trapezoid_shape(frame)
+        "notchedRightArrow" => notched_right_arrow_shape(frame)
+        "pie" => pie_shape(frame)
+        "pieWedge" => pie_wedge_shape(frame)
+        "plaque" => plaque_shape(frame)
+        "plaqueTabs" => plaque_tabs_shape(frame)
+        "quadArrow" => quad_arrow_shape(frame)
+        "quadArrowCallout" => quad_arrow_callout_shape(frame)
+        "rightArrowCallout" => right_arrow_callout_shape(frame)
+        "round1Rect" => round1_rect_shape(frame)
+        "round2DiagRect" => round2_diag_rect_shape(frame)
+        "round2SameRect" => round2_same_rect_shape(frame)
+        "snip1Rect" => snip1_rect_shape(frame)
+        "snip2DiagRect" => snip2_diag_rect_shape(frame)
+        "snip2SameRect" => snip2_same_rect_shape(frame)
+        "snipRoundRect" => snip_round_rect_shape(frame)
+        "squareTabs" => square_tabs_shape(frame)
+        "stripedRightArrow" => striped_right_arrow_shape(frame)
+        "sun" => sun_shape(frame)
+        "swooshArrow" => swoosh_arrow_shape(frame)
+        "teardrop" => teardrop_shape(frame)
+        "upArrowCallout" => up_arrow_callout_shape(frame)
+        "upDownArrowCallout" => up_down_arrow_callout_shape(frame)
+        "uturnArrow" => uturn_arrow_shape(frame)
+        "wave" => wave_shape(frame)
+        "wedgeRectCallout" => wedge_rect_callout_shape(frame)
+        _ => return .None
+    }
+    .Some(steps)
+}
+
+fn leaning(offset: f64) -> Vec<(f64, f64)> { [(offset, 0.0), (1.0, 0.0), (1.0 - offset, 1.0), (0.0, 1.0)] }
+
+fn cross(x: f64, y: f64) -> Vec<(f64, f64)> {
+    [
+        (0.0, y), (x, y), (x, 0.0), (1.0 - x, 0.0), (1.0 - x, y), (1.0, y),
+        (1.0, 1.0 - y), (1.0 - x, 1.0 - y), (1.0 - x, 1.0), (x, 1.0), (x, 1.0 - y), (0.0, 1.0 - y),
+    ]
+}
+
+fn cut_corners(x: f64, y: f64) -> Vec<(f64, f64)> { [(x, 0.0), (1.0 - x, 0.0), (1.0, y), (1.0, 1.0 - y), (1.0 - x, 1.0), (x, 1.0), (0.0, 1.0 - y), (0.0, y)] }
+
+const SIXTH_CIRCLE: f64 = 1.0471975511965976
+const SIX_CORNERS_HEIGHT: f64 = 1.1547
+
+fn six_corners(x: f64) -> Vec<(f64, f64)> {
+    let rise = 0.5 * SIX_CORNERS_HEIGHT * bloodsheet.maths.sin(SIXTH_CIRCLE)
+    [(x, 0.5 - rise), (1.0 - x, 0.5 - rise), (1.0, 0.5), (1.0 - x, 0.5 + rise), (x, 0.5 + rise), (0.0, 0.5)]
+}
+
+fn even_corners(count: u64) -> Vec<(f64, f64)> { [around((0.5, 0.5), 0.5, -QUARTER_CIRCLE + CIRCLE * i.to_f64() / count.to_f64()) for i in 0..count] }
+
+/// An arrow to the right whose head is as long as `head`.
+fn arrow_corners(head: f64) -> Vec<(f64, f64)> { [(0.0, 0.25), (1.0 - head, 0.25), (1.0 - head, 0.0), (1.0, 0.5), (1.0 - head, 1.0), (1.0 - head, 0.75), (0.0, 0.75)] }
+
+fn double_arrow() -> Vec<(f64, f64)> { [(0.0, 0.5), (0.25, 0.0), (0.25, 0.25), (0.75, 0.25), (0.75, 0.0), (1.0, 0.5), (0.75, 1.0), (0.75, 0.75), (0.25, 0.75), (0.25, 1.0)] }
+
+/// How much of the way from the middle to the corners the arms of the multiplication sign leave out.
+const MULTIPLY_REST: f64 = 0.51965
+const MULTIPLY_WIDTH: f64 = 0.2352
+
+fn multiply_corners(w: f64, h: f64) -> Vec<(f64, f64)> {
+    let angle = bloodsheet.maths.atan2(h, w)
+    let (sin, cos, slope) = (bloodsheet.maths.sin(angle), bloodsheet.maths.cos(angle), bloodsheet.maths.tan(angle))
+    let arm = bloodsheet.maths.hypot(w, h) * (1.0 - MULTIPLY_REST)
+    let (end_x, end_y) = (cos * arm / 2.0, sin * arm / 2.0)
+    let (dx, dy) = (sin * MULTIPLY_WIDTH / 2.0, cos * MULTIPLY_WIDTH / 2.0)
+    let low = (end_x - dx, end_y + dy)
+    let high = (end_x + dx, end_y - dy)
+    let notch = (w / 2.0 - high.0) * slope + high.1
+    let reach = (h / 2.0 - low.1) / slope
+    let corners = [
+        low, high, (w / 2.0, notch), (w - high.0, high.1), (w - low.0, low.1), (w - low.0 - reach, h / 2.0),
+        (w - low.0, h - low.1), (w - high.0, h - high.1), (w / 2.0, h - notch), (high.0, h - high.1), (low.0, h - low.1), (low.0 + reach, h / 2.0),
+    ]
+    [(x / w, y / h) for (x, y) in corners]
+}
+
+/// How deep stars with that many points are cut, and how much wider and higher they are drawn so
+/// that their points touch the sides.
+fn star_look(points: u64) -> Option<(f64, f64, f64)> {
+    match points {
+        4 => .Some((0.125, 1.0, 1.0))
+        5 => .Some((0.19098, 1.05146, 1.10557))
+        6 => .Some((0.28868, 1.1547, 1.0))
+        7 => .Some((0.34601, 1.02572, 1.0521))
+        10 => .Some((0.42533, 1.05146, 1.0))
+        8 | 12 | 16 | 24 | 32 => .Some((0.375, 1.0, 1.0))
+        _ => .None
+    }
+}
+
+fn star_shape(points: u64) -> Option<Vec<bloodsheet.draw.Step>> {
+    let (inside, wider, higher) = star_look(points)?
+    let (across, down) = (0.5 * wider, 0.5 * higher)
+    let corners: Vec<(f64, f64)> = []
+    for i in 0..points * 2 {
+        let angle = -QUARTER_CIRCLE + HALF_CIRCLE * i.to_f64() / points.to_f64()
+        let reach = if i % 2 == 0 { 1.0 } else { inside * 2.0 }
+        corners.push((0.5 + bloodsheet.maths.cos(angle) * across * reach, down + bloodsheet.maths.sin(angle) * down * reach))
+    }
+    .Some(outline_of(corners))
+}
+
+/// A line with corners from one end to the other, in as many pieces.
+fn bent_connector(pieces: u64) -> Vec<bloodsheet.draw.Step> {
+    if pieces <= 2 { return [.Move { x: 0.0, y: 0.0 }, .Line { x: CONNECTOR_BEND, y: 0.0 }, .Line { x: CONNECTOR_BEND, y: 1.0 }, .Line { x: 1.0, y: 1.0 }] }
+    let steps: Vec<bloodsheet.draw.Step> = [.Move { x: 0.0, y: 0.0 }]
+    for i in 1..pieces {
+        let share = i.to_f64() / pieces.to_f64()
+        let before = (i - 1).to_f64() / pieces.to_f64()
+        let (x, y) = if i == 1 { (CONNECTOR_BEND, before) } else if i % 2 == 1 { (share, before) } else { (before, share) }
+        steps.push(.Line { x, y })
+    }
+    steps.push(.Line { x: 1.0, y: 1.0 })
+    steps
+}
+
+fn curved_connector(pieces: u64) -> Vec<bloodsheet.draw.Step> {
+    let curves = std.num.max(pieces, 2) - 1
+    let steps: Vec<bloodsheet.draw.Step> = [.Move { x: 0.0, y: 0.0 }]
+    for i in 0..curves {
+        let from = i.to_f64() / curves.to_f64()
+        let to = (i + 1).to_f64() / curves.to_f64()
+        let half = from + (to - from) * 0.5
+        steps.push(.LongCurve { from_x: half, from_y: from, to_x: half, to_y: to, x: to, y: to })
+    }
+    steps
+}
+
+fn full_ellipse() -> Vec<bloodsheet.draw.Step> {
+    let near = 0.5 - ROUND_PULL / 2.0
+    let far = 0.5 + ROUND_PULL / 2.0
+    [
+        .Move { x: 1.0, y: 0.5 },
+        .LongCurve { from_x: 1.0, from_y: far, to_x: far, to_y: 1.0, x: 0.5, y: 1.0 },
+        .LongCurve { from_x: near, from_y: 1.0, to_x: 0.0, to_y: far, x: 0.0, y: 0.5 },
+        .LongCurve { from_x: 0.0, from_y: near, to_x: near, to_y: 0.0, x: 0.5, y: 0.0 },
+        .LongCurve { from_x: far, from_y: 0.0, to_x: 1.0, to_y: near, x: 1.0, y: 0.5 },
+        .Close,
+    ]
+}
+
+/// A rectangle whose corners are round over `share` of its shorter side.
+fn rounded_rect(aspect: f64, share: f64) -> Vec<bloodsheet.draw.Step> {
+    let x = share / sides_wide(aspect)
+    let y = share / sides_high(aspect)
+    let rest = 1.0 - ROUND_PULL
+    [
+        .Move { x, y: 0.0 },
+        .Line { x: 1.0 - x, y: 0.0 },
+        .LongCurve { from_x: 1.0 - x + x * ROUND_PULL, from_y: 0.0, to_x: 1.0, to_y: y * rest, x: 1.0, y },
+        .Line { x: 1.0, y: 1.0 - y },
+        .LongCurve { from_x: 1.0, from_y: 1.0 - y + y * ROUND_PULL, to_x: 1.0 - x + x * ROUND_PULL, to_y: 1.0, x: 1.0 - x, y: 1.0 },
+        .Line { x, y: 1.0 },
+        .LongCurve { from_x: x * rest, from_y: 1.0, to_x: 0.0, to_y: 1.0 - y + y * ROUND_PULL, x: 0.0, y: 1.0 - y },
+        .Line { x: 0.0, y },
+        .LongCurve { from_x: 0.0, from_y: y * rest, to_x: x * rest, to_y: 0.0, x, y: 0.0 },
+        .Close,
+    ]
+}

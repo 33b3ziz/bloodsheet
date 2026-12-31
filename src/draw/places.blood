@@ -1,0 +1,60 @@
+/// Where charts and pictures are in the window.
+namespace bloodsheet.draw
+
+const EMU_IN_POINT: f64 = 12_700.0
+const PIXELS_IN_POINT: f64 = 1.3333333333333333
+
+pub fn emu_to_pixels(emu: i64) -> f64 { emu.to_f64() / EMU_IN_POINT * PIXELS_IN_POINT }
+
+/// Where something is on the sheet, and whether it is in the frozen rows or columns.
+@derive(Copy)
+pub struct Placed {
+    pub place: Place
+    pub is_frozen_x: bool
+    pub is_frozen_y: bool
+}
+
+/// What a place needs to know about its sheet.
+@derive(Copy)
+pub struct Freeze {
+    pub rows: u32
+    pub cols: u32
+}
+
+fn corner_of(cell: bloodsheet.model.CornerCell, grid: bloodsheet.layout.Grid) -> Option<(f64, f64)> {
+    if cell.col >= bloodsheet.model.MAX_COLS || cell.row >= bloodsheet.model.MAX_ROWS || cell.col_offset < 0 || cell.row_offset < 0 { return .None }
+    .Some((grid.cols.start(cell.col).to_f64() + emu_to_pixels(cell.col_offset), grid.rows.start(cell.row).to_f64() + emu_to_pixels(cell.row_offset)))
+}
+
+/// Where a drawing is on its sheet, if it makes sense and is on it.
+pub fn placed(placement: bloodsheet.model.Placement, grid: bloodsheet.layout.Grid, freeze: Freeze) -> Option<Placed> {
+    let result = match placement {
+        .Between { from, to, .. } => {
+            let start = corner_of(from, grid)?
+            let end = corner_of(to, grid)?
+            Placed { place: Place { x: start.0, y: start.1, w: end.0 - start.0, h: end.1 - start.1 }, is_frozen_x: from.col < freeze.cols, is_frozen_y: from.row < freeze.rows }
+        }
+        .At { from, width, height } => {
+            let start = corner_of(from, grid)?
+            Placed { place: Place { x: start.0, y: start.1, w: emu_to_pixels(width), h: emu_to_pixels(height) }, is_frozen_x: from.col < freeze.cols, is_frozen_y: from.row < freeze.rows }
+        }
+        .Absolute { x, y, width, height } => Placed { place: Place { x: emu_to_pixels(x), y: emu_to_pixels(y), w: emu_to_pixels(width), h: emu_to_pixels(height) }, is_frozen_x: false, is_frozen_y: false }
+    }
+    let place = result.place
+    if !(place.x >= 0.0 && place.y >= 0.0 && place.w > 0.0 && place.h > 0.0) { return .None }
+    let is_on_sheet = place.x + place.w <= grid.cols.start(bloodsheet.model.MAX_COLS).to_f64() && place.y + place.h <= grid.rows.start(bloodsheet.model.MAX_ROWS).to_f64()
+    if is_on_sheet { .Some(result) } else { .None }
+}
+
+/// Where it is in the window, and the part of it that shows.
+fn Placed.in_window(own: Placed, grid: bloodsheet.layout.Grid, viewport: bloodsheet.layout.Viewport, freeze: Freeze) -> Option<(Place, Rect)> {
+    let edge_x = grid.cols.start(std.num.min(freeze.cols, bloodsheet.model.MAX_COLS)).to_f64()
+    let edge_y = grid.rows.start(std.num.min(freeze.rows, bloodsheet.model.MAX_ROWS)).to_f64()
+    let place = own.place
+    if !own.is_frozen_x { place.x -= viewport.x.to_f64() }
+    if !own.is_frozen_y { place.y -= viewport.y.to_f64() }
+    let (left, right): (f64, f64) = if own.is_frozen_x { (0.0, std.f64.min(edge_x, viewport.width.to_f64())) } else { (edge_x, viewport.width.to_f64()) }
+    let (top, bottom): (f64, f64) = if own.is_frozen_y { (0.0, std.f64.min(edge_y, viewport.height.to_f64())) } else { (edge_y, viewport.height.to_f64()) }
+    let shown = place.shared(Place { x: left, y: top, w: right - left, h: bottom - top })?
+    .Some((place, shown.rect()))
+}

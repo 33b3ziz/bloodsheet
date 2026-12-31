@@ -1,0 +1,239 @@
+/// Reads the series of a chart and the values it remembers.
+namespace bloodsheet.chart
+
+fn ChartReader.all_series(mut r: ChartReader, plot: u64, mut labels: Vec<Option<LabelSet>>) -> Vec<Series> {
+    let found: Vec<Series> = []
+    let colors_points = r.colors_points(plot)
+    let elements = r.tree.children_named(plot, "ser")
+    let count = std.num.min(elements.len(), r.series_left)
+    for i in 0..count {
+        found.push(r.series(elements[i], i, colors_points))
+        labels.push(r.label_set(r.tree.child(elements[i], "dLbls")))
+    }
+    r.series_left -= count
+    for i in count..elements.len() { r.omit(elements[i]) }
+    found
+}
+
+fn ChartReader.series(mut r: ChartReader, at: u64, index: u64, colors_points: bool) -> Series {
+    let x = r.tree.child(at, "xVal")
+    let category = r.tree.child(at, "cat")
+    let value = r.values_element(at)
+    let fill = r.own_fill(at)
+    let points = r.points(at, index, fill, colors_points && fill is .None)
+    r.is_cut = false
+    let categories: Vec<str> = []
+    let x_values: Vec<f64> = []
+    if category is .None && x is .Some(_) {
+        let (texts, numbers) = r.numbers_with_texts(x)
+        categories = texts
+        x_values = numbers
+    } else { categories = r.texts(category) }
+    let values = r.numbers(value)
+    if category is .Some(_) { x_values = r.numbers(x) }
+    let bubble_sizes = r.numbers(r.tree.child(at, "bubbleSize"))
+    if r.is_cut { r.omitted_points += r.omitted_in(at, [categories.len(), values.len(), x_values.len(), bubble_sizes.len()]) }
+    let marker = r.tree.child(at, "marker")
+    Series {
+        name: r.rich_text(r.tree.child(at, "tx")), categories, values, x_values, bubble_sizes, points
+        ink: fill ?? series_ink(index)
+        marker: if marker is .Some(own) { marker_named(r.setting(own, "symbol") ?? "") } else { .Automatic }
+        marker_size: if marker is .Some(own) { r.number_setting(own, "size") } else { .None }
+        line: r.line(r.tree.child(at, "spPr"))
+        value_format: r.cached_format(value)
+    }
+}
+
+fn ChartReader.values_element(r: ChartReader, series: u64) -> Option<u64> {
+    let own = r.tree.child(series, "val")
+    if own is .None { r.tree.child(series, "yVal") } else { own }
+}
+
+fn marker_named(name: str) -> Marker {
+    match name {
+        "none" => .Nothing
+        "circle" => .Circle
+        "dash" => .Dash
+        "diamond" => .Diamond
+        "dot" => .Dot
+        "plus" => .Plus
+        "square" => .Square
+        "star" => .Star
+        "triangle" => .Triangle
+        "x" => .Cross
+        _ => .Automatic
+    }
+}
+
+fn ChartReader.points(mut r: ChartReader, at: u64, index: u64, fill: Option<Ink>, colors_points: bool) -> Vec<Point> {
+    let found: Vec<Point> = []
+    for point in r.taken(r.tree.children_named(at, "dPt")) {
+        let place: Option<u64> = .None
+        if r.tree.child(point, "idx") is .Some(own) { place = .Some(index_of(r.value_of(own)) ?? continue) }
+        let own_index = if colors_points { place ?? index } else { index }
+        found.push(Point { index: place, explosion: r.number_setting(point, "explosion"), ink: .Some(r.own_fill(point) ?? fill ?? series_ink(own_index)) })
+    }
+    found
+}
+
+/// As many of `elements` as may still be read.
+fn ChartReader.taken(mut r: ChartReader, move elements: Vec<u64>) -> Vec<u64> {
+    let room = std.num.min(MOST_POINTS, r.points_left)
+    if elements.len() > room {
+        elements.truncate(room)
+        r.is_cut = true
+    }
+    r.points_left -= elements.len()
+    elements
+}
+
+/// The element with the texts of a reference.
+fn ChartReader.text_cache(r: ChartReader, at: u64) -> Option<u64> {
+    for name in ["strCache", "multiLvlStrCache", "numCache", "strLit", "numLit"] { if r.tree.first_deep(at, name) is .Some(own) { return .Some(own) } }
+    .None
+}
+
+fn ChartReader.number_cache(r: ChartReader, at: Option<u64>) -> Option<u64> {
+    let own = r.tree.first_deep(at?, "numCache")
+    if own is .None { r.tree.first_deep(at?, "numLit") } else { own }
+}
+
+fn ChartReader.cached_format(r: ChartReader, at: Option<u64>) -> Option<str> { unless_empty(bloodsheet.read.without_x_escapes(r.tree.text(r.tree.child(r.number_cache(at)?, "formatCode")?))) }
+
+/// The element with the points. Of several levels of texts, the first one counts.
+fn ChartReader.points_of(r: ChartReader, cache: u64) -> Vec<u64> {
+    if r.tree.elements[cache].name == "multiLvlStrCache" && r.tree.child(cache, "lvl") is .Some(level) && r.tree.child(level, "pt") is .Some(_) { return r.tree.children_named(level, "pt") }
+    r.tree.children_named(cache, "pt")
+}
+
+/// Where a point goes. Those that don't say follow each other.
+fn ChartReader.place_of(r: ChartReader, point: u64, next: u64) -> u64 {
+    let .Some(text) = r.tree.attribute(point, "idx") else { return next }
+    std.text.parse_u64(text.trim()) ?? next
+}
+
+fn ChartReader.declared(r: ChartReader, cache: u64) -> Option<u64> { index_of(r.setting(cache, "ptCount")) }
+
+/// How many values there are room for, given where the known ones go.
+fn ChartReader.length_for(mut r: ChartReader, cache: u64, places: Vec<u64>) -> u64 {
+    let declared = r.declared(cache)
+    let last: Option<u64> = .None
+    for place in places {
+        if declared is .Some(count) && place >= count { continue }
+        if last is .Some(own) && own >= place { continue }
+        last = .Some(place)
+    }
+    let .Some(own) = last else { return 0 }
+    if own >= MOST_POINTS { r.is_cut = true }
+    let length = std.num.min(std.num.min(own, MOST_POINTS) + 1, std.num.min(places.len() + std.num.min(r.points_left, MOST_POINTS), MOST_POINTS))
+    if length <= own { r.is_cut = true }
+    if length > places.len() { r.points_left -= std.num.min(length - places.len(), r.points_left) }
+    length
+}
+
+fn ChartReader.texts(mut r: ChartReader, at: Option<u64>) -> Vec<str> {
+    let .Some(own) = at else { return [] }
+    let .Some(cache) = r.text_cache(own) else { return [] }
+    let texts: Vec<str> = []
+    let places: Vec<u64> = []
+    let next: u64 = 0
+    for point in r.taken(r.points_of(cache)) {
+        let place = r.place_of(point, next)
+        next = place + 1
+        places.push(place)
+        texts.push(r.point_text(point))
+    }
+    let length = r.length_for(cache, places)
+    let placed: Vec<str> = std.Vec.filled(length, "")
+    for i in 0..places.len() { if places[i] < length { placed[places[i]] = texts[i].clone() } }
+    placed
+}
+
+fn ChartReader.point_text(r: ChartReader, point: u64) -> str { if r.tree.child(point, "v") is .Some(value) { r.plain_text(value) } else { "" } }
+
+fn ChartReader.numbers(mut r: ChartReader, at: Option<u64>) -> Vec<f64> {
+    let .Some(cache) = r.number_cache(at) else { return [] }
+    let numbers: Vec<f64> = []
+    let places: Vec<u64> = []
+    let next: u64 = 0
+    for point in r.taken(r.tree.children_named(cache, "pt")) {
+        let number = chart_number(r.point_text(point)) ?? continue
+        let place = r.place_of(point, next)
+        next = place + 1
+        places.push(place)
+        numbers.push(number)
+    }
+    placed_numbers(numbers, places, r.length_for(cache, places))
+}
+
+fn placed_numbers(numbers: Vec<f64>, places: Vec<u64>, length: u64) -> Vec<f64> {
+    let placed: Vec<f64> = std.Vec.filled(length, std.f64.NAN)
+    for i in 0..places.len() { if places[i] < length { placed[places[i]] = numbers[i] } }
+    placed
+}
+
+/// Numbers that are also used as names.
+fn ChartReader.numbers_with_texts(mut r: ChartReader, at: Option<u64>) -> (Vec<str>, Vec<f64>) {
+    let .Some(cache) = r.number_cache(at) else { return ([], []) }
+    let texts: Vec<str> = []
+    let numbers: Vec<f64> = []
+    let places: Vec<u64> = []
+    let next: u64 = 0
+    for point in r.taken(r.tree.children_named(cache, "pt")) {
+        let place = r.place_of(point, next)
+        next = place + 1
+        places.push(place)
+        let text = r.point_text(point)
+        numbers.push(chart_number(text) ?? std.f64.NAN)
+        texts.push(text)
+    }
+    let length = r.length_for(cache, places)
+    let placed: Vec<str> = std.Vec.filled(length, "")
+    for i in 0..places.len() { if places[i] < length { placed[places[i]] = texts[i].clone() } }
+    (placed, placed_numbers(numbers, places, length))
+}
+
+const ENDLESS: u64 = 0xffff_ffff_ffff_ffff
+
+/// Counts a series that isn't read.
+fn ChartReader.omit(mut r: ChartReader, series: u64) {
+    r.omitted_series += 1
+    r.omitted_points += r.omitted_in(series, [0, 0, 0, 0])
+}
+
+/// How many points of a series are left out when so many of each kind are `kept`.
+fn ChartReader.omitted_in(r: ChartReader, series: u64, kept: [u64; 4]) -> u64 {
+    let sources: [Option<u64>; 4] = [r.tree.child(series, "cat"), r.values_element(series), r.tree.child(series, "xVal"), r.tree.child(series, "bubbleSize")]
+    let lists: Vec<Vec<u64>> = []
+    for i in 0..sources.len() {
+        let .Some(source) = sources[i] else { continue }
+        let .Some(cache) = r.text_cache(source) else { continue }
+        let declared = r.declared(cache) ?? ENDLESS
+        let next: u64 = 0
+        let places: Vec<u64> = []
+        for point in r.points_of(cache) {
+            let place = r.place_of(point, next)
+            next = place + 1
+            if place >= kept[i] && place < declared { places.push(place) }
+        }
+        lists.push(places)
+    }
+    distinct_steps(lists)
+}
+
+/// How many steps it takes to walk through all lists together.
+fn distinct_steps(lists: Vec<Vec<u64>>) -> u64 {
+    let at: Vec<u64> = std.Vec.filled(lists.len(), 0)
+    let count: u64 = 0
+    loop {
+        let least: Option<u64> = .None
+        for i in 0..lists.len() {
+            if at[i] == lists[i].len() { continue }
+            let own = lists[i][at[i]]
+            if least is .None || own < (least ?? own) { least = .Some(own) }
+        }
+        let .Some(place) = least else { return count }
+        for i in 0..lists.len() { while at[i] < lists[i].len() && lists[i][at[i]] == place { at[i] += 1 } }
+        count += 1
+    }
+}
