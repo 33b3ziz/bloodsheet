@@ -1,0 +1,198 @@
+/// Works out formulas one after the other, and those that depend on each other together.
+///
+/// A cell whose formula calls a function nobody knows keeps the value it came with, and so does
+/// everything that depends on it.
+namespace bloodsheet.calc
+
+struct Pass {
+    /// Unknown functions that formulas depend on through others which kept their values.
+    inherited: std.Map<u32, Vec<str>> = std.Map.new()
+    /// The same through others that got a value all the same.
+    answered: std.Map<u32, Vec<str>> = std.Map.new()
+    /// Formulas to do over because they depend on more than was known.
+    again: Vec<u32> = []
+}
+
+fn note_in(mut names: std.Map<u32, Vec<str>>, formula: u32, more: Vec<str>) {
+    let all = names.get_cloned(formula) ?? []
+    for name in more { add_name(mut all, name.clone()) }
+    let _ = names.put(formula, all)
+}
+
+/// Works out a formula, and before it all those it turns out to need.
+fn Calc.settle(mut c: Calc, mut pass: Pass, network: Network, start: u32) {
+    let chain: Vec<u32> = [start]
+    c.cells[start.to_u64()].progress = .Running
+    while chain.len() > 0 {
+        let formula = chain[chain.len() - 1]
+        let worked = c.worked_out(formula)
+        let .Some(needed) = c.waits_for else {
+            c.write(mut pass, network, formula, worked, false)
+            c.finish(formula)
+            chain.truncate(chain.len() - 1)
+            continue
+        }
+        for name in worked.gap ?? [] { add_name(mut c.cells[formula.to_u64()].missing, name.clone()) }
+        if c.cells[needed.to_u64()].progress == .Waiting {
+            c.cells[needed.to_u64()].progress = .Running
+            chain.push(needed)
+            continue
+        }
+        let at = chain.len() - 1
+        while chain[at] != needed { at -= 1 }
+        c.close_circle(mut pass, network, chain[at..])
+        chain.truncate(at)
+    }
+}
+
+/// Works out formulas that depend on each other. Often enough only some of them really do.
+fn Calc.settle_circle(mut c: Calc, mut pass: Pass, network: Network, members: Vec<u32>) {
+    c.groups += 1
+    c.group = c.groups
+    for member in members { c.cells[member.to_u64()].group = c.group }
+    for member in members { if c.cells[member.to_u64()].progress != .Done { c.settle(mut pass, network, member) } }
+    c.group = NO_GROUP
+}
+
+fn Calc.finish(mut c: Calc, formula: u32) {
+    c.cells[formula.to_u64()].progress = .Done
+    c.close(formula)
+}
+
+/// Gives a value to formulas that wait for each other.
+fn Calc.close_circle(mut c: Calc, mut pass: Pass, network: Network, circle: [u32]) {
+    let missing: Vec<str> = []
+    for formula in circle {
+        for name in c.cells[formula.to_u64()].missing { add_name(mut missing, name.clone()) }
+        if c.cells[formula.to_u64()].root is .Some(root) { c.add_unknown(mut missing, root) }
+        for name in pass.inherited.get_cloned(formula) ?? [] { add_name(mut missing, name.clone()) }
+    }
+    let is_repeated = c.book.iterates
+    for formula in circle {
+        if is_repeated || missing.len() > 0 { c.write(mut pass, network, formula, Worked { gap: .Some(missing.clone()) }, is_repeated) } else {
+            c.new_texts.clear()
+            c.text_left = MOST_TEXT
+            let cell = c.cells[formula.to_u64()]
+            let is_array = c.book.sheets[cell.sheet.to_u64()].arrays.contains((cell.row, cell.col))
+            c.remembers = false
+            c.put_own_value(formula, if is_array { c.text_value("") } else { count(0) })
+            c.cells[formula.to_u64()].missing = []
+            c.cells[formula.to_u64()].is_answered = false
+        }
+        c.finish(formula)
+    }
+}
+
+/// Puts what a formula came to into its cells, unless they are to keep what they hold.
+fn Calc.write(mut c: Calc, mut pass: Pass, network: Network, formula: u32, move worked: Worked, is_repeated: bool) {
+    let gap = worked.gap.clone()
+    if pass.inherited.get_view(formula) is .Some(names) { note_names(mut gap, names) }
+    let is_unsaved = c.cells[formula.to_u64()].is_answered || c.own_value(formula) is .Empty
+    let keeps = is_repeated || (has_names(gap) && !(are_unheard_of(gap ?? []) && is_unsaved))
+    if is_repeated && gap is .None { gap = .Some([]) }
+    if pass.answered.get_view(formula) is .Some(names) { note_names(mut gap, names) }
+    let answer: Option<Answer> = if keeps { .None } else { worked.answer }
+    let is_answered = !(answer is .None) && has_names(gap)
+    if answer is .None && !(gap is .None) { c.restore(formula) }
+    if gap is .Some(names) && names.len() > 0 {
+        let readers = network.readers_of(network.nodes[formula.to_u64()])
+        for reader in readers { pass.taint(network.formulas[reader.to_u64()], names, is_answered) }
+        if worked.range is .Some(range) && (is_answered || answer is .None) { c.taint_filled(mut pass, network, formula, range, names, is_answered) }
+    }
+    c.remembers = gap is .None || is_answered
+    if answer is .Some(own) {
+        if worked.is_spent && !(c.cells[formula.to_u64()].authored is .None) { if c.own_value(formula) is .Empty { c.put_own_value(formula, wrong(.Num)) } }
+        else if worked.range is .Some(range) { c.fill(formula, range, own) } else { c.put_own_value(formula, own.first()) }
+    }
+    c.cells[formula.to_u64()].missing = gap ?? []
+    c.cells[formula.to_u64()].is_answered = is_answered
+}
+
+fn Calc.own_value(c: Calc, formula: u32) -> bloodsheet.model.Value {
+    let cell = c.cells[formula.to_u64()]
+    c.held_value(cell.sheet, cell.row, cell.col)
+}
+
+fn Pass.taint(mut pass: Pass, formula: u32, names: Vec<str>, is_answered: bool) { if is_answered { note_in(mut pass.answered, formula, names) } else { note_in(mut pass.inherited, formula, names) } }
+
+/// Has formulas done over that refer to cells a formula was not expected to fill.
+fn Calc.taint_filled(mut c: Calc, mut pass: Pass, network: Network, formula: u32, range: bloodsheet.model.CellRange, names: Vec<str>, is_answered: bool) {
+    let area = area_of(c.cells[formula.to_u64()].sheet, range)
+    if area.count() == 1 || c.cells[formula.to_u64()].authored == .Some(range) { return }
+    for read in network.areas {
+        let reader = network.formulas[read.reader.to_u64()]
+        if reader == formula || !read.area.overlaps(area) { continue }
+        pass.taint(reader, names, is_answered)
+        pass.again.push(reader)
+    }
+}
+
+/// Gives a formula's cells back what they held in the beginning.
+fn Calc.restore(mut c: Calc, formula: u32) {
+    let cell = c.cells[formula.to_u64()]
+    let (sheet, row, col) = (cell.sheet, cell.row, cell.col)
+    let before = cell.before
+    let authored = cell.authored
+    if before is .Some(value) { let _ = c.put_value(sheet, row, col, value) }
+    c.cells[formula.to_u64()].before = .None
+    let kept: Vec<Moved> = []
+    let mine: Vec<Moved> = []
+    for moved in c.all_moved { if moved.formula == formula { mine.push(moved) } else { kept.push(moved) } }
+    if mine.len() > 0 {
+        // The first change of a cell is the one that tells what it held.
+        mine.reverse()
+        for moved in mine {
+            let _ = c.put_value(moved.sheet, moved.row, moved.col, moved.before)
+            c.moved.push(moved)
+        }
+        c.all_moved = kept
+    }
+    if authored is .Some(range) { c.book.sheets[sheet.to_u64()].arrays.insert((row, col), range) }
+}
+
+/// The formulas that depend on what changed after they were worked out.
+fn Calc.stale(mut c: Calc, mut pass: Pass, network: Network) -> Vec<bool> {
+    let columns: Vec<MovedColumn> = []
+    for moved in c.moved { note_moved(mut columns, moved) }
+    for i in 0..columns.len() { std.slice.sort_by(mut columns[i].rows, { a, b => compare_counts(a.to_u64(), b.to_u64()) }) }
+    let start: Vec<u32> = []
+    for read in network.areas { if has_moved(columns, read.area) { start.push(read.reader) } }
+    let first = start.clone()
+    for formula in pass.again { start.push(network.nodes[formula.to_u64()]) }
+    let is_stale = network.reach_of(start)
+    for node in first { is_stale[node.to_u64()] = true }
+    for formula in pass.again { is_stale[network.nodes[formula.to_u64()].to_u64()] = true }
+    pass.again.clear()
+    is_stale
+}
+
+/// The changed cells in one column.
+struct MovedColumn {
+    sheet: u32
+    col: u32
+    rows: Vec<u32>
+}
+
+fn note_moved(mut columns: Vec<MovedColumn>, moved: Moved) {
+    for i in 0..columns.len() {
+        if columns[i].sheet == moved.sheet && columns[i].col == moved.col {
+            columns[i].rows.push(moved.row)
+            return
+        }
+    }
+    columns.push(MovedColumn { sheet: moved.sheet, col: moved.col, rows: [moved.row] })
+}
+
+fn has_moved(columns: Vec<MovedColumn>, area: Area) -> bool {
+    for column in columns {
+        if column.sheet != area.sheet || column.col < area.col || column.col > area.last_col() { continue }
+        let low: u64 = 0
+        let high = column.rows.len()
+        while low < high {
+            let middle = (low + high) / 2
+            if column.rows[middle] < area.row { low = middle + 1 } else { high = middle }
+        }
+        if low < column.rows.len() && column.rows[low] <= area.last_row() { return true }
+    }
+    false
+}

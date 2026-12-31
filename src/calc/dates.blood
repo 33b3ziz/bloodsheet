@@ -44,7 +44,7 @@ fn day_number(year: i64, month: i64, day: i64) -> Option<i64> {
 fn needed_number(year: i64, month: i64, day: i64) -> i64 fails { Wrong } { day_number(year, month, day) ?? fail Wrong { kind: .Num } }
 
 /// Argument `i` as a day.
-fn Calc.day_at(mut c: Calc, args: Args, i: u32) -> i64 fails { Wrong } { from_workbook(c.number(args, i)?.floor().to_i64(), c.book.date_system) }
+fn Calc.day_at(mut c: Calc, args: Args, i: u32) -> i64 fails { Wrong } { from_workbook(day_of(c.number(args, i)?), c.book.date_system) }
 
 fn Calc.day_value(c: Calc, day: i64) -> bloodsheet.model.Value {
     if to_workbook(day, c.book.date_system) is .Some(own) { whole(own) } else { wrong(.Num) }
@@ -245,9 +245,7 @@ fn Calc.day_count_at(mut c: Calc, args: Args, i: u32) -> i64 fails { Wrong } {
     let day: f64 = 0.0
     if value is .Text { id } {
         let text = c.words(id).to_owned()
-        let plain: Option<f64> = read_number(text)
-        if plain is .None { plain = read_grouped(text.trim()) }
-        let .Some(number) = plain else { return c.date_in(text) ?? fail Wrong { kind: .Value } }
+        let .Some(number) = read_grouped(text.trim()) else { return c.date_in(text) ?? fail Wrong { kind: .Value } }
         day = number.trunc()
     } else { day = c.plain_number(value)?.trunc() }
     let last = if c.book.date_system is .From1900 { LAST_DAY } else { LAST_DAY - DAYS_TO_1904 }
@@ -289,7 +287,7 @@ fn Calc.this_year(mut c: Calc) -> Option<i64> {
         c.unsupported += 1
         return .None
     }
-    .Some(day_parts(now.floor().to_i64())?.year)
+    .Some(day_parts(day_of(now))?.year)
 }
 
 fn written_date(fields: Vec<str>) -> Option<Written> { if fields.len() == 3 { three_fields(fields[0], fields[1], fields[2]) } else { two_fields(fields[0], fields[1]) } }
@@ -510,7 +508,7 @@ fn weekend_numbered(code: i64) -> Weekend fails { Wrong } {
 fn Calc.weekend_at(mut c: Calc, args: Args, i: u32) -> Weekend fails { Wrong } {
     let value: bloodsheet.model.Value = if i < args.count { c.value(args, i) } else { .Empty }
     if value is .Empty { return weekend_numbered(1)? }
-    let .Text { id } = value else { return weekend_numbered(c.plain_number(value)?.trunc().to_i64())? }
+    let .Text { id } = value else { return weekend_numbered(whole_of(c.plain_number(value)?))? }
     let text = c.words(id).to_owned()
     if text.len() != EVERY_DAY_OFF { fail Wrong { kind: .Value } }
     let is_off: Vec<bool> = []
@@ -531,7 +529,7 @@ fn Calc.holidays_at(mut c: Calc, args: Args, i: u32) -> Vec<i64> fails { Wrong }
             .Text { id } => c.text_number(c.words(id).to_owned()) ?? fail Wrong { kind: .Value }
             .Empty | .Bool { .. } => continue
         }
-        days.push(from_workbook(number.floor().to_i64(), c.book.date_system))
+        days.push(from_workbook(day_of(number), c.book.date_system))
     }
     days
 }

@@ -1,0 +1,33 @@
+/// Opens a workbook ready to be shown.
+namespace bloodsheet
+
+const NANOSECONDS_PER_SECOND: i64 = 1_000_000_000
+const NANOSECONDS_PER_DAY: f64 = 86_400e9
+const DAYS_FROM_1900_TO_1970: f64 = 25_569.0
+
+@derive(Copy, Eq)
+pub enum Recalculation {
+    /// Works out every formula anew.
+    All
+    /// Keeps what the file says its formulas came to, unless it leaves some of it out or asks
+    /// for them to be worked out.
+    Stale
+}
+
+@derive(Copy)
+pub struct OpenOptions {
+    pub recalculation: Recalculation = .All
+    pub calculation: bloodsheet.calc.CalcOptions = bloodsheet.calc.CalcOptions {}
+}
+
+pub fn open_workbook(file: [u8], options: OpenOptions) -> bloodsheet.model.Workbook fails { bloodsheet.read.BadWorkbook } {
+    let book = bloodsheet.read.read_workbook(file)?
+    if options.recalculation == .All || book.needs_calculation { bloodsheet.calc.calculate(book, options.calculation) } else { book }
+}
+
+/// The time on this computer's clock, as days counted from 1900.
+pub fn local_now() -> f64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.wall()
+    let local = now.ns + std.sys.Clock.zone_offset(now)? * NANOSECONDS_PER_SECOND
+    local.to_f64() / NANOSECONDS_PER_DAY + DAYS_FROM_1900_TO_1970
+}

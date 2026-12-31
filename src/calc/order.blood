@@ -11,6 +11,9 @@ pub struct CalcOptions {
     pub now: Option<f64> = .None
     /// Where random numbers start.
     pub seed: Option<u32> = .None
+    /// Whether formulas wait for cells that they only turn out to need while they are worked
+    /// out. The engine this one was ported from uses what those hold at the time.
+    pub waits: bool = true
 }
 
 /// Array formulas may fill cells others have already looked at. How often those are done over.
@@ -19,15 +22,19 @@ const MOST_ROUNDS: u64 = 4
 /// Works out every formula of a workbook.
 pub fn calculate(move book: bloodsheet.model.Workbook, options: CalcOptions) -> bloodsheet.model.Workbook {
     if book.formulas.len() == 0 { return book }
-    let c = Calc { book, now: options.now, seed: options.seed }
+    let c = Calc { book, now: options.now, seed: options.seed, waits: options.waits }
     c.prepare()
+    c.note_fills()
+    let network = c.network()
+    let pass = Pass {}
+    let is_open = std.Vec.filled(network.formulas.len(), true)
     for _ in 0..MOST_ROUNDS {
-        let order = Order.over(c.cells.len())
         c.note_fills()
         c.note_open()
-        c.work_out_all(mut order)
-        if c.moved.len() == 0 { break }
-        c.reopen(order.finished)
+        for step in network.steps(is_open) { if step.is_circle { c.settle_circle(mut pass, network, step.members) } else if c.cells[step.members[0].to_u64()].progress != .Done { c.settle(mut pass, network, step.members[0]) } }
+        if c.moved.len() == 0 && pass.again.len() == 0 { break }
+        is_open = c.stale(mut pass, network)
+        for i in 0..is_open.len() { if is_open[i] { c.cells[network.formulas[i].to_u64()].progress = .Waiting } }
     }
     c.book
 }
@@ -53,7 +60,14 @@ fn Calc.prepare(mut c: Calc) {
                 c.cells[formula.to_u64()].sheet = sheet.to_u32()
                 c.cells[formula.to_u64()].row = row.row
                 c.cells[formula.to_u64()].col = cell.col
+                c.cells[formula.to_u64()].authored = c.book.sheets[sheet].arrays.get_cloned((row.row, cell.col))
+                if c.cells[formula.to_u64()].root is .None {
+                    // What can't be read keeps its value, and nothing has to wait for it.
+                    c.cells[formula.to_u64()].progress = .Done
+                    continue
+                }
                 note_formula(mut c.columns[sheet], row.row, cell.col, formula)
+                c.placed.push(formula)
             }
         }
     }
@@ -123,6 +137,9 @@ fn FormulaColumn.next_open(mut column: FormulaColumn, start: u64) -> u64 {
     at
 }
 
+/// Stands for more than one formula that fills the same cell.
+const SEVERAL: u32 = 0xffff_ffff
+
 /// Notes which cells array formulas fill.
 fn Calc.note_fills(mut c: Calc) {
     c.fills.clear()
@@ -138,8 +155,14 @@ fn Calc.note_fills(mut c: Calc) {
             let .Some(cell) = c.book.sheets[i].cell(row, col) else { continue }
             let .Some(formula) = cell.formula else { continue }
             fills.push(Fill { formula, area })
-            for at in area.row..area.last_row() + 1 { for k in area.col..area.last_col() + 1 { let _ = c.filled_by.put(place_key(sheet, at, k), formula) } }
+            for at in area.row..area.last_row() + 1 {
+                for k in area.col..area.last_col() + 1 {
+                    let key = place_key(sheet, at, k)
+                    let _ = c.filled_by.put(key, if c.filled_by.contains(key) { SEVERAL } else { formula })
+                }
+            }
         }
+        std.slice.sort_by(mut fills, { a, b => compare_counts(place_key(0, a.area.row, a.area.col), place_key(0, b.area.row, b.area.col)) })
         c.fills.push(fills)
     }
 }
@@ -166,207 +189,58 @@ fn Calc.close(mut c: Calc, formula: u32) {
     c.columns[sheet][at].next[place] = place.to_u32() + 1
 }
 
-/// A formula whose references are being gone through.
-struct Visit {
+/// A formula to wait for, and which cell asks for that.
+@derive(Copy)
+struct Awaited {
     formula: u32
-    areas: Vec<Area>
-    /// Array formulas that fill cells it refers to.
-    fills: Vec<u32>
-    area: u64 = 0
-    column: Option<u64> = .None
-    row: u64 = 0
+    place: u64
 }
 
-const NOT_SEEN: u32 = 0
-
-/// Finds groups of formulas that refer to each other, those they depend on first (Tarjan's way).
-struct Order {
-    seen: Vec<u32>
-    lowest: Vec<u32>
-    is_open: Vec<bool>
-    count: u32 = 0
-    open: Vec<u32> = []
-    visits: Vec<Visit> = []
-    finished: Vec<u32> = []
-}
-
-fn Order.over(count: u64) -> Order { Order { seen: std.Vec.filled(count, NOT_SEEN), lowest: std.Vec.filled(count, NOT_SEEN), is_open: std.Vec.filled(count, false) } }
-
-fn Calc.work_out_all(mut c: Calc, mut order: Order) {
-    for sheet in 0..c.columns.len() {
-        for column in 0..c.columns[sheet].len() {
-            for at in 0..c.columns[sheet][column].formulas.len() {
-                let formula = c.columns[sheet][column].formulas[at]
-                if c.cells[formula.to_u64()].progress != .Done && order.seen[formula.to_u64()] == NOT_SEEN { c.visit(mut order, formula) }
+/// The first formula, going row by row, whose value or cells in `area` have to be waited for.
+fn Calc.first_awaited(mut c: Calc, area: Area) -> Option<Awaited> {
+    let found: Option<Awaited> = .None
+    let place: u64 = std.u64.MAX
+    let sheet = area.sheet.to_u64()
+    let column = column_from(c.columns[sheet], area.col)
+    while column < c.columns[sheet].len() && c.columns[sheet][column].col <= area.last_col() {
+        let at = c.columns[sheet][column].first_from(area.row)
+        loop {
+            at = c.columns[sheet][column].next_open(at)
+            if at >= c.columns[sheet][column].rows.len() || c.columns[sheet][column].rows[at] > area.last_row() { break }
+            let formula = c.columns[sheet][column].formulas[at]
+            let own = place_key(0, c.columns[sheet][column].rows[at], c.columns[sheet][column].col)
+            if c.awaits(formula) {
+                if own < place {
+                    found = .Some(Awaited { formula, place: own })
+                    place = own
+                }
+                break
             }
+            at += 1
+        }
+        column += 1
+    }
+    for fill in c.fills[sheet] {
+        if !fill.area.overlaps(area) || !c.awaits_fill(fill.formula) { continue }
+        let own = place_key(0, std.num.max(area.row, fill.area.row), std.num.max(area.col, fill.area.col))
+        if own < place {
+            found = .Some(Awaited { formula: fill.formula, place: own })
+            place = own
         }
     }
+    found
 }
 
-fn Calc.open_visit(mut c: Calc, mut order: Order, formula: u32) {
-    order.count += 1
-    let at = formula.to_u64()
-    order.seen[at] = order.count
-    order.lowest[at] = order.count
-    order.is_open[at] = true
-    order.open.push(formula)
-    let areas = c.references(formula)
-    let fills: Vec<u32> = []
-    for area in areas { for fill in c.array_cells(area) { if fill != formula { fills.push(fill) } } }
-    order.visits.push(Visit { formula, areas, fills })
+/// Whether the formula at hand has to wait for another one, which may be itself.
+fn Calc.awaits(c: Calc, formula: u32) -> bool {
+    if c.cells[formula.to_u64()].progress == .Done { return false }
+    c.waits || (c.group != NO_GROUP && c.cells[formula.to_u64()].group == c.group)
 }
 
-fn Calc.visit(mut c: Calc, mut order: Order, root: u32) {
-    c.open_visit(mut order, root)
-    while order.visits.len() > 0 {
-        let top = order.visits.len() - 1
-        let formula = order.visits[top].formula
-        if order.visits[top].next(mut c) is .Some(needed) {
-            let seen = order.seen[needed.to_u64()]
-            if seen == NOT_SEEN { c.open_visit(mut order, needed) }
-            else if order.is_open[needed.to_u64()] { order.lower(formula, seen) }
-            continue
-        }
-        order.visits.truncate(top)
-        if top > 0 { order.lower(order.visits[top - 1].formula, order.lowest[formula.to_u64()]) }
-        if order.lowest[formula.to_u64()] == order.seen[formula.to_u64()] { c.settle_group(mut order, formula) }
-    }
-}
+/// The same for a cell another formula fills.
+fn Calc.awaits_fill(c: Calc, formula: u32) -> bool { c.awaits(formula) && (formula != c.current || c.group != NO_GROUP) }
 
-fn Order.lower(mut order: Order, formula: u32, seen: u32) { order.lowest[formula.to_u64()] = std.num.min(order.lowest[formula.to_u64()], seen) }
-
-/// The next formula, not yet done, among those this one refers to.
-fn Visit.next(mut visit: Visit, mut c: Calc) -> Option<u32> {
-    while visit.area < visit.areas.len() {
-        let area = visit.areas[visit.area]
-        let sheet = area.sheet.to_u64()
-        let column = visit.column ?? column_from(c.columns[sheet], area.col)
-        if column == c.columns[sheet].len() || c.columns[sheet][column].col > area.last_col() {
-            visit.area += 1
-            visit.column = .None
-            continue
-        }
-        if visit.column is .None {
-            visit.column = .Some(column)
-            visit.row = c.columns[sheet][column].first_from(area.row)
-        }
-        let at = c.columns[sheet][column].next_open(visit.row)
-        if at < c.columns[sheet][column].rows.len() && c.columns[sheet][column].rows[at] <= area.last_row() {
-            visit.row = at + 1
-            return .Some(c.columns[sheet][column].formulas[at])
-        }
-        visit.column = .Some(column + 1)
-        if column + 1 < c.columns[sheet].len() { visit.row = c.columns[sheet][column + 1].first_from(area.row) }
-    }
-    while visit.fills.len() > 0 {
-        let formula = visit.fills[visit.fills.len() - 1]
-        visit.fills.truncate(visit.fills.len() - 1)
-        if c.cells[formula.to_u64()].progress != .Done { return .Some(formula) }
-    }
-    .None
-}
-
-/// Works out the formulas found since `first`, which all depend on each other.
-fn Calc.settle_group(mut c: Calc, mut order: Order, first: u32) {
-    let members: Vec<u32> = []
-    loop {
-        let last = order.open.len() - 1
-        let member = order.open[last]
-        order.open.truncate(last)
-        order.is_open[member.to_u64()] = false
-        members.push(member)
-        if member == first { break }
-    }
-    if members.len() > 1 { std.slice.sort_by(mut members, { a, b => place_order(c.cells[a.to_u64()], c.cells[b.to_u64()]) }) }
-    for member in members {
-        if c.cells[member.to_u64()].progress != .Done { c.settle(member) }
-        order.finished.push(member)
-    }
-}
-
-fn place_order(a: FormulaCell, b: FormulaCell) -> std.Ordering { compare_counts(place_key(a.sheet, a.row, a.col), place_key(b.sheet, b.row, b.col)) }
-
-/// Works out a formula, and before it all those it turns out to need.
-fn Calc.settle(mut c: Calc, start: u32) {
-    let chain: Vec<u32> = [start]
-    c.cells[start.to_u64()].progress = .Running
-    while chain.len() > 0 {
-        let formula = chain[chain.len() - 1]
-        c.work_out(formula)
-        let .Some(needed) = c.waits_for else {
-            c.finish(formula)
-            chain.truncate(chain.len() - 1)
-            continue
-        }
-        for name in c.missing { add_name(mut c.cells[formula.to_u64()].missing, name.clone()) }
-        if c.cells[needed.to_u64()].progress == .Waiting {
-            c.cells[needed.to_u64()].progress = .Running
-            chain.push(needed)
-            continue
-        }
-        let at = chain.len() - 1
-        while chain[at] != needed { at -= 1 }
-        c.close_circle(chain[at..])
-        chain.truncate(at)
-    }
-}
-
-fn Calc.finish(mut c: Calc, formula: u32) {
-    c.cells[formula.to_u64()].progress = .Done
-    c.close(formula)
-}
-
-/// Gives a value to formulas that wait for each other.
-fn Calc.close_circle(mut c: Calc, circle: [u32]) {
-    let missing: Vec<str> = []
-    for formula in circle {
-        for name in c.cells[formula.to_u64()].missing { add_name(mut missing, name.clone()) }
-        if c.cells[formula.to_u64()].root is .Some(root) { c.add_unknown(mut missing, root) }
-        c.add_inherited(mut missing, formula)
-    }
-    for formula in circle {
-        if c.book.iterates || missing.len() > 0 { c.hold(formula, missing) } else {
-            let sheet = c.cells[formula.to_u64()].sheet
-            let row = c.cells[formula.to_u64()].row
-            let col = c.cells[formula.to_u64()].col
-            let is_array = c.book.sheets[sheet.to_u64()].arrays.contains((row, col))
-            c.new_texts.clear()
-            c.text_left = MOST_TEXT
-            c.cells[formula.to_u64()].missing = []
-            let value = if is_array { c.text_value("") } else { count(0) }
-            let _ = c.put_value(sheet, row, col, value)
-        }
-        c.finish(formula)
-    }
-}
-
-/// Lets a cell keep the value it came with, for want of the functions in `missing`.
-fn Calc.hold(mut c: Calc, formula: u32, missing: Vec<str>) {
-    if missing.len() > 0 { c.has_missing = true }
-    c.cells[formula.to_u64()].missing = missing.clone()
-}
-
-/// Has everything done over that depends on cells array formulas filled unexpectedly.
-fn Calc.reopen(mut c: Calc, finished: Vec<u32>) {
-    let is_stale = std.Vec.filled(c.cells.len(), false)
-    for formula in finished {
-        for area in c.references(formula) { if c.is_moved(area) || c.has_stale(is_stale, area) { is_stale[formula.to_u64()] = true } }
-        if !is_stale[formula.to_u64()] { continue }
-        c.cells[formula.to_u64()].progress = .Waiting
-        c.cells[formula.to_u64()].missing = []
-    }
-}
-
-fn Calc.is_moved(c: Calc, area: Area) -> bool {
-    for moved in c.moved { if moved.overlaps(area) { return true } }
-    false
-}
-
-fn Calc.has_stale(c: Calc, is_stale: Vec<bool>, area: Area) -> bool {
-    for formula in c.formulas_in(area) { if is_stale[formula.to_u64()] { return true } }
-    false
-}
-
+/// The formulas in `area`, column by column.
 fn Calc.formulas_in(c: Calc, area: Area) -> Vec<u32> {
     let found: Vec<u32> = []
     let sheet = area.sheet.to_u64()

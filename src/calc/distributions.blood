@@ -318,7 +318,7 @@ fn Calc.fisher_inverse(mut c: Calc, args: Args, is_tail: bool) -> bloodsheet.mod
 fn Calc.confidence(mut c: Calc, args: Args, is_normal: bool) -> bloodsheet.model.Value fails { Wrong } {
     check_count(args, 3, 3)?
     let (chance, deviation, raw_size) = c.three_numbers(args)?
-    let size = raw_size.trunc()
+    let size = whole_of(raw_size).to_f64()
     must_hold(is_inner_part(chance) && deviation > 0.0 && size >= 1.0)?
     if !is_normal && size == 1.0 { fail Wrong { kind: .Div0 } }
     let effort = Effort {}

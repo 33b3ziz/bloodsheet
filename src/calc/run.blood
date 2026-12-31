@@ -35,7 +35,7 @@ fn Calc.run(mut c: Calc, function: Func, args: Args) -> bloodsheet.model.Value f
         .Min => c.total_of(args, .Least)?
         .Max => c.total_of(args, .Most)?
         .Count => c.count_numbers(args)?
-        .CountA => c.count_filled(args)?
+        .CountA => c.count_filled(args, false)?
         .SumSq => num(sum_of_squares(c.numbers(args)?))
         // Arithmetic
         .Abs => num(c.only_number(args)?.abs())
@@ -489,7 +489,7 @@ fn Calc.run_block(mut c: Calc, function: Func, args: Args) -> Answer fails { Wro
         .Min => one(c.block_total(args, .Least)?)
         .Max => one(c.block_total(args, .Most)?)
         .Count => one(c.block_total(args, .Count)?)
-        .CountA => one(c.count_filled(args)?)
+        .CountA => one(c.count_filled(args, true)?)
         .Match => c.match_block(args)?
         .XMatch => c.xmatch_block(args)?
         .Xlookup => c.xlookup_block(args)?

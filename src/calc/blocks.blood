@@ -222,7 +222,7 @@ fn Calc.if_answer(mut c: Calc, args: Args) -> Answer fails { Wrong } {
     for row in 0..block.rows {
         for col in 0..block.cols {
             let at = row * block.cols + col
-            cells.push(if picks[at] is .Some(is_true) { filled(if is_true { first.stretched(row, col) } else { second.stretched(row, col) }) } else { block.cells[at] })
+            cells.push(if picks[at] is .Some(is_true) { filled(if is_true { first.stretched(row, col) } else { second.stretched(row, col) }) } else if is_wrong(block.cells[at]) { block.cells[at] } else { wrong(.Value) })
         }
     }
     block_answer(block.rows, block.cols, cells)

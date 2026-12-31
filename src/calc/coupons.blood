@@ -24,7 +24,7 @@ const LARGEST_DAY: f64 = 4_294_967_295.0
 /// A day given as an argument.
 fn Calc.trade_day(c: Calc, value: f64) -> i64 fails { Wrong } {
     must_hold(value >= 0.0 && value <= LARGEST_DAY)?
-    let day = from_workbook(value.trunc().to_i64(), c.book.date_system)
+    let day = from_workbook(day_of(value.trunc()), c.book.date_system)
     must_hold(day >= 1 && is_day(day))?
     day
 }

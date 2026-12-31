@@ -3,6 +3,8 @@ namespace bloodsheet.calc
 
 struct Reached {
     areas: Vec<Area> = []
+    /// Whether that isn't all, or the value can change by itself.
+    is_loose: bool = false
     names: Vec<(u64, u32)> = []
 }
 
@@ -13,16 +15,15 @@ fn Reached.add(mut r: Reached, area: Area) {
     r.areas.push(area)
 }
 
-/// The areas the formula reads.
-fn Calc.references(mut c: Calc, formula: u32) -> Vec<Area> {
+fn Calc.references(mut c: Calc, formula: u32) -> Reached {
     let cell = c.cells[formula.to_u64()]
-    let .Some(root) = cell.root else { return [] }
+    let .Some(root) = cell.root else { return Reached {} }
     let sheet = cell.sheet
     let at = bloodsheet.model.CellRef { row: cell.row, col: cell.col }
     c.restart(sheet, at)
     let reached = Reached {}
     c.reach(mut reached, root)
-    reached.areas
+    reached
 }
 
 fn Calc.reach(mut c: Calc, mut reached: Reached, place: u32) {
@@ -38,12 +39,14 @@ fn Calc.reach(mut c: Calc, mut reached: Reached, place: u32) {
         .Span { start, end } => {
             c.reach(mut reached, start)
             c.reach(mut reached, end)
-            if c.is_fixed_place(start) && c.is_fixed_place(end) && c.area_at(place) is .Some(area) { reached.add(area) }
+            if c.is_fixed_place(start) && c.is_fixed_place(end) { if c.area_at(place) is .Some(area) { reached.add(area) } } else { reached.is_loose = true }
         }
         .Constant { items, .. } => { for i in 0..items.count { c.reach(mut reached, c.arg(items, i)) } }
         .Call { function, args, .. } => {
             for i in 0..args.count { if !c.is_only_place(function, i, c.arg(args, i)) { c.reach(mut reached, c.arg(args, i)) } }
-            if function == .Offset && c.is_fixed_place(place) && c.area_at(place) is .Some(area) { reached.add(area) }
+            let is_fixed_offset = function == .Offset && c.is_fixed_place(place)
+            if is_fixed_offset && c.area_at(place) is .Some(area) { reached.add(area) }
+            if (function == .Offset && !is_fixed_offset) || function.is_ever_new() { reached.is_loose = true }
         }
         .Number { .. } | .Text { .. } | .Bool { .. } | .Error { .. } | .Omitted => {}
     }
@@ -60,6 +63,14 @@ fn Calc.reach_name(mut c: Calc, mut reached: Reached, sheet: Option<u32>, name: 
     c.sheet = c.book.names[place].sheet ?? from
     c.reach(mut reached, root)
     c.sheet = before
+}
+
+/// Whether a function can give something else each time without its arguments changing.
+fn Func.is_ever_new(function: Func) -> bool {
+    match function {
+        .Today | .Now | .Rand | .Randbetween | .Randarray | .Indirect => true
+        _ => false
+    }
 }
 
 /// Whether argument `i` is only asked where it is, not what is there.
@@ -110,20 +121,5 @@ fn Calc.add_unknown(c: Calc, mut missing: Vec<str>, place: u32) {
             for i in 0..args.count { c.add_unknown(mut missing, c.arg(args, i)) }
         }
         _ => {}
-    }
-}
-
-/// Adds the functions that cells the formula refers to have been kept back for.
-fn Calc.add_inherited(mut c: Calc, mut missing: Vec<str>, formula: u32) {
-    if !c.has_missing { return }
-    for area in c.references(formula) {
-        for other in c.formulas_in(area) {
-            if other == formula || c.cells[other.to_u64()].progress != .Done { continue }
-            for name in c.cells[other.to_u64()].missing { add_name(mut missing, name.clone()) }
-        }
-        for other in c.array_cells(area) {
-            if other == formula || c.cells[other.to_u64()].progress != .Done { continue }
-            for name in c.cells[other.to_u64()].missing { add_name(mut missing, name.clone()) }
-        }
     }
 }

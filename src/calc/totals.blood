@@ -111,6 +111,7 @@ fn reduced(kind: Total, numbers: Vec<f64>) -> bloodsheet.model.Value {
 
 /// SUM and the like where only single values and ranges are given.
 fn Calc.total_of(mut c: Calc, args: Args, kind: Total) -> bloodsheet.model.Value fails { Wrong } {
+    if args.count == 1 && kind != .Product && c.plain_area(c.arg(args, 0)) is .Some(area) && c.range_totals(area)? is .Some(totals) { return totals.reduced(kind) }
     reduced(kind, c.numbers(args)?)
 }
 
@@ -148,6 +149,7 @@ fn Calc.count_numbers(mut c: Calc, args: Args) -> bloodsheet.model.Value fails {
 
 /// How many values of an argument COUNT counts.
 fn Calc.countable(mut c: Calc, place: u32) -> u64 fails { Wrong } {
+    if c.plain_area(place) is .Some(area) && c.range_totals(area)? is .Some(totals) { return totals.numbers }
     let found: u64 = 0
     let (values, is_found) = c.argument_values(place)?
     for value in values {
@@ -162,11 +164,16 @@ fn Calc.countable(mut c: Calc, place: u32) -> u64 fails { Wrong } {
     found
 }
 
-/// COUNTA.
-fn Calc.count_filled(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+/// COUNTA. Whatever isn't a range counts once, unless whole blocks are asked for.
+fn Calc.count_filled(mut c: Calc, args: Args, takes_blocks: bool) -> bloodsheet.model.Value fails { Wrong } {
     let found: u64 = 0
     for i in 0..args.count {
-        let (values, _) = c.argument_values(c.arg(args, i))?
+        let place = c.arg(args, i)
+        if c.plain_area(place) is .Some(area) && c.range_totals(area)? is .Some(totals) {
+            found += totals.filled
+            continue
+        }
+        let values: Vec<bloodsheet.model.Value> = if takes_blocks || !(c.all_areas(place)? is .None) { c.argument_values(place)?.0 } else { [c.evaluate(place)] }
         for value in values { if !(value is .Empty) { found += 1 } }
     }
     count(found)

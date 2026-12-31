@@ -187,7 +187,7 @@ fn Calc.found_block(mut c: Calc, args: Args, i: u32) -> (Block, bool) fails { Wr
 /// One number of a matrix. Cells have to hold one, while other values may be read as one.
 fn Calc.matrix_number(c: Calc, value: bloodsheet.model.Value, is_found: bool) -> f64 fails { Wrong } {
     if is_found && !(value is .Number { .. }) && !(value is .Error { .. }) { fail Wrong { kind: .Value } }
-    c.plain_number(value)?
+    c.ungrouped_number(value)?
 }
 
 fn Calc.product_block(mut c: Calc, args: Args) -> Answer fails { Wrong } {

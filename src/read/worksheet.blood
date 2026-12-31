@@ -31,6 +31,10 @@ struct OpenCell {
     kind: CellKind = .Number
     formula: Option<u32> = .None
     value: bloodsheet.model.Value = .Empty
+    has_type: bool = false
+    has_value: bool = false
+    /// Whether the file says what the cell holds, even if that is a blank text.
+    has_result: bool = false
 }
 
 struct SheetReader {
@@ -41,12 +45,16 @@ struct SheetReader {
     /// How deep the sheet's data and the open row are. 0 is outside.
     data_depth: u64 = 0
     row_depth: u64 = 0
+    /// How deep the outermost content that comes with a fallback is.
+    wrap_depth: u64 = 0
     cell_count: u64 = 0
     hyperlink_count: u64 = 0
     shared: SharedFormulas = SharedFormulas {}
     has_seen_view: bool = false
     rule_count: u32 = 0
     group: Option<bloodsheet.model.ConditionalFormat> = .None
+    /// Cells with a type but no result that nevertheless hold something, by row and column.
+    unfilled: std.Map<(u32, u32), bool> = std.Map.new()
 }
 
 /// Reads a sheet into `book`, whose shared strings and styles are already there.
@@ -68,6 +76,7 @@ fn read_worksheet(part: [u8], move name: str, relations: std.BTreeMap<str, Relat
     }
     s.shared.settle(mut s.sheet, mut book.formulas)?
     s.sheet.merges = without_overlaps(s.sheet.merges)
+    if s.has_unfilled_array() { book.needs_calculation = true }
     s.sheet
 }
 
@@ -98,6 +107,7 @@ fn SheetReader.next_row(s: SheetReader, r: Reader) -> u32 fails { BadWorkbook } 
 
 fn SheetReader.close(mut s: SheetReader, r: Reader) {
     let depth = r.depth + 1
+    if depth == s.wrap_depth { s.wrap_depth = 0 }
     if depth == s.data_depth {
         s.data_depth = 0
         s.row_depth = 0
@@ -107,6 +117,7 @@ fn SheetReader.close(mut s: SheetReader, r: Reader) {
 
 fn SheetReader.open(mut s: SheetReader, mut r: Reader, relations: std.BTreeMap<str, Relation>) fails { BadWorkbook } {
     if r.is("sheetData") { if s.data_depth == 0 { s.data_depth = r.depth } }
+    else if r.is("AlternateContent") { if s.wrap_depth == 0 { s.wrap_depth = r.depth } }
     else if r.is("mergeCell") { if r.raw("ref") is .Some(text) { s.sheet.merges.push(range_of(text)?) } }
     else if r.is("col") { s.read_column(r)? }
     else if r.is("pane") { if s.sheet.frozen is .None { s.sheet.frozen = frozen_pane(r) } }
@@ -201,7 +212,7 @@ fn SheetReader.read_hyperlink(mut s: SheetReader, r: Reader, relations: std.BTre
 fn SheetReader.read_cell(mut s: SheetReader, mut r: Reader, mut book: bloodsheet.model.Workbook, shared_texts: u64) fails { BadWorkbook } {
     s.cell_count += 1
     if s.cell_count > MOST_CELLS { fail BadWorkbook { reason: "The sheet has more than $MOST_CELLS cells" } }
-    let cell = OpenCell { row: s.row ?? 0, col: s.col, style: r.whole("s"), kind: cell_kind(r.raw("t")) }
+    let cell = OpenCell { row: s.row ?? 0, col: s.col, style: r.whole("s"), kind: cell_kind(r.raw("t")), has_type: r.raw("t") is .Some(_) }
     if r.raw("r") is .Some(text) {
         let .Some(at) = known_cell(text) else { fail BadWorkbook { reason: "A cell has a broken address" } }
         cell.row = at.row
@@ -225,7 +236,26 @@ fn SheetReader.read_cell(mut s: SheetReader, mut r: Reader, mut book: bloodsheet
             .Text | .Done => ()
         }
     }
+    if !cell.has_value && cell.kind != .InlineText { cell.value = value_of(cell.kind, "", mut book, shared_texts)? }
+    if !cell.has_result {
+        if cell.formula is .Some(_) { book.needs_calculation = true }
+        else if cell.has_type && cell.value != .Empty { let _ = s.unfilled.put((cell.row, cell.col), true) }
+    } else if cell.formula is .Some(_) && cell.value == .Empty { book.needs_calculation = true }
     s.keep(cell)
+}
+
+/// Whether the file leaves out some of what an array formula fills.
+fn SheetReader.has_unfilled_array(s: SheetReader) -> bool {
+    for (at, range) in s.sheet.arrays.entries_cloned() {
+        for row in range.start.row..=range.end.row {
+            for col in range.start.col..=range.end.col {
+                if (row, col) == at { continue }
+                let .Some(cell) = s.sheet.cell(row, col) else { return true }
+                if cell.value == .Empty || s.unfilled.contains((row, col)) { return true }
+            }
+        }
+    }
+    false
 }
 
 fn cell_kind(name: Option<[u8]>) -> CellKind {
@@ -241,12 +271,20 @@ fn cell_kind(name: Option<[u8]>) -> CellKind {
 fn SheetReader.read_cell_part(mut s: SheetReader, mut r: Reader, mut cell: OpenCell, mut book: bloodsheet.model.Workbook, shared_texts: u64, is_direct: bool) fails { BadWorkbook } {
     if r.is("v") {
         let text = r.inner_text()?
+        cell.has_value = true
+        if trimmed(text).len() > 0 { cell.has_result = true }
         if cell.kind != .InlineText { cell.value = value_of(cell.kind, text, mut book, shared_texts)? }
     } else if r.is("f") {
-        if cell.formula is .Some(_) && !is_direct { let _ = r.inner_text()? } else { s.read_formula(mut r, mut cell, mut book)? }
+        if cell.formula is .Some(_) && !is_direct { let _ = r.inner_text()? } else {
+            s.read_formula(mut r, mut cell, mut book)?
+            if s.wrap_depth > 0 { book.needs_calculation = true }
+        }
     } else if r.is("is") {
         let text = read_text_item(mut r)?
-        if cell.kind == .InlineText { cell.value = pooled(text, mut book) }
+        if cell.kind == .InlineText {
+            if text != "" { cell.has_result = true }
+            cell.value = pooled(text, mut book)
+        }
     }
 }
 
@@ -286,8 +324,8 @@ fn SheetReader.read_formula(mut s: SheetReader, mut r: Reader, mut cell: OpenCel
         s.shared.note(cell.row, cell.col, number, reference, text)?
     } else { let _ = s.shared.members.remove((cell.row, cell.col)) }
     if kind == "array" && reference is .Some(filled) && known_range(filled) is .Some(range) {
-        if range.area() <= LARGEST_ARRAY && range.contains(bloodsheet.model.CellRef { row: cell.row, col: cell.col }) { s.sheet.arrays.insert((cell.row, cell.col), range) }
-    }
+        if range.area() <= LARGEST_ARRAY && range.contains(bloodsheet.model.CellRef { row: cell.row, col: cell.col }) { s.sheet.arrays.insert((cell.row, cell.col), range) } else { book.needs_calculation = true }
+    } else if kind == "array" { book.needs_calculation = true }
     cell.formula = .Some(book.formulas.len().to_u32())
     book.formulas.push(text)
 }

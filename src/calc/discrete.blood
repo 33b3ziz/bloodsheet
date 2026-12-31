@@ -53,24 +53,37 @@ fn deviance(x: f64, mean: f64) -> f64 {
 const MOST_COUNTED: f64 = 120.0
 const LEAST_COUNTED_CHANCE: f64 = 1e-280
 
-const LIMBS: u64 = 3
-const LIMB_BITS: u32 = 48
-const LIMB_MASK: u64 = 0xffff_ffff_ffff
+const LIMBS: u64 = 4
+const LIMB_BITS: u32 = 32
+const LIMB_MASK: u64 = 0xffff_ffff
 
-/// A whole number too large for a `u64`, in parts of 48 bits from the lowest.
+/// A whole number of up to 128 bits, in parts of 32 bits from the lowest.
 @derive(Copy)
 struct Large {
-    limbs: [u64; 3]
+    limbs: [u64; 4]
 }
 
-/// Multiplies by a `factor` of at most 16 bits.
-fn Large.multiply(mut large: Large, factor: u64) {
-    let carry: u64 = 0
-    for i in 0..LIMBS {
-        let product = large.limbs[i] * factor + carry
-        large.limbs[i] = product & LIMB_MASK
-        carry = product >> LIMB_BITS
+const LARGE_ONE: Large = Large { limbs: [1, 0, 0, 0] }
+
+/// The product, or none if it takes more than 128 bits.
+fn Large.times(large: Large, factor: u64) -> Option<Large> {
+    let product = Large { limbs: [0, 0, 0, 0] }
+    let parts: [u64; 2] = [factor & LIMB_MASK, factor >> LIMB_BITS]
+    for shift in 0..parts.len() {
+        let carry: u64 = 0
+        for i in 0..LIMBS + 1 {
+            let at = i + shift
+            let own = carry + if i < LIMBS { large.limbs[i] * parts[shift] } else { 0 }
+            if at >= LIMBS {
+                if own != 0 { return .None }
+                continue
+            }
+            let sum = product.limbs[at] + (own & LIMB_MASK)
+            product.limbs[at] = sum & LIMB_MASK
+            carry = (own >> LIMB_BITS) + (sum >> LIMB_BITS)
+        }
     }
+    .Some(product)
 }
 
 /// Divides by a `divisor` of at most 16 bits that leaves no rest.
@@ -104,9 +117,9 @@ fn Large.to_f64(large: Large) -> f64 {
 /// How many ways there are to pick `k` of up to 120 things.
 fn exact_choice(n: f64, k: f64) -> f64 {
     let all = n.to_u64()
-    let ways = Large { limbs: [1, 0, 0] }
+    let ways = LARGE_ONE
     for i in 0..std.f64.min(k, n - k).to_u64() {
-        ways.multiply(all - i)
+        ways = ways.times(all - i) ?? break
         ways.divide(i + 1)
     }
     ways.to_f64()

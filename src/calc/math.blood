@@ -141,15 +141,27 @@ fn Calc.combinations(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { 
     num(choose_count(n.trunc(), k.trunc())?)
 }
 
-/// How many ways there are to pick `k` of `n` things.
+/// From here on whole numbers don't fit in 64 bits.
+const COUNT_LIMIT: f64 = 18446744073709551616.0
+
+/// How many ways there are to pick `k` of `n` things, exactly as long as 128 bits are enough.
 fn choose_count(n: f64, k: f64) -> f64 fails { Wrong } {
     let picks = std.f64.min(k, n - k)
     let result: f64 = 1.0
     let i: f64 = 1.0
+    if n < COUNT_LIMIT {
+        let exact = LARGE_ONE
+        while i <= picks {
+            exact = exact.times((n - picks).to_u64() + i.to_u64()) ?? break
+            exact.divide(i.to_u64())
+            i += 1.0
+        }
+        result = exact.to_f64()
+    }
     while i <= picks {
         let factor = n - picks + i
         let product = result * factor
-        if product < WHOLE_LIMIT { result = std.f64.round(product / i) } else { result = if product.is_finite() { product / i } else { result / i * factor } }
+        result = if product.is_finite() { product / i } else { result / i * factor }
         if !result.is_finite() { fail Wrong { kind: .Num } }
         i += 1.0
     }

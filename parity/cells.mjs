@@ -1,4 +1,5 @@
 // Compares the cells both engines read from .xlsx files: values, formulas and shown text.
+// With RECALCULATE=all both work out all formulas first.
 import { compareFiles, complain, wrongCount } from './engines.mjs'
 
 const MOST_CELLS_A_READ = 90_000
@@ -19,7 +20,7 @@ function* blocks(rows, cols) {
   }
 }
 
-compareFiles(engine, 'cells', files, (file, cells, book) => {
+compareFiles(engine, process.env.RECALCULATE === 'all' ? 'recalculate' : 'cells', files, (file, cells, book) => {
   let compared = 0
   const before = wrongCount()
   const { sheetIds } = book.sheetInfo()

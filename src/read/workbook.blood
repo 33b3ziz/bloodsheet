@@ -101,6 +101,7 @@ fn read_workbook_part(part: Vec<u8>, mut book: bloodsheet.model.Workbook) -> Vec
                 else if r.depth == 2 && r.is("calcPr") {
                     book.has_full_precision = r.raw("fullPrecision") is .None || !is_off(r, "fullPrecision")
                     book.iterates = r.flag("iterate", false)
+                    if asks_for(r, "fullCalcOnLoad") || asks_for(r, "forceFullCalc") { book.needs_calculation = true }
                 }
                 else if r.is("workbookPr") { if r.flag("date1904", false) { book.date_system = .From1904 } }
                 else if r.is("workbookView") && !has_view {
@@ -122,6 +123,12 @@ fn read_workbook_part(part: Vec<u8>, mut book: bloodsheet.model.Workbook) -> Vec
             .Done => return listed
         }
     }
+}
+
+fn asks_for(r: Reader, name: str) -> bool {
+    let .Some(value) = r.raw(name) else { return false }
+    let own = trimmed(value)
+    std.bytes.eq(own, b"1") || std.bytes.eq(own, b"true")
 }
 
 fn is_off(r: Reader, name: str) -> bool {

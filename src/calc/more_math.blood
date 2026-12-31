@@ -169,7 +169,7 @@ fn to_step(x: f64, step: f64, is_up: bool) -> f64 {
     let steps = if parts is .Some(count) { x * count } else { x / size }
     if !std.f64.is_finite(steps) || steps.abs() >= ALL_WHOLE { return x }
     if steps == 0.0 { steps = std.f64.copysign(std.f64.MIN_POSITIVE, x) }
-    else if is_fraction { steps = near_whole(steps) ?? to_fifteen(steps) }
+    else if is_fraction { steps = near_whole(steps) ?? without_noise(steps) }
     let whole = if is_up { steps.ceil() } else { steps.floor() }
     (if parts is .Some(count) { whole / count } else { whole * size }) + 0.0
 }

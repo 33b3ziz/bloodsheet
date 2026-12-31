@@ -48,26 +48,57 @@ export function zip(parts) {
   return Buffer.concat([...chunks, listing, Buffer.from('PK\x05\x06'), end])
 }
 
+/** The parts of a file `zip` made. */
+export function unzip(bytes) {
+  const parts = {}
+  let at = 0
+  while (bytes.readUInt32LE(at) === 0x04034b50) {
+    const size = bytes.readUInt32LE(at + 18)
+    const start = at + 30 + bytes.readUInt16LE(at + 26)
+    parts[bytes.toString('utf8', at + 30, start)] = bytes.toString('utf8', start, start + size)
+    at = start + size
+  }
+  return parts
+}
+
 /**
- * A workbook with one sheet. `rows` is the inside of `<sheetData>`; style `n + 1` uses `codes[n]`;
- * `items` are the insides of the shared strings. `styles` and `theme` replace those parts' insides,
- * `head` and `tail` stand before and after the cells, `names` holds `<definedName>` tags, and
- * `links` holds the sheet's own `<Relationship>` tags.
+ * A workbook. Style `n + 1` uses `codes[n]`; `items` are the insides of the shared strings.
+ * `styles` and `theme` replace those parts' insides, `names` holds `<definedName>` tags and
+ * `settings` the tags before the sheets and after the names, as `[before, after]`.
+ *
+ * Each of `sheets` has a `name` and `rows`, the inside of `<sheetData>`. `head` and `tail` stand
+ * before and after the cells, `links` holds the sheet's own `<Relationship>` tags, `tables` whole
+ * `<table>` tags and `state` whether it is hidden. Without `sheets` there is one, made of the rest.
  */
-export function workbook({ rows, codes = [], items = [], cols = '', date1904 = false, styles, theme, head = '', tail = '', names = '', links = '' }) {
+export function workbook({ codes = [], items = [], date1904 = false, styles, theme, names = '', settings = ['', ''], sheets, ...only }) {
+  const all = sheets ?? [{ name: 'Data', ...only }]
   const type = (part, kind) =>
     `<Override PartName="/xl/${part}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.${kind}+xml"/>`
   const relation = (id, kind, target) => `<Relationship Id="rId${id}" Type="${REL}/${kind}" Target="${target}"/>`
   const plain = 'fontId="0" fillId="0" borderId="0"'
+  const parts = {}
+  let tableCount = 0
+  const types = all.map(({ rows, cols = '', head = '', tail = '', links = '', tables = [] }, i) => {
+    const own = tables.map((table) => {
+      const id = ++tableCount
+      parts[`xl/tables/table${id}.xml`] = `${HEAD}${table.replace('<table ', `<table ${NS} id="${id}" `)}`
+      return id
+    })
+    const listing = own.length ? `<tableParts count="${own.length}">${own.map((id) => `<tablePart r:id="table${id}"/>`).join('')}</tableParts>` : ''
+    parts[`xl/worksheets/sheet${i + 1}.xml`] = `${HEAD}<worksheet ${NS} xmlns:r="${REL}">${head}${cols}<sheetData>${rows}</sheetData>${tail}${listing}</worksheet>`
+    const targets = links + own.map((id) => `<Relationship Id="table${id}" Type="${REL}/table" Target="../tables/table${id}.xml"/>`).join('')
+    if (targets) parts[`xl/worksheets/_rels/sheet${i + 1}.xml.rels`] = `${HEAD}<Relationships xmlns="${PACKAGE}/relationships">${targets}</Relationships>`
+    return type(`worksheets/sheet${i + 1}`, 'worksheet') + own.map((id) => type(`tables/table${id}`, 'table')).join('')
+  })
+  const tags = all.map(({ name, state }, i) => `<sheet name="${escapeXml(name)}" sheetId="${i + 1}"${state ? ` state="${state}"` : ''} r:id="rId${i + 4}"/>`)
   return zip({
-    '[Content_Types].xml': `${HEAD}<Types xmlns="${PACKAGE}/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>${type('workbook', 'sheet.main')}${type('worksheets/sheet1', 'worksheet')}${type('styles', 'styles')}${type('sharedStrings', 'sharedStrings')}</Types>`,
+    '[Content_Types].xml': `${HEAD}<Types xmlns="${PACKAGE}/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>${type('workbook', 'sheet.main')}${types.join('')}${type('styles', 'styles')}${type('sharedStrings', 'sharedStrings')}</Types>`,
     '_rels/.rels': `${HEAD}<Relationships xmlns="${PACKAGE}/relationships">${relation(1, 'officeDocument', 'xl/workbook.xml')}</Relationships>`,
-    'xl/workbook.xml': `${HEAD}<workbook ${NS} xmlns:r="${REL}">${date1904 ? '<workbookPr date1904="1"/>' : ''}<sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets>${names && `<definedNames>${names}</definedNames>`}</workbook>`,
-    'xl/_rels/workbook.xml.rels': `${HEAD}<Relationships xmlns="${PACKAGE}/relationships">${relation(1, 'worksheet', 'worksheets/sheet1.xml')}${relation(2, 'styles', 'styles.xml')}${relation(3, 'sharedStrings', 'sharedStrings.xml')}${theme ? relation(4, 'theme', 'theme/theme1.xml') : ''}</Relationships>`,
+    'xl/workbook.xml': `${HEAD}<workbook ${NS} xmlns:r="${REL}">${date1904 ? '<workbookPr date1904="1"/>' : ''}${settings[0]}<sheets>${tags.join('')}</sheets>${names && `<definedNames>${names}</definedNames>`}${settings[1]}</workbook>`,
+    'xl/_rels/workbook.xml.rels': `${HEAD}<Relationships xmlns="${PACKAGE}/relationships">${relation(1, 'styles', 'styles.xml')}${relation(2, 'sharedStrings', 'sharedStrings.xml')}${theme ? relation(3, 'theme', 'theme/theme1.xml') : ''}${all.map((_, i) => relation(i + 4, 'worksheet', `worksheets/sheet${i + 1}.xml`)).join('')}</Relationships>`,
     'xl/styles.xml': `${HEAD}<styleSheet ${NS}>${styles ?? `<numFmts count="${codes.length}">${codes.map((code, i) => `<numFmt numFmtId="${FIRST_CUSTOM_FORMAT + i}" formatCode="${escapeXml(code)}"/>`).join('')}</numFmts><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="1"><fill><patternFill patternType="none"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf numFmtId="0" ${plain}/></cellStyleXfs><cellXfs count="${codes.length + 1}"><xf numFmtId="0" ${plain} xfId="0"/>${codes.map((_, i) => `<xf numFmtId="${FIRST_CUSTOM_FORMAT + i}" ${plain} xfId="0" applyNumberFormat="1"/>`).join('')}</cellXfs>`}</styleSheet>`,
     'xl/sharedStrings.xml': `${HEAD}<sst ${NS}>${items.map((item) => `<si>${item}</si>`).join('')}</sst>`,
-    'xl/worksheets/sheet1.xml': `${HEAD}<worksheet ${NS} xmlns:r="${REL}">${head}${cols}<sheetData>${rows}</sheetData>${tail}</worksheet>`,
     ...(theme && { 'xl/theme/theme1.xml': `${HEAD}<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="T"><a:themeElements>${theme}</a:themeElements></a:theme>` }),
-    ...(links && { 'xl/worksheets/_rels/sheet1.xml.rels': `${HEAD}<Relationships xmlns="${PACKAGE}/relationships">${links}</Relationships>` }),
+    ...parts,
   })
 }

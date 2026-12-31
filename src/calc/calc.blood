@@ -46,16 +46,38 @@ struct FormulaCell {
     row: u32
     col: u32
     root: Option<u32>
+    /// The range an array formula was entered for.
+    authored: Option<bloodsheet.model.CellRange> = .None
     progress: Progress = .Waiting
     /// Functions its value depends on that nobody can work out here. The cell keeps the value
     /// it came with.
     missing: Vec<str> = []
+    /// Whether it got a value all the same.
+    is_answered: bool = false
+    /// The group of formulas depending on each other it was last worked out with.
+    group: u32 = NO_GROUP
+    /// Whether what it refers to can only be told by working it out.
+    is_loose: bool = false
+    /// What it held before anything was worked out, once that is overwritten.
+    before: Option<bloodsheet.model.Value> = .None
 }
+
+const NO_GROUP: u32 = 0
 
 @derive(Copy)
 struct Fill {
     formula: u32
     area: Area
+}
+
+/// A cell the array formula `formula` changed.
+@derive(Copy)
+struct Moved {
+    formula: u32
+    sheet: u32
+    row: u32
+    col: u32
+    before: bloodsheet.model.Value
 }
 
 /// The formulas in one column of a sheet, from top to bottom.
@@ -90,13 +112,21 @@ pub struct Calc {
     used: Vec<(u32, u32)> = []
     /// The array formula that fills each cell of its range, by sheet and place.
     filled_by: std.Map<u64, u32> = std.Map.new()
+    /// Whether to remember what cells held, in case a formula is to keep that after all.
+    remembers: bool = true
     /// The ranges array formulas fill, by sheet.
     fills: Vec<Vec<Fill>> = []
     columns: Vec<Vec<FormulaColumn>> = []
-    /// Whether some cell kept the value it came with for want of a function.
-    has_missing: bool = false
-    /// Cells filled by array formulas that nobody expected them to fill.
-    moved: Vec<Area> = []
+    memory: Memory = Memory {}
+    /// The formulas sheet by sheet and row by row.
+    placed: Vec<u32> = []
+    waits: bool = true
+    /// The group of formulas that is being worked out.
+    group: u32 = NO_GROUP
+    groups: u32 = NO_GROUP
+    /// Cells array formulas changed in this round, and in all of them.
+    moved: Vec<Moved> = []
+    all_moved: Vec<Moved> = []
 
     // The rest is about the formula at hand.
     sheet: u32 = 0
@@ -246,17 +276,15 @@ fn place_key(sheet: u32, row: u32, col: u32) -> u64 { (sheet.to_u64() << 40) | (
 fn Calc.check_done(mut c: Calc, formula: u32) {
     let cell = c.cells[formula.to_u64()]
     if cell.progress != .Done {
-        if c.waits_for is .None {
+        if c.awaits(formula) && c.waits_for is .None {
             c.waits_for = .Some(formula)
             // Nothing worked out from here on counts, so it may as well end soon.
             c.reads_left = 0
         }
         return
     }
-    if cell.missing.len() > 0 && formula != c.current { c.note_missing(formula) }
-}
-
-fn Calc.note_missing(mut c: Calc, formula: u32) {
+    // Formulas that depend on this one for sure hear of it anyway.
+    if cell.missing.len() == 0 || cell.is_answered || formula == c.current || !c.cells[c.current.to_u64()].is_loose { return }
     for name in c.cells[formula.to_u64()].missing { add_name(mut c.missing, name.clone()) }
 }
 
@@ -265,11 +293,21 @@ fn add_name(mut names: Vec<str>, move name: str) {
     names.push(name)
 }
 
+/// The same for a cell that an array formula fills, or several of them.
+fn Calc.check_filled(mut c: Calc, formula: u32, sheet: u32, row: u32, col: u32) {
+    if formula != SEVERAL {
+        if formula != c.current || c.group != NO_GROUP { c.check_done(formula) }
+        return
+    }
+    let fills = c.fills[sheet.to_u64()].clone()
+    for fill in fills { if fill.area.holds(row, col) && c.awaits_fill(fill.formula) { c.check_done(fill.formula) } }
+}
+
 /// The value of a cell, without counting it as read.
 fn Calc.peek(mut c: Calc, sheet: u32, row: u32, col: u32) -> bloodsheet.model.Value {
     let found = c.book.sheets[sheet.to_u64()].cell(row, col)
     if found is .Some(cell) && cell.formula is .Some(formula) { c.check_done(formula) }
-    else if c.filled_by.len() > 0 && c.filled_by.get_cloned(place_key(sheet, row, col)) is .Some(formula) && formula != c.current { c.check_done(formula) }
+    else if c.filled_by.len() > 0 && c.filled_by.get_cloned(place_key(sheet, row, col)) is .Some(formula) { c.check_filled(formula, sheet, row, col) }
     if found is .Some(cell) { cell.value } else { .Empty }
 }
 
@@ -282,10 +320,21 @@ fn Calc.read(mut c: Calc, sheet: u32, row: u32, col: u32) -> bloodsheet.model.Va
 /// Whole columns and rows only reach as far as the sheet is used.
 fn Calc.bounded(c: Calc, area: Area) -> Area {
     let (rows, cols) = c.used[area.sheet.to_u64()]
+    if c.group != NO_GROUP { rows = std.num.max(rows, c.filled_rows(area.sheet)) }
     let own = area
     if own.rows >= bloodsheet.model.MAX_ROWS.to_u64() { own.rows = left_after(rows, own.row) }
     if own.cols >= bloodsheet.model.MAX_COLS.to_u64() { own.cols = left_after(cols, own.col) }
     own
+}
+
+/// How far down array formulas fill a sheet.
+fn Calc.filled_rows(c: Calc, sheet: u32) -> u32 {
+    let rows: u32 = 0
+    for fill in c.fills[sheet.to_u64()] {
+        let range = c.book.sheets[sheet.to_u64()].arrays.get_cloned((fill.area.row, fill.area.col)) ?? continue
+        rows = std.num.max(rows, range.end.row + 1)
+    }
+    rows
 }
 
 fn left_after(count: u32, start: u32) -> u64 { if count > start + 1 { (count - start).to_u64() } else { 1 } }
@@ -300,20 +349,21 @@ struct Walk {
     is_in_row: bool = false
 }
 
-/// Starts at the top of `area`, having counted all its cells as read.
+/// Starts at the top of `area`, having counted all its cells as read. All of them have to be
+/// done, even if the walk ends early.
 fn Calc.walk(mut c: Calc, area: Area) -> Walk fails { Wrong } {
+    let walk = c.walk_lazily(area)?
+    if c.first_awaited(walk.area) is .Some(first) { c.check_done(first.formula) }
+    walk
+}
+
+/// The same for when only the cells up to where the walk ends matter.
+fn Calc.walk_lazily(mut c: Calc, area: Area) -> Walk fails { Wrong } {
     let own = c.bounded(area)
     c.must_spend(own.count())?
     let sheet = c.book.sheets[own.sheet.to_u64()]
     let start = sheet.first_row_from(own.row)
-    c.wait_for_fills(own)
     Walk { area: own, at: start, end: sheet.rows.len() }
-}
-
-/// Cells an array formula is going to fill may not be there yet.
-fn Calc.wait_for_fills(mut c: Calc, area: Area) {
-    if c.filled_by.len() == 0 { return }
-    for formula in c.array_cells(area) { if formula != c.current { c.check_done(formula) } }
 }
 
 /// The array formulas that fill some of an area.

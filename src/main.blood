@@ -2,16 +2,18 @@
 ///
 /// `bloodsheet formats FILE` shows numbers through format codes: each line holds a number, a tab
 /// and a code, and the result comes out on a line of its own.
-/// `bloodsheet cells FILE` prints the cells of an .xlsx file as JSON, `bloodsheet calculate FILE`
-/// does so after working out all formulas, and `bloodsheet looks FILE` prints everything around
-/// the cells.
+/// `bloodsheet calculate FILE` works out all formulas of an .xlsx file and prints its cells as
+/// JSON. `recalculate` is the same, but doesn't wait for cells that only OFFSET and the like ask
+/// for, just as the engine this one is compared with, and `cells` moreover keeps the results in
+/// the file unless some are missing. `bloodsheet looks FILE` prints everything around the cells
+/// and `bloodsheet time FILE` only calculates it.
 namespace bloodsheet
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.len() != 2 {
-            std.sys.Stdio.eprintln("usage: bloodsheet formats|cells|calculate|looks FILE")
+            std.sys.Stdio.eprintln("usage: bloodsheet formats|cells|calculate|recalculate|time|looks FILE")
             return 2
         }
         try {
@@ -30,23 +32,24 @@ pub fn main() -> u8 {
     }
 }
 
-fn run(command: str, file: Vec<u8>) -> str needs { std.sys.Clock } fails { bloodsheet.read.BadWorkbook } {
+fn run(command: str, file: Vec<u8>) -> str needs { std.sys.Clock } fails { bloodsheet.read.BadWorkbook, std.sys.IoError } {
     match command {
         "formats" => show_all(std.text.from_utf8_lossy(file.view_of()))
-        "cells" => dump_cells(bloodsheet.read.read_workbook(file.view_of())?)
-        "calculate" => dump_cells(calculated(bloodsheet.read.read_workbook(file.view_of())?))
+        "cells" => show_cells(file, .Stale, false)?
+        "calculate" => show_cells(file, .All, true)?
+        "recalculate" => show_cells(file, .All, false)?
+        "time" => {
+            let _ = open_workbook(file.view_of(), OpenOptions {})?
+            ""
+        }
         "looks" => dump_looks(bloodsheet.read.read_workbook(file.view_of())?)
         _ => fail bloodsheet.read.BadWorkbook { reason: "There is no command called $command" }
     }
 }
 
-const NANOSECONDS_PER_DAY: f64 = 86_400e9
-const DAYS_FROM_1900_TO_1970: f64 = 25_569.0
-
-/// The workbook with every formula worked out anew.
-fn calculated(move book: bloodsheet.model.Workbook) -> bloodsheet.model.Workbook needs { std.sys.Clock } {
-    let now = std.sys.Clock.wall().ns.to_f64() / NANOSECONDS_PER_DAY + DAYS_FROM_1900_TO_1970
-    bloodsheet.calc.calculate(book, bloodsheet.calc.CalcOptions { now: .Some(now), seed: .None })
+fn show_cells(file: Vec<u8>, recalculation: Recalculation, waits: bool) -> str needs { std.sys.Clock } fails { bloodsheet.read.BadWorkbook, std.sys.IoError } {
+    let calculation = bloodsheet.calc.CalcOptions { now: .Some(local_now()?), seed: .None, waits }
+    dump_cells(open_workbook(file.view_of(), OpenOptions { recalculation, calculation })?)
 }
 
 fn show_all(lines: str) -> str {

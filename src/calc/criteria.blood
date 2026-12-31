@@ -252,6 +252,7 @@ fn Calc.single_picking(mut c: Calc, area: Area, criterion: bloodsheet.model.Valu
 
 /// The places, counted along the rows, where all conditions hold.
 fn Calc.picked_places(mut c: Calc, picking: Picking) -> Vec<u64> fails { Wrong } {
+    if c.indexed_places(picking)? is .Some(places) { return places }
     let count = picking.areas[0].count()
     let is_in: Vec<bool> = std.Vec.filled(count, true)
     for i in 0..picking.areas.len() {

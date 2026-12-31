@@ -277,7 +277,8 @@ fn Calc.summary_without_errors(mut c: Calc, args: Args, summary: Summary, mut le
     let (numbers, is_read) = c.right_numbers(args, 2, end, mut left_out)
     if numbers.len() == 0 { return c.empty_summary(args, summary, is_read && end > 2)? }
     if summary.takes_place() { return placed_summary(summary, numbers, c.number(args, args.count - 1)?)? }
-    summarized(summary, if summary == .Mode { sorted(numbers) } else { numbers })?
+    let is_ranked = summary == .Mode || summary == .Sum || summary == .Product
+    summarized(summary, if is_ranked { sorted(numbers) } else { numbers })?
 }
 
 /// What a summary of no numbers at all comes to.

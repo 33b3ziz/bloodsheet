@@ -7,3 +7,11 @@ BetterOffice
 Copyright 2026 Elia Hilse, The OpenOOXML Project
 
 The code was rewritten in another language and its structure changed.
+
+The mathematical functions in src/maths follow the algorithms and constants of FreeBSD's msun
+library, by way of musl and the Rust crate libm:
+
+Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+Developed at SunPro, a Sun Microsystems, Inc. business.
+Permission to use, copy, modify, and distribute this software is freely granted, provided that
+this notice is preserved.

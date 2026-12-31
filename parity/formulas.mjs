@@ -12,7 +12,7 @@ import { escapeXml, workbook } from './sheet-writer.mjs'
 
 const [engine, wanted = 'all', seedText = '1', countText = '3000'] = process.argv.slice(2)
 const { random, whole, pick, some } = randomSource(Number(seedText))
-const EXAMPLES = 2
+const EXAMPLES = process.env.ASK ? 99 : 2
 const DATA_ROWS = 20
 const FIRST_ROW = 60
 /** Array formulas stand this far apart, so that what they fill doesn't meet. */
@@ -70,13 +70,33 @@ const MAKE = {
 }
 const KINDS = Object.keys(MAKE).filter((kind) => !'fgNbGDFC'.includes(kind))
 
-function argumentsFor(signature) {
+/** Functions that stand for an argument of another one now and then. */
+const NESTED = Number(process.env.NESTED ?? 0)
+/** How often an argument is of a kind the function doesn't expect. */
+const ODD = Number(process.env.ODD ?? 0.05)
+/** How often a number is one at the edge of what engines count with. Those around 2^32 are left
+ * out: the reference takes them for small ones, or breaks. */
+const EXTREME = Number(process.env.EXTREME ?? 0)
+const EXTREMES = ['1E+20', '-1E+20', '9.3E+18', '-9.3E+18', '1.9E+19', '2147483648', '-2147483649', '9007199254740993', '1E+300', '-1E+300', '1E-300', '-1E-300', '1E+15', '65536', '1048577', '16385', '32768', '-0.5', '0.999999999999', '1.7E+308']
+const NUMBER_KINDS = 'nip+dqrhvtlc'
+const DEEPEST = 3
+const LONGEST_RUN_MS = 60_000
+const every = Object.assign({}, ...Object.values(FAMILIES))
+const inner = Object.keys(every).filter((name) => !/^(RAND|RANDBETWEEN|RANDARRAY|NOW|TODAY|INFO|CELL|GROUPBY|PIVOTBY|MAKEARRAY|LET)$/.test(name) && !name.startsWith('D') )
+
+function argumentsFor(signature, depth = 0) {
   const list = []
   for (const [, kind, mark] of signature.matchAll(/([^?*])([?*]?)/g)) {
     if (mark === '?' && random() < 0.4) break
-    const odd = !'fgNbG'.includes(kind) && random() < 0.05
+    const odd = !'fgNbG'.includes(kind) && random() < ODD
     const times = mark === '*' ? 1 + whole(3) : 1
-    for (let i = 0; i < times; i++) list.push(odd ? (random() < 0.3 ? '' : MAKE[pick(KINDS)]()) : MAKE[kind]())
+    for (let i = 0; i < times; i++) {
+      if (depth < DEEPEST && !'fgNbGDFC'.includes(kind) && random() < NESTED) {
+        const name = pick(inner)
+        list.push(`${name}(${argumentsFor(every[name], depth + 1).join(',')})`)
+      } else if (NUMBER_KINDS.includes(kind) && random() < EXTREME) list.push(pick(EXTREMES))
+      else list.push(odd ? (random() < 0.3 ? '' : MAKE[pick(KINDS)]()) : MAKE[kind]())
+    }
   }
   if (random() < 0.01) list.push('1')
   return list
@@ -110,7 +130,7 @@ const all = Object.assign({}, ...Object.values(FAMILIES))
 const chosen = wanted === 'all' ? all : Object.assign({}, ...wanted.split(',').map((name) => FAMILIES[name] ?? { [name]: all[name] }))
 const names = Object.keys(chosen)
 /** Formulas to compare instead of random ones, one per line; `{` in front makes an array formula. */
-const asked = process.env.ASK?.split('\n').map((line) => ({ name: 'asked', text: line.replace(/^\{=?|^=/, ''), isArray: line.startsWith('{') }))
+const asked = process.env.ASK?.split('\n').map((line) => ({ name: 'asked', text: line.replace(/^\{=?|^=/, '').replace(line.startsWith('{') ? /\}$/ : '', ''), isArray: line.startsWith('{') }))
 const formulas = asked ?? some(Number(countText), (i) => {
   const name = names[i % names.length]
   const list = chosen[name] === 'grouped' ? groupedArguments(name) : argumentsFor(chosen[name])
@@ -140,29 +160,50 @@ function cellXml(col, line, value) {
   if (typeof value === 'string') return `<c ${a1} t="inlineStr"><is><t xml:space="preserve">${escapeXml(value)}</t></is></c>`
   return `<c ${a1}><v>${value}</v></c>`
 }
-const byRow = new Map()
-for (const [key, value] of cells) {
-  const [line, col] = key.split(':').map(Number)
-  if (!byRow.has(line)) byRow.set(line, [])
-  byRow.get(line).push([col, value])
+const layoutSize = cells.size - formulas.length
+/** A workbook with the data and those formulas. */
+function bookOf(own) {
+  const byRow = new Map()
+  const data = [...cells].slice(0, layoutSize)
+  for (const [key, value] of [...data, ...own.map((formula) => [`${formula.row}:${formula.col}`, formula])]) {
+    const [line, col] = key.split(':').map(Number)
+    if (!byRow.has(line)) byRow.set(line, [])
+    byRow.get(line).push([col, value])
+  }
+  const rows = [...byRow].sort((a, b) => a[0] - b[0]).map(([line, list]) => `<row r="${line}">${list.sort((a, b) => a[0] - b[0]).map(([col, value]) => cellXml(col, line, value)).join('')}</row>`).join('')
+  return workbook({ rows })
 }
-const rows = [...byRow].sort((a, b) => a[0] - b[0]).map(([line, list]) => `<row r="${line}">${list.sort((a, b) => a[0] - b[0]).map(([col, value]) => cellXml(col, line, value)).join('')}</row>`).join('')
-const bytes = workbook({ rows })
 
-const folder = mkdtempSync(join(tmpdir(), 'bloodsheet-'))
-const file = join(folder, 'formulas.xlsx')
-writeFileSync(file, bytes)
-if (process.env.KEEP) writeFileSync(process.env.KEEP, bytes)
-let own
-try {
-  own = JSON.parse(execFileSync(engine, ['calculate', file], { maxBuffer: 1 << 30, stdio: ['ignore', 'pipe', 'inherit'] }))
-} catch (error) {
-  console.error(`${engine} failed with ${error.status ?? error.message}`)
-  process.exit(2)
-} finally {
-  rmSync(folder, { recursive: true })
+function calculated(bytes) {
+  const folder = mkdtempSync(join(tmpdir(), 'bloodsheet-'))
+  const file = join(folder, 'formulas.xlsx')
+  try {
+    writeFileSync(file, bytes)
+    return { cells: JSON.parse(execFileSync(engine, ['calculate', file], { maxBuffer: 1 << 30, timeout: LONGEST_RUN_MS, stdio: ['ignore', 'pipe', 'pipe'] })) }
+  } catch (error) {
+    return { failure: String(error.stderr ?? '').split('\n')[0] || `${error.code ?? error.message}` }
+  } finally {
+    rmSync(folder, { recursive: true })
+  }
 }
-const ours = new Map(own.map((cell) => [cell.a1, cell.value]))
+
+/** The formulas our engine breaks on, each with how. */
+function breaking(own) {
+  const { failure } = calculated(bookOf(own))
+  if (!failure) return []
+  if (own.length === 1) return [[own[0], failure]]
+  const middle = own.length >> 1
+  return [...breaking(own.slice(0, middle)), ...breaking(own.slice(middle))]
+}
+
+const bytes = bookOf(formulas)
+if (process.env.KEEP) writeFileSync(process.env.KEEP, bytes)
+const { cells: own, failure } = calculated(bytes)
+if (failure) {
+  for (const [formula, how] of breaking(formulas)) console.log(`breaks: ${formula.isArray ? '{=}' : '='}${formula.text}  ${how}`)
+  process.exit(2)
+}
+const ours = new Map(own.filter((cell) => cell.value.kind !== 'empty').map((cell) => [cell.a1, cell.value]))
 const book = reference.openWorkbook(new Uint8Array(bytes), { recalculate: 'all' })
 const { sheetIds } = book.sheetInfo()
 const theirs = new Map()

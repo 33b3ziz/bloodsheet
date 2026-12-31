@@ -26,7 +26,7 @@ struct Fit {
 fn Calc.known_ys(mut c: Calc, block: Block, is_curve: bool) -> Vec<f64> fails { Wrong } {
     let ys: Vec<f64> = std.Vec.with_capacity(block.cells.len())
     for value in block.cells {
-        let y = c.plain_number(value)?
+        let y = c.ungrouped_number(value)?
         if is_curve { must_hold(y > 0.0)? }
         ys.push(if is_curve { bloodsheet.maths.ln(y) } else { y })
     }
@@ -39,7 +39,7 @@ fn Calc.variables(mut c: Calc, block: Block, is_down: bool) -> Vec<Vec<f64>> fai
     let columns: Vec<Vec<f64>> = []
     for v in 0..count {
         let column: Vec<f64> = std.Vec.with_capacity(length)
-        for at in 0..length { column.push(c.plain_number(if is_down { block.at(at, v) } else { block.at(v, at) })?) }
+        for at in 0..length { column.push(c.ungrouped_number(if is_down { block.at(at, v) } else { block.at(v, at) })?) }
         columns.push(column)
     }
     columns
@@ -281,7 +281,7 @@ fn Calc.projection(mut c: Calc, args: Args, is_curve: bool) -> Answer fails { Wr
     if points.xs.len() == 1 {
         c.must_spend(checked_size(asked.rows, asked.cols)?)?
         let numbers: Vec<f64> = []
-        for value in asked.cells { numbers.push(fit.at([c.plain_number(value)?], is_curve)) }
+        for value in asked.cells { numbers.push(fit.at([c.ungrouped_number(value)?], is_curve)) }
         return number_answer(asked.rows, asked.cols, numbers)
     }
     let (vars, count) = if points.is_down { (asked.cols, asked.rows) } else { (asked.rows, asked.cols) }

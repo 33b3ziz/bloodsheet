@@ -144,6 +144,12 @@ fn Calc.plain_number(c: Calc, value: bloodsheet.model.Value) -> f64 fails { Wron
     }
 }
 
+/// The same for the numbers of curves and matrices, where texts such as "1,234.5" don't count.
+fn Calc.ungrouped_number(c: Calc, value: bloodsheet.model.Value) -> f64 fails { Wrong } {
+    if value is .Text { id } { return c.text_number(c.words(id).to_owned()) ?? fail Wrong { kind: .Value } }
+    c.plain_number(value)?
+}
+
 /// The value as a number, reading dates in any way they are written.
 fn Calc.number_of(mut c: Calc, value: bloodsheet.model.Value) -> f64 fails { Wrong } {
     let .Text { id } = value else { return c.plain_number(value)? }
@@ -198,7 +204,16 @@ fn Calc.number(mut c: Calc, args: Args, i: u32) -> f64 fails { Wrong } {
 }
 
 /// Argument `i` without its fraction.
-fn Calc.whole(mut c: Calc, args: Args, i: u32) -> i64 fails { Wrong } { c.number(args, i)?.trunc().to_i64() }
+/// A number without its fraction. The largest ones all come out the same, and those below 0 can
+/// be turned around.
+fn whole_of(x: f64) -> i64 { std.num.max(x.trunc().to_i64(), -std.i64.MAX) }
+
+const FARTHEST_DAY: f64 = 1e15
+
+/// The day a moment is on. What is too far off to be a date stays so.
+fn day_of(moment: f64) -> i64 { std.f64.clamp(moment.floor(), -FARTHEST_DAY, FARTHEST_DAY).to_i64() }
+
+fn Calc.whole(mut c: Calc, args: Args, i: u32) -> i64 fails { Wrong } { whole_of(c.number(args, i)?) }
 
 fn Calc.text(mut c: Calc, args: Args, i: u32) -> str fails { Wrong } {
     let value = c.value(args, i)
@@ -357,7 +372,7 @@ fn is_bracketed(source: str) -> bool {
 fn Calc.special_call(mut c: Calc, root: u32) -> Option<bloodsheet.model.Value> {
     let .Call { function, args, .. } = c.node(root) else { return .None }
     if function == .Index && args.count >= 2 && c.is_plain_constant(c.arg(args, 0)) && c.fits_places(args) { return .Some(c.answer(root).first()) }
-    if function == .Mmult && args.count == 2 && (c.is_plain_constant(c.arg(args, 0)) || c.is_plain_constant(c.arg(args, 1))) {
+    if function == .Mmult && args.count == 2 && (c.is_plain_constant(c.arg(args, 0)) || c.is_plain_constant(c.arg(args, 1))) && c.is_matrix_source(c.arg(args, 0)) && c.is_matrix_source(c.arg(args, 1)) {
         return .Some(try { c.product_corner(args, true)? } catch { Wrong { kind } => wrong(kind) })
     }
     if function == .SeriesSum && args.count == 4 && c.is_plain_constant(c.arg(args, 3)) && c.is_single(c.arg(args, 0)) && c.is_single(c.arg(args, 1)) && c.is_single(c.arg(args, 2)) {
@@ -365,6 +380,9 @@ fn Calc.special_call(mut c: Calc, root: u32) -> Option<bloodsheet.model.Value> {
     }
     .None
 }
+
+/// Whether an argument of MMULT is read whole even without anything around the function.
+fn Calc.is_matrix_source(c: Calc, place: u32) -> bool { c.is_plain_constant(place) || c.is_single(place) || (!is_given(place) && c.node(place) is .Range { .. }) }
 
 /// Whether `place` is a constant of plain values.
 fn Calc.is_plain_constant(c: Calc, place: u32) -> bool {

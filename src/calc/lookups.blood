@@ -42,11 +42,17 @@ fn wide_length(text: str) -> u64 {
 /// The first line of cells holding what is looked for.
 fn Calc.exact_line(mut c: Calc, line: Area, target: bloodsheet.model.Value) -> Option<u64> fails { Wrong } {
     let pattern = c.sought_pattern(target)
-    let walk = c.walk(line)?
+    if pattern is .None && c.indexed_hit(c.bounded(line), target, false)? is .Some(hit) { return hit }
+    let awaited = c.first_awaited(c.bounded(line))
+    let walk = c.walk_lazily(line)?
     while walk.next(mut c) is .Some(found) {
         let is_hit = if pattern is .Some(parts) { c.fits_pattern(found.value, parts) } else { c.is_hit(found.value, target, true) }
-        if is_hit { return .Some(found.row + found.col) }
+        if !is_hit { continue }
+        let place = place_key(0, line.row + found.row.to_u32(), line.col + found.col.to_u32())
+        if awaited is .Some(first) && first.place < place { c.check_done(first.formula) }
+        return .Some(found.row + found.col)
     }
+    if awaited is .Some(first) { c.check_done(first.formula) }
     .None
 }
 
@@ -211,6 +217,12 @@ fn Calc.searched(c: Calc, values: [bloodsheet.model.Value], target: bloodsheet.m
     nearest
 }
 
+/// The same among the cells of a bounded area.
+fn Calc.searched_area(mut c: Calc, area: Area, target: bloodsheet.model.Value, search: Search) -> Option<u64> fails { Wrong } {
+    if search.mode == 0 && c.indexed_hit(area, target, search.is_reverse)? is .Some(hit) { return hit }
+    c.searched(c.area_values(area)?, target, search, true)
+}
+
 fn Calc.xmatch_value(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
     check_count(args, 2, 4)?
     let target = right(c.value(args, 0))?
@@ -219,7 +231,7 @@ fn Calc.xmatch_value(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { 
     let direction = if args.count > 3 { c.whole(args, 3)? } else { 1 }
     let search = search_of(mode.to_f64(), direction.to_f64())?
     if mode == PATTERNS && (direction.abs() != 1 || (area.rows != 1 && area.cols != 1) || c.text_of(target)?.len() == 0) { fail Wrong { kind: .Value } }
-    placed_or_missing(c.searched(c.area_values(c.bounded(area))?, target, search, true))
+    placed_or_missing(c.searched_area(c.bounded(area), target, search)?)
 }
 
 fn Calc.xmatch_block(mut c: Calc, args: Args) -> Answer fails { Wrong } {
@@ -334,8 +346,7 @@ fn Calc.xlookup_value(mut c: Calc, args: Args) -> bloodsheet.model.Value fails {
     let search = search_of(mode, c.search_number(args, 5, 1.0)?)?
     // Only searching from the last to the first makes a difference to the answer.
     if search.mode == PATTERNS && c.text_of(target)?.len() == 0 { search.mode = 0 }
-    let values = c.area_values(c.bounded(keys))?
-    if c.searched(values, target, search, true) is .Some(at) {
+    if c.searched_area(c.bounded(keys), target, search)? is .Some(at) {
         return c.read(result.sheet, result.row + (if keys.cols == 1 { at.to_u32() } else { 0 }), result.col + (if keys.cols == 1 { 0 } else { at.to_u32() }))
     }
     if c.has(args, 3) { c.value(args, 3) } else { wrong(.NotAvailable) }

@@ -303,11 +303,11 @@ fn Calc.name_value(mut c: Calc, sheet: Option<u32>, name: u32) -> bloodsheet.mod
 
 /// A whole number, where the first cell of a block will do.
 fn Calc.whole_lifted(mut c: Calc, args: Args, i: u32) -> i64 fails { Wrong } {
-    let kind = try { return c.number(args, i)?.trunc().to_i64() } catch { Wrong { kind } => kind }
+    let kind = try { return whole_of(c.number(args, i)?) } catch { Wrong { kind } => kind }
     let place = c.arg(args, i)
     if c.area_at(place) is .Some(_) { fail Wrong { kind } }
     let first = c.answer(place).first()
-    try { c.number_of(first)?.trunc().to_i64() } catch { Wrong { .. } => fail Wrong { kind } }
+    try { whole_of(c.number_of(first)?) } catch { Wrong { .. } => fail Wrong { kind } }
 }
 
 /// The row or column of a block INDEX asks for. 0 asks for all.

@@ -125,6 +125,9 @@ pub struct Workbook {
     pub date_system: DateSystem = .From1900
     pub has_full_precision: bool = true
     pub iterates: bool = false
+    /// Whether the file asks for its formulas to be worked out when it is opened, or leaves out
+    /// what some of them came to.
+    pub needs_calculation: bool = false
     pub names: Vec<DefinedName> = []
     pub tables: Vec<Table> = []
     pub styles: Styles = Styles {}

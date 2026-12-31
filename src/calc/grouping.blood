@@ -107,7 +107,7 @@ fn Calc.headers(mut c: Calc, args: Args, i: u32, values: Block, levels: u64) -> 
         let has = has_header_row(values)
         return (has, has && levels > 1)
     }
-    match c.optional_number(args, i, 0.0)?.trunc().to_i64() {
+    match whole_of(c.optional_number(args, i, 0.0)?) {
         NO_HEADERS => (false, false)
         HIDDEN_HEADERS => (true, false)
         MADE_HEADERS => (false, true)
@@ -119,7 +119,7 @@ fn Calc.headers(mut c: Calc, args: Args, i: u32, values: Block, levels: u64) -> 
 fn Calc.total_levels(mut c: Calc, args: Args, i: u32, width: u64, is_flat: bool) -> i64 fails { Wrong } {
     let usual: i64 = if width > 0 { 1 } else { 0 }
     if c.optional(args, i)? is .None { return usual }
-    let levels = c.optional_number(args, i, 0.0)?.trunc().to_i64()
+    let levels = whole_of(c.optional_number(args, i, 0.0)?)
     if levels > width.to_i64() || levels < -width.to_i64() || (is_flat && (levels >= 2 || levels <= -2)) { fail Wrong { kind: .Value } }
     levels
 }
@@ -133,7 +133,7 @@ fn Calc.sort_columns(mut c: Calc, args: Args, i: u32, width: u64, value_width: u
     if !block.is_line() { fail Wrong { kind: .Value } }
     let most = (width + value_width).to_i64()
     for value in block.cells {
-        let given = c.plain_number(value)?.trunc().to_i64()
+        let given = whole_of(c.plain_number(value)?)
         if given == 0 || given > most || given < -most { fail Wrong { kind: .Value } }
         columns.push(SortColumn { place: given.abs().to_u64() - 1, is_down: given < 0 })
     }
@@ -367,7 +367,7 @@ fn Calc.group_by(mut c: Calc, args: Args) -> Answer fails { Wrong } {
     if fields.rows != values.rows { fail Wrong { kind: .Value } }
     let own = c.aggregate_of(args, 2, values)?
     let (has_headers, shows_headers) = c.headers(args, 3, own.values, fields.cols)?
-    let relation = c.optional_number(args, 7, 0.0)?.trunc().to_i64()
+    let relation = whole_of(c.optional_number(args, 7, 0.0)?)
     if relation != 0 && relation != FLAT { fail Wrong { kind: .Value } }
     let totals = c.total_levels(args, 4, fields.cols, relation == FLAT)?
     let cols = fields.cols + own.width()
@@ -474,7 +474,7 @@ fn Calc.pivot(mut c: Calc, args: Args) -> Pivot fails { Wrong } {
     across.totals = c.total_levels(args, 7, across.width(), false)?
     down.order = c.sort_columns(args, 6, down.width(), own.width())?
     across.order = c.sort_columns(args, 8, across.width(), own.width())?
-    let whole = c.optional_number(args, 10, 0.0)?.trunc().to_i64()
+    let whole = whole_of(c.optional_number(args, 10, 0.0)?)
     if whole < 0 || whole >= WHOLES.len().to_i64() { fail Wrong { kind: .Value } }
     own.rows = c.rows_let_through(args, 9, one_if(has_headers), count)?
     down.most_groups = MOST_BLOCK_CELLS / own.down() / (down.width() + own.width())
