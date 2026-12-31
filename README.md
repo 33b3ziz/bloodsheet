@@ -28,8 +28,10 @@ their formulas, changes cells and how they look, and saves them.
 | Drawing charts of all kinds with their shapes, and pictures | done, checked against the original |
 | Drawing ranges for printing and for pictures, with the limits of the original | done, checked against the original |
 | Exports as structured data and as Markdown | done, checked against the original |
+| Recovery checkpoints, copies of open workbooks, numbers and dates of other countries | done, checked against the original |
+| Fonts of font packs | done, all of the original's packs come out byte for byte |
 | Working together on one sheet | not started |
-| WebAssembly build with the original's JavaScript calls | works, checked with the original's own tests; recovery, working together and font packs are missing |
+| WebAssembly build with the original's JavaScript calls | works, checked with the original's own tests; working together is missing |
 | The JavaScript package around it | not started |
 
 ## Building
@@ -46,6 +48,8 @@ blood test src/export_tests.blood
 blood test src/batch_tests.blood
 blood test src/proposal_tests.blood
 blood test src/request_tests.blood
+blood test src/checkpoint_tests.blood
+blood test src/font_tests.blood
 blood build src/main.blood -o build/bloodsheet --release
 
 # For browsers and Node, next to web/engine.js. This takes a clang that knows wasm32, and wasm-ld.
@@ -71,6 +75,9 @@ node parity/formats.mjs build/bloodsheet 42 900
 node parity/random-books.mjs /tmp/books 1 100 && node parity/cells.mjs build/bloodsheet /tmp/books/*.xlsx
 node parity/random-looks.mjs /tmp/looks 1 100 && node parity/looks.mjs build/bloodsheet /tmp/looks/*.xlsx
 node parity/missing-results.mjs /tmp/missing && node parity/cells.mjs build/bloodsheet /tmp/missing/*.xlsx
+
+node parity/locales.mjs build/bloodsheet 1 2500 /tmp/books/book-1-1.xlsx
+node parity/fonts.mjs THEIRS.js THEIRS.wasm build/bloodsheet.wasm 1 1000 FONT_PACK...
 
 # Formulas by themselves, then in whole workbooks
 node parity/formulas.mjs build/bloodsheet all 1 6000

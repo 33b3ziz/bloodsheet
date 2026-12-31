@@ -27,12 +27,16 @@ const OUT_OF_MEMORY = 7
 /** An engine that has run out of memory doesn't tell how much it asked for. */
 const UNKNOWN_SIZE = 1
 const CHANCES = 2 ** 32
+const FONT_CODECS = ['zstd', 'woff2t+zstd']
+const DEFAULT_FONT_LIMIT = 64 * 2 ** 20
+const LARGEST_FONT_LIMIT = 2 ** 31 - 1
 
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 
 let engine
-let answer
+/** What the call that runs now has handed over. */
+let answers = []
 let lastFailedSize = 0
 let documentsOpened = 0
 const session = Math.random().toString(36).slice(2, 10)
@@ -41,7 +45,7 @@ const imports = {
   env: {
     bloodsheet_give(kind, start, length) {
       const bytes = new Uint8Array(engine.memory.buffer, start >>> 0, length >>> 0)
-      answer = { kind, value: kind === TEXT || kind === REFUSAL ? decoder.decode(bytes) : bytes.slice() }
+      answers.push({ kind, value: kind === TEXT || kind === REFUSAL ? decoder.decode(bytes) : bytes.slice() })
     },
     bloodsheet_milliseconds: () => performance.now(),
   },
@@ -94,7 +98,7 @@ function lend(buffers, use) {
       places.push(start, bytes.length)
       new Uint8Array(engine.memory.buffer, start, bytes.length).set(bytes)
     }
-    answer = undefined
+    answers = []
     return guarded(() => use(...places))
   } finally {
     // An engine that has trapped takes nothing back.
@@ -108,13 +112,16 @@ function release(start, length) {
   } catch {}
 }
 
-/** Takes what was handed over, or throws the reason of a refusal as `Failure` or as a plain text. */
-function taken(Failure) {
-  const { kind, value } = answer
-  answer = undefined
-  if (kind !== REFUSAL) return value
-  throw Failure ? new Failure(value) : value
+/** Takes all that was handed over, or throws the reason of a refusal as `Failure` or as a plain text. */
+function allTaken(Failure) {
+  const given = answers
+  answers = []
+  const refusal = given.find(({ kind }) => kind === REFUSAL)
+  if (refusal) throw Failure ? new Failure(refusal.value) : refusal.value
+  return given.map(({ value }) => value)
 }
+
+const taken = (Failure) => allTaken(Failure)[0]
 
 const unavailable = (what) => {
   throw `${what} not in this build`
@@ -352,8 +359,19 @@ export const displayListCellLimit = () => engine.bloodsheet_most_shown_cells()
 /** The size of the last buffer there was no memory for, or 0. */
 export const allocationFailure = () => lastFailedSize
 
-export function decodeFontFace() {
-  unavailable('font packs')
+/**
+ * Unpacks a font from a font pack. `dictionary` is the font it was compressed against. The answer's
+ * `payload` is what other fonts of the pack may be compressed against.
+ */
+export function decodeFontFace(bytes, codec, dictionary, maxOutput = DEFAULT_FONT_LIMIT) {
+  if (!FONT_CODECS.includes(codec)) throw new Error(`unsupported font face codec: ${codec}`)
+  if (!Number.isInteger(maxOutput) || maxOutput < 0 || maxOutput > LARGEST_FONT_LIMIT) {
+    throw new Error(`font face maxOutput must be an integer from 0 to ${LARGEST_FONT_LIMIT}`)
+  }
+  const known = dictionary ?? new Uint8Array(0)
+  lend([bytes, known, encoder.encode(codec)], (...places) => engine.bloodsheet_unpack_font(...places, dictionary == null ? 0 : 1, maxOutput))
+  const [font, payload] = allTaken(Error)
+  return payload ? { font, payload } : { font }
 }
 
 export function install_panic_hook() {}

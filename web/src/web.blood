@@ -125,5 +125,17 @@ pub fn convert(file: [u8], call: [u8]) needs { Page } {
     } catch { bloodsheet.api.BadRequest { reason } => tell(.Refusal, reason) }
 }
 
+/// Unpacks a font of at most `limit` bytes. `dictionary` is only used if `has_dictionary` isn't 0.
+/// Gives the font and then, if it was put together, what from.
+@export("bloodsheet_unpack_font")
+pub fn unpack_font(face: [u8], dictionary: [u8], codec: [u8], has_dictionary: u32, limit: u32) needs { Page } {
+    try {
+        let known: Option<[u8]> = if has_dictionary == 0 { .None } else { .Some(dictionary) }
+        let unpacked = bloodsheet.font.unpack(face, bloodsheet.font.Codec.named(std.text.from_utf8_lossy(codec))?, known, limit.to_u64())?
+        Page.give(Answer.Bytes.number(), unpacked.font.view_of())
+        if unpacked.payload is .Some(payload) { Page.give(Answer.Bytes.number(), payload.view_of()) }
+    } catch { bloodsheet.font.BadFont { reason } => tell(.Refusal, reason) }
+}
+
 @export("bloodsheet_most_shown_cells")
 pub fn most_shown_cells() -> f64 { bloodsheet.api.MOST_SHOWN_CELLS.to_f64() }
