@@ -1,0 +1,9 @@
+Bloodsheet
+
+This is a port to the Blood language of BetterOffice's spreadsheet engine
+(https://github.com/openooxml/betteroffice), used under the Apache License 2.0:
+
+BetterOffice
+Copyright 2026 Elia Hilse, The OpenOOXML Project
+
+The code was rewritten in another language and its structure changed.

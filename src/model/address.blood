@@ -1,0 +1,109 @@
+/// Cell addresses. Rows and columns count from 0 inside the engine and from 1 in A1 notation.
+namespace bloodsheet.model
+
+pub const MAX_ROWS: u32 = 1_048_576
+pub const MAX_COLS: u32 = 16_384
+const LETTERS: u32 = 26
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CellRef {
+    pub row: u32
+    pub col: u32
+    pub is_row_fixed: bool = false
+    pub is_col_fixed: bool = false
+}
+
+/// A block of cells. `start` is never below or right of `end`.
+@derive(Copy, Eq, Hash, Show)
+pub struct CellRange {
+    pub start: CellRef
+    pub end: CellRef
+}
+
+@derive(Copy)
+pub struct BadAddress {}
+
+/// Reads `B7` or `$B$7`. Letters have to be capitals.
+pub fn CellRef.parse(text: [u8]) -> CellRef fails { BadAddress } {
+    let at: u64 = 0
+    let is_col_fixed = text.len() > 0 && text[0] == '$'
+    if is_col_fixed { at += 1 }
+    let first_letter = at
+    let col: u32 = 0
+    while at < text.len() && std.text.is_ascii_upper(text[at]) {
+        col = col * LETTERS + (text[at] - 'A').to_u32() + 1
+        if col > MAX_COLS { fail BadAddress {} }
+        at += 1
+    }
+    if at == first_letter { fail BadAddress {} }
+    let is_row_fixed = at < text.len() && text[at] == '$'
+    if is_row_fixed { at += 1 }
+    let first_digit = at
+    let row: u64 = 0
+    while at < text.len() && std.text.is_ascii_digit(text[at]) {
+        row = row * 10 + (text[at] - '0').to_u64()
+        if row > MAX_ROWS.to_u64() { fail BadAddress {} }
+        at += 1
+    }
+    if at == first_digit || at != text.len() || row == 0 { fail BadAddress {} }
+    CellRef { row: row.to_u32() - 1, col: col - 1, is_row_fixed, is_col_fixed }
+}
+
+pub fn CellRef.a1(at: CellRef) -> str {
+    let col_mark = if at.is_col_fixed { "$" } else { "" }
+    let row_mark = if at.is_row_fixed { "$" } else { "" }
+    "$col_mark${column_letters(at.col)}$row_mark${at.row + 1}"
+}
+
+const ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+/// The letters over a column: 0 is `A`, 26 is `AA`.
+pub fn column_letters(col: u32) -> str {
+    let letters = ""
+    let left = col + 1
+    while left > 0 {
+        let at = ((left - 1) % LETTERS).to_u64()
+        letters = "${ALPHABET[at..at + 1]}$letters"
+        left = (left - 1) / LETTERS
+    }
+    letters
+}
+
+/// The range two corners span, whichever way round they are given.
+pub fn CellRange.between(a: CellRef, b: CellRef) -> CellRange {
+    let is_row_flipped = a.row > b.row
+    let is_col_flipped = a.col > b.col
+    let top = if is_row_flipped { b } else { a }
+    let bottom = if is_row_flipped { a } else { b }
+    let left = if is_col_flipped { b } else { a }
+    let right = if is_col_flipped { a } else { b }
+    CellRange {
+        start: CellRef { row: top.row, is_row_fixed: top.is_row_fixed, col: left.col, is_col_fixed: left.is_col_fixed }
+        end: CellRef { row: bottom.row, is_row_fixed: bottom.is_row_fixed, col: right.col, is_col_fixed: right.is_col_fixed }
+    }
+}
+
+/// Reads `A1:C9`, or a single cell as a range of one.
+pub fn CellRange.parse(text: [u8]) -> CellRange fails { BadAddress } {
+    for i in 0..text.len() {
+        if text[i] == ':' { return CellRange.between(CellRef.parse(text[0..i])?, CellRef.parse(text[i + 1..])?) }
+    }
+    let only = CellRef.parse(text)?
+    CellRange { start: only, end: only }
+}
+
+pub fn CellRange.a1(range: CellRange) -> str {
+    if range.start == range.end { range.start.a1() } else { "${range.start.a1()}:${range.end.a1()}" }
+}
+
+pub fn CellRange.contains(range: CellRange, at: CellRef) -> bool {
+    range.start.row <= at.row && at.row <= range.end.row && range.start.col <= at.col && at.col <= range.end.col
+}
+
+pub fn CellRange.overlaps(a: CellRange, b: CellRange) -> bool {
+    a.start.row <= b.end.row && b.start.row <= a.end.row && a.start.col <= b.end.col && b.start.col <= a.end.col
+}
+
+pub fn CellRange.area(range: CellRange) -> u64 {
+    (range.end.row - range.start.row + 1).to_u64() * (range.end.col - range.start.col + 1).to_u64()
+}

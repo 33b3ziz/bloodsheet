@@ -1,0 +1,95 @@
+/// Numbers shown as fractions: `# ?/?` turns 1.5 into `1 1/2`.
+namespace bloodsheet.format
+
+@derive(Copy, Eq, Show)
+struct Ratio {
+    whole: u64 = 0
+    numerator: u64
+    denominator: u64
+}
+
+/// Above this a 64-bit number can't hold the digits.
+const LARGEST: f64 = 18_446_744_073_709_551_615.0
+const SMALLEST_REMAINDER: f64 = 2.220446049250313e-16
+
+/// The fraction with a denominator up to `limit` that comes closest, by continued fractions.
+fn closest_ratio(value: f64, limit: u64) -> Option<Ratio> {
+    let before = Ratio { numerator: 0, denominator: 1 }
+    let best = Ratio { numerator: 1, denominator: 0 }
+    let remainder = value
+    while true {
+        let term = remainder.floor()
+        if term >= LARGEST { break }
+        let step = term.to_u64()
+        let denominator = times_plus(step, best.denominator, before.denominator)
+        if denominator is .None || (denominator ?? 0) > limit { break }
+        let numerator = times_plus(step, best.numerator, before.numerator)?
+        before = best
+        best = Ratio { numerator, denominator: denominator ?? 0 }
+        let left = remainder - term
+        if left <= SMALLEST_REMAINDER { return .Some(best) }
+        remainder = 1.0 / left
+    }
+    if best.denominator == 0 { return .None }
+    let count = (limit - before.denominator) / best.denominator
+    let numerator = times_plus(count, best.numerator, before.numerator)?
+    let other = Ratio { numerator, denominator: before.denominator + count * best.denominator }
+    .Some(if best.distance(value) <= other.distance(value) { best } else { other })
+}
+
+/// `a` × `b` + `c`, unless that is too large.
+fn times_plus(a: u64, b: u64, c: u64) -> Option<u64> {
+    if b != 0 && a > (std.u64.MAX - c) / b { .None } else { .Some(a * b + c) }
+}
+
+fn Ratio.distance(r: Ratio, value: f64) -> f64 { (r.numerator.to_f64() / r.denominator.to_f64() - value).abs() }
+
+fn ratio_of(size: f64, fraction: Fraction) -> Option<Ratio> {
+    let own = size
+    if size > 0.0 && size.is_finite() {
+        let fifteen = first_fifteen(size)
+        own = std.num.parse_f64("${fifteen.mantissa}e${fifteen.exponent}") ?? size
+    }
+    if !own.is_finite() || own >= LARGEST { return .None }
+    let whole: u64 = if fraction.has_whole { own.floor().to_u64() } else { 0 }
+    let value = own - whole.to_f64()
+    let ratio = Ratio { numerator: 0, denominator: 1 }
+    if fraction.fixed > 0 {
+        let scaled = (value * fraction.fixed.to_f64()).round()
+        if scaled >= LARGEST { return .None }
+        ratio = Ratio { numerator: scaled.to_u64(), denominator: fraction.fixed }
+    } else { ratio = closest_ratio(value, fraction.limit)? }
+    if fraction.has_whole && ratio.numerator >= ratio.denominator {
+        whole += ratio.numerator / ratio.denominator
+        ratio.numerator = ratio.numerator % ratio.denominator
+    }
+    .Some(Ratio { whole, ..ratio })
+}
+
+fn show_fraction(pieces: [Piece], size: f64, fraction: Fraction) -> Shown {
+    let .Some(ratio) = ratio_of(size, fraction) else { return Shown { text: general(size) } }
+    let shown = show_decimal(pieces[0..fraction.numerator], ratio.whole.to_f64(), false)
+    shown.ratio(ratio, fraction, digit_kinds(pieces[fraction.numerator..fraction.slash]), digit_kinds(pieces[fraction.slash + 1..fraction.end]))
+    for piece in pieces[fraction.end..] { if piece is .Percent { shown.add("%") } else { shown.fixed(piece) } }
+    shown
+}
+
+/// With nothing left over the fraction turns into gaps, so that whole numbers still line up.
+fn Shown.ratio(mut s: Shown, ratio: Ratio, fraction: Fraction, over: [u8], under: [u8]) {
+    let bottom = "${ratio.denominator}"
+    let has_zero = false
+    for kind in over { if kind == '0' { has_zero = true } }
+    if fraction.has_whole && ratio.numerator == 0 && !has_zero {
+        for _ in over { s.gap("0") }
+        s.gap("/")
+        for _ in 0..if fraction.fixed > 0 { bottom.len() } else { under.len() } { s.gap("0") }
+        return
+    }
+    s.digits(fill_whole(over, "${ratio.numerator}", false))
+    s.add("/")
+    s.add(bottom)
+    if fraction.fixed > 0 { return }
+    for i in bottom.len()..std.num.max(under.len(), bottom.len()) {
+        if under[i] == '?' { s.gap("0") } else if under[i] == '0' { s.add("0") }
+    }
+}

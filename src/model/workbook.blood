@@ -1,0 +1,189 @@
+/// A whole workbook in memory. Rows, columns and sheets count from 0.
+namespace bloodsheet.model
+
+@derive(Copy)
+pub struct Cell {
+    pub col: u32
+    pub style: Option<u32> = .None
+    pub value: Value = .Empty
+    /// Where the cell's formula is among the workbook's formulas.
+    pub formula: Option<u32> = .None
+}
+
+pub fn Cell.is_blank(cell: Cell) -> bool { cell.style is .None && cell.value is .Empty && cell.formula is .None }
+
+/// One row's cells, from left to right.
+pub struct Row {
+    pub row: u32
+    pub cells: Vec<Cell> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct FrozenPane {
+    pub rows: u32
+    pub cols: u32
+    /// The first cell shown in the part that scrolls.
+    pub top_left: CellRef
+}
+
+pub struct Hyperlink {
+    pub range: CellRange
+    pub target: Option<str>
+    pub location: Option<str>
+    pub tooltip: Option<str>
+    pub display: Option<str>
+}
+
+pub struct ConditionalRule {
+    pub id: u32
+    pub kind: str
+    pub operator: Option<str>
+    pub formulas: Vec<str>
+    pub priority: u32
+    pub change: Option<u32>
+    /// The rule as the file has it.
+    pub source: str
+}
+
+pub struct ConditionalFormat {
+    /// The ranges it applies to, with spaces between them.
+    pub ranges: str
+    pub rules: Vec<ConditionalRule>
+}
+
+pub struct AutoFilter {
+    pub range: CellRange
+    pub source: str
+    /// How many filters the sheet declares. Only the first counts.
+    pub count: u32
+    /// The filtered columns, counted from the left of `range`.
+    pub filtered: Vec<Option<u32>>
+    pub is_sorted: bool
+}
+
+@derive(Copy)
+pub struct ColumnStyle {
+    pub first: u32
+    pub last: u32
+    pub style: u32
+}
+
+@derive(Copy)
+pub struct SheetFormat {
+    /// In points.
+    pub row_height: Option<f64> = .None
+    pub has_custom_height: bool = false
+    pub hides_rows: bool = false
+    /// In characters.
+    pub col_width: Option<f64> = .None
+    pub base_col_width: Option<u32> = .None
+    pub hides_gridlines: bool = false
+}
+
+pub struct Sheet {
+    pub name: str
+    /// From top to bottom, without rows that have no cells.
+    pub rows: Vec<Row> = []
+    pub frozen: Option<FrozenPane> = .None
+    pub hyperlinks: Vec<Hyperlink> = []
+    pub conditional_formats: Vec<ConditionalFormat> = []
+    pub auto_filter: Option<AutoFilter> = .None
+    pub merges: Vec<CellRange> = []
+    /// Widths in characters and heights in points. Hidden ones are 0.
+    pub col_widths: std.BTreeMap<u32, f64> = std.BTreeMap.new()
+    pub row_heights: std.BTreeMap<u32, f64> = std.BTreeMap.new()
+    /// The size hidden columns and rows had before.
+    pub hidden_col_widths: std.BTreeMap<u32, f64> = std.BTreeMap.new()
+    pub hidden_row_heights: std.BTreeMap<u32, f64> = std.BTreeMap.new()
+    pub format: SheetFormat = SheetFormat {}
+    /// Where several cover a column, the last one counts.
+    pub col_styles: Vec<ColumnStyle> = []
+    pub row_styles: std.BTreeMap<u32, u32> = std.BTreeMap.new()
+    /// The range each array formula fills, by the row and column of its cell.
+    pub arrays: std.BTreeMap<(u32, u32), CellRange> = std.BTreeMap.new()
+}
+
+pub struct DefinedName {
+    pub name: str
+    pub formula: str
+    pub sheet: Option<u32>
+    pub is_hidden: bool
+}
+
+pub struct Table {
+    pub name: str
+    pub sheet: u32
+    pub range: CellRange
+    pub header_rows: u32
+    pub total_rows: u32
+    pub columns: Vec<str>
+}
+
+pub struct Workbook {
+    pub sheets: Vec<Sheet> = []
+    pub active_sheet: u32 = 0
+    pub date_system: DateSystem = .From1900
+    pub has_full_precision: bool = true
+    pub iterates: bool = false
+    pub names: Vec<DefinedName> = []
+    pub tables: Vec<Table> = []
+    pub styles: Styles = Styles {}
+    /// Every text in a cell, starting with the file's shared strings.
+    pub texts: Vec<str> = []
+    pub formulas: Vec<str> = []
+}
+
+/// Where a row is in `sheet.rows`, or where it would go.
+fn Sheet.row_place(sheet: Sheet, row: u32) -> (u64, bool) {
+    let count = sheet.rows.len()
+    if count == 0 || sheet.rows[count - 1].row < row { return (count, false) }
+    let low: u64 = 0
+    let high = count
+    while low < high {
+        let middle = (low + high) / 2
+        if sheet.rows[middle].row < row { low = middle + 1 } else { high = middle }
+    }
+    (low, sheet.rows[low].row == row)
+}
+
+fn Row.place(row: Row, col: u32) -> (u64, bool) {
+    let count = row.cells.len()
+    if count == 0 || row.cells[count - 1].col < col { return (count, false) }
+    let low: u64 = 0
+    let high = count
+    while low < high {
+        let middle = (low + high) / 2
+        if row.cells[middle].col < col { low = middle + 1 } else { high = middle }
+    }
+    (low, row.cells[low].col == col)
+}
+
+pub fn Sheet.cell(sheet: Sheet, row: u32, col: u32) -> Option<Cell> {
+    let (at, has_row) = sheet.row_place(row)
+    if !has_row { return .None }
+    let (place, has_cell) = sheet.rows[at].place(col)
+    if has_cell { .Some(sheet.rows[at].cells[place]) } else { .None }
+}
+
+/// Puts `item` at `at`, which is never past the end.
+fn put<T>(mut list: Vec<T>, at: u64, move item: T) requires at <= list.len() {
+    list.insert(at, item) ?? ()
+}
+
+/// Puts `cell` into `row`, in place of what was there.
+pub fn Sheet.set_cell(mut sheet: Sheet, row: u32, cell: Cell) {
+    let (at, has_row) = sheet.row_place(row)
+    if !has_row { put(mut sheet.rows, at, Row { row }) }
+    let (place, has_cell) = sheet.rows[at].place(cell.col)
+    if has_cell { sheet.rows[at].cells[place] = cell } else { put(mut sheet.rows[at].cells, place, cell) }
+}
+
+/// The style a cell that isn't there takes from its row or column.
+pub fn Sheet.inherited_style(sheet: Sheet, row: u32, col: u32) -> Option<u32> {
+    if sheet.row_styles.get_cloned(row) is .Some(style) { return .Some(style) }
+    for i in 0..sheet.col_styles.len() {
+        let run = sheet.col_styles[sheet.col_styles.len() - 1 - i]
+        if run.first <= col && col <= run.last { return .Some(run.style) }
+    }
+    .None
+}

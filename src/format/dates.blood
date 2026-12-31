@@ -1,0 +1,157 @@
+/// Numbers shown as dates and times.
+namespace bloodsheet.format
+
+const MONTHS: [str; 12] = [
+    "January", "February", "March", "April", "May", "June"
+    "July", "August", "September", "October", "November", "December"
+]
+const WEEKDAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+const SHORT_NAME: u64 = 3
+const MOST_SECOND_PLACES: u64 = 3
+const SECONDS_PER_HOUR: i64 = 3600
+const NOON: i64 = 12
+
+/// A moment taken apart.
+@derive(Copy, Show)
+struct Moment {
+    day: bloodsheet.model.Day
+    hour: i64
+    minute: i64
+    second: i64
+    /// What is left of the second, in units of the last place shown.
+    part: i64
+    places: u64
+    /// All seconds since day zero.
+    elapsed: i64
+}
+
+fn moment_of(serial: f64, system: bloodsheet.model.DateSystem, places: u64) -> Option<Moment> {
+    if !(serial >= 0.0) || !serial.is_finite() { return .None }
+    let units = power_of_ten(places).to_f64()
+    let units_per_day = bloodsheet.model.SECONDS_PER_DAY * units
+    // Multiplying in this order rounds the way other engines do.
+    let total = (serial * bloodsheet.model.SECONDS_PER_DAY * units).round()
+    let within = total % units_per_day
+    let days = ((total - within) / units_per_day).round()
+    if days > LONGEST_DAYS { return .None }
+    let day = system.day(days.to_i64())?
+    let seconds = (within / units).floor()
+    let second_of_day = seconds.to_i64()
+    .Some(Moment {
+        day
+        hour: second_of_day / SECONDS_PER_HOUR
+        minute: second_of_day % SECONDS_PER_HOUR / 60
+        second: second_of_day % 60
+        part: (within - seconds * units).to_i64()
+        places
+        elapsed: days.to_i64() * bloodsheet.model.SECONDS_PER_DAY.to_i64() + second_of_day
+    })
+}
+
+/// Keeps the count of days within what a whole number holds.
+const LONGEST_DAYS: f64 = 1.0e13
+
+fn show_date(section: Section, serial: f64, system: bloodsheet.model.DateSystem) -> Shown {
+    let pieces = section.pieces.view_of()
+    let .Some(moment) = moment_of(serial, system, std.num.min(second_places(pieces), MOST_SECOND_PLACES)) else { return Shown { text: NO_DATE } }
+    let has_half_days = has_piece(pieces, { piece => piece is .HalfDay { .. } })
+    let shown = Shown {}
+    let at: u64 = 0
+    while at < pieces.len() {
+        let count = digits_after(pieces, at)
+        if pieces[at] is .Dot && count > 0 {
+            shown.second_part(moment, count)
+            at += count
+        } else { shown.moment(pieces, at, moment, has_half_days) }
+        at += 1
+    }
+    shown
+}
+
+/// How many digit places follow the piece at `at`.
+fn digits_after(pieces: [Piece], at: u64) -> u64 {
+    let end = at + 1
+    while end < pieces.len() && pieces[end] is .Digit(_) { end += 1 }
+    end - at - 1
+}
+
+fn second_places(pieces: [Piece]) -> u64 {
+    for i in 0..pieces.len() { if pieces[i] is .Dot && digits_after(pieces, i) > 0 { return digits_after(pieces, i) } }
+    0
+}
+
+fn Shown.second_part(mut s: Shown, moment: Moment, count: u64) {
+    let known = padded(moment.part, moment.places)
+    s.add(".")
+    s.add(known[0..std.num.min(count, known.len())].clone())
+    if count > known.len() { s.add(std.text.repeat("0", count - known.len())) }
+}
+
+fn Shown.moment(mut s: Shown, pieces: [Piece], at: u64, moment: Moment, has_half_days: bool) {
+    match pieces[at] {
+        .Year(count) => s.add(if count <= 2 { padded(bloodsheet.model.floor_mod(moment.day.year, 100), 2) } else { padded(moment.day.year, 4) })
+        .Month(count) => { if is_minute(pieces, at) { s.add(one_or_two(moment.minute, count)) } else { s.add(month_text(moment.day.month, count)) } }
+        .Day(count) => s.add(day_text(moment.day, count))
+        .Hour(count) => s.add(one_or_two(if has_half_days { (moment.hour + NOON - 1) % NOON + 1 } else { moment.hour }, count))
+        .Second(count) => s.add(one_or_two(moment.second, count))
+        .Elapsed { unit, count } => s.add(padded(if unit == 'h' { moment.elapsed / SECONDS_PER_HOUR } else if unit == 'm' { moment.elapsed / 60 } else { moment.elapsed }, count))
+        .HalfDay { morning, afternoon } => s.add(if moment.hour < NOON { morning } else { afternoon })
+        .Dot => s.add(".")
+        .Slash => s.add("/")
+        .Comma => s.add(",")
+        _ => s.fixed(pieces[at])
+    }
+}
+
+fn padded(number: i64, width: u64) -> str {
+    let digits = "$number"
+    if digits.len() >= width { digits } else { "${std.text.repeat("0", width - digits.len())}$digits" }
+}
+
+fn one_or_two(number: i64, count: u64) -> str { if count <= 1 { "$number" } else { padded(number, 2) } }
+
+/// The unit a piece counts in: `h`, `m`, `s`, or 0 when it isn't a time.
+fn time_unit(piece: Piece) -> u8 {
+    match piece {
+        .Hour(_) => 'h'
+        .Month(_) => 'm'
+        .Second(_) => 's'
+        .Elapsed { unit, .. } => unit
+        _ => 0
+    }
+}
+
+/// `m` means minutes right after hours or right before seconds.
+fn is_minute(pieces: [Piece], at: u64) -> bool {
+    for i in 0..at {
+        let unit = time_unit(pieces[at - 1 - i])
+        if unit != 0 {
+            if unit == 'h' { return true }
+            break
+        }
+    }
+    for i in at + 1..pieces.len() {
+        let unit = time_unit(pieces[i])
+        if unit != 0 { return unit == 's' }
+    }
+    false
+}
+
+fn month_text(month: i64, count: u64) -> str {
+    let name: str = MONTHS[(std.num.clamp(month, 1, 12) - 1).to_u64()].clone()
+    match count {
+        1 | 2 => one_or_two(month, count)
+        3 => name[0..SHORT_NAME].clone()
+        4 => name
+        _ => name[0..1].clone()
+    }
+}
+
+fn day_text(day: bloodsheet.model.Day, count: u64) -> str {
+    let name: str = WEEKDAYS[day.weekday()].clone()
+    match count {
+        1 | 2 => one_or_two(day.day, count)
+        3 => name[0..SHORT_NAME].clone()
+        _ => name
+    }
+}

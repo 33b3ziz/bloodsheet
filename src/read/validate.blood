@@ -1,0 +1,64 @@
+/// Refuses workbooks that contradict themselves, so nothing later has to expect them.
+namespace bloodsheet.read
+
+const LONGEST_TEXT: u64 = 32_767
+const LONGEST_SHEET_NAME: u64 = 31
+const LONGEST_LINK: u64 = 32_767
+const NAME_BANS: [u8] = b":\\/?*[]"
+
+fn refuse(reason: str) fails { BadWorkbook } { fail BadWorkbook { reason: reason.clone() } }
+
+fn check_workbook(book: bloodsheet.model.Workbook) fails { BadWorkbook } {
+    if book.sheets.len() == 0 { refuse("The workbook has no sheets")? }
+    for name in book.names {
+        if name.sheet is .Some(sheet) && sheet.to_u64() >= book.sheets.len() { refuse("The name ${name.name} belongs to a sheet that isn't there")? }
+        if name.formula.len() > LONGEST_FORMULA { refuse("The formula of the name ${name.name} is too long")? }
+    }
+    for formula in book.formulas { if formula.len() > LONGEST_FORMULA { refuse("A formula is too long")? } }
+    let names: std.Map<str, bool> = std.Map.new()
+    for sheet in book.sheets {
+        check_sheet_name(sheet.name)?
+        let key = sheet.name.lower()
+        if names.contains_str(key) { refuse("Two sheets are called ${sheet.name}")? }
+        let _ = names.put(key, true)
+        check_links(sheet.hyperlinks)?
+        check_sizes(sheet)?
+        check_cells(sheet, book)?
+    }
+}
+
+fn check_sheet_name(name: str) fails { BadWorkbook } {
+    let is_banned = false
+    for i in 0..name.len() { if std.bytes.find_byte_opt(NAME_BANS, name.byte(i)) is .Some(_) { is_banned = true } }
+    if name == "" || name.starts_with("'") || name.ends_with("'") || std.text.char_count(name) > LONGEST_SHEET_NAME || is_banned { refuse("A sheet can't be called $name")? }
+}
+
+fn check_links(links: Vec<bloodsheet.model.Hyperlink>) fails { BadWorkbook } {
+    for link in links {
+        for part in [link.target.clone(), link.location.clone(), link.tooltip.clone(), link.display.clone()] {
+            if (part ?? "").len() > LONGEST_LINK { refuse("A link is too long")? }
+        }
+    }
+}
+
+fn check_sizes(sheet: bloodsheet.model.Sheet) fails { BadWorkbook } {
+    // The reader already keeps widths, and heights from above, within what Excel allows.
+    for (_, height) in sheet.row_heights.entries_cloned() { if !(height >= 0.0) { refuse("A row has a broken height")? } }
+}
+
+fn check_cells(sheet: bloodsheet.model.Sheet, book: bloodsheet.model.Workbook) fails { BadWorkbook } {
+    let styles = std.num.max(book.styles.cells.len(), 1)
+    for row in sheet.rows {
+        for cell in row.cells {
+            if cell.style is .Some(style) && style.to_u64() >= styles { refuse("A cell has a style that isn't there")? }
+            match cell.value {
+                .Number { value } => { if !value.is_finite() { refuse("A cell has a number that isn't one")? } }
+                .Text { id } => {
+                    let text = book.texts[id.to_u64()]
+                    if text.len() > LONGEST_TEXT && std.text.char_count(text) > LONGEST_TEXT { refuse("A cell has too much text")? }
+                }
+                .Empty | .Bool { .. } | .Error { .. } => ()
+            }
+        }
+    }
+}

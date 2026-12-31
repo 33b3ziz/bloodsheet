@@ -1,0 +1,199 @@
+/// Opens an .xlsx file: finds its parts and reads each into the workbook.
+namespace bloodsheet.read
+
+const WORKBOOK_PART: str = "xl/workbook.xml"
+const MOST_TEXTS: u64 = 10_000_000
+const MOST_TABLES: u64 = 65_536
+const MOST_NAME_TEXT: u64 = 33_554_432
+/// What a defined name takes besides its own text.
+const NAME_COST: u64 = 64
+const NAMESPACES: [str; 2] = ["http://schemas.openxmlformats.org/spreadsheetml/2006/main", "http://purl.oclc.org/ooxml/spreadsheetml/main"]
+
+/// A sheet as the workbook part lists it.
+struct ListedSheet {
+    name: str
+    relation: Option<str>
+}
+
+pub fn read_workbook(file: [u8]) -> bloodsheet.model.Workbook fails { BadWorkbook } {
+    let package = Package.open(file)?
+    let .Some(place) = package.find(WORKBOOK_PART) else { fail BadWorkbook { reason: "The file has no $WORKBOOK_PART" } }
+    let book = bloodsheet.model.Workbook {}
+    let listed = read_workbook_part(package.bytes(place)?, mut book)?
+    let relations = package.relations(WORKBOOK_PART)?
+    book.texts = read_shared_texts(package.related(relations, "sharedStrings", "xl/sharedStrings.xml")?)?
+    book.styles = read_styles(package.related(relations, "styles", "xl/styles.xml")?, package.related(relations, "theme", "xl/theme/theme1.xml")?)?
+    let used: std.Map<u64, bool> = std.Map.new()
+    for i in 0..listed.len() {
+        let relation: Option<Relation> = if listed[i].relation is .Some(id) { relations.get_cloned(id) } else { .None }
+        let (path, found) = package.sheet_part(relation, i)
+        if found is .Some(at) {
+            if used.contains(at) { fail BadWorkbook { reason: "Two sheets share the part $path" } }
+            let _ = used.put(at, true)
+        }
+        book.sheets.push(package.read_sheet(listed[i].name.clone(), path, found, relation, i.to_u32(), mut book)?)
+    }
+    if book.styles.cells.len() == 0 && names_first_style(book) { book.styles.cells.push(bloodsheet.model.CellStyle {}) }
+    check_workbook(book)?
+    book
+}
+
+/// The bytes of the part the workbook refers to as `kind`, or of the usual one. Empty without either.
+fn Package.related(p: Package, relations: std.BTreeMap<str, Relation>, kind: str, usual: str) -> Vec<u8> fails { BadWorkbook } {
+    for (_, relation) in relations.entries_cloned() {
+        if relation.is_kind(kind) {
+            return if p.find(resolved("xl", relation.target)) is .Some(place) { p.bytes(place)? } else { [] }
+        }
+    }
+    if p.find_exact(usual) is .Some(place) { p.bytes(place)? } else { [] }
+}
+
+fn Package.sheet_part(p: Package, relation: Option<Relation>, index: u64) -> (str, Option<u64>) {
+    if relation is .Some(own) && !own.is_external {
+        let path = resolved("xl", own.target)
+        return (path, p.find(path))
+    }
+    let path = "xl/worksheets/sheet${index + 1}.xml"
+    (path, p.find_exact(path))
+}
+
+fn Package.read_sheet(p: Package, name: str, path: str, found: Option<u64>, relation: Option<Relation>, index: u32, mut book: bloodsheet.model.Workbook) -> bloodsheet.model.Sheet fails { BadWorkbook } {
+    // Sheets that hold only a chart have no cells.
+    if relation is .Some(own) && own.kind is .Some(_) && !own.is_kind("worksheet") { return bloodsheet.model.Sheet { name: name.clone() } }
+    let .Some(place) = found else { fail BadWorkbook { reason: "The file has no $path" } }
+    let relations = p.relations(path)?
+    let sheet = read_worksheet(p.bytes(place)?.view_of(), name.clone(), relations, mut book)?
+    let used: std.Map<u64, bool> = std.Map.new()
+    for (_, own) in relations.entries_cloned() {
+        if own.is_external || !own.is_kind("table") { continue }
+        let .Some(at) = p.find(resolved(folder_of(path), own.target)) else { continue }
+        if used.contains(at) { continue }
+        let _ = used.put(at, true)
+        if read_table(p.bytes(at)?.view_of(), index)? is .Some(table) {
+            if book.tables.len() >= MOST_TABLES { fail BadWorkbook { reason: "The workbook has too many tables" } }
+            book.tables.push(table)
+        }
+    }
+    sheet
+}
+
+/// Whether anything names style 0 although the file has no styles.
+fn names_first_style(book: bloodsheet.model.Workbook) -> bool {
+    for sheet in book.sheets {
+        for style in sheet.row_styles.entries_cloned() { if style.1 == 0 { return true } }
+        for run in sheet.col_styles { if run.style == 0 { return true } }
+        for row in sheet.rows { for cell in row.cells { if cell.style == .Some(0) { return true } } }
+    }
+    false
+}
+
+fn read_workbook_part(part: Vec<u8>, mut book: bloodsheet.model.Workbook) -> Vec<ListedSheet> fails { BadWorkbook } {
+    let r = Reader.over(part.view_of())
+    let listed: Vec<ListedSheet> = []
+    let list_depth: u64 = 0
+    let has_view = false
+    let name_text: u64 = 0
+    loop {
+        match r.next()? {
+            .Open => {
+                if r.depth == 1 { check_root(r)? }
+                else if r.depth == 2 && r.is("sheets") { list_depth = 2 }
+                else if r.depth == 2 && r.is("calcPr") {
+                    book.has_full_precision = r.raw("fullPrecision") is .None || !is_off(r, "fullPrecision")
+                    book.iterates = r.flag("iterate", false)
+                }
+                else if r.is("workbookPr") { if r.flag("date1904", false) { book.date_system = .From1904 } }
+                else if r.is("workbookView") && !has_view {
+                    has_view = true
+                    book.active_sheet = r.whole("activeTab") ?? 0
+                }
+                else if r.is("sheet") && list_depth > 0 && r.depth == list_depth + 1 {
+                    listed.push(ListedSheet { name: without_x_escapes(r.attribute_or("name", "")?), relation: r.attribute("id")? })
+                }
+                else if r.is("definedName") {
+                    let name = read_name(mut r)?
+                    name_text += NAME_COST + name.name.len() + name.formula.len()
+                    if name_text > MOST_NAME_TEXT { fail BadWorkbook { reason: "The workbook has too many names" } }
+                    book.names.push(name)
+                }
+            }
+            .Close => { if r.depth < list_depth { list_depth = 0 } }
+            .Text => ()
+            .Done => return listed
+        }
+    }
+}
+
+fn is_off(r: Reader, name: str) -> bool {
+    let .Some(value) = r.raw(name) else { return false }
+    std.bytes.eq(value, b"0") || std.bytes.eq(value, b"false")
+}
+
+/// A root that names no namespace is still read, since files written by hand leave it out.
+fn check_root(r: Reader) fails { BadWorkbook } {
+    if !r.is("workbook") { fail BadWorkbook { reason: "$WORKBOOK_PART isn't a workbook" } }
+    let .Some(namespace_name) = r.own_namespace()? else { return }
+    for known in NAMESPACES { if known == namespace_name { return } }
+    fail BadWorkbook { reason: "The workbook is of an unknown kind: $namespace_name" }
+}
+
+fn read_name(mut r: Reader) -> bloodsheet.model.DefinedName fails { BadWorkbook } {
+    let name = without_x_escapes(r.attribute_or("name", "")?)
+    let sheet = r.whole("localSheetId")
+    let is_hidden = r.flag("hidden", false)
+    bloodsheet.model.DefinedName { name, formula: r.inner_text()?, sheet, is_hidden }
+}
+
+fn read_shared_texts(part: Vec<u8>) -> Vec<str> fails { BadWorkbook } {
+    let texts: Vec<str> = []
+    if part.len() == 0 { return texts }
+    let r = Reader.over(part.view_of())
+    loop {
+        let event = r.next()?
+        if event == .Done { return texts }
+        if event != .Open || !r.is("si") { continue }
+        if texts.len() >= MOST_TEXTS { fail BadWorkbook { reason: "The workbook has too many texts" } }
+        texts.push(read_text_item(mut r)?)
+    }
+}
+
+/// A table without a usable range or name is left out.
+fn read_table(part: [u8], sheet: u32) -> Option<bloodsheet.model.Table> fails { BadWorkbook } {
+    let r = Reader.over(part)
+    let table: Option<bloodsheet.model.Table> = .None
+    let columns_depth: u64 = 0
+    let columns: Vec<str> = []
+    loop {
+        match r.next()? {
+            .Open => {
+                if r.depth == 1 {
+                    table = start_table(r, sheet)?
+                    if table is .None { return .None }
+                }
+                else if r.depth == 2 && r.is("tableColumns") { columns_depth = 2 }
+                else if columns_depth > 0 && r.depth == columns_depth + 1 && r.is("tableColumn") {
+                    if columns.len() >= bloodsheet.model.MAX_COLS.to_u64() { fail BadWorkbook { reason: "A table has too many columns" } }
+                    columns.push(without_x_escapes(r.attribute_or("name", "")?))
+                }
+            }
+            .Close => { if r.depth < columns_depth { columns_depth = 0 } }
+            .Text => ()
+            .Done => break
+        }
+    }
+    let .Some(own) = table else { return .None }
+    .Some(bloodsheet.model.Table { columns, ..own.clone() })
+}
+
+fn start_table(r: Reader, sheet: u32) -> Option<bloodsheet.model.Table> fails { BadWorkbook } {
+    if !r.is("table") { return .None }
+    let .Some(text) = r.raw("ref") else { return .None }
+    let .Some(range) = known_range(text) else { return .None }
+    let name = r.attribute("displayName")?
+    if name is .None { name = r.attribute("name")? }
+    let .Some(own) = name else { return .None }
+    let rows = range.end.row - range.start.row + 1
+    let header_rows = std.num.min(r.whole("headerRowCount") ?? 1, rows)
+    let total_rows = std.num.min(r.whole("totalsRowCount") ?? 0, rows - header_rows)
+    .Some(bloodsheet.model.Table { name: without_x_escapes(own), sheet, range, header_rows, total_rows, columns: [] })
+}

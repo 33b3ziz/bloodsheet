@@ -1,0 +1,48 @@
+namespace bloodsheet.model
+
+/// What a cell holds. Text lives in the workbook's pool and is named by its place there.
+@derive(Copy, Eq, Show)
+pub enum Value {
+    Empty
+    Number { value: f64 }
+    Text { id: u32 }
+    Bool { value: bool }
+    Error { kind: ErrorKind }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    Div0
+    NotAvailable
+    Name
+    Null
+    Num
+    Ref
+    Value
+    Spill
+    Calc
+}
+
+const ERROR_KINDS: [ErrorKind; 9] = [
+    ErrorKind.Div0, ErrorKind.NotAvailable, ErrorKind.Name, ErrorKind.Null, ErrorKind.Num
+    ErrorKind.Ref, ErrorKind.Value, ErrorKind.Spill, ErrorKind.Calc
+]
+
+pub fn ErrorKind.text(kind: ErrorKind) -> str {
+    match kind {
+        .Div0 => "#DIV/0!"
+        .NotAvailable => "#N/A"
+        .Name => "#NAME?"
+        .Null => "#NULL!"
+        .Num => "#NUM!"
+        .Ref => "#REF!"
+        .Value => "#VALUE!"
+        .Spill => "#SPILL!"
+        .Calc => "#CALC!"
+    }
+}
+
+pub fn ErrorKind.parse(text: str) -> Option<ErrorKind> {
+    for kind in ERROR_KINDS { if kind.text() == text { return .Some(kind) } }
+    .None
+}

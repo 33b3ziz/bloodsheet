@@ -1,0 +1,61 @@
+/// Merged ranges can't overlap. Where a file has some that do, the earlier one stays.
+namespace bloodsheet.read
+
+/// The merges that overlap none kept before them.
+///
+/// Walks down the rows and keeps, for each block of columns, the merges that still reach the
+/// current row, so sheets with very many merges stay quick.
+fn without_overlaps(merges: Vec<bloodsheet.model.CellRange>) -> Vec<bloodsheet.model.CellRange> {
+    if !has_overlap(merges) { return merges.clone() }
+    let kept: Vec<bloodsheet.model.CellRange> = []
+    let index = MergeIndex {}
+    for range in merges {
+        if index.overlaps(kept, range) { continue }
+        index.add(range, kept.len())
+        kept.push(range)
+    }
+    kept
+}
+
+/// Whether any two merges overlap: sorted by their first row, each is compared with those
+/// that reach down to it.
+fn has_overlap(merges: Vec<bloodsheet.model.CellRange>) -> bool {
+    let index = MergeIndex {}
+    for i in 0..merges.len() {
+        if index.overlaps(merges, merges[i]) { return true }
+        index.add(merges[i], i)
+    }
+    false
+}
+
+/// Merges by the blocks of rows they touch. Those that touch many blocks are listed apart.
+struct MergeIndex {
+    blocks: std.Map<u32, Vec<u64>> = std.Map.new()
+    tall: Vec<u64> = []
+}
+
+const ROWS_PER_BLOCK: u32 = 64
+const MOST_BLOCKS: u32 = 16
+
+fn MergeIndex.add(mut index: MergeIndex, range: bloodsheet.model.CellRange, place: u64) {
+    let first = range.start.row / ROWS_PER_BLOCK
+    let last = range.end.row / ROWS_PER_BLOCK
+    if last - first >= MOST_BLOCKS { index.tall.push(place) } else {
+        for block in first..last + 1 { index.blocks.push_entry(block, place) }
+    }
+}
+
+fn MergeIndex.overlaps(index: MergeIndex, merges: Vec<bloodsheet.model.CellRange>, range: bloodsheet.model.CellRange) -> bool {
+    for place in index.tall { if merges[place].overlaps(range) { return true } }
+    let first = range.start.row / ROWS_PER_BLOCK
+    let last = range.end.row / ROWS_PER_BLOCK
+    if last - first >= MOST_BLOCKS {
+        for places in index.blocks.values_view() { for place in places { if merges[place].overlaps(range) { return true } } }
+        return false
+    }
+    for block in first..last + 1 {
+        let .Some(places) = index.blocks.get_view(block) else { continue }
+        for place in places { if merges[place].overlaps(range) { return true } }
+    }
+    false
+}

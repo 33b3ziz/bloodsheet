@@ -1,0 +1,64 @@
+namespace bloodsheet
+
+fn shown(code: str, number: f64) -> str { bloodsheet.format.Format.parse(code).show_number(number, .From1900).text }
+
+test "numbers are shown through their format codes" {
+    assert shown("#,##0.00", 1234567.891) == "1,234,567.89"
+    assert shown("0%", 0.256) == "26%"
+    assert shown("[Red]0;(0)", -4.0) == "(4)"
+    assert shown("# ?/?", 1.5) == "1 1/2"
+    assert shown("0.00E+00", 12345.0) == "1.23E+04"
+    assert shown("General", 0.1 + 0.2) == "0.3"
+}
+
+test "dates include the leap day Excel made up" {
+    assert shown("yyyy-mm-dd", 45_292.0) == "2024-01-01"
+    assert shown("yyyy-mm-dd", 60.0) == "1900-02-29"
+    assert shown("h:mm AM/PM", 0.75) == "6:00 PM"
+}
+
+test "texts go through the fourth section" {
+    assert bloodsheet.format.Format.parse("0;0;0;\"<\"@\">\"").show_text("a").text == "<a>"
+}
+
+test "columns are named by letters" {
+    assert bloodsheet.model.column_letters(0) == "A"
+    assert bloodsheet.model.column_letters(25) == "Z"
+    assert bloodsheet.model.column_letters(26) == "AA"
+    assert bloodsheet.model.column_letters(bloodsheet.model.MAX_COLS - 1) == "XFD"
+}
+
+test "addresses are read with and without dollar signs" {
+    let at = bloodsheet.model.CellRef.parse("$$C12")?
+    assert at.row == 11
+    assert at.col == 2
+    assert at.a1() == "$$C12"
+}
+
+test "shared formulas move their relative references only" {
+    assert bloodsheet.read.moved_formula("A1+$$B2*SUM(C$$3:D4)", 1, 2) == "C2+$$B3*SUM(E$$3:F5)"
+    assert bloodsheet.read.moved_formula("\"A1\"&LOG10(A1)", 1, 0) == "\"A1\"&LOG10(A2)"
+}
+
+test "newer functions lose their mark when shown" {
+    let shadowed = bloodsheet.formula.ShadowedFunctions.of([])
+    assert bloodsheet.formula.shown_formula("_xlfn.CONCAT(A1,\"_xlfn.x\")", shadowed, .None) == "CONCAT(A1,\"_xlfn.x\")"
+}
+
+test "a file that isn't a workbook is refused" {
+    let is_refused = try {
+        let _ = bloodsheet.read.read_workbook("not a zip file")?
+        false
+    } catch { bloodsheet.read.BadWorkbook { .. } => true }
+    assert is_refused
+}
+
+test "cells stay in order however they are added" {
+    let sheet = bloodsheet.model.Sheet { name: "Data" }
+    for col in [5u32, 1, 3] { sheet.set_cell(2, bloodsheet.model.Cell { col, value: .Number { value: col.to_f64() } }) }
+    assert sheet.rows.len() == 1
+    let cols: Vec<u32> = [cell.col for cell in sheet.rows[0].cells]
+    assert cols == [1, 3, 5]
+    assert sheet.cell(2, 3) is .Some(_)
+    assert sheet.cell(2, 2) is .None
+}

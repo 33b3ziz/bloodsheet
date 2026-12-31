@@ -1,0 +1,425 @@
+/// Reads number-format codes such as `#,##0.00;[Red]-0.00` (ECMA-376 part 1, 18.8.31).
+namespace bloodsheet.format
+
+/// One piece of a format code.
+@derive(Eq, Show)
+pub enum Piece {
+    /// `0`, `#` or `?`.
+    Digit { kind: u8 }
+    Dot
+    Comma
+    Percent
+    Exponent { has_plus: bool }
+    Slash
+    /// `@`: the cell's text.
+    Text
+    General
+    Literal { text: str }
+    /// `_x`: a gap as wide as `x`.
+    Gap { like: str }
+    /// `*x`: `x` repeated until the cell is full.
+    Fill { with: str }
+    Year { count: u64 }
+    /// A month, or a minute when it stands next to hours or seconds.
+    Month { count: u64 }
+    Day { count: u64 }
+    Hour { count: u64 }
+    Second { count: u64 }
+    /// `[h]`, `[m]` or `[s]`: time that runs on past a day.
+    Elapsed { unit: u8, count: u64 }
+    HalfDay { morning: str, afternoon: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Comparison {
+    Less
+    AtMost
+    More
+    AtLeast
+    Same
+    Different
+}
+
+@derive(Copy, Eq, Show)
+pub struct Condition {
+    pub comparison: Comparison
+    pub value: f64
+}
+
+fn Condition.holds(c: Condition, n: f64) -> bool {
+    match c.comparison {
+        .Less => n < c.value
+        .AtMost => n <= c.value
+        .More => n > c.value
+        .AtLeast => n >= c.value
+        .Same => n == c.value
+        .Different => n != c.value
+    }
+}
+
+/// Where the parts of `# ??/16` are.
+@derive(Copy, Eq, Show)
+pub struct Fraction {
+    pub numerator: u64
+    pub slash: u64
+    pub end: u64
+    /// A denominator written out in the code, or 0.
+    pub fixed: u64
+    /// The largest denominator that fits.
+    pub limit: u64
+    pub has_whole: bool
+}
+
+/// The part of a code used for one kind of number. Parts are parted by `;`.
+@derive(Eq, Show)
+pub struct Section {
+    pub pieces: Vec<Piece> = []
+    pub color: Option<str> = .None
+    pub condition: Option<Condition> = .None
+    pub fraction: Option<Fraction> = .None
+    /// The language tag of `[$-409]`, in small letters.
+    pub locale: Option<str> = .None
+    /// How many pieces came before the language tag.
+    pub locale_at: u64 = 0
+    /// Set when part of the code made no sense.
+    pub is_unclear: bool = false
+}
+
+/// A format code, read and ready to use.
+@derive(Eq, Show)
+pub struct Format {
+    pub is_general: bool
+    pub sections: Vec<Section>
+}
+
+/// Positive, negative, zero and text. Any more are never used.
+const USED_SECTIONS: u64 = 4
+const NUMBER_SECTIONS: u64 = 3
+const TEXT_SECTION: u64 = 3
+const MOST_DENOMINATOR_DIGITS: u64 = 9
+const GENERAL: str = "general"
+
+pub fn Format.parse(code: str) -> Format {
+    let is_general = std.text.trim(code).is_empty() || std.text.eq_ignore_ascii_case(std.text.trim(code), GENERAL)
+    let sections: Vec<Section> = []
+    let from: u64 = 0
+    while sections.len() < USED_SECTIONS {
+        let to = section_end(code, from)
+        sections.push(read_section(code[from..to].clone()))
+        if to >= code.len() { break }
+        from = to + 1
+    }
+    Format { is_general, sections }
+}
+
+fn char_len(text: str, at: u64) -> u64 { std.text.decode_char(text, at).len }
+
+/// Where the section starting at `from` ends: the next `;` that isn't quoted.
+fn section_end(code: str, from: u64) -> u64 {
+    let at = from
+    while at < code.len() {
+        match code.byte(at) {
+            '"' => { at = after_closing(code, at + 1, '"') }
+            '[' => { at = after_closing(code, at + 1, ']') }
+            '\\' | '_' | '*' => {
+                at += 1
+                if at < code.len() { at += char_len(code, at) }
+            }
+            ';' => return at
+            _ => { at += 1 }
+        }
+    }
+    code.len()
+}
+
+fn after_closing(code: str, from: u64, mark: u8) -> u64 {
+    let at = from
+    while at < code.len() {
+        at += 1
+        if code.byte(at - 1) == mark { break }
+    }
+    at
+}
+
+fn read_section(code: str) -> Section {
+    let section = Section {}
+    let at: u64 = 0
+    while at < code.len() { at = section.read_piece(code, at) }
+    section.fraction = find_fraction(section.pieces)
+    section
+}
+
+/// Reads what is at `at` and returns where the next piece starts.
+fn Section.read_piece(mut s: Section, code: str, at: u64) -> u64 {
+    let byte = code.byte(at)
+    match byte {
+        '"' | '[' => return s.read_enclosed(code, at)
+        '\\' | '_' | '*' => return s.read_escaped(code, at)
+        '0' | '#' | '?' => s.pieces.push(.Digit(byte))
+        '.' => s.pieces.push(.Dot)
+        ',' => s.pieces.push(.Comma)
+        '%' => s.pieces.push(.Percent)
+        '/' => s.pieces.push(.Slash)
+        '@' => s.pieces.push(.Text)
+        _ => return s.read_word(code, at)
+    }
+    at + 1
+}
+
+fn Section.read_enclosed(mut s: Section, code: str, at: u64) -> u64 {
+    let closing: u8 = if code.byte(at) == '[' { ']' } else { '"' }
+    let end = at + 1
+    while end < code.len() && code.byte(end) != closing { end += 1 }
+    let inner = code[at + 1..end].clone()
+    if end >= code.len() { s.is_unclear = true }
+    if closing == ']' { s.read_bracket(std.text.trim(inner)) } else { s.pieces.push(.Literal(inner)) }
+    std.num.min(end + 1, code.len())
+}
+
+fn Section.read_escaped(mut s: Section, code: str, at: u64) -> u64 {
+    if at + 1 >= code.len() {
+        s.is_unclear = true
+        return code.len()
+    }
+    let end = at + 1 + char_len(code, at + 1)
+    let own = code[at + 1..end].clone()
+    match code.byte(at) {
+        '\\' => s.pieces.push(.Literal(own))
+        '_' => s.pieces.push(.Gap(own))
+        _ => { if !s.has_fill() { s.pieces.push(.Fill(own)) } }
+    }
+    end
+}
+
+fn Section.has_fill(s: Section) -> bool {
+    for piece in s.pieces { if piece is .Fill(_) { return true } }
+    false
+}
+
+/// Letters that mean something, or anything else as it stands.
+fn Section.read_word(mut s: Section, code: str, at: u64) -> u64 {
+    let letter = std.text.ascii_lower(code.byte(at))
+    if letter == 'e' && at + 1 < code.len() && (code.byte(at + 1) == '+' || code.byte(at + 1) == '-') {
+        s.pieces.push(.Exponent(code.byte(at + 1) == '+'))
+        return at + 2
+    }
+    let count = run_length(code, at)
+    match letter {
+        'y' => s.pieces.push(.Year(count))
+        'm' => s.pieces.push(.Month(count))
+        'd' => s.pieces.push(.Day(count))
+        'h' => s.pieces.push(.Hour(count))
+        's' => s.pieces.push(.Second(count))
+        _ => return s.read_other(code, at)
+    }
+    at + count
+}
+
+fn run_length(code: str, at: u64) -> u64 {
+    let letter = std.text.ascii_lower(code.byte(at))
+    let end = at
+    while end < code.len() && std.text.ascii_lower(code.byte(end)) == letter { end += 1 }
+    end - at
+}
+
+fn Section.read_other(mut s: Section, code: str, at: u64) -> u64 {
+    if starts_with_word(code, at, "am/pm") {
+        s.pieces.push(.HalfDay { morning: code[at..at + 2].clone(), afternoon: code[at + 3..at + 5].clone() })
+        return at + 5
+    }
+    if starts_with_word(code, at, "a/p") {
+        s.pieces.push(.HalfDay { morning: code[at..at + 1].clone(), afternoon: code[at + 2..at + 3].clone() })
+        return at + 3
+    }
+    if starts_with_word(code, at, GENERAL) {
+        s.pieces.push(.General)
+        return at + GENERAL.len()
+    }
+    if std.text.is_ascii_alpha(code.byte(at)) { s.is_unclear = true }
+    let end = at + char_len(code, at)
+    s.pieces.push(.Literal(code[at..end].clone()))
+    end
+}
+
+fn starts_with_word(code: str, at: u64, word: str) -> bool {
+    if at + word.len() > code.len() { return false }
+    for i in 0..word.len() { if std.text.ascii_lower(code.byte(at + i)) != word.byte(i) { return false } }
+    true
+}
+
+/// `[Red]`, `[>100]`, `[h]` or `[$€-407]`. Anything else is left out.
+fn Section.read_bracket(mut s: Section, inner: str) {
+    if color_named(inner) is .Some(color) {
+        s.color = .Some(color)
+        return
+    }
+    if read_condition(inner) is .Some(condition) {
+        s.condition = .Some(condition)
+        return
+    }
+    if read_elapsed(inner) is .Some(piece) {
+        s.pieces.push(piece)
+        return
+    }
+    if !inner.starts_with("$$") {
+        s.is_unclear = true
+        return
+    }
+    let dash = inner.find("-") ?? inner.len()
+    if dash < inner.len() {
+        s.locale = .Some(std.text.ascii_lower_str(inner[dash + 1..].clone()))
+        s.locale_at = s.pieces.len()
+    }
+    if dash > 1 { s.pieces.push(.Literal(inner[1..dash].clone())) }
+}
+
+const COLORS: [(str, str); 8] = [
+    ("BLACK", "#000000"), ("WHITE", "#FFFFFF"), ("RED", "#FF0000"), ("GREEN", "#00FF00")
+    ("BLUE", "#0000FF"), ("YELLOW", "#FFFF00"), ("MAGENTA", "#FF00FF"), ("CYAN", "#00FFFF")
+]
+
+fn color_named(name: str) -> Option<str> {
+    let own = std.text.ascii_upper_str(name)
+    for entry in COLORS { if entry.0 == own { return .Some(entry.1.clone()) } }
+    let number = std.text.trim(std.text.strip_prefix(own, "COLOR") ?? "")
+    let place = std.text.parse_u64(number) ?? 0
+    if place == 0 || place > COLORS.len() { .None } else { .Some(COLORS[place - 1].1.clone()) }
+}
+
+const COMPARISONS: [(str, Comparison); 6] = [
+    (">=", Comparison.AtLeast), ("<=", Comparison.AtMost), ("<>", Comparison.Different)
+    (">", Comparison.More), ("<", Comparison.Less), ("=", Comparison.Same)
+]
+
+fn read_condition(inner: str) -> Option<Condition> {
+    for entry in COMPARISONS {
+        if !inner.starts_with(entry.0) { continue }
+        let number = std.text.trim(inner[entry.0.len()..].clone())
+        let value = std.num.parse_f64(number) ?? std.f64.NAN
+        return if value.is_nan() { .None } else { .Some(Condition { comparison: entry.1, value }) }
+    }
+    .None
+}
+
+fn read_elapsed(inner: str) -> Option<Piece> {
+    if inner.is_empty() { return .None }
+    let unit = std.text.ascii_lower(inner.byte(0))
+    if unit != 'h' && unit != 'm' && unit != 's' { return .None }
+    if run_length(inner, 0) == inner.len() { .Some(.Elapsed { unit, count: inner.len() }) } else { .None }
+}
+
+fn is_digits(text: str) -> bool {
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { return false } }
+    true
+}
+
+fn find_fraction(pieces: [Piece]) -> Option<Fraction> {
+    let slash: u64 = 0
+    while slash < pieces.len() && !(pieces[slash] is .Slash) { slash += 1 }
+    if slash == pieces.len() { return .None }
+    let numerator = slash
+    while numerator > 0 && pieces[numerator - 1] is .Digit(_) { numerator -= 1 }
+    if numerator == slash { return .None }
+    let end = slash + 1
+    let written = ""
+    while end < pieces.len() {
+        if pieces[end] is .Literal(text) && is_digits(text) { written.push(text) } else if pieces[end] is .Digit(kind) && kind == '0' { written.push("0") } else { break }
+        end += 1
+    }
+    let fixed: u64 = 0
+    if !written.is_empty() {
+        fixed = std.text.parse_u64(written) ?? 0
+        if fixed == 0 { return .None }
+    } else {
+        while end < pieces.len() && pieces[end] is .Digit(_) { end += 1 }
+    }
+    let count = end - slash - 1
+    if count == 0 || count > MOST_DENOMINATOR_DIGITS { return .None }
+    let has_whole = false
+    for piece in pieces[0..numerator] { if piece is .Digit(_) { has_whole = true } }
+    .Some(Fraction { numerator, slash, end, fixed, limit: power_of_ten(count) - 1, has_whole })
+}
+
+pub fn power_of_ten(exponent: u64) -> u64 {
+    let power: u64 = 1
+    for _ in 0..exponent { power *= 10 }
+    power
+}
+
+pub fn Section.is_date(s: Section) -> bool {
+    for piece in s.pieces {
+        if piece is .Year(_) | .Month(_) | .Day(_) | .Hour(_) | .Second(_) { return true }
+        if piece is .Elapsed { .. } { return true }
+        if piece is .HalfDay { .. } { return true }
+    }
+    false
+}
+
+/// Which section a number uses, and whether a minus has to be put before it.
+pub fn Format.choose(f: Format, n: f64) -> (u64, bool) {
+    let count = std.num.min(f.sections.len(), NUMBER_SECTIONS)
+    let has_condition = false
+    for i in 0..count { if f.sections[i].condition is .Some(_) { has_condition = true } }
+    if has_condition {
+        for i in 0..count {
+            if f.sections[i].condition is .Some(condition) {
+                if condition.holds(n) { return (i, false) }
+            } else { return (i, n < 0.0) }
+        }
+        return (0, n < 0.0)
+    }
+    if n > 0.0 { return (0, false) }
+    if n == 0.0 { return (if f.sections.len() >= NUMBER_SECTIONS { 2 } else { 0 }, false) }
+    if f.sections.len() >= 2 { (1, false) } else { (0, true) }
+}
+
+/// The section text goes through: the fourth, or the first with an `@`.
+pub fn Format.text_section(f: Format) -> Option<u64> {
+    if f.sections.len() > TEXT_SECTION { return .Some(TEXT_SECTION) }
+    for i in 0..f.sections.len() { for piece in f.sections[i].pieces { if piece is .Text { return .Some(i) } } }
+    .None
+}
+
+/// The codes every workbook has without writing them down.
+pub fn builtin_code(id: u32) -> Option<str> {
+    let code = match id {
+        0 => "General"
+        1 => "0"
+        2 => "0.00"
+        3 => "#,##0"
+        4 => "#,##0.00"
+        5 => "\"$$\"#,##0_);(\"$$\"#,##0)"
+        6 => "\"$$\"#,##0_);[Red](\"$$\"#,##0)"
+        7 => "\"$$\"#,##0.00_);(\"$$\"#,##0.00)"
+        8 => "\"$$\"#,##0.00_);[Red](\"$$\"#,##0.00)"
+        9 => "0%"
+        10 => "0.00%"
+        11 => "0.00E+00"
+        12 => "# ?/?"
+        13 => "# ??/??"
+        14 => "m/d/yy"
+        15 => "d-mmm-yy"
+        16 => "d-mmm"
+        17 => "mmm-yy"
+        18 => "h:mm AM/PM"
+        19 => "h:mm:ss AM/PM"
+        20 => "h:mm"
+        21 => "h:mm:ss"
+        22 => "m/d/yy h:mm"
+        37 => "#,##0 ;(#,##0)"
+        38 => "#,##0 ;[Red](#,##0)"
+        39 => "#,##0.00;(#,##0.00)"
+        40 => "#,##0.00;[Red](#,##0.00)"
+        41 => "_(* #,##0_);_(* (#,##0);_(* \"-\"_);_(@_)"
+        42 => "_(\"$$\"* #,##0_);_(\"$$\"* (#,##0);_(\"$$\"* \"-\"_);_(@_)"
+        43 => "_(* #,##0.00_);_(* (#,##0.00);_(* \"-\"??_);_(@_)"
+        44 => "_(\"$$\"* #,##0.00_);_(\"$$\"* (#,##0.00);_(\"$$\"* \"-\"??_);_(@_)"
+        45 => "mm:ss"
+        46 => "[h]:mm:ss"
+        47 => "mm:ss.0"
+        48 => "##0.0E+0"
+        49 => "@"
+        _ => return .None
+    }
+    .Some(code)
+}

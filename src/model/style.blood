@@ -1,0 +1,370 @@
+/// How cells look. Cells name a `CellStyle` by its place in `Styles.cells`, and that names a font,
+/// a fill and borders the same way.
+namespace bloodsheet.model
+
+@derive(Copy, Eq, Show)
+pub enum Pattern {
+    Gray125
+    Gray0625
+    MediumGray
+    DarkGray
+    LightGray
+    DarkHorizontal
+    DarkVertical
+    DarkDown
+    DarkUp
+    DarkGrid
+    DarkTrellis
+    LightHorizontal
+    LightVertical
+    LightDown
+    LightUp
+    LightGrid
+    LightTrellis
+}
+
+const PATTERNS: [Pattern; 17] = [
+    Pattern.Gray125
+    Pattern.Gray0625
+    Pattern.MediumGray
+    Pattern.DarkGray
+    Pattern.LightGray
+    Pattern.DarkHorizontal
+    Pattern.DarkVertical
+    Pattern.DarkDown
+    Pattern.DarkUp
+    Pattern.DarkGrid
+    Pattern.DarkTrellis
+    Pattern.LightHorizontal
+    Pattern.LightVertical
+    Pattern.LightDown
+    Pattern.LightUp
+    Pattern.LightGrid
+    Pattern.LightTrellis
+]
+
+/// The pattern a file calls `name`.
+pub fn Pattern.named(name: str) -> Option<Pattern> {
+    for kind in PATTERNS { if kind.name() == name { return .Some(kind) } }
+    .None
+}
+
+pub fn Pattern.name(kind: Pattern) -> str {
+    match kind {
+        .Gray125 => "gray125"
+        .Gray0625 => "gray0625"
+        .MediumGray => "mediumGray"
+        .DarkGray => "darkGray"
+        .LightGray => "lightGray"
+        .DarkHorizontal => "darkHorizontal"
+        .DarkVertical => "darkVertical"
+        .DarkDown => "darkDown"
+        .DarkUp => "darkUp"
+        .DarkGrid => "darkGrid"
+        .DarkTrellis => "darkTrellis"
+        .LightHorizontal => "lightHorizontal"
+        .LightVertical => "lightVertical"
+        .LightDown => "lightDown"
+        .LightUp => "lightUp"
+        .LightGrid => "lightGrid"
+        .LightTrellis => "lightTrellis"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LineStyle {
+    Thin
+    Medium
+    Thick
+    Dashed
+    Dotted
+    Double
+    Hair
+    MediumDashed
+    DashDot
+    MediumDashDot
+    DashDotDot
+    MediumDashDotDot
+    SlantDashDot
+}
+
+const LINE_STYLES: [LineStyle; 13] = [
+    LineStyle.Thin
+    LineStyle.Medium
+    LineStyle.Thick
+    LineStyle.Dashed
+    LineStyle.Dotted
+    LineStyle.Double
+    LineStyle.Hair
+    LineStyle.MediumDashed
+    LineStyle.DashDot
+    LineStyle.MediumDashDot
+    LineStyle.DashDotDot
+    LineStyle.MediumDashDotDot
+    LineStyle.SlantDashDot
+]
+
+/// The line a file calls `name`.
+pub fn LineStyle.named(name: str) -> Option<LineStyle> {
+    for kind in LINE_STYLES { if kind.name() == name { return .Some(kind) } }
+    .None
+}
+
+pub fn LineStyle.name(kind: LineStyle) -> str {
+    match kind {
+        .Thin => "thin"
+        .Medium => "medium"
+        .Thick => "thick"
+        .Dashed => "dashed"
+        .Dotted => "dotted"
+        .Double => "double"
+        .Hair => "hair"
+        .MediumDashed => "mediumDashed"
+        .DashDot => "dashDot"
+        .MediumDashDot => "mediumDashDot"
+        .DashDotDot => "dashDotDot"
+        .MediumDashDotDot => "mediumDashDotDot"
+        .SlantDashDot => "slantDashDot"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Across {
+    General
+    Left
+    Center
+    Right
+    Fill
+    Justify
+    CenterContinuous
+    Distributed
+}
+
+const ACROSS_ALIGNMENTS: [Across; 8] = [
+    Across.General
+    Across.Left
+    Across.Center
+    Across.Right
+    Across.Fill
+    Across.Justify
+    Across.CenterContinuous
+    Across.Distributed
+]
+
+/// The horizontal alignment a file calls `name`.
+pub fn Across.named(name: str) -> Option<Across> {
+    for kind in ACROSS_ALIGNMENTS { if kind.name() == name { return .Some(kind) } }
+    .None
+}
+
+pub fn Across.name(kind: Across) -> str {
+    match kind {
+        .General => "general"
+        .Left => "left"
+        .Center => "center"
+        .Right => "right"
+        .Fill => "fill"
+        .Justify => "justify"
+        .CenterContinuous => "centerContinuous"
+        .Distributed => "distributed"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Down {
+    Top
+    Center
+    Bottom
+    Justify
+    Distributed
+}
+
+const DOWN_ALIGNMENTS: [Down; 5] = [
+    Down.Top
+    Down.Center
+    Down.Bottom
+    Down.Justify
+    Down.Distributed
+]
+
+/// The vertical alignment a file calls `name`.
+pub fn Down.named(name: str) -> Option<Down> {
+    for kind in DOWN_ALIGNMENTS { if kind.name() == name { return .Some(kind) } }
+    .None
+}
+
+pub fn Down.name(kind: Down) -> str {
+    match kind {
+        .Top => "top"
+        .Center => "center"
+        .Bottom => "bottom"
+        .Justify => "justify"
+        .Distributed => "distributed"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Underline {
+    None
+    Single
+    Double
+    SingleAccounting
+    DoubleAccounting
+}
+
+const UNDERLINES: [Underline; 5] = [
+    Underline.None
+    Underline.Single
+    Underline.Double
+    Underline.SingleAccounting
+    Underline.DoubleAccounting
+]
+
+/// The underline a file calls `name`.
+pub fn Underline.named(name: str) -> Option<Underline> {
+    for kind in UNDERLINES { if kind.name() == name { return .Some(kind) } }
+    .None
+}
+
+pub fn Underline.name(kind: Underline) -> str {
+    match kind {
+        .None => "none"
+        .Single => "single"
+        .Double => "double"
+        .SingleAccounting => "singleAccounting"
+        .DoubleAccounting => "doubleAccounting"
+    }
+}
+
+pub struct Font {
+    pub name: Option<str> = .None
+    pub points: Option<f64> = .None
+    pub is_bold: bool = false
+    pub is_italic: bool = false
+    pub underline: Underline = .None
+    pub is_struck: bool = false
+    pub color: Option<Color> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Fill {
+    None
+    Solid { color: Color }
+    Patterned { pattern: Pattern, front: Option<Color>, back: Option<Color> }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Line {
+    pub style: LineStyle
+    pub color: Option<Color> = .None
+}
+
+pub struct Border {
+    pub left: Option<Line> = .None
+    pub right: Option<Line> = .None
+    pub top: Option<Line> = .None
+    pub bottom: Option<Line> = .None
+}
+
+@derive(Copy, Eq)
+pub struct Alignment {
+    pub across: Option<Across> = .None
+    pub down: Option<Down> = .None
+    pub is_wrapped: bool = false
+    pub is_shrunk: bool = false
+    pub rotation: Option<u32> = .None
+    pub indent: Option<u32> = .None
+    pub relative_indent: Option<i64> = .None
+    pub justifies_last_line: Option<bool> = .None
+    pub reading_order: Option<u32> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct Protection {
+    pub is_locked: bool = true
+    pub is_hidden: bool = false
+}
+
+pub struct CellStyle {
+    pub font: Option<u32> = .None
+    pub fill: Option<u32> = .None
+    pub border: Option<u32> = .None
+    pub format: Option<u32> = .None
+    pub alignment: Option<Alignment> = .None
+    pub protection: Option<Protection> = .None
+    pub parent: Option<u32> = .None
+    pub has_quote_prefix: bool = false
+    pub has_pivot_button: bool = false
+}
+
+/// What a conditional format or a table style changes about a cell.
+@derive(Copy)
+pub struct StyleChange {
+    pub text_color: Option<u32> = .None
+    pub is_bold: Option<bool> = .None
+    pub is_italic: Option<bool> = .None
+    pub fill: Option<u32> = .None
+}
+
+pub struct NumberFormat {
+    pub id: u32
+    pub code: str
+}
+
+pub struct Styles {
+    pub fonts: Vec<Font> = []
+    pub fills: Vec<Fill> = []
+    pub borders: Vec<Border> = []
+    pub cells: Vec<CellStyle> = []
+    /// The workbook's own number formats.
+    pub formats: Vec<NumberFormat> = []
+    pub palette: Palette = Palette {}
+    pub changes: Vec<StyleChange> = []
+}
+
+/// The style a cell names, if the workbook has it.
+pub fn Styles.style(styles: Styles, id: Option<u32>) -> Option<view CellStyle> {
+    let at = id?.to_u64()
+    if at < styles.cells.len() { .Some(styles.cells[at]) } else { .None }
+}
+
+/// A style of its own to keep, or an empty one if there is none.
+pub fn Styles.own_style(styles: Styles, style: Option<u32>) -> CellStyle {
+    if styles.style(style) is .Some(known) { return known.to_owned() }
+    CellStyle {}
+}
+
+/// The font of a style, or a plain one if it names none that is there.
+pub fn Styles.font(styles: Styles, style: CellStyle) -> Font {
+    let at = (style.font ?? NOWHERE).to_u64()
+    if at < styles.fonts.len() { styles.fonts[at].clone() } else { Font {} }
+}
+
+pub fn Styles.fill(styles: Styles, style: CellStyle) -> Fill {
+    let at = (style.fill ?? NOWHERE).to_u64()
+    if at < styles.fills.len() { styles.fills[at] } else { .None }
+}
+
+pub fn Styles.border(styles: Styles, style: CellStyle) -> Border {
+    let at = (style.border ?? NOWHERE).to_u64()
+    if at < styles.borders.len() { styles.borders[at].clone() } else { Border {} }
+}
+
+/// No list gets this long.
+const NOWHERE: u32 = 4_294_967_295
+
+/// The number format a cell with this style is shown with. 0 is General.
+pub fn Styles.format_id(styles: Styles, style: Option<u32>) -> u32 {
+    let .Some(own) = styles.style(style) else { return GENERAL }
+    own.format ?? GENERAL
+}
+
+pub const GENERAL: u32 = 0
+
+/// The workbook's own code for a number format. Without one, the format is a built-in one.
+pub fn Styles.own_code(styles: Styles, id: u32) -> Option<str> {
+    if id == GENERAL { return .None }
+    for format in styles.formats { if format.id == id { return .Some(format.code.clone()) } }
+    .None
+}
+

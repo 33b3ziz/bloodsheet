@@ -1,0 +1,105 @@
+/// An .xlsx file is a zip of parts that refer to each other through `.rels` parts.
+namespace bloodsheet.read
+
+const MOST_PARTS: u64 = 5000
+const LARGEST_PACKAGE: u64 = 536_870_912
+
+pub struct Package {
+    archive: zip.Archive
+    options: zip.Options
+    /// Where each part is, by its name in small letters.
+    places: std.Map<str, u64>
+}
+
+pub fn Package.open(bytes: [u8]) -> Package fails { BadWorkbook } {
+    let options = zip.Options {
+        max_archive_bytes: LARGEST_PACKAGE, max_entry_bytes: LARGEST_PACKAGE
+        max_inflated_bytes: LARGEST_PACKAGE, max_inflate_bytes: LARGEST_PACKAGE
+    }
+    let archive = try { zip.Archive.from_bytes_with(bytes, options)? } catch { error => { fail BadWorkbook { reason: "This isn't an .xlsx file: $error" } } }
+    let entries = archive.entries()
+    if entries.len() > MOST_PARTS { fail BadWorkbook { reason: "The file has more than $MOST_PARTS parts" } }
+    let places: std.Map<str, u64> = std.Map.new()
+    for i in 0..entries.len() {
+        if entries[i].path.ends_with("/") { continue }
+        let .Some(safe) = safe_path(entries[i].path) else { fail BadWorkbook { reason: "The file has a part with an unsafe name" } }
+        if places.contains_str(safe) { fail BadWorkbook { reason: "The file has two parts named $safe" } }
+        let _ = places.put(safe, i)
+    }
+    Package { archive, options, places }
+}
+
+/// `path` in small letters without empty steps, or nothing if it leads out of the package.
+fn safe_path(path: str) -> Option<str> {
+    let slashed = path.replace("\\", "/")
+    if slashed.starts_with("/") || (slashed.len() >= 2 && slashed.byte(1) == ':') { return .None }
+    let steps: Vec<str> = []
+    for step in slashed.split("/") {
+        if step == ".." { return .None }
+        if step != "" && step != "." { steps.push(step.clone()) }
+    }
+    if steps.len() == 0 { .None } else { .Some(std.text.ascii_lower_str(std.text.join(steps, "/"))) }
+}
+
+/// Part names are the same whatever their case.
+pub fn Package.find(p: Package, name: str) -> Option<u64> { p.places.lookup_str(std.text.ascii_lower_str(std.text.strip_prefix(name, "/") ?? name.clone())) }
+
+/// Finds a usual name that nothing refers to. Spelled differently it may be any other part.
+pub fn Package.find_exact(p: Package, name: str) -> Option<u64> {
+    let place = p.find(name)?
+    if p.name(place) == name { .Some(place) } else { .None }
+}
+
+pub fn Package.name(p: Package, place: u64) -> str { p.archive.entries()[place].path.clone() }
+
+pub fn Package.bytes(p: Package, place: u64) -> Vec<u8> fails { BadWorkbook } {
+    try { p.archive.bytes_at(place, p.options)? } catch { error => { fail BadWorkbook { reason: "A part of the file is damaged: $error" } } }
+}
+
+/// The part `target` names, seen from the folder `base`.
+pub fn resolved(base: str, target: str) -> str {
+    if target.starts_with("/") { return target[1..].clone() }
+    let steps: Vec<str> = base.split("/").filter { step => step != "" }.map { step => step.clone() }
+    for step in target.split("/") {
+        if step == ".." { if steps.len() > 0 { steps.truncate(steps.len() - 1) } } else if step != "" && step != "." { steps.push(step.clone()) }
+    }
+    std.text.join(steps, "/")
+}
+
+pub fn folder_of(path: str) -> str { path[0..std.text.rfind(path, "/") ?? 0].clone() }
+
+fn relations_path(path: str) -> str {
+    let folder = folder_of(path)
+    if folder == "" { "_rels/$path.rels" } else { "$folder/_rels/${path[folder.len() + 1..]}.rels" }
+}
+
+pub struct Relation {
+    pub target: str
+    pub kind: Option<str>
+    pub is_external: bool
+}
+
+/// The last step of the relation's type, like `worksheet`.
+pub fn Relation.is_kind(relation: Relation, name: str) -> bool {
+    let .Some(kind) = relation.kind else { return false }
+    kind == name || kind.ends_with("/$name")
+}
+
+/// What the part at `path` refers to, by id.
+pub fn Package.relations(p: Package, path: str) -> std.BTreeMap<str, Relation> fails { BadWorkbook } {
+    let relations: std.BTreeMap<str, Relation> = std.BTreeMap.new()
+    let .Some(place) = p.find(relations_path(path)) else { return relations }
+    let r = Reader.over(p.bytes(place)?.view_of())
+    loop {
+        let event = r.next()?
+        if event == .Done { return relations }
+        if event != .Open || !r.is("Relationship") { continue }
+        let .Some(id) = r.attribute("Id")? else { continue }
+        let .Some(target) = r.attribute("Target")? else { continue }
+        relations.insert(id, Relation {
+            target
+            kind: r.attribute("Type")?
+            is_external: std.text.ascii_lower_str(r.attribute_or("TargetMode", "")?) == "external"
+        })
+    }
+}

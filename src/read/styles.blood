@@ -1,0 +1,373 @@
+/// Reads `xl/styles.xml` and the colors of `xl/theme/theme1.xml`.
+namespace bloodsheet.read
+
+const MOST_STYLES: u64 = 65_536
+
+/// A tag open in the style part. Alternatives (`mc:AlternateContent`) don't count as a level:
+/// only their first branch is read, as if it stood there by itself.
+@derive(Copy)
+struct Scope {
+    depth: u64 = 0
+    is_read: bool = true
+    is_transparent: bool = false
+    is_alternatives: bool = false
+    has_taken_branch: bool = false
+}
+
+@derive(Copy, Eq)
+enum Section {
+    Elsewhere
+    Formats
+    Fonts
+    Fills
+    Borders
+    Cells
+    Changes
+    Colors
+}
+
+@derive(Copy, Eq)
+enum Side {
+    Left
+    Right
+    Top
+    Bottom
+}
+
+struct StyleReader {
+    styles: bloodsheet.model.Styles = bloodsheet.model.Styles {}
+    scopes: Vec<Scope> = []
+    section: Section = .Elsewhere
+    font: Option<bloodsheet.model.Font> = .None
+    fill: Option<bloodsheet.model.Fill> = .None
+    border: Option<bloodsheet.model.Border> = .None
+    side: Side = .Left
+    line: Option<bloodsheet.model.Line> = .None
+    cell: Option<bloodsheet.model.CellStyle> = .None
+    applies_protection: bool = true
+    change: Option<Change> = .None
+    changes: Vec<Change> = []
+    has_indexed_colors: bool = false
+}
+
+/// A style change before its colors are looked up.
+@derive(Copy)
+struct Change {
+    is_in_font: bool = false
+    is_in_fill: bool = false
+    is_solid: bool = false
+    is_bold: Option<bool> = .None
+    is_italic: Option<bool> = .None
+    text_color: Option<bloodsheet.model.Color> = .None
+    fill: Option<bloodsheet.model.Color> = .None
+}
+
+/// Both parts can be missing, and are then empty.
+pub fn read_styles(styles: [u8], theme: [u8]) -> bloodsheet.model.Styles fails { BadWorkbook } {
+    let s = StyleReader {}
+    s.styles.palette.theme = read_theme(theme)?
+    if styles.len() == 0 { return s.styles }
+    let r = Reader.over(styles)
+    loop {
+        match r.next()? {
+            .Open => { if s.enter(r) is .Some(depth) { s.open(r, depth)? } }
+            .Close => { if s.leave() is .Some(depth) { s.close(r, depth)? } }
+            .Text => ()
+            .Done => break
+        }
+    }
+    s.settle_changes()
+    s.styles
+}
+
+/// The level of the tag just opened, unless it isn't read.
+fn StyleReader.enter(mut s: StyleReader, r: Reader) -> Option<u64> {
+    let count = s.scopes.len()
+    let parent = if count > 0 { s.scopes[count - 1] } else { Scope {} }
+    let is_alternatives = r.is("AlternateContent")
+    let is_branch = parent.is_alternatives && (r.is("Choice") || r.is("Fallback"))
+    let is_read = parent.is_read && !(is_branch && parent.has_taken_branch)
+    if is_branch { s.scopes[count - 1].has_taken_branch = true }
+    let is_transparent = is_alternatives || is_branch
+    let depth = if is_transparent { parent.depth } else { parent.depth + 1 }
+    s.scopes.push(Scope { depth, is_read, is_transparent, is_alternatives })
+    if is_read && !is_transparent { .Some(depth) } else { .None }
+}
+
+/// The level around the tag just closed, unless it wasn't read.
+fn StyleReader.leave(mut s: StyleReader) -> Option<u64> {
+    let scope = s.scopes[s.scopes.len() - 1]
+    s.scopes.truncate(s.scopes.len() - 1)
+    if scope.is_transparent || !scope.is_read { .None } else { .Some(scope.depth - 1) }
+}
+
+fn section_of(r: Reader) -> Option<Section> {
+    if r.is("numFmts") { return .Some(.Formats) }
+    if r.is("fonts") { return .Some(.Fonts) }
+    if r.is("fills") { return .Some(.Fills) }
+    if r.is("borders") { return .Some(.Borders) }
+    if r.is("cellXfs") { return .Some(.Cells) }
+    if r.is("dxfs") { return .Some(.Changes) }
+    if r.is("colors") { return .Some(.Colors) }
+    if r.is("cellStyleXfs") { .Some(.Elsewhere) } else { .None }
+}
+
+fn StyleReader.open(mut s: StyleReader, r: Reader, depth: u64) fails { BadWorkbook } {
+    if depth == 2 {
+        if section_of(r) is .Some(section) { s.section = section }
+        return
+    }
+    match s.section {
+        .Elsewhere => ()
+        .Formats => { if depth == 3 && r.is("numFmt") { s.add_format(r)? } }
+        .Fonts => { if depth == 3 { if r.is("font") { s.font = .Some(bloodsheet.model.Font {}) } } else { s.font_part(r)? } }
+        .Fills => { if depth == 3 { if r.is("fill") { s.fill = .Some(.None) } } else { s.fill_part(r)? } }
+        .Borders => { if depth == 3 { if r.is("border") { s.border = .Some(bloodsheet.model.Border {}) } } else { s.border_part(r)? } }
+        .Cells => { if depth == 3 { if r.is("xf") { s.start_cell(r) } } else { s.cell_part(r)? } }
+        .Changes => { if depth == 3 { if r.is("dxf") { s.change = .Some(Change {}) } } else { s.change_part(r)? } }
+        .Colors => s.indexed_color(r, depth)?
+    }
+}
+
+fn check_room(count: u64) fails { BadWorkbook } {
+    if count >= MOST_STYLES { fail BadWorkbook { reason: "The workbook has more than $MOST_STYLES styles of one kind" } }
+}
+
+fn StyleReader.add_format(mut s: StyleReader, r: Reader) fails { BadWorkbook } {
+    let .Some(id) = r.whole("numFmtId") else { return }
+    if id > LARGEST_FORMAT_ID { return }
+    let .Some(code) = r.attribute("formatCode")? else { return }
+    check_room(s.styles.formats.len())?
+    s.styles.formats.push(bloodsheet.model.NumberFormat { id, code: without_x_escapes(code) })
+}
+
+const LARGEST_FORMAT_ID: u32 = 65_535
+
+fn StyleReader.font_part(mut s: StyleReader, r: Reader) fails { BadWorkbook } {
+    let .Some(font) = s.font else { return }
+    let font = font.clone()
+    if r.is("b") { font.is_bold = r.flag("val", true) }
+    else if r.is("i") { font.is_italic = r.flag("val", true) }
+    else if r.is("strike") { font.is_struck = r.flag("val", true) }
+    else if r.is("u") { font.underline = underline(r)? }
+    else if r.is("sz") { if r.number("val") is .Some(points) { font.points = .Some(points) } }
+    else if r.is("name") { if r.attribute("val")? is .Some(name) { font.name = .Some(without_x_escapes(name)) } }
+    else if r.is("color") { font.color = r.color()? }
+    s.font = .Some(font)
+}
+
+fn underline(r: Reader) -> bloodsheet.model.Underline fails { BadWorkbook } {
+    let .Some(name) = r.attribute("val")? else { return .Single }
+    let is_known = name != "none"
+    if is_known && bloodsheet.model.Underline.named(name) is .Some(kind) { return kind }
+    if r.flag("val", true) { .Single } else { .None }
+}
+
+fn StyleReader.fill_part(mut s: StyleReader, r: Reader) fails { BadWorkbook } {
+    let .Some(fill) = s.fill else { return }
+    if r.is("patternFill") {
+        let name = r.attribute_or("patternType", "")?
+        s.fill = .Some(if name == "none" { .None } else if bloodsheet.model.Pattern.named(name) is .Some(pattern) {
+            .Patterned { pattern, front: .None, back: .None }
+        } else { .Solid { color: .Automatic } })
+    } else if r.is("fgColor") {
+        let color = r.color()?
+        if fill is .Patterned { pattern, back, .. } { s.fill = .Some(.Patterned { pattern, front: color, back }) }
+        else if color is .Some(known) { s.fill = .Some(.Solid { color: known }) }
+    } else if r.is("bgColor") {
+        if fill is .Patterned { pattern, front, .. } { s.fill = .Some(.Patterned { pattern, front, back: r.color()? }) }
+    }
+}
+
+fn StyleReader.border_part(mut s: StyleReader, r: Reader) fails { BadWorkbook } {
+    if s.border is .None { return }
+    if side_of(r) is .Some(side) {
+        s.side = side
+        let name = r.attribute_or("style", "none")?
+        s.line = if name == "none" { .None } else { .Some(bloodsheet.model.Line { style: bloodsheet.model.LineStyle.named(name) ?? .Thin }) }
+    } else if r.is("color") {
+        if s.line is .Some(line) { s.line = .Some(bloodsheet.model.Line { color: r.color()?, ..line }) }
+    }
+}
+
+fn side_of(r: Reader) -> Option<Side> {
+    if r.is("left") || r.is("start") { return .Some(.Left) }
+    if r.is("right") || r.is("end") { return .Some(.Right) }
+    if r.is("top") { return .Some(.Top) }
+    if r.is("bottom") { .Some(.Bottom) } else { .None }
+}
+
+/// The number an attribute names, unless the flag beside it is switched off.
+fn applied(r: Reader, name: str, flag: str) -> Option<u32> { if r.flag(flag, true) { r.whole(name) } else { .None } }
+
+fn StyleReader.start_cell(mut s: StyleReader, r: Reader) {
+    let format = applied(r, "numFmtId", "applyNumberFormat")
+    s.cell = .Some(bloodsheet.model.CellStyle {
+        font: applied(r, "fontId", "applyFont")
+        fill: applied(r, "fillId", "applyFill")
+        border: applied(r, "borderId", "applyBorder")
+        format: if (format ?? 0) > LARGEST_FORMAT_ID { .None } else { format }
+        parent: r.whole("xfId")
+        has_quote_prefix: r.flag("quotePrefix", false)
+        has_pivot_button: r.flag("pivotButton", false)
+    })
+    s.applies_protection = r.flag("applyProtection", true)
+}
+
+fn StyleReader.cell_part(mut s: StyleReader, r: Reader) fails { BadWorkbook } {
+    let .Some(cell) = s.cell else { return }
+    let cell = cell.clone()
+    if r.is("alignment") {
+        let alignment = alignment_of(r)?
+        if alignment != (bloodsheet.model.Alignment {}) { cell.alignment = .Some(alignment) }
+    } else if r.is("protection") && s.applies_protection {
+        cell.protection = .Some(bloodsheet.model.Protection { is_locked: r.flag("locked", true), is_hidden: r.flag("hidden", false) })
+    }
+    s.cell = .Some(cell)
+}
+
+fn alignment_of(r: Reader) -> bloodsheet.model.Alignment fails { BadWorkbook } {
+    bloodsheet.model.Alignment {
+        across: bloodsheet.model.Across.named(r.attribute_or("horizontal", "")?)
+        down: bloodsheet.model.Down.named(r.attribute_or("vertical", "")?)
+        is_wrapped: r.flag("wrapText", false)
+        is_shrunk: r.flag("shrinkToFit", false)
+        rotation: r.whole("textRotation")
+        indent: r.whole("indent")
+        relative_indent: signed_number(r, "relativeIndent")
+        justifies_last_line: if r.raw("justifyLastLine") is .Some(_) { .Some(r.flag("justifyLastLine", false)) } else { .None }
+        reading_order: r.whole("readingOrder")
+    }
+}
+
+fn signed_number(r: Reader, name: str) -> Option<i64> {
+    let digits = r.raw(name)?
+    let is_negative = digits.len() > 1 && digits[0] == '-'
+    let size = whole_number(if is_negative { digits[1..] } else { digits })?.to_i64()
+    .Some(if is_negative { -size } else { size })
+}
+
+fn StyleReader.change_part(mut s: StyleReader, r: Reader) fails { BadWorkbook } {
+    let .Some(change) = s.change else { return }
+    if r.is("font") { change.is_in_font = true }
+    else if r.is("fill") { change.is_in_fill = true }
+    else if change.is_in_font && r.is("b") { change.is_bold = .Some(r.flag("val", true)) }
+    else if change.is_in_font && r.is("i") { change.is_italic = .Some(r.flag("val", true)) }
+    else if change.is_in_font && r.is("color") { change.text_color = r.color()? }
+    else if change.is_in_fill && r.is("patternFill") { change.is_solid = r.attribute_or("patternType", "solid")? == "solid" }
+    else if change.is_in_fill && change.is_solid && r.is("fgColor") { change.fill = r.color()? }
+    else if change.is_in_fill && change.is_solid && r.is("bgColor") && change.fill is .None { change.fill = r.color()? }
+    s.change = .Some(change)
+}
+
+fn StyleReader.indexed_color(mut s: StyleReader, r: Reader, depth: u64) fails { BadWorkbook } {
+    if depth == 3 { s.has_indexed_colors = r.is("indexedColors") }
+    if depth != 4 || !s.has_indexed_colors || !r.is("rgbColor") { return }
+    check_room(s.styles.palette.indexed.len())?
+    let .Some(text) = r.attribute("rgb")? else {
+        s.styles.palette.indexed.push(.None)
+        return
+    }
+    let .Some(color) = bloodsheet.model.parse_rgb(text) else { fail BadWorkbook { reason: "The workbook's palette has a broken color" } }
+    s.styles.palette.indexed.push(.Some(color))
+}
+
+fn StyleReader.close(mut s: StyleReader, r: Reader, depth: u64) fails { BadWorkbook } {
+    if depth == 1 { s.section = .Elsewhere }
+    if s.line is .Some(line) && side_of(r) is .Some(_) { s.end_side(line) }
+    if s.change is .Some(open) {
+        let change = open
+        if r.is("font") { change.is_in_font = false }
+        if r.is("fill") { change.is_in_fill = false }
+        s.change = .Some(change)
+    }
+    if depth != 2 { return }
+    if s.font is .Some(font) { check_room(s.styles.fonts.len())?; s.styles.fonts.push(font.clone()); s.font = .None }
+    if s.fill is .Some(fill) { check_room(s.styles.fills.len())?; s.styles.fills.push(fill); s.fill = .None }
+    if s.border is .Some(border) { check_room(s.styles.borders.len())?; s.styles.borders.push(border.clone()); s.border = .None }
+    if s.cell is .Some(cell) { check_room(s.styles.cells.len())?; s.styles.cells.push(cell.clone()); s.cell = .None }
+    if s.change is .Some(change) {
+        if s.changes.len() < MOST_STYLES { s.changes.push(change) }
+        s.change = .None
+    }
+}
+
+fn StyleReader.end_side(mut s: StyleReader, line: bloodsheet.model.Line) {
+    let .Some(border) = s.border else { return }
+    let border = border.clone()
+    match s.side {
+        .Left => { border.left = .Some(line) }
+        .Right => { border.right = .Some(line) }
+        .Top => { border.top = .Some(line) }
+        .Bottom => { border.bottom = .Some(line) }
+    }
+    s.border = .Some(border)
+    s.line = .None
+}
+
+/// The palette can come after the changes that use it, so their colors are looked up last.
+fn StyleReader.settle_changes(mut s: StyleReader) {
+    for change in s.changes {
+        s.styles.changes.push(bloodsheet.model.StyleChange {
+            text_color: s.styles.palette.resolve(change.text_color ?? .Automatic)
+            fill: s.styles.palette.resolve(change.fill ?? .Automatic)
+            is_bold: change.is_bold
+            is_italic: change.is_italic
+        })
+    }
+}
+
+/// The color a tag's attributes name.
+pub fn Reader.color(r: Reader) -> Option<bloodsheet.model.Color> fails { BadWorkbook } {
+    if r.attribute("rgb")? is .Some(text) {
+        return if bloodsheet.model.parse_rgb(text) is .Some(value) { .Some(.Rgb { value }) } else { .None }
+    }
+    if small(r.whole("theme")) is .Some(slot) { return .Some(.Theme { slot, tint: r.number("tint") ?? 0.0 }) }
+    if small(r.whole("indexed")) is .Some(index) { return .Some(.Indexed { index }) }
+    if r.attribute_or("auto", "")? == "1" { .Some(.Automatic) } else { .None }
+}
+
+fn small(number: Option<u32>) -> Option<u32> { if (number ?? 256) < 256 { number } else { .None } }
+
+const THEME_NAMES: [str; 12] = [
+    "dk1", "lt1", "dk2", "lt2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink"
+]
+
+fn theme_place(r: Reader) -> Option<u64> {
+    for i in 0..THEME_NAMES.len() { if r.is(THEME_NAMES[i]) { return .Some(i) } }
+    .None
+}
+
+fn read_theme(part: [u8]) -> [u32; 12] fails { BadWorkbook } {
+    let colors = bloodsheet.model.OFFICE_THEME
+    if part.len() == 0 { return colors }
+    let r = Reader.over(part)
+    let is_in_scheme = false
+    let place: Option<u64> = .None
+    loop {
+        match r.next()? {
+            .Open => {
+                if r.is("clrScheme") { is_in_scheme = true }
+                else if is_in_scheme && place is .None { place = theme_place(r) }
+                else if place is .Some(at) { if theme_color(r)? is .Some(color) { colors[at] = color } }
+            }
+            .Close => {
+                if r.is("clrScheme") { is_in_scheme = false }
+                else if theme_place(r) is .Some(_) { place = .None }
+            }
+            .Text => ()
+            .Done => return colors
+        }
+    }
+}
+
+const WHITE: u32 = 0xffffff
+const BLACK: u32 = 0
+
+fn theme_color(r: Reader) -> Option<u32> fails { BadWorkbook } {
+    if r.is("srgbClr") { return bloodsheet.model.parse_rgb(r.attribute_or("val", "")?) }
+    if !r.is("sysClr") { return .None }
+    // The computer's own color may differ. The file remembers what it last was.
+    if bloodsheet.model.parse_rgb(r.attribute_or("lastClr", "")?) is .Some(last) { return .Some(last) }
+    .Some(if r.attribute_or("val", "")? == "window" { WHITE } else { BLACK })
+}

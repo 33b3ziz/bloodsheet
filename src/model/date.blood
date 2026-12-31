@@ -1,0 +1,143 @@
+/// Dates are plain numbers counting days. Excel has two starting points, and in the older one
+/// 1900 has a 29 February that never happened (number 60), kept so old files still add up.
+namespace bloodsheet.model
+
+@derive(Copy, Eq, Show)
+pub enum DateSystem {
+    From1900
+    From1904
+}
+
+@derive(Copy, Eq, Show)
+pub struct Day {
+    pub year: i64
+    pub month: i64
+    pub day: i64
+}
+
+/// Days between 1 January 1970 and the day before each system's first.
+const BASE_1900: i64 = 25_568
+const BASE_1904: i64 = 24_107
+const PHANTOM_LEAP_DAY: i64 = 60
+/// Past this no calendar makes sense any more.
+const LAST_SERIAL: i64 = 1_099_511_627_776
+const DAYS_PER_ERA: i64 = 146_097
+const YEARS_PER_ERA: i64 = 400
+/// From 1 March of year 0 to 1 January 1970.
+const DAYS_BEFORE_1970: i64 = 719_468
+
+pub fn floor_div(a: i64, b: i64) -> i64 { if a >= 0 { a / b } else { -((b - 1 - a) / b) } }
+
+pub fn floor_mod(a: i64, b: i64) -> i64 { a - floor_div(a, b) * b }
+
+/// How many days `day` comes after 1 January 1970.
+pub fn Day.since_1970(day: Day) -> i64 {
+    // Counting years from March puts the leap day at the end.
+    let year = if day.month <= 2 { day.year - 1 } else { day.year }
+    let month = if day.month > 2 { day.month - 3 } else { day.month + 9 }
+    let era = floor_div(year, YEARS_PER_ERA)
+    let year_of_era = year - era * YEARS_PER_ERA
+    let day_of_year = (153 * month + 2) / 5 + day.day - 1
+    era * DAYS_PER_ERA + year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year - DAYS_BEFORE_1970
+}
+
+pub fn Day.from_1970(days: i64) -> Day {
+    let shifted = days + DAYS_BEFORE_1970
+    let era = floor_div(shifted, DAYS_PER_ERA)
+    let day_of_era = shifted - era * DAYS_PER_ERA
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let march_month = (5 * day_of_year + 2) / 153
+    let month = if march_month < 10 { march_month + 3 } else { march_month - 9 }
+    let year = year_of_era + era * YEARS_PER_ERA
+    Day { year: if month <= 2 { year + 1 } else { year }, month, day: day_of_year - (153 * march_month + 2) / 5 + 1 }
+}
+
+/// Sunday is 0.
+pub fn Day.weekday(day: Day) -> u64 { floor_mod(day.since_1970() + 4, 7).to_u64() }
+
+/// The calendar day a whole serial number stands for.
+pub fn DateSystem.day(system: DateSystem, serial: i64) -> Option<Day> {
+    if serial < 0 || serial > LAST_SERIAL { return .None }
+    match system {
+        .From1904 => .Some(Day.from_1970(serial - BASE_1904))
+        .From1900 => {
+            if serial == 0 { return .Some(Day { year: 1900, month: 1, day: 0 }) }
+            if serial == PHANTOM_LEAP_DAY { return .Some(Day { year: 1900, month: 2, day: 29 }) }
+            .Some(Day.from_1970((if serial > PHANTOM_LEAP_DAY { serial - 1 } else { serial }) - BASE_1900))
+        }
+    }
+}
+
+fn days_in(year: i64, month: i64) -> i64 {
+    let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    if month == 2 { return if is_leap { 29 } else { 28 } }
+    if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+@derive(Copy)
+pub struct NoDate {}
+
+/// The number of an ISO 8601 date, time, or both, with an optional `Z`.
+pub fn DateSystem.serial(system: DateSystem, text: str) -> f64 fails { NoDate } {
+    let own = std.text.strip_suffix(text, "Z") ?? text.clone()
+    let split = own.find("T") ?? own.len()
+    let has_both = split < own.len()
+    let has_date = has_both || !own.contains(":")
+    let date = if has_date { own[0..split].clone() } else { "" }
+    let time = if has_both { own[split + 1..].clone() } else { own.clone() }
+    let days: i64 = if has_date { system.day_serial(date)? } else { 0 }
+    let seconds: f64 = if has_both || !has_date { seconds_of(time)? } else { 0.0 }
+    // A fraction finer than the number can hold must not round up to the next day.
+    let next_day = (days + 1).to_f64()
+    std.f64.min(days.to_f64() + seconds / SECONDS_PER_DAY, std.f64.from_bits(next_day.to_bits() - 1))
+}
+
+pub const SECONDS_PER_DAY: f64 = 86_400.0
+
+fn digits(text: str, count: u64) -> i64 fails { NoDate } {
+    if text.len() != count { fail NoDate {} }
+    let number: i64 = 0
+    for i in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) { fail NoDate {} }
+        number = number * 10 + (text.byte(i) - '0').to_i64()
+    }
+    number
+}
+
+fn DateSystem.day_serial(system: DateSystem, text: str) -> i64 fails { NoDate } {
+    if text.len() != 10 || text.byte(4) != '-' || text.byte(7) != '-' { fail NoDate {} }
+    let year = digits(text[0..4].clone(), 4)?
+    let month = digits(text[5..7].clone(), 2)?
+    let day = digits(text[8..10].clone(), 2)?
+    if system is .From1900 && year == 1900 && month == 2 && day == 29 { return PHANTOM_LEAP_DAY }
+    if month < 1 || month > 12 || day < 1 || day > days_in(year, month) { fail NoDate {} }
+    let since = Day { year, month, day }.since_1970()
+    let serial = match system {
+        .From1904 => since + BASE_1904
+        .From1900 => {
+            let days = since + BASE_1900
+            if days >= PHANTOM_LEAP_DAY { days + 1 } else { days }
+        }
+    }
+    if serial < 0 { fail NoDate {} }
+    serial
+}
+
+fn seconds_of(text: str) -> f64 fails { NoDate } {
+    let parts = text.split(":").map { part => part.clone() }
+    if parts.len() < 2 || parts.len() > 3 { fail NoDate {} }
+    let hour = digits(parts[0], 2)?
+    let minute = digits(parts[1], 2)?
+    if hour > 23 || minute > 59 { fail NoDate {} }
+    let second: f64 = 0.0
+    if parts.len() == 3 {
+        let dot = parts[2].find(".") ?? parts[2].len()
+        let whole = digits(parts[2][0..dot].clone(), 2)?
+        if whole > 59 { fail NoDate {} }
+        let fraction = if dot < parts[2].len() { parts[2][dot + 1..].clone() } else { "0" }
+        let _ = digits(fraction, fraction.len())?
+        second = whole.to_f64() + (std.num.parse_f64("0.$fraction") ?? 0.0)
+    }
+    (hour * 3600 + minute * 60).to_f64() + second
+}
