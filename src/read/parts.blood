@@ -5,7 +5,7 @@ const MOST_PARTS: u64 = 5000
 const LARGEST_PACKAGE: u64 = 536_870_912
 
 pub struct Package {
-    archive: zip.Archive
+    pub archive: zip.Archive
     options: zip.Options
     /// Where each part is, by its name in small letters.
     places: std.Map<str, u64>
@@ -68,7 +68,7 @@ pub fn resolved(base: str, target: str) -> str {
 
 pub fn folder_of(path: str) -> str { path[0..std.text.rfind(path, "/") ?? 0].clone() }
 
-fn relations_path(path: str) -> str {
+pub fn relations_path(path: str) -> str {
     let folder = folder_of(path)
     if folder == "" { "_rels/$path.rels" } else { "$folder/_rels/${path[folder.len() + 1..]}.rels" }
 }

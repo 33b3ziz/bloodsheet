@@ -39,7 +39,8 @@ fn Calc.reach(mut c: Calc, mut reached: Reached, place: u32) {
         .Span { start, end } => {
             c.reach(mut reached, start)
             c.reach(mut reached, end)
-            if c.is_fixed_place(start) && c.is_fixed_place(end) { if c.area_at(place) is .Some(area) { reached.add(area) } } else { reached.is_loose = true }
+            // The ends alone miss the cells between them.
+            if c.widest_place(place) is .Some(widest) { reached.add(widest.1) } else { reached.is_loose = true }
         }
         .Constant { items, .. } => { for i in 0..items.count { c.reach(mut reached, c.arg(items, i)) } }
         .Call { function, args, .. } => {
@@ -49,6 +50,31 @@ fn Calc.reach(mut c: Calc, mut reached: Reached, place: u32) {
             if (function == .Offset && !is_fixed_offset) || function.is_ever_new() { reached.is_loose = true }
         }
         .Number { .. } | .Text { .. } | .Bool { .. } | .Error { .. } | .Omitted => {}
+    }
+}
+
+/// The area a reference can't lead out of, and the sheet it names. None if only working it out
+/// tells.
+fn Calc.widest_place(mut c: Calc, place: u32) -> Option<(Option<u32>, Area)> {
+    match c.node(place) {
+        .Range { sheet, range, .. } => .Some((sheet, area_of(c.sheet_of(sheet)?, range)))
+        .Span { start, end } => {
+            let (sheet, first) = c.widest_place(start)?
+            let (other, second) = c.widest_place(end)?
+            if sheet != other { return .None }
+            let row = std.num.min(first.row, second.row)
+            let col = std.num.min(first.col, second.col)
+            let rows = (std.num.max(first.last_row(), second.last_row()) - row).to_u64() + 1
+            let cols = (std.num.max(first.last_col(), second.last_col()) - col).to_u64() + 1
+            .Some((sheet, Area { sheet: first.sheet, row, col, rows, cols }))
+        }
+        .Call { function, args, .. } => {
+            if function == .Index && args.count > 0 { return c.widest_place(c.arg(args, 0)) }
+            if function != .Offset || !c.is_fixed_place(place) { return .None }
+            let (sheet, _) = c.widest_place(c.arg(args, 0))?
+            .Some((sheet, c.area_at(place)?))
+        }
+        _ => .None
     }
 }
 

@@ -26,6 +26,7 @@ pub struct FrozenPane {
     pub top_left: CellRef
 }
 
+@derive(Eq)
 pub struct Hyperlink {
     pub range: CellRange
     pub target: Option<str>
@@ -34,6 +35,7 @@ pub struct Hyperlink {
     pub display: Option<str>
 }
 
+@derive(Eq)
 pub struct ConditionalRule {
     pub id: u32
     pub kind: str
@@ -45,12 +47,14 @@ pub struct ConditionalRule {
     pub source: str
 }
 
+@derive(Eq)
 pub struct ConditionalFormat {
     /// The ranges it applies to, with spaces between them.
     pub ranges: str
     pub rules: Vec<ConditionalRule>
 }
 
+@derive(Eq)
 pub struct AutoFilter {
     pub range: CellRange
     pub source: str
@@ -61,14 +65,14 @@ pub struct AutoFilter {
     pub is_sorted: bool
 }
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct ColumnStyle {
     pub first: u32
     pub last: u32
     pub style: u32
 }
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct SheetFormat {
     /// In points.
     pub row_height: Option<f64> = .None
@@ -82,6 +86,8 @@ pub struct SheetFormat {
 
 pub struct Sheet {
     pub name: str
+    /// Which sheet of the file it was read from. New sheets are from none.
+    pub origin: Option<u32> = .None
     /// From top to bottom, without rows that have no cells.
     pub rows: Vec<Row> = []
     pub frozen: Option<FrozenPane> = .None
@@ -103,6 +109,7 @@ pub struct Sheet {
     pub arrays: std.BTreeMap<(u32, u32), CellRange> = std.BTreeMap.new()
 }
 
+@derive(Eq)
 pub struct DefinedName {
     pub name: str
     pub formula: str
@@ -110,6 +117,7 @@ pub struct DefinedName {
     pub is_hidden: bool
 }
 
+@derive(Eq)
 pub struct Table {
     pub name: str
     pub sheet: u32
@@ -185,6 +193,24 @@ pub fn Sheet.set_cell(mut sheet: Sheet, row: u32, cell: Cell) {
     if !has_row { put(mut sheet.rows, at, Row { row }) }
     let (place, has_cell) = sheet.rows[at].place(cell.col)
     if has_cell { sheet.rows[at].cells[place] = cell } else { put(mut sheet.rows[at].cells, place, cell) }
+}
+
+/// Takes the item at `at` out of a list, if there is one.
+pub fn take_out<T>(mut list: Vec<T>, at: u64) -> bool {
+    if at >= list.len() { return false }
+    try {
+        let _ = list.remove(at)?
+        true
+    } catch { std.NotFound => false }
+}
+
+/// Takes a cell out, and its row if that is empty then.
+pub fn Sheet.remove_cell(mut sheet: Sheet, row: u32, col: u32) {
+    let (at, has_row) = sheet.row_place(row)
+    if !has_row { return }
+    let (place, has_cell) = sheet.rows[at].place(col)
+    if has_cell { let _ = take_out(mut sheet.rows[at].cells, place) }
+    if sheet.rows[at].cells.len() == 0 { let _ = take_out(mut sheet.rows, at) }
 }
 
 /// Changes what a cell holds and nothing else about it. True if there was such a cell.

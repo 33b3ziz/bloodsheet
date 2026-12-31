@@ -4,7 +4,8 @@ An engine for Excel workbooks (`.xlsx`), written in [Blood](https://github.com/a
 [`@betteroffice/xlsx`](https://github.com/openooxml/betteroffice) and is meant to end up with the
 same features and the same API.
 
-**This is unfinished.** So far it opens workbooks, calculates their formulas and shows their cells.
+**This is unfinished.** So far it opens workbooks, calculates
+their formulas, changes cells and how they look, and saves them.
 
 | Part | State |
 | --- | --- |
@@ -14,8 +15,9 @@ same features and the same API.
 | Links, tables, column and row sizes | read, not checked yet |
 | Charts, pictures, page setup | not started |
 | Calculating formulas | done, checked against the original |
-| Editing, undo | not started |
-| Saving | not started |
+| Typing into cells, styles, number formats, sizes, hiding, merges, links, names, frozen panes, new and moved sheets, undo | done, checked against the original |
+| Inserting and deleting rows and columns, deleting and renaming sheets, filters, conditional formats, tables, filling and moving ranges | not started |
+| Saving without losing anything the engine doesn't know | done for everything that can be changed |
 | Drawing sheets | not started |
 | Text and Markdown export | not started |
 | Working together on one sheet | not started |
@@ -28,11 +30,13 @@ blood check
 blood lint
 blood test src/engine_tests.blood
 blood test src/calc_tests.blood
+blood test src/edit_tests.blood
 blood build src/main.blood -o build/bloodsheet --release
 
 build/bloodsheet calculate book.xlsx  # works out all formulas, and prints the cells as JSON
 build/bloodsheet cells book.xlsx      # keeps the results in the file, unless some are missing
 build/bloodsheet looks book.xlsx      # styles, merges, names and so on, as JSON
+build/bloodsheet edit book.xlsx steps.json changed.xlsx
 ```
 
 ## Checking against the original
@@ -53,6 +57,9 @@ node parity/missing-results.mjs /tmp/missing && node parity/cells.mjs build/bloo
 node parity/formulas.mjs build/bloodsheet all 1 6000
 node parity/random-calculations.mjs /tmp/sums 1 100
 RECALCULATE=all node parity/cells.mjs build/bloodsheet /tmp/sums/*.xlsx
+
+# Random changes, saved and opened again
+node parity/edits.mjs build/bloodsheet 1 15 /tmp/books/*.xlsx
 
 # How long both take
 node parity/speed.mjs build/bloodsheet /tmp/speed 20000

@@ -236,6 +236,7 @@ pub fn Underline.name(kind: Underline) -> str {
     }
 }
 
+@derive(Eq)
 pub struct Font {
     pub name: Option<str> = .None
     pub points: Option<f64> = .None
@@ -259,6 +260,7 @@ pub struct Line {
     pub color: Option<Color> = .None
 }
 
+@derive(Eq)
 pub struct Border {
     pub left: Option<Line> = .None
     pub right: Option<Line> = .None
@@ -285,6 +287,7 @@ pub struct Protection {
     pub is_hidden: bool = false
 }
 
+@derive(Eq)
 pub struct CellStyle {
     pub font: Option<u32> = .None
     pub fill: Option<u32> = .None

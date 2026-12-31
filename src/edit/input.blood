@@ -1,0 +1,186 @@
+/// What a person types into a cell, and what that means there.
+namespace bloodsheet.edit
+
+@derive(Copy)
+struct TypedNumber {
+    value: f64
+    /// The number format it was typed in, if it shows one.
+    format: Option<u32> = .None
+}
+
+/// What typed text comes to.
+enum Typed {
+    Nothing
+    Formula { text: str }
+    Text { text: str }
+    Bool { value: bool }
+    Number { number: TypedNumber }
+}
+
+const TEXT_FORMAT: u32 = 49
+const WHOLE_PERCENT: u32 = 9
+const PERCENT: u32 = 10
+const DOLLARS: u32 = 7
+const GROUPED: u32 = 3
+const GROUPED_DECIMAL: u32 = 4
+const DATE: u32 = 14
+const DATE_AND_TIME: u32 = 22
+
+/// `code` is the format the cell has, and `now` the moment it is, for dates without a year.
+fn read_typed(text: str, code: str, system: bloodsheet.model.DateSystem, now: Option<f64>) -> Typed {
+    if text.len() == 0 { return .Nothing }
+    let is_quoted = text.starts_with("'")
+    let plain = if is_quoted { text[1..].clone() } else { text.clone() }
+    if code == "@" || is_quoted { return .Text { text: plain } }
+    if text.starts_with("=") { return .Formula { text: text[1..].clone() } }
+    let lower = std.text.ascii_lower_str(text)
+    if lower == "true" || lower == "false" { return .Bool { value: lower == "true" } }
+    if plain_number(text) is .Some(value) { return .Number { number: TypedNumber { value } } }
+    let trimmed = text.trim().clone()
+    let number = negative_in_brackets(trimmed) ?? marked_number(trimmed) ?? moment(trimmed, code, system, now) ?? return .Text { text: plain }
+    .Number { number: if is_general(code) { number } else { TypedNumber { value: number.value } } }
+}
+
+fn is_general(code: str) -> bool { std.text.ascii_lower_str(code) == "general" }
+
+fn plain_number(text: str) -> Option<f64> {
+    let own = text.trim()
+    if own.len() == 0 { return .None }
+    let value = try { std.num.parse_f64(own)? } catch { std.Malformed => return .None }
+    if value.is_finite() { .Some(value) } else { .None }
+}
+
+/// `(12.5)` is how accountants write -12.5.
+fn negative_in_brackets(text: str) -> Option<TypedNumber> {
+    if text.len() < 2 || !text.starts_with("(") || !text.ends_with(")") { return .None }
+    let inner = text[1..text.len() - 1].trim().clone()
+    let amount = if inner.starts_with("$$") { inner[1..].trim().clone() } else { inner.clone() }
+    if amount.starts_with("+") || amount.starts_with("-") { return .None }
+    if plain_number(inner) is .Some(value) { return .Some(TypedNumber { value: -value }) }
+    let number = marked_number(inner)?
+    .Some(TypedNumber { value: -number.value, format: number.format })
+}
+
+/// A number with thousands apart, a dollar sign or a percent sign.
+fn marked_number(text: str) -> Option<TypedNumber> {
+    if text.ends_with("%") {
+        let body = text[0..text.len() - 1].clone()
+        let value = amount_in(body)? / 100.0
+        return .Some(TypedNumber { value, format: .Some(if body.contains(".") { PERCENT } else { WHOLE_PERCENT }) })
+    }
+    if text.starts_with("$$") { return .Some(TypedNumber { value: amount_in(text[1..].clone())?, format: .Some(DOLLARS) }) }
+    if text.starts_with("-$$") { return .Some(TypedNumber { value: amount_in("-${text[2..]}")?, format: .Some(DOLLARS) }) }
+    .Some(TypedNumber { value: grouped_number(text)?, format: .Some(if text.contains(".") { GROUPED_DECIMAL } else { GROUPED }) })
+}
+
+fn amount_in(text: str) -> Option<f64> { if plain_number(text) is .Some(value) { .Some(value) } else { grouped_number(text) } }
+
+const GROUP_LENGTH: u64 = 3
+
+/// Reads `1,234.5`, where there has to be at least one comma.
+fn grouped_number(text: str) -> Option<f64> {
+    let unsigned = if text.starts_with("+") || text.starts_with("-") { text[1..].clone() } else { text.clone() }
+    let dot = unsigned.find(".") ?? unsigned.len()
+    if dot < unsigned.len() && !are_digits(unsigned[dot + 1..].clone()) { return .None }
+    let whole = unsigned[0..dot].clone()
+    let groups: Vec<str> = [group.clone() for group in whole.split(",")]
+    if groups.len() < 2 || groups[0].len() > GROUP_LENGTH { return .None }
+    for i in 0..groups.len() { if !are_digits(groups[i]) || (i > 0 && groups[i].len() != GROUP_LENGTH) { return .None } }
+    plain_number(text.replace(",", ""))
+}
+
+fn are_digits(text: str) -> bool {
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { return false } }
+    text.len() > 0
+}
+
+/// A date, a time, or a date and a time after it.
+fn moment(text: str, code: str, system: bloodsheet.model.DateSystem, now: Option<f64>) -> Option<TypedNumber> {
+    let date = text.clone()
+    let clock: Option<TypedNumber> = .None
+    if text.contains(":") {
+        let start = text.find(":") ?? 0
+        while start > 0 && text.byte(start - 1) != ' ' && text.byte(start - 1) != '\t' && text.byte(start - 1) != '\n' { start -= 1 }
+        clock = .Some(time_in(text[start..].clone())?)
+        date = text[0..start].trim().clone()
+    }
+    if date.len() == 0 { return clock }
+    let has_marks = date.contains("-") || date.contains(".") || date.contains(" ")
+    let puts_day_first = is_day_first(code, has_marks)
+    if !looks_like_date(date, puts_day_first) { return .None }
+    let day = bloodsheet.calc.entered_date(date, puts_day_first, system, now)?
+    if clock is .Some(time) { return .Some(TypedNumber { value: day + time.value, format: .Some(DATE_AND_TIME) }) }
+    .Some(TypedNumber { value: day, format: .Some(DATE) })
+}
+
+fn looks_like_date(date: str, puts_day_first: bool) -> bool {
+    let fields: Vec<str> = [""]
+    let has_letters = false
+    for i in 0..date.len() {
+        let byte = date.byte(i)
+        if byte == '/' || byte == '-' || byte == '.' || byte == ',' || byte == ' ' { fields.push(""); continue }
+        if !std.text.is_ascii_alnum(byte) { return false }
+        if std.text.is_ascii_alpha(byte) { has_letters = true }
+        fields[fields.len() - 1] = "${fields[fields.len() - 1]}${date[i..i + 1]}"
+    }
+    let filled: Vec<str> = fields.filter { field => field.len() > 0 }.map { field => field.clone() }
+    if filled.len() < 2 || filled.len() > 3 { return false }
+    if filled.len() == 2 && !date.contains("/") { return false }
+    if date.contains(",") && !has_letters { return false }
+    !date.contains(".") || (puts_day_first && filled[filled.len() - 1].len() == 4)
+}
+
+/// Whether a format shows the day before the month. Names of days only count with `counts_names`.
+fn is_day_first(code: str, counts_names: bool) -> bool {
+    let first: u8 = 0
+    let has_day = false
+    let has_month = false
+    let is_quoted = false
+    let is_bracketed = false
+    let at: u64 = 0
+    while at < code.len() {
+        let byte = code.byte(at)
+        at += 1
+        if byte == '"' { is_quoted = !is_quoted; continue }
+        if is_quoted { continue }
+        if byte == '\\' || byte == '_' || byte == '*' { at += 1; continue }
+        if byte == '[' { is_bracketed = true; continue }
+        if byte == ']' { is_bracketed = false; continue }
+        if is_bracketed { continue }
+        if byte == ';' { break }
+        if byte == 'd' || byte == 'D' {
+            let start = at - 1
+            while at < code.len() && (code.byte(at) == 'd' || code.byte(at) == 'D') { at += 1 }
+            if counts_names || at - start < 3 {
+                has_day = true
+                if first == 0 { first = 'd' }
+            }
+        } else if byte == 'm' || byte == 'M' {
+            has_month = true
+            if first == 0 { first = 'm' }
+        }
+    }
+    has_day && has_month && first == 'd'
+}
+
+const HALF_DAY: u64 = 12
+const SECONDS_IN_DAY: f64 = 86_400.0
+
+fn time_in(text: str) -> Option<TypedNumber> {
+    let lower = std.text.ascii_lower_str(text)
+    let has_half = lower.ends_with("am") || lower.ends_with("pm")
+    let body = if has_half { text[0..text.len() - 2].trim().clone() } else { text.clone() }
+    let parts: Vec<str> = [part.clone() for part in body.split(":")]
+    if parts.len() < 2 || parts.len() > 3 { return .None }
+    let numbers: Vec<u64> = []
+    for part in parts {
+        if !are_digits(part) { return .None }
+        numbers.push(std.text.parse_u64(part) ?? return .None)
+    }
+    let second = if numbers.len() == 3 { numbers[2] } else { 0 }
+    if numbers[1] >= 60 || second >= 60 { return .None }
+    if (if has_half { numbers[0] < 1 || numbers[0] > HALF_DAY } else { numbers[0] >= 2 * HALF_DAY }) { return .None }
+    let hour = if has_half { numbers[0] % HALF_DAY + (if lower.ends_with("pm") { HALF_DAY } else { 0 }) } else { numbers[0] }
+    let first_format: u32 = if has_half { 18 } else { 20 }
+    .Some(TypedNumber { value: (hour * 3600 + numbers[1] * 60 + second).to_f64() / SECONDS_IN_DAY, format: .Some(first_format + (if numbers.len() == 3 { 1 } else { 0 })) })
+}

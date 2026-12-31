@@ -282,6 +282,33 @@ fn Calc.date_in(mut c: Calc, text: str) -> Option<i64> {
     to_workbook(day_number(year, written.month, written.day)?, c.book.date_system)
 }
 
+/// The day a date typed into a cell stands for, as the workbook counts days. Without a year it is
+/// in the one `now` is in.
+pub fn entered_date(text: str, puts_day_first: bool, system: bloodsheet.model.DateSystem, now: Option<f64>) -> Option<f64> {
+    let fields = date_fields(text)?
+    if puts_day_first && fields[0].len() != 4 && (fields.all { field => is_all_digits(field) }) {
+        let first = fields[0].clone()
+        fields[0] = fields[1].clone()
+        fields[1] = first
+    }
+    let written: Option<Written> = if fields.len() == 3 { three_fields(fields[0], fields[1], fields[2]) } else {
+        .Some(Written { year: .None, month: small_number(fields[0])?, day: small_number(fields[1])? })
+    }
+    let date = written?
+    let year = if date.year is .Some(own) { own } else { day_parts(day_of(now?))?.year }
+    if year < FIRST_YEAR || year > LAST_YEAR || date.month < 1 || date.month > MONTHS || date.day < 1 { return .None }
+    let is_phantom = year == FIRST_YEAR && date.month == 2 && date.day == 29
+    if !is_phantom && date.day > bloodsheet.model.days_in(year, date.month) { return .None }
+    let day = if is_phantom { bloodsheet.model.PHANTOM_LEAP_DAY } else { day_number(year, date.month, date.day)? }
+    .Some(to_workbook(day, system)?.to_f64())
+}
+
+/// Whether a text after `=` is a formula at all.
+pub fn is_formula(text: str) -> bool {
+    let script = Script {}
+    !(script.read(text) is .None)
+}
+
 fn Calc.this_year(mut c: Calc) -> Option<i64> {
     let .Some(now) = c.now else {
         c.unsupported += 1

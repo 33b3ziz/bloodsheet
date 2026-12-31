@@ -1,7 +1,7 @@
 /// Opens an .xlsx file: finds its parts and reads each into the workbook.
 namespace bloodsheet.read
 
-const WORKBOOK_PART: str = "xl/workbook.xml"
+pub const WORKBOOK_PART: str = "xl/workbook.xml"
 const MOST_TEXTS: u64 = 10_000_000
 const MOST_TABLES: u64 = 65_536
 const MOST_NAME_TEXT: u64 = 33_554_432
@@ -32,10 +32,26 @@ pub fn read_workbook(file: [u8]) -> bloodsheet.model.Workbook fails { BadWorkboo
             let _ = used.put(at, true)
         }
         book.sheets.push(package.read_sheet(listed[i].name.clone(), path, found, relation, i.to_u32(), mut book)?)
+        book.sheets[i].origin = .Some(i.to_u32())
     }
     if book.styles.cells.len() == 0 && names_first_style(book) { book.styles.cells.push(bloodsheet.model.CellStyle {}) }
     check_workbook(book)?
     book
+}
+
+/// Where each sheet's part is, in the order the workbook lists them.
+pub fn Package.sheet_paths(p: Package) -> Vec<str> fails { BadWorkbook } {
+    let .Some(place) = p.find(WORKBOOK_PART) else { return [] }
+    let ignored = bloodsheet.model.Workbook {}
+    let listed = read_workbook_part(p.bytes(place)?, mut ignored)?
+    let relations = p.relations(WORKBOOK_PART)?
+    let paths: Vec<str> = []
+    for i in 0..listed.len() {
+        let relation: Option<Relation> = if listed[i].relation is .Some(id) { relations.get_cloned(id) } else { .None }
+        let (path, _) = p.sheet_part(relation, i)
+        paths.push(path)
+    }
+    paths
 }
 
 /// The bytes of the part the workbook refers to as `kind`, or of the usual one. Empty without either.

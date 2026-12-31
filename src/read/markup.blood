@@ -24,7 +24,7 @@ pub struct Reader {
     token: xml.Token
     /// Tags open now. After `.Open` it counts the tag just opened, after `.Close` no longer.
     pub depth: u64 = 0
-    is_empty_tag: bool = false
+    pub is_empty_tag: bool = false
     /// Names of the open tags, one after another, and where each of them starts.
     names: Vec<u8> = []
     name_starts: Vec<u64> = []
@@ -96,6 +96,12 @@ pub fn Reader.is(r: Reader, name: str) -> bool { r.token.named(r.scanner.buffer(
 
 /// The local name of the tag just read.
 pub fn Reader.name(r: Reader) -> [u8] { r.token.local(r.scanner.buffer()) }
+
+/// What stands before the name of the tag just read, with its colon.
+pub fn Reader.prefix(r: Reader) -> str {
+    let prefix = r.token.prefix(r.scanner.buffer())
+    if prefix.len() == 0 { "" } else { "${std.text.from_utf8_lossy(prefix)}:" }
+}
 
 /// The namespace the tag just read declares for its own name.
 pub fn Reader.own_namespace(r: Reader) -> Option<str> fails { BadWorkbook } {
@@ -289,6 +295,12 @@ fn next_x_escape(bytes: [u8], from: u64) -> u64 {
         at += 1
     }
     bytes.len()
+}
+
+/// Whether `text` has an `_xHHHH_` at `at` that would be read as something else.
+pub fn is_x_escape(text: str, at: u64) -> bool {
+    let bytes: [u8] = text
+    at + ESCAPE_LENGTH <= bytes.len() && next_x_escape(bytes[at..at + ESCAPE_LENGTH], 0) == 0
 }
 
 fn is_hex_scalar(digits: [u8]) -> bool { hex_scalar(digits) is .Some(_) || std.bytes.eq(digits, b"0000") }

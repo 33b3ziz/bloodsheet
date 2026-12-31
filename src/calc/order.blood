@@ -46,6 +46,8 @@ fn Calc.prepare(mut c: Calc) {
         let key = name_key(sheet, c.book.names[i].name)
         if !c.names.contains_str(key) { let _ = c.names.put(key, i) }
     }
+    for sheet in c.book.sheets { let _ = c.script.sheets.put(sheet.name.lower(), true) }
+    for name in c.book.names { let _ = c.script.names.put(name.name.lower(), true) }
     for i in 0..c.book.formulas.len() {
         let source = c.book.formulas[i].clone()
         c.cells.push(FormulaCell { sheet: 0, row: 0, col: 0, root: c.script.read(std.text.strip_prefix(source, "=") ?? source) })

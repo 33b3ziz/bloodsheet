@@ -115,7 +115,7 @@ fn Answer.spread(answer: Answer, row: u64, col: u64) -> bloodsheet.model.Value {
     match answer {
         .Many { block } => block.at(row, col)
         .One { value } => value
-        .Function { .. } => wrong(.Calc)
+        .Function { .. } => wrong(.Value)
     }
 }
 

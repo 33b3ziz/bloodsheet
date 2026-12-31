@@ -1,0 +1,372 @@
+/// Writes a sheet's rows and cells. What didn't change is copied from the file as it is.
+namespace bloodsheet.write
+
+/// A cell as the file has it.
+@derive(Copy)
+struct SourceCell {
+    col: u32
+    start: u64
+    /// Where its opening tag ends.
+    inner: u64
+    end: u64 = 0
+    is_empty: bool
+    has_address: bool
+    /// Where its formula's tag starts and ends.
+    formula: Option<(u64, u64)> = .None
+    /// The group of cells it shares its formula with, and whether it is the one that has it.
+    group: Option<u32> = .None
+    is_head: bool = false
+}
+
+struct SourceRow {
+    row: u32
+    start: u64
+    inner: u64
+    end: u64 = 0
+    is_empty: bool
+    has_address: bool
+    cells: Vec<SourceCell> = []
+    /// Whether its cells are in order, and nothing but cells is in it.
+    is_plain: bool = true
+}
+
+struct SourceRows {
+    rows: Vec<SourceRow> = []
+    is_plain: bool = true
+}
+
+const ROW_DEPTH: u64 = 3
+const CELL_DEPTH: u64 = 4
+
+/// Finds the rows and cells of a sheet's part.
+fn SourceRows.of(part: [u8]) -> SourceRows fails { bloodsheet.read.BadWorkbook } {
+    let r = bloodsheet.read.Reader.over(part)
+    let source = SourceRows {}
+    let is_inside = false
+    let is_done = false
+    loop {
+        match r.next()? {
+            .Open => {
+                if r.depth == 2 { is_inside = !is_done && r.is("sheetData") }
+                else if is_inside && r.depth == ROW_DEPTH { source.start_row(r) }
+                else if is_inside && r.depth == CELL_DEPTH { source.start_cell(r) }
+                else if is_inside && r.is("f") && r.depth == CELL_DEPTH + 1 { source.note_formula(r) }
+                else if is_inside && r.is("AlternateContent") { source.note_odd() }
+            }
+            .Close => {
+                if is_inside { source.close(r) }
+                if is_inside && r.depth == 1 { is_inside = false; is_done = true }
+            }
+            .Text => ()
+            .Done => return source
+        }
+    }
+}
+
+fn SourceRows.start_row(mut source: SourceRows, r: bloodsheet.read.Reader) {
+    let (start, inner) = r.span()
+    let count = source.rows.len()
+    let row = if r.whole("r") is .Some(number) && number > 0 { number - 1 } else if count > 0 { source.rows[count - 1].row + 1 } else { 0 }
+    if !r.is("row") || (count > 0 && source.rows[count - 1].row >= row) { source.is_plain = false }
+    source.rows.push(SourceRow { row, start, inner, is_empty: r.is_empty_tag, has_address: r.raw("r") is .Some(_) })
+}
+
+fn SourceRows.start_cell(mut source: SourceRows, r: bloodsheet.read.Reader) {
+    let last = source.rows.len() - 1
+    let (start, inner) = r.span()
+    let count = source.rows[last].cells.len()
+    let following: u32 = if count > 0 { source.rows[last].cells[count - 1].col + 1 } else { 0 }
+    let col = following
+    if r.raw("r") is .Some(text) { col = try { bloodsheet.model.CellRef.parse(text)?.col } catch { bloodsheet.model.BadAddress => following } }
+    if !r.is("c") || (count > 0 && col < following) { source.rows[last].is_plain = false }
+    source.rows[last].cells.push(SourceCell { col, start, inner, is_empty: r.is_empty_tag, has_address: r.raw("r") is .Some(_) })
+}
+
+fn SourceRows.note_formula(mut source: SourceRows, r: bloodsheet.read.Reader) {
+    let row = source.rows.len() - 1
+    let cell = source.rows[row].cells.len() - 1
+    source.rows[row].cells[cell].formula = .Some(r.span())
+    if r.raw("si") is .Some(digits) { source.rows[row].cells[cell].group = bloodsheet.read.whole_number(digits) }
+    source.rows[row].cells[cell].is_head = r.raw("ref") is .Some(_)
+}
+
+/// Content that comes with a fallback is only read, never written, so its row is written anew.
+fn SourceRows.note_odd(mut source: SourceRows) { if source.rows.len() > 0 { source.rows[source.rows.len() - 1].is_plain = false } }
+
+fn SourceRows.close(mut source: SourceRows, r: bloodsheet.read.Reader) {
+    let (_, end) = r.span()
+    if source.rows.len() == 0 { return }
+    let row = source.rows.len() - 1
+    let count = source.rows[row].cells.len()
+    if r.depth + 1 == ROW_DEPTH { source.rows[row].end = end }
+    else if r.depth + 1 == CELL_DEPTH && count > 0 { source.rows[row].cells[count - 1].end = end }
+    else if r.depth == CELL_DEPTH && count > 0 && r.is("f") {
+        if source.rows[row].cells[count - 1].formula is .Some(own) { source.rows[row].cells[count - 1].formula = .Some((own.0, end)) }
+    }
+}
+
+/// The same workbook before and after it was changed, and which sheet of each is meant.
+@derive(Copy)
+struct SheetPair {
+    before: u64
+    after: u64
+}
+
+fn same_value(a: bloodsheet.model.Workbook, x: bloodsheet.model.Value, b: bloodsheet.model.Workbook, y: bloodsheet.model.Value) -> bool {
+    if x is .Text { id: first } && y is .Text { id: second } { return a.texts[first.to_u64()] == b.texts[second.to_u64()] }
+    if x is .Number { value: first } && y is .Number { value: second } { return first.to_bits() == second.to_bits() }
+    if x is .Text { .. } || x is .Number { .. } { return false }
+    x == y
+}
+
+fn same_formula(a: bloodsheet.model.Workbook, x: Option<u32>, b: bloodsheet.model.Workbook, y: Option<u32>) -> bool {
+    if x is .Some(first) && y is .Some(second) { return a.formulas[first.to_u64()] == b.formulas[second.to_u64()] }
+    x is .None && y is .None
+}
+
+const NO_CELL: bloodsheet.model.Cell = bloodsheet.model.Cell { col: 0 }
+
+fn same_cell(a: bloodsheet.model.Workbook, x: Option<bloodsheet.model.Cell>, b: bloodsheet.model.Workbook, y: Option<bloodsheet.model.Cell>) -> bool {
+    let first = x ?? NO_CELL
+    let second = y ?? NO_CELL
+    first.style == second.style && same_value(a, first.value, b, second.value) && same_formula(a, first.formula, b, second.formula)
+}
+
+/// How a row looks apart from its cells.
+@derive(Copy, Eq)
+struct RowLook {
+    style: Option<u32>
+    height: Option<f64>
+    hidden_height: Option<f64>
+}
+
+fn row_look(sheet: bloodsheet.model.Sheet, row: u32) -> RowLook {
+    RowLook { style: sheet.row_styles.get_cloned(row), height: sheet.row_heights.get_cloned(row), hidden_height: sheet.hidden_row_heights.get_cloned(row) }
+}
+
+fn row_patches(look: RowLook) -> Vec<Patch> {
+    let is_hidden = look.height == .Some(0.0)
+    let height = if is_hidden { look.hidden_height } else { look.height }
+    let has_height = height is .Some(_)
+    [
+        Patch { name: "s", value: if look.style is .Some(own) { .Some("$own") } else { .None } }
+        Patch { name: "customFormat", value: if look.style is .Some(_) { .Some("1") } else { .None } }
+        Patch { name: "ht", value: if height is .Some(own) { .Some(number_text(own)) } else { .None } }
+        Patch { name: "customHeight", value: if has_height { .Some("1") } else { .None } }
+        Patch { name: "hidden", value: if is_hidden { .Some("1") } else { .None } }
+    ]
+}
+
+/// The shortest text that reads back as the same number.
+fn number_text(x: f64) -> str {
+    if x == x.trunc() && x.abs() < LARGEST_WHOLE { "${x.to_i64()}" } else { "$x" }
+}
+
+const LARGEST_WHOLE: f64 = 1e15
+
+struct RowWriter {
+    m: Markup
+    shadowed: bloodsheet.formula.ShadowedFunctions
+    /// Groups of cells whose shared formula can't stay, since its cell changed.
+    broken: std.Map<u32, bool> = std.Map.new()
+    /// How many formulas came with the file. Those are written the way they were.
+    known_formulas: u32
+}
+
+/// Whether a sheet's rows or cells changed at all.
+fn has_changed_rows(before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook, pair: SheetPair) -> bool {
+    let a = before.sheets[pair.before]
+    let b = after.sheets[pair.after]
+    if a.rows.len() != b.rows.len() || a.row_heights.len() != b.row_heights.len() || a.row_styles.len() != b.row_styles.len() || a.arrays.len() != b.arrays.len() { return true }
+    for i in 0..a.rows.len() {
+        if a.rows[i].row != b.rows[i].row || a.rows[i].cells.len() != b.rows[i].cells.len() { return true }
+        for j in 0..a.rows[i].cells.len() {
+            if a.rows[i].cells[j].col != b.rows[i].cells[j].col || !same_cell(before, .Some(a.rows[i].cells[j]), after, .Some(b.rows[i].cells[j])) { return true }
+        }
+    }
+    for (row, _) in b.row_heights.entries_cloned() { if row_look(a, row) != row_look(b, row) { return true } }
+    for (row, _) in b.row_styles.entries_cloned() { if row_look(a, row) != row_look(b, row) { return true } }
+    for (at, range) in b.arrays.entries_cloned() { if a.arrays.get_cloned(at) != .Some(range) { return true } }
+    false
+}
+
+/// Every row that has to be in the file, from top to bottom.
+fn rows_to_write(source: SourceRows, sheet: bloodsheet.model.Sheet) -> Vec<u32> {
+    let rows: std.BTreeMap<u32, bool> = std.BTreeMap.new()
+    if source.is_plain { for own in source.rows { rows.insert(own.row, true) } }
+    for own in sheet.rows { rows.insert(own.row, true) }
+    for (row, _) in sheet.row_heights.entries_cloned() { rows.insert(row, true) }
+    for (row, _) in sheet.row_styles.entries_cloned() { rows.insert(row, true) }
+    [entry.0 for entry in rows.entries_cloned()]
+}
+
+/// `<sheetData>` with everything that changed written anew.
+fn sheet_data(part: [u8], prefix: str, before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook, pair: SheetPair) -> Vec<u8> fails { bloodsheet.read.BadWorkbook } {
+    let source = SourceRows.of(part)?
+    let w = RowWriter { m: Markup { prefix: prefix.clone() }, shadowed: bloodsheet.formula.ShadowedFunctions.of(after.names), known_formulas: before.formulas.len().to_u32() }
+    w.note_broken(source, before, after, pair)
+    w.m.open("sheetData")
+    w.m.inside()
+    let at: u64 = 0
+    for row in rows_to_write(source, after.sheets[pair.after]) {
+        while at < source.rows.len() && source.rows[at].row < row { at += 1 }
+        let own: Option<u64> = if source.is_plain && at < source.rows.len() && source.rows[at].row == row { .Some(at) } else { .None }
+        w.row(part, source, own, row, before, after, pair)
+    }
+    w.m.close("sheetData")
+    w.m.finish()
+}
+
+/// Cells that share a formula all need theirs written out once the cell that has it changes, or
+/// when rows are written anew.
+fn RowWriter.note_broken(mut w: RowWriter, source: SourceRows, before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook, pair: SheetPair) {
+    for own in source.rows {
+        for cell in own.cells {
+            let .Some(group) = cell.group else { continue }
+            if !cell.is_head { continue }
+            let old = before.sheets[pair.before].cell(own.row, cell.col) ?? NO_CELL
+            let new = after.sheets[pair.after].cell(own.row, cell.col) ?? NO_CELL
+            if !source.is_plain || !own.is_plain || !same_formula(before, old.formula, after, new.formula) { let _ = w.broken.put(group, true) }
+        }
+    }
+}
+
+fn RowWriter.is_broken(w: RowWriter, cell: SourceCell) -> bool { cell.group is .Some(group) && w.broken.contains(group) }
+
+fn RowWriter.row(mut w: RowWriter, part: [u8], source: SourceRows, place: Option<u64>, row: u32, before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook, pair: SheetPair) {
+    let old_look = row_look(before.sheets[pair.before], row)
+    let look = row_look(after.sheets[pair.after], row)
+    let sheet = after.sheets[pair.after]
+    let at = sheet.first_row_from(row)
+    let cells: Vec<bloodsheet.model.Cell> = if at < sheet.rows.len() && sheet.rows[at].row == row { sheet.rows[at].cells.clone() } else { [] }
+    let .Some(own_place) = place else {
+        w.m.open("row")
+        w.m.attribute("r", "${row + 1}")
+        for patch in row_patches(look) { w.m.attribute_if(patch.name, patch.value) }
+        w.m.inside()
+        for cell in cells { w.cell(after, pair, row, cell) }
+        w.m.close("row")
+        return
+    }
+    let own = source.rows[own_place]
+    let patches: Vec<Patch> = if look == old_look { [] } else { row_patches(look) }
+    if !own.has_address { patches.push(Patch { name: "r", value: .Some("${row + 1}") }) }
+    // Which columns the row spans is only a hint, and may be wrong from here on.
+    patches.push(Patch { name: "spans", value: .None })
+    let tag = if patches.len() == 1 && !w.is_wider(own, cells) { part[own.start..own.inner].to_vec() } else { patched_tag(part[own.start..own.inner], patches) }
+    if own.is_empty {
+        if cells.len() == 0 { w.m.raw(tag.view_of()); return }
+        w.m.raw(tag[0..tag.len() - 2])
+        w.m.inside()
+    } else { w.m.raw(tag.view_of()) }
+    if own.is_plain { w.cells_beside(part, own, row, cells, before, after, pair) } else { for cell in cells { w.cell(after, pair, row, cell) } }
+    w.m.close("row")
+}
+
+/// Whether a row has cells left or right of those in the file.
+fn RowWriter.is_wider(w: RowWriter, own: SourceRow, cells: Vec<bloodsheet.model.Cell>) -> bool {
+    if cells.len() == 0 { return false }
+    if own.cells.len() == 0 { return true }
+    cells[0].col < own.cells[0].col || cells[cells.len() - 1].col > own.cells[own.cells.len() - 1].col
+}
+
+/// The cells of a row in the file and in memory, side by side.
+fn RowWriter.cells_beside(mut w: RowWriter, part: [u8], own: SourceRow, row: u32, cells: Vec<bloodsheet.model.Cell>, before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook, pair: SheetPair) {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < own.cells.len() || j < cells.len() {
+        if i == own.cells.len() || (j < cells.len() && cells[j].col < own.cells[i].col) {
+            w.cell(after, pair, row, cells[j])
+            j += 1
+            continue
+        }
+        let source = own.cells[i]
+        let now: Option<bloodsheet.model.Cell> = if j < cells.len() && cells[j].col == source.col { .Some(cells[j]) } else { .None }
+        if now is .Some(_) { j += 1 }
+        i += 1
+        let old = before.sheets[pair.before].cell(row, source.col)
+        let is_same_array = before.sheets[pair.before].arrays.get_cloned((row, source.col)) == after.sheets[pair.after].arrays.get_cloned((row, source.col))
+        if is_same_array && !w.is_broken(source) && same_cell(before, old, after, now) { w.copied(part, source, row, []); continue }
+        let .Some(cell) = now else { continue }
+        w.changed(part, source, row, old ?? NO_CELL, cell, is_same_array, before, after, pair)
+    }
+}
+
+/// A cell as it is in the file, apart from some attributes.
+fn RowWriter.copied(mut w: RowWriter, part: [u8], source: SourceCell, row: u32, move patches: Vec<Patch>) {
+    if !source.has_address { patches.push(address_patch(row, source.col)) }
+    if patches.len() == 0 { w.m.raw(part[source.start..source.end]); return }
+    w.m.raw(patched_tag(part[source.start..source.inner], patches).view_of())
+    w.m.raw(part[source.inner..source.end])
+}
+
+fn address_patch(row: u32, col: u32) -> Patch { Patch { name: "r", value: .Some(bloodsheet.model.CellRef { row, col }.a1()) } }
+
+fn style_patch(style: Option<u32>) -> Patch { Patch { name: "s", value: if style is .Some(own) { .Some("$own") } else { .None } } }
+
+fn RowWriter.changed(mut w: RowWriter, part: [u8], source: SourceCell, row: u32, old: bloodsheet.model.Cell, cell: bloodsheet.model.Cell, is_same_array: bool, before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook, pair: SheetPair) {
+    let keeps_formula = is_same_array && !w.is_broken(source) && same_formula(before, old.formula, after, cell.formula)
+    if keeps_formula && same_value(before, old.value, after, cell.value) { w.copied(part, source, row, [style_patch(cell.style)]); return }
+    let .Some(formula) = source.formula else { w.cell(after, pair, row, cell); return }
+    if !keeps_formula || source.is_empty { w.cell(after, pair, row, cell); return }
+    let patches: Vec<Patch> = [style_patch(cell.style), Patch { name: "t", value: type_of(cell) }, Patch { name: "vm", value: .None }]
+    if !source.has_address { patches.push(address_patch(row, source.col)) }
+    w.m.raw(patched_tag(part[source.start..source.inner], patches).view_of())
+    w.m.raw(part[formula.0..formula.1])
+    w.value(after, cell)
+    w.m.close("c")
+}
+
+/// What a file calls the kind of value in a cell.
+fn type_of(cell: bloodsheet.model.Cell) -> Option<str> {
+    match cell.value {
+        .Empty | .Number { .. } => .None
+        .Bool { .. } => .Some("b")
+        .Error { .. } => .Some("e")
+        .Text { .. } => .Some(if cell.formula is .Some(_) { "str" } else { "inlineStr" })
+    }
+}
+
+/// A cell written from what is in memory.
+fn RowWriter.cell(mut w: RowWriter, book: bloodsheet.model.Workbook, pair: SheetPair, row: u32, cell: bloodsheet.model.Cell) {
+    w.m.open("c")
+    w.m.attribute("r", bloodsheet.model.CellRef { row, col: cell.col }.a1())
+    w.m.whole_if("s", cell.style)
+    w.m.attribute_if("t", type_of(cell))
+    if cell.formula is .None && cell.value is .Empty { w.m.end(); return }
+    w.m.inside()
+    if cell.formula is .Some(id) {
+        w.m.open("f")
+        if book.sheets[pair.after].arrays.get_cloned((row, cell.col)) is .Some(range) {
+            w.m.attribute("t", "array")
+            w.m.attribute("ref", range.a1())
+        }
+        w.m.inside()
+        let formula = book.formulas[id.to_u64()].clone()
+        w.m.text(if id < w.known_formulas { formula } else { bloodsheet.formula.stored_formula(formula, w.shadowed, .Some(pair.after.to_u32())) })
+        w.m.close("f")
+    }
+    w.value(book, cell)
+    w.m.close("c")
+}
+
+fn RowWriter.value(mut w: RowWriter, book: bloodsheet.model.Workbook, cell: bloodsheet.model.Cell) {
+    match cell.value {
+        .Empty => ()
+        .Number { value } => w.m.element("v", number_text(value))
+        .Bool { value } => w.m.element("v", if value { "1" } else { "0" })
+        .Error { kind } => w.m.element("v", kind.text())
+        .Text { id } => {
+            let text = with_x_escapes(book.texts[id.to_u64()])
+            if cell.formula is .Some(_) { w.m.element("v", text); return }
+            w.m.open("is")
+            w.m.inside()
+            w.m.open("t")
+            w.m.attribute("xml:space", "preserve")
+            w.m.inside()
+            w.m.text(text)
+            w.m.close("t")
+            w.m.close("is")
+        }
+    }
+}

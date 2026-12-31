@@ -1,0 +1,269 @@
+/// Writes XML, and changes single tags of XML that is already there.
+namespace bloodsheet.write
+
+/// Why a workbook can't be saved.
+pub struct CantSave {
+    pub reason: str
+}
+
+struct Markup {
+    out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    /// What stands before the names of tags, such as `x:`.
+    prefix: str = ""
+}
+
+fn Markup.finish(move m: Markup) -> Vec<u8> { std.bytes.Bytes.into_vec(m.out) }
+
+/// Starts a tag, which `attribute` can add to until `inside` or `end` is called.
+fn Markup.open(mut m: Markup, name: str) {
+    m.out.push_byte('<')
+    m.out.push_bytes(m.prefix)
+    m.out.push_bytes(name)
+}
+
+fn Markup.attribute(mut m: Markup, name: str, value: str) {
+    m.out.push_byte(' ')
+    m.out.push_bytes(name)
+    m.out.push_bytes("=\"")
+    push_escaped(mut m.out, value)
+    m.out.push_byte('"')
+}
+
+fn Markup.attribute_if(mut m: Markup, name: str, value: Option<str>) { if value is .Some(own) { m.attribute(name, own) } }
+
+fn Markup.whole_if(mut m: Markup, name: str, value: Option<u32>) { if value is .Some(own) { m.attribute(name, "$own") } }
+
+/// An attribute that is only there when it is switched on.
+fn Markup.flag_if(mut m: Markup, name: str, value: bool) { if value { m.attribute(name, "1") } }
+
+fn Markup.inside(mut m: Markup) { m.out.push_byte('>') }
+
+fn Markup.end(mut m: Markup) { m.out.push_bytes("/>") }
+
+fn Markup.close(mut m: Markup, name: str) {
+    m.out.push_bytes("</")
+    m.out.push_bytes(m.prefix)
+    m.out.push_bytes(name)
+    m.out.push_byte('>')
+}
+
+fn Markup.text(mut m: Markup, text: str) { push_escaped(mut m.out, text) }
+
+fn Markup.raw(mut m: Markup, source: [u8]) { m.out.push_bytes(source) }
+
+/// `<name>text</name>`
+fn Markup.element(mut m: Markup, name: str, text: str) {
+    m.open(name)
+    m.inside()
+    m.text(text)
+    m.close(name)
+}
+
+/// White space other than spaces would be read back as spaces from an attribute.
+fn push_escaped(mut out: std.bytes.Bytes, text: str) {
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        match byte {
+            '&' => out.push_bytes("&amp;")
+            '<' => out.push_bytes("&lt;")
+            '>' => out.push_bytes("&gt;")
+            '"' => out.push_bytes("&quot;")
+            '\n' => out.push_bytes("&#10;")
+            '\t' => out.push_bytes("&#9;")
+            '\r' => out.push_bytes("&#13;")
+            _ => out.push_byte(byte)
+        }
+    }
+}
+
+const HEX_DIGITS: str = "0123456789ABCDEF"
+
+/// `text` the way Excel writes it, with `_x0001_` for characters XML can't hold.
+fn with_x_escapes(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16)
+    let at: u64 = 0
+    while at < text.len() {
+        let letter = std.text.decode_char(text, at)
+        if text.byte(at) == '_' && bloodsheet.read.is_x_escape(text, at) { out.push_bytes("_x005F_") }
+        else if is_writable(letter.c) { out.push_bytes(text[at..at + letter.len]) }
+        else { push_x_escape(mut out, letter.c) }
+        at += letter.len
+    }
+    std.bytes.Bytes.into_str_lossy(out)
+}
+
+const LAST_WRITABLE: u32 = 0xFFFD
+const LAST_SHORT: u32 = 0xFFFF
+
+fn is_writable(code: u32) -> bool { code >= 32 && (code <= LAST_WRITABLE || code > LAST_SHORT) || code == '\n' || code == '\t' }
+
+const HEX_PLACES: u32 = 4
+
+fn push_x_escape(mut out: std.bytes.Bytes, code: u32) {
+    out.push_bytes("_x")
+    for i in 0..HEX_PLACES { out.push_byte(HEX_DIGITS.byte(((code >> ((HEX_PLACES - 1 - i) * 4)) & 15).to_u64())) }
+    out.push_byte('_')
+}
+
+/// A new value for an attribute, or none to take it out.
+struct Patch {
+    name: str
+    value: Option<str>
+}
+
+/// The opening tag `source` with some attributes changed. Those it doesn't have are added at the
+/// end.
+fn patched_tag(source: [u8], patches: Vec<Patch>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(source.len() + 32)
+    let done: Vec<bool> = std.Vec.filled(patches.len(), false)
+    let at: u64 = 1
+    while at < source.len() && !is_blank(source[at]) && source[at] != '>' && source[at] != '/' { at += 1 }
+    out.push_bytes(source[0..at])
+    loop {
+        let start = at
+        while at < source.len() && is_blank(source[at]) { at += 1 }
+        if at >= source.len() || source[at] == '>' || source[at] == '/' { break }
+        let name_start = at
+        while source[at] != '=' && !is_blank(source[at]) { at += 1 }
+        let name = source[name_start..at]
+        while source[at] != '"' && source[at] != '\'' { at += 1 }
+        let mark = source[at]
+        at += 1
+        while source[at] != mark { at += 1 }
+        at += 1
+        if patch_for(patches, name) is .Some(place) {
+            if !done[place] { push_attribute(mut out, patches[place]) }
+            done[place] = true
+        } else { out.push_bytes(source[start..at]) }
+    }
+    for i in 0..patches.len() { if !done[i] { push_attribute(mut out, patches[i]) } }
+    out.push_bytes(source[at..])
+    std.bytes.Bytes.into_vec(out)
+}
+
+fn is_blank(byte: u8) -> bool { byte == ' ' || byte == '\n' || byte == '\t' || byte == '\r' }
+
+fn patch_for(patches: Vec<Patch>, name: [u8]) -> Option<u64> {
+    for i in 0..patches.len() { if std.bytes.eq(name, patches[i].name) { return .Some(i) } }
+    .None
+}
+
+fn push_attribute(mut out: std.bytes.Bytes, patch: Patch) {
+    let .Some(value) = patch.value else { return }
+    out.push_byte(' ')
+    out.push_bytes(patch.name)
+    out.push_bytes("=\"")
+    push_escaped(mut out, value)
+    out.push_byte('"')
+}
+
+/// One tag right below a part's root, up to its closing tag.
+struct Child {
+    name: str
+    start: u64
+    /// Where its opening tag ends.
+    inner: u64
+    /// Where its closing tag starts.
+    close: u64
+    end: u64
+}
+
+/// A part's root and what is right below it.
+struct Outline {
+    part: Vec<u8>
+    prefix: str
+    root_end: u64
+    root_close: u64
+    is_root_empty: bool
+    children: Vec<Child>
+}
+
+fn Outline.of(move part: Vec<u8>) -> Outline fails { bloodsheet.read.BadWorkbook } {
+    let r = bloodsheet.read.Reader.over(part.view_of())
+    let outline = Outline { part: [], prefix: "", root_end: 0, root_close: 0, is_root_empty: false, children: [] }
+    loop {
+        match r.next()? {
+            .Open => {
+                let (start, end) = r.span()
+                if r.depth == 1 {
+                    outline.root_end = end
+                    outline.root_close = end
+                    outline.is_root_empty = r.is_empty_tag
+                    outline.prefix = r.prefix()
+                } else if r.depth == 2 { outline.children.push(Child { name: std.text.from_utf8_lossy(r.name()), start, inner: end, close: end, end }) }
+            }
+            .Close => {
+                let (start, end) = r.span()
+                if r.depth == 1 {
+                    let last = outline.children.len() - 1
+                    outline.children[last].end = end
+                    if start >= outline.children[last].inner { outline.children[last].close = start }
+                } else if r.depth == 0 && !outline.is_root_empty { outline.root_close = start }
+            }
+            .Text => ()
+            .Done => break
+        }
+    }
+    outline.part = part
+    outline
+}
+
+fn Outline.child(outline: Outline, name: str) -> Option<u64> {
+    for i in 0..outline.children.len() { if outline.children[i].name == name { return .Some(i) } }
+    .None
+}
+
+fn Outline.source(outline: Outline, child: u64) -> [u8] { outline.part[outline.children[child].start..outline.children[child].end] }
+
+/// What goes in the place of every child called `name`. Nothing takes them out.
+struct Replacement {
+    name: str
+    content: Vec<u8>
+}
+
+/// The part with some children replaced. New ones go where `order` says.
+fn Outline.with(outline: Outline, replacements: Vec<Replacement>, order: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(outline.part.len() + 256)
+    let root = outline.part[0..outline.root_end]
+    if outline.is_root_empty { out.push_bytes(root[0..root.len() - 2]); out.push_byte('>') } else { out.push_bytes(root) }
+    let is_placed: Vec<bool> = std.Vec.filled(replacements.len(), false)
+    let at = outline.root_end
+    for child in outline.children {
+        let rank = rank_of(child.name, order)
+        for i in 0..replacements.len() {
+            if is_placed[i] || rank_of(replacements[i].name, order) > rank { continue }
+            // Whatever stood between the tags stays in front of the new one.
+            out.push_bytes(outline.part[at..child.start])
+            at = child.start
+            out.push_bytes(replacements[i].content.view_of())
+            is_placed[i] = true
+        }
+        out.push_bytes(outline.part[at..child.start])
+        if !is_replaced(replacements, child.name) { out.push_bytes(outline.part[child.start..child.end]) }
+        at = child.end
+    }
+    out.push_bytes(outline.part[at..outline.root_close])
+    for i in 0..replacements.len() { if !is_placed[i] { out.push_bytes(replacements[i].content.view_of()) } }
+    if outline.is_root_empty { out.push_bytes("</"); out.push_bytes(root_name(root)); out.push_byte('>') } else { out.push_bytes(outline.part[outline.root_close..]) }
+    std.bytes.Bytes.into_vec(out)
+}
+
+fn is_replaced(replacements: Vec<Replacement>, name: str) -> bool {
+    for own in replacements { if own.name == name { return true } }
+    false
+}
+
+/// Tags nobody knows come last.
+fn rank_of(name: str, order: [str]) -> u64 {
+    for i in 0..order.len() { if order[i] == name { return i } }
+    order.len()
+}
+
+/// The name of the last tag that opens in `source`.
+fn root_name(source: [u8]) -> [u8] {
+    let start = source.len()
+    while start > 0 && source[start - 1] != '<' { start -= 1 }
+    let end = start
+    while end < source.len() && !is_blank(source[end]) && source[end] != '>' && source[end] != '/' { end += 1 }
+    source[start..end]
+}

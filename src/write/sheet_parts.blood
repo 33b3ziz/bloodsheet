@@ -1,0 +1,301 @@
+/// Writes what surrounds a sheet's cells: columns, frozen panes, merges, links and filters.
+namespace bloodsheet.write
+
+/// The order a sheet's tags have to be in.
+const SHEET_ORDER: [str; 40] = [
+    "sheetPr", "dimension", "sheetViews", "sheetFormatPr", "cols", "sheetData", "sheetCalcPr", "sheetProtection"
+    "protectedRanges", "scenarios", "autoFilter", "sortState", "dataConsolidate", "customSheetViews", "mergeCells"
+    "phoneticPr", "conditionalFormatting", "dataValidations", "hyperlinks", "printOptions", "pageMargins", "pageSetup"
+    "headerFooter", "rowBreaks", "colBreaks", "customProperties", "cellWatches", "ignoredErrors", "smartTags", "drawing"
+    "legacyDrawing", "legacyDrawingHF", "drawingHF", "picture", "oleObjects", "controls", "webPublishItems", "tableParts"
+    "extLst", "AlternateContent"
+]
+
+fn gone(name: str) -> Replacement { Replacement { name: name.clone(), content: [] } }
+
+/// How a column looks.
+@derive(Copy, Eq)
+struct ColumnLook {
+    width: Option<f64>
+    hidden_width: Option<f64>
+    style: Option<u32>
+}
+
+fn column_look(sheet: bloodsheet.model.Sheet, col: u32) -> ColumnLook {
+    let style: Option<u32> = .None
+    for run in sheet.col_styles { if run.first <= col && col <= run.last { style = .Some(run.style) } }
+    ColumnLook { width: sheet.col_widths.get_cloned(col), hidden_width: sheet.hidden_col_widths.get_cloned(col), style }
+}
+
+/// Up to which column anything is said about columns.
+fn column_count(sheet: bloodsheet.model.Sheet) -> u32 {
+    let count: u32 = 0
+    for (col, _) in sheet.col_widths.entries_cloned() { count = std.num.max(count, col + 1) }
+    for run in sheet.col_styles { count = std.num.max(count, run.last + 1) }
+    count
+}
+
+fn column_looks(sheet: bloodsheet.model.Sheet, count: u32) -> Vec<ColumnLook> { [column_look(sheet, col) for col in 0..count] }
+
+/// A `<col>` tag as the file has it, and the columns it is about.
+struct SourceColumns {
+    first: u32
+    last: u32
+    tag: Vec<u8>
+}
+
+fn source_columns(cols: [u8]) -> Vec<SourceColumns> fails { bloodsheet.read.BadWorkbook } {
+    let found: Vec<SourceColumns> = []
+    let r = bloodsheet.read.Reader.over(cols)
+    loop {
+        match r.next()? {
+            .Open => {
+                if !r.is("col") { continue }
+                let first = std.num.max(r.whole("min") ?? 1, 1) - 1
+                let (start, end) = r.span()
+                let tag = cols[start..end].to_vec()
+                // Whatever is inside a column's tag isn't kept.
+                if !r.is_empty_tag { tag.truncate(tag.len() - 1); tag.push_bytes("/>") }
+                found.push(SourceColumns { first, last: std.num.max(r.whole("max") ?? 1, first + 1) - 1, tag })
+            }
+            .Done => return found
+            _ => ()
+        }
+    }
+}
+
+fn source_of_column(sources: Vec<SourceColumns>, col: u32) -> Option<u64> {
+    let place: Option<u64> = .None
+    for i in 0..sources.len() { if sources[i].first <= col && col <= sources[i].last { place = .Some(i) } }
+    place
+}
+
+fn column_patches(look: ColumnLook, fallback_width: f64) -> Vec<Patch> {
+    let is_hidden = look.width == .Some(0.0)
+    let width = if is_hidden { look.hidden_width } else { look.width }
+    [
+        // Excel takes a column without a width for a broken one.
+        Patch { name: "width", value: .Some(number_text(width ?? (if is_hidden { 0.0 } else { fallback_width }))) }
+        Patch { name: "customWidth", value: if width is .Some(_) { .Some("1") } else { .None } }
+        Patch { name: "hidden", value: if is_hidden { .Some("1") } else { .None } }
+        Patch { name: "style", value: if look.style is .Some(own) { .Some("$own") } else { .None } }
+    ]
+}
+
+const USUAL_WIDTH: f64 = 9.140625
+
+fn columns_replacement(outline: Outline, before: bloodsheet.model.Sheet, after: bloodsheet.model.Sheet) -> Option<Replacement> fails { bloodsheet.read.BadWorkbook } {
+    let count = std.num.max(column_count(before), column_count(after))
+    let old = column_looks(before, count)
+    let new = column_looks(after, count)
+    if old == new { return .None }
+    let sources: Vec<SourceColumns> = if outline.child("cols") is .Some(at) { source_columns(outline.source(at))? } else { [] }
+    let m = Markup { prefix: outline.prefix.clone() }
+    m.open("cols")
+    m.inside()
+    let is_empty = true
+    let col: u32 = 0
+    while col < count {
+        let source = source_of_column(sources, col)
+        let is_same = old[col.to_u64()] == new[col.to_u64()]
+        let last = col
+        while last + 1 < count && source_of_column(sources, last + 1) == source && new[(last + 1).to_u64()] == new[col.to_u64()] && (old[(last + 1).to_u64()] == new[(last + 1).to_u64()]) == is_same { last += 1 }
+        let look = new[col.to_u64()]
+        let has_look = look.width is .Some(_) || look.style is .Some(_)
+        if has_look || source is .Some(_) {
+            let patches: Vec<Patch> = if is_same { [] } else { column_patches(look, after.format.col_width ?? USUAL_WIDTH) }
+            patches.push(Patch { name: "min", value: .Some("${col + 1}") })
+            patches.push(Patch { name: "max", value: .Some("${last + 1}") })
+            if source is .Some(place) { m.raw(patched_tag(sources[place].tag.view_of(), patches).view_of()) } else { m.raw(patched_tag("<${outline.prefix}col/>", patches).view_of()) }
+            is_empty = false
+        }
+        col = last + 1
+    }
+    m.close("cols")
+    .Some(if is_empty { gone("cols") } else { Replacement { name: "cols", content: m.finish() } })
+}
+
+const VIEW_ORDER: [str; 4] = ["pane", "selection", "pivotSelection", "extLst"]
+
+/// The part of a frozen sheet that is worked in.
+fn active_pane(pane: bloodsheet.model.FrozenPane) -> str {
+    if pane.rows > 0 && pane.cols > 0 { "bottomRight" } else if pane.rows > 0 { "bottomLeft" } else { "topRight" }
+}
+
+fn pane_markup(prefix: str, pane: bloodsheet.model.FrozenPane) -> Vec<u8> {
+    let m = Markup { prefix: prefix.clone() }
+    m.open("pane")
+    if pane.cols > 0 { m.attribute("xSplit", "${pane.cols}") }
+    if pane.rows > 0 { m.attribute("ySplit", "${pane.rows}") }
+    m.attribute("topLeftCell", bloodsheet.model.CellRef { row: pane.top_left.row, col: pane.top_left.col }.a1())
+    m.attribute("activePane", active_pane(pane))
+    m.attribute("state", "frozen")
+    m.end()
+    m.finish()
+}
+
+fn views_replacement(outline: Outline, before: bloodsheet.model.Sheet, after: bloodsheet.model.Sheet) -> Option<Replacement> fails { bloodsheet.read.BadWorkbook } {
+    if before.frozen == after.frozen { return .None }
+    let pane: Vec<u8> = if after.frozen is .Some(own) { pane_markup(outline.prefix, own) } else { [] }
+    let place = outline.child("sheetViews")
+    let .Some(at) = place else {
+        let p = outline.prefix
+        let m = Markup {}
+        m.raw("<${p}sheetViews><${p}sheetView workbookViewId=\"0\">")
+        m.raw(pane.view_of())
+        m.raw("</${p}sheetView></${p}sheetViews>")
+        return .Some(Replacement { name: "sheetViews", content: m.finish() })
+    }
+    let views = Outline.of(outline.source(at).to_vec())?
+    let .Some(first) = views.child("sheetView") else { return .None }
+    let view = Outline.of(views.source(first).to_vec())?
+    // What is selected in each pane makes no sense once the panes are others.
+    let content = std.bytes.Bytes.with_capacity(views.part.len() + 128)
+    content.push_bytes(views.part[0..views.children[first].start])
+    content.push_bytes(view.with([Replacement { name: "pane", content: pane }, gone("selection")], VIEW_ORDER).view_of())
+    content.push_bytes(views.part[views.children[first].end..])
+    .Some(Replacement { name: "sheetViews", content: std.bytes.Bytes.into_vec(content) })
+}
+
+fn merges_replacement(outline: Outline, before: bloodsheet.model.Sheet, after: bloodsheet.model.Sheet) -> Option<Replacement> {
+    if before.merges == after.merges { return .None }
+    if after.merges.len() == 0 { return .Some(gone("mergeCells")) }
+    let m = Markup { prefix: outline.prefix.clone() }
+    m.open("mergeCells")
+    m.attribute("count", "${after.merges.len()}")
+    m.inside()
+    for range in after.merges {
+        m.open("mergeCell")
+        m.attribute("ref", range.a1())
+        m.end()
+    }
+    m.close("mergeCells")
+    .Some(Replacement { name: "mergeCells", content: m.finish() })
+}
+
+fn filter_replacement(outline: Outline, before: bloodsheet.model.Sheet, after: bloodsheet.model.Sheet) -> Option<Replacement> {
+    let old: Option<bloodsheet.model.CellRange> = if before.auto_filter is .Some(own) { .Some(own.range) } else { .None }
+    let new: Option<bloodsheet.model.CellRange> = if after.auto_filter is .Some(own) { .Some(own.range) } else { .None }
+    if old == new { return .None }
+    let .Some(range) = new else { return .Some(gone("autoFilter")) }
+    let tag: Vec<u8> = if outline.child("autoFilter") is .Some(at) { outline.source(at).to_vec() } else { std.bytes.of_str("<${outline.prefix}autoFilter/>") }
+    .Some(Replacement { name: "autoFilter", content: patched_element(tag.view_of(), [Patch { name: "ref", value: .Some(range.a1()) }]) })
+}
+
+/// An element with some attributes of its own tag changed.
+fn patched_element(source: [u8], patches: Vec<Patch>) -> Vec<u8> {
+    let end: u64 = 0
+    let quote: u8 = 0
+    while end < source.len() {
+        let byte = source[end]
+        end += 1
+        if quote != 0 { if byte == quote { quote = 0 } } else if byte == '"' || byte == '\'' { quote = byte } else if byte == '>' { break }
+    }
+    let out = patched_tag(source[0..end], patches)
+    out.push_bytes(source[end..])
+    out
+}
+
+fn same_link(a: bloodsheet.model.Hyperlink, b: bloodsheet.model.Hyperlink) -> bool {
+    a.range == b.range && a.target == b.target && a.location == b.location && a.tooltip == b.tooltip && a.display == b.display
+}
+
+/// Something outside the file that a sheet's links lead to.
+struct NewRelation {
+    id: str
+    kind: str
+    target: str
+    is_external: bool
+}
+
+fn links_replacement(outline: Outline, before: bloodsheet.model.Sheet, after: bloodsheet.model.Sheet, taken: std.BTreeMap<str, bloodsheet.read.Relation>, mut added: Vec<NewRelation>) -> Option<Replacement> fails { bloodsheet.read.BadWorkbook } {
+    let is_same = before.hyperlinks.len() == after.hyperlinks.len()
+    if is_same { for i in 0..before.hyperlinks.len() { if !same_link(before.hyperlinks[i], after.hyperlinks[i]) { is_same = false } } }
+    if is_same { return .None }
+    if after.hyperlinks.len() == 0 { return .Some(gone("hyperlinks")) }
+    let sources = if outline.child("hyperlinks") is .Some(at) { link_sources(outline.source(at))? } else { [] }
+    let m = Markup { prefix: outline.prefix.clone() }
+    m.open("hyperlinks")
+    m.inside()
+    for link in after.hyperlinks {
+        if place_of_link(before.hyperlinks, link) is .Some(at) && sources.len() == before.hyperlinks.len() { m.raw(sources[at].view_of()); continue }
+        m.open("hyperlink")
+        m.attribute("ref", link.range.a1())
+        if link.target is .Some(target) {
+            let id = free_id(taken, added)
+            m.attribute("xmlns:r", RELATION_NAMES)
+            m.attribute("r:id", id)
+            added.push(NewRelation { id, kind: "$RELATION_NAMES/hyperlink", target: target.clone(), is_external: true })
+        }
+        m.attribute_if("location", link.location)
+        m.attribute_if("tooltip", link.tooltip)
+        m.attribute_if("display", link.display)
+        m.end()
+    }
+    m.close("hyperlinks")
+    .Some(Replacement { name: "hyperlinks", content: m.finish() })
+}
+
+const RELATION_NAMES: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+fn place_of_link(links: Vec<bloodsheet.model.Hyperlink>, link: bloodsheet.model.Hyperlink) -> Option<u64> {
+    for i in 0..links.len() { if same_link(links[i], link) { return .Some(i) } }
+    .None
+}
+
+/// Every link's tag as the file has it.
+fn link_sources(links: [u8]) -> Vec<Vec<u8>> fails { bloodsheet.read.BadWorkbook } {
+    let outline = Outline.of(links.to_vec())?
+    let sources: Vec<Vec<u8>> = []
+    for i in 0..outline.children.len() { if outline.children[i].name == "hyperlink" { sources.push(outline.source(i).to_vec()) } }
+    sources
+}
+
+fn free_id(taken: std.BTreeMap<str, bloodsheet.read.Relation>, added: Vec<NewRelation>) -> str {
+    let number = taken.len() + added.len() + 1
+    loop {
+        let id = "rId$number"
+        let is_free = !taken.contains(id)
+        for own in added { if own.id == id { is_free = false } }
+        if is_free { return id }
+        number += 1
+    }
+}
+
+/// The smallest range with all of a sheet's cells.
+fn dimension_replacement(outline: Outline, sheet: bloodsheet.model.Sheet) -> Option<Replacement> {
+    if outline.child("dimension") is .None { return .None }
+    let first = bloodsheet.model.MAX_COLS
+    let last: u32 = 0
+    for row in sheet.rows {
+        if row.cells.len() == 0 { continue }
+        first = std.num.min(first, row.cells[0].col)
+        last = std.num.max(last, row.cells[row.cells.len() - 1].col)
+    }
+    let range = "A1"
+    if first < bloodsheet.model.MAX_COLS {
+        let start = bloodsheet.model.CellRef { row: sheet.rows[0].row, col: first }
+        let end = bloodsheet.model.CellRef { row: sheet.rows[sheet.rows.len() - 1].row, col: last }
+        range = bloodsheet.model.CellRange { start, end }.a1()
+    }
+    .Some(Replacement { name: "dimension", content: std.bytes.of_str("<${outline.prefix}dimension ref=\"$range\"/>") })
+}
+
+/// A sheet's part with everything that changed about the sheet written into it. Nothing if that
+/// is nothing.
+fn sheet_part(move part: Vec<u8>, before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook, pair: SheetPair, taken: std.BTreeMap<str, bloodsheet.read.Relation>, mut added: Vec<NewRelation>) -> Option<Vec<u8>> fails { bloodsheet.read.BadWorkbook } {
+    let old = before.sheets[pair.before]
+    let new = after.sheets[pair.after]
+    let outline = Outline.of(part)?
+    let changes: Vec<Replacement> = []
+    if has_changed_rows(before, after, pair) {
+        changes.push(Replacement { name: "sheetData", content: sheet_data(outline.part.view_of(), outline.prefix, before, after, pair)? })
+        if dimension_replacement(outline, new) is .Some(own) { changes.push(own) }
+    }
+    if columns_replacement(outline, old, new)? is .Some(own) { changes.push(own) }
+    if views_replacement(outline, old, new)? is .Some(own) { changes.push(own) }
+    if merges_replacement(outline, old, new) is .Some(own) { changes.push(own) }
+    if filter_replacement(outline, old, new) is .Some(own) { changes.push(own) }
+    if links_replacement(outline, old, new, taken, mut added)? is .Some(own) { changes.push(own) }
+    if changes.len() == 0 { .None } else { .Some(outline.with(changes, SHEET_ORDER)) }
+}

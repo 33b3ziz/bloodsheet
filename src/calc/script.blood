@@ -78,6 +78,9 @@ pub struct Script {
     /// The first node of each formula read so far. Broken ones have none.
     formulas: std.Map<str, Option<u32>> = std.Map.new()
     functions: std.Map<str, Func> = function_places()
+    /// The workbook's sheets and defined names in small letters.
+    sheets: std.Map<str, bool> = std.Map.new()
+    names: std.Map<str, bool> = std.Map.new()
 }
 
 fn function_places() -> std.Map<str, Func> {

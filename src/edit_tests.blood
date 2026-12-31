@@ -1,0 +1,102 @@
+/// Changing workbooks and saving them. `parity/edits.mjs` compares this with another engine.
+namespace bloodsheet
+
+const TYPES: str = "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"xml\" ContentType=\"application/xml\"/></Types>"
+const BOOK: str = "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Data\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+const RELATIONS: str = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+const SHEET: str = "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\" spans=\"1:2\" thickBot=\"1\"><c r=\"A1\"><v>5</v></c><c r=\"B1\"><f>A1*2</f><v>10</v></c></row></sheetData><pageMargins left=\"1\" right=\"1\" top=\"1\" bottom=\"1\" header=\"0\" footer=\"0\"/><unknown note=\"kept\"/></worksheet>"
+
+/// A small file with 5 in A1 and `=A1*2` in B1.
+fn small_file() -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    archive.put("[Content_Types].xml", TYPES, .Stored)?
+    archive.put("xl/workbook.xml", BOOK, .Stored)?
+    archive.put("xl/_rels/workbook.xml.rels", RELATIONS, .Stored)?
+    archive.put("xl/worksheets/sheet1.xml", SHEET, .Stored)?
+    archive.to_bytes()
+}
+
+fn small_session() -> bloodsheet.edit.Session fails { zip.Error, bloodsheet.read.BadWorkbook } {
+    let file = small_file()?
+    let book = open_workbook(file.view_of(), OpenOptions {})?
+    bloodsheet.edit.Session.start(book, file, bloodsheet.calc.CalcOptions { now: .Some(45_292.0) })
+}
+
+fn entry(row: u32, col: u32, text: str) -> bloodsheet.edit.Entry { bloodsheet.edit.Entry { at: bloodsheet.model.CellRef { row, col }, text: text.clone() } }
+
+fn number_at(book: bloodsheet.model.Workbook, row: u32, col: u32) -> f64 {
+    if book.sheets[0].cell(row, col) is .Some(cell) && cell.value is .Number { value } { value } else { -1.0 }
+}
+
+test "formulas follow what is typed" {
+    let session = small_session()?
+    session.enter(0, [entry(0, 0, "7"), entry(1, 0, "=B1+1")])?
+    assert number_at(session.book, 0, 1) == 14.0
+    assert number_at(session.book, 1, 0) == 15.0
+}
+
+test "typed text is understood the way people mean it" {
+    let session = small_session()?
+    session.enter(0, [entry(2, 0, "12.5%"), entry(3, 0, "(1,234)"), entry(4, 0, "3/4/2024"), entry(5, 0, "6:00 PM"), entry(6, 0, "'5")])?
+    assert number_at(session.book, 2, 0) == 0.125
+    assert number_at(session.book, 3, 0) == -1234.0
+    assert number_at(session.book, 4, 0) == 45_355.0
+    assert number_at(session.book, 5, 0) == 0.75
+    assert number_at(session.book, 6, 0) == -1.0
+    assert bloodsheet.edit.code_of(session.book.styles, (session.book.sheets[0].cell(2, 0) ?? fail std.NotFound {}).style) == "0.00%"
+}
+
+test "changes are taken back and made again" {
+    let session = small_session()?
+    session.enter(0, [entry(0, 0, "7")])?
+    assert session.undo()
+    assert number_at(session.book, 0, 1) == 10.0
+    assert session.redo()
+    assert number_at(session.book, 0, 1) == 14.0
+    assert !session.redo()
+}
+
+test "typing what is there already is no change" {
+    let session = small_session()?
+    session.enter(0, [entry(0, 0, "5"), entry(0, 1, "=A1*2")])?
+    assert !session.can_undo()
+}
+
+test "a change that can't be made leaves everything as it was" {
+    let session = small_session()?
+    let is_refused = try {
+        session.apply([.SetColumnWidth { sheet: 0, col: 0, width: .Some(20.0) }, .SetColumnWidth { sheet: 0, col: 0, width: .Some(999.0) }])?
+        false
+    } catch { bloodsheet.edit.BadEdit { .. } => true }
+    assert is_refused
+    assert session.book.sheets[0].col_widths.len() == 0
+    assert !session.can_undo()
+}
+
+test "a workbook nothing changed about is saved byte for byte" {
+    assert small_session()?.save()? == small_file()?
+}
+
+test "saving keeps what it doesn't know" {
+    let session = small_session()?
+    session.enter(0, [entry(0, 0, "7"), entry(4, 2, "a<b")])?
+    let saved = session.save()?
+    let sheet = std.text.from_utf8_lossy(bloodsheet.read.Package.open(saved.view_of())?.bytes(3)?.view_of())
+    assert sheet.contains("<unknown note=\"kept\"/>")
+    assert sheet.contains("thickBot=\"1\"")
+    let again = bloodsheet.read.read_workbook(saved.view_of())?
+    assert number_at(again, 0, 0) == 7.0
+    assert number_at(again, 0, 1) == 14.0
+    let .Some(cell) = again.sheets[0].cell(4, 2) else { fail std.NotFound {} }
+    assert cell.value is .Text { id } && again.texts[id.to_u64()] == "a<b"
+}
+
+test "new sheets come with everything a file needs for them" {
+    let session = small_session()?
+    session.apply([.AddSheet { index: 1, name: "More" }])?
+    session.enter(1, [entry(0, 0, "=Data!B1")])?
+    let again = bloodsheet.read.read_workbook(session.save()?.view_of())?
+    assert again.sheets.len() == 2
+    assert again.sheets[1].name == "More"
+    assert (again.sheets[1].cell(0, 0) ?? fail std.NotFound {}).value == .Number { value: 10.0 }
+}

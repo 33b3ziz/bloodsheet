@@ -1,0 +1,203 @@
+/// A workbook that is being worked on: changes to it, taking them back, and saving it.
+namespace bloodsheet.edit
+
+/// Why a change can't be made. Nothing of it is made then.
+pub struct BadEdit {
+    pub reason: str
+}
+
+/// Text typed into a cell.
+pub struct Entry {
+    pub at: bloodsheet.model.CellRef
+    pub text: str
+}
+
+/// What a cell is given without going through what a person would type.
+pub enum Content {
+    Empty
+    Number { value: f64 }
+    Text { text: str }
+    Bool { value: bool }
+    Error { kind: bloodsheet.model.ErrorKind }
+}
+
+pub enum Edit {
+    SetCell { sheet: u32, at: bloodsheet.model.CellRef, content: Content, formula: Option<str>, style: Option<u32> }
+    SetColumnWidth { sheet: u32, col: u32, width: Option<f64> }
+    SetRowHeight { sheet: u32, row: u32, height: Option<f64> }
+    HideColumn { sheet: u32, col: u32, is_hidden: bool }
+    HideRow { sheet: u32, row: u32, is_hidden: bool }
+    Freeze { sheet: u32, pane: Option<bloodsheet.model.FrozenPane> }
+    SetLink { sheet: u32, link: bloodsheet.model.Hyperlink }
+    RemoveLink { sheet: u32, range: bloodsheet.model.CellRange }
+    Merge { sheet: u32, range: bloodsheet.model.CellRange }
+    Unmerge { sheet: u32, range: bloodsheet.model.CellRange }
+    ChangeLook { sheet: u32, range: bloodsheet.model.CellRange, patch: LookPatch }
+    ChangeFormat { sheet: u32, range: bloodsheet.model.CellRange, choice: FormatChoice }
+    SetName { name: str, formula: str, sheet: Option<u32>, is_hidden: Option<bool> }
+    RemoveName { name: str, sheet: Option<u32> }
+    AddSheet { index: u32, name: str }
+    MoveSheet { from: u32, to: u32 }
+}
+
+/// How to put things back the way they were. Doing so gives the way forward again.
+enum Restore {
+    Cell { sheet: u32, row: u32, col: u32, cell: Option<bloodsheet.model.Cell> }
+    /// A sheet without its cells.
+    Frame { sheet: u32, frame: bloodsheet.model.Sheet }
+    Names { names: Vec<bloodsheet.model.DefinedName> }
+    TakeSheet { index: u32 }
+    GiveSheet { index: u32, sheet: bloodsheet.model.Sheet, names: Vec<bloodsheet.model.DefinedName>, tables: Vec<bloodsheet.model.Table> }
+    MoveSheet { from: u32, to: u32 }
+}
+
+pub struct Session {
+    pub book: bloodsheet.model.Workbook
+    /// The file it was read from.
+    source: Vec<u8>
+    calculation: bloodsheet.calc.CalcOptions
+    undo_steps: Vec<Vec<Restore>> = []
+    redo_steps: Vec<Vec<Restore>> = []
+}
+
+pub fn Session.start(move book: bloodsheet.model.Workbook, move source: Vec<u8>, calculation: bloodsheet.calc.CalcOptions) -> Session { Session { book, source, calculation } }
+
+pub fn Session.save(s: Session) -> Vec<u8> fails { bloodsheet.read.BadWorkbook, bloodsheet.write.CantSave } { bloodsheet.write.save_workbook(s.source.view_of(), s.book)? }
+
+fn Session.calculate(mut s: Session) {
+    let book = std.mem.replace(mut s.book, bloodsheet.model.Workbook {})
+    s.book = bloodsheet.calc.calculate(book, s.calculation)
+}
+
+pub fn Session.can_undo(s: Session) -> bool { s.undo_steps.len() > 0 }
+
+pub fn Session.can_redo(s: Session) -> bool { s.redo_steps.len() > 0 }
+
+/// Makes all of `edits`, or none if one of them can't be made. They are taken back together.
+pub fn Session.apply(mut s: Session, edits: Vec<Edit>) fails { BadEdit } {
+    let steps: Vec<Restore> = []
+    try { for edit in edits { s.make(edit, mut steps)? } } catch { BadEdit { reason } => {
+        let _ = s.put_back(steps)
+        fail BadEdit { reason }
+    } }
+    s.commit(steps)
+}
+
+/// Types text into cells of a sheet.
+pub fn Session.enter(mut s: Session, sheet: u32, entries: Vec<Entry>) fails { BadEdit } {
+    s.check_sheet(sheet)?
+    for entry in entries { check_cell(entry.at)? }
+    let steps: Vec<Restore> = []
+    try { for entry in entries { s.enter_one(sheet, entry, mut steps)? } } catch { BadEdit { reason } => {
+        let _ = s.put_back(steps)
+        fail BadEdit { reason }
+    } }
+    s.commit(steps)
+}
+
+fn Session.commit(mut s: Session, move steps: Vec<Restore>) {
+    let has_change = false
+    for step in steps { if s.changes_something(step) { has_change = true } }
+    if !has_change { return }
+    s.undo_steps.push(steps)
+    s.redo_steps.clear()
+    s.calculate()
+}
+
+/// Takes the last change back. False if there is none.
+pub fn Session.undo(mut s: Session) -> bool {
+    let steps = s.undo_steps.pop() ?? return false
+    s.redo_steps.push(s.put_back(steps))
+    s.calculate()
+    true
+}
+
+/// Makes the change again that was taken back last.
+pub fn Session.redo(mut s: Session) -> bool {
+    let steps = s.redo_steps.pop() ?? return false
+    s.undo_steps.push(s.put_back(steps))
+    s.calculate()
+    true
+}
+
+fn Session.put_back(mut s: Session, move steps: Vec<Restore>) -> Vec<Restore> {
+    let ways: Vec<Restore> = []
+    while steps.len() > 0 { ways.push(s.put_one_back(steps.pop() ?? break)) }
+    ways
+}
+
+fn Session.put_one_back(mut s: Session, move step: Restore) -> Restore {
+    match move step {
+        .Cell { sheet, row, col, cell } => s.swap_cell(sheet, row, col, cell)
+        .Frame { sheet, frame } => {
+            let old = frame_of(s.book.sheets[sheet.to_u64()])
+            let rows = std.mem.take(mut s.book.sheets[sheet.to_u64()].rows)
+            s.book.sheets[sheet.to_u64()] = frame
+            s.book.sheets[sheet.to_u64()].rows = rows
+            .Frame { sheet, frame: old }
+        }
+        .Names { names } => .Names { names: std.mem.replace(mut s.book.names, names) }
+        .TakeSheet { index } => {
+            let names = s.book.names.clone()
+            let tables = s.book.tables.clone()
+            let sheet = s.take_sheet(index)
+            .GiveSheet { index, sheet, names, tables }
+        }
+        .GiveSheet { index, sheet, names, tables } => {
+            s.give_sheet(index, sheet)
+            s.book.names = names
+            s.book.tables = tables
+            .TakeSheet { index }
+        }
+        .MoveSheet { from, to } => {
+            s.move_sheet(from, to)
+            .MoveSheet { from: to, to: from }
+        }
+    }
+}
+
+/// A copy of a sheet without its cells.
+fn frame_of(sheet: bloodsheet.model.Sheet) -> bloodsheet.model.Sheet {
+    bloodsheet.model.Sheet {
+        name: sheet.name.clone(), origin: sheet.origin, frozen: sheet.frozen, hyperlinks: sheet.hyperlinks.clone()
+        conditional_formats: sheet.conditional_formats.clone(), auto_filter: sheet.auto_filter.clone(), merges: sheet.merges.clone()
+        col_widths: sheet.col_widths.clone(), row_heights: sheet.row_heights.clone(), hidden_col_widths: sheet.hidden_col_widths.clone()
+        hidden_row_heights: sheet.hidden_row_heights.clone(), format: sheet.format, col_styles: sheet.col_styles.clone()
+        row_styles: sheet.row_styles.clone(), arrays: sheet.arrays.clone()
+    }
+}
+
+/// Whether putting something back would make a difference.
+fn Session.changes_something(s: Session, step: Restore) -> bool {
+    match step {
+        .Cell { sheet, row, col, cell } => !s.is_same_cell(cell, s.book.sheets[sheet.to_u64()].cell(row, col))
+        .Frame { sheet, frame } => !is_same_frame(frame, s.book.sheets[sheet.to_u64()])
+        .Names { names } => names != s.book.names
+        .MoveSheet { from, to } => from != to
+        .TakeSheet { .. } | .GiveSheet { .. } => true
+    }
+}
+
+/// Formulas aren't worked out yet, so what they come to doesn't count.
+fn Session.is_same_cell(s: Session, a: Option<bloodsheet.model.Cell>, b: Option<bloodsheet.model.Cell>) -> bool {
+    let .Some(first) = a else { return b is .None }
+    let .Some(second) = b else { return false }
+    if first.style != second.style { return false }
+    if first.formula is .Some(x) && second.formula is .Some(y) { return s.book.formulas[x.to_u64()] == s.book.formulas[y.to_u64()] }
+    if first.formula is .Some(_) || second.formula is .Some(_) { return false }
+    if first.value is .Text { id: x } && second.value is .Text { id: y } { return s.book.texts[x.to_u64()] == s.book.texts[y.to_u64()] }
+    first.value == second.value
+}
+
+fn is_same_frame(a: bloodsheet.model.Sheet, b: bloodsheet.model.Sheet) -> bool {
+    a.frozen == b.frozen && a.hyperlinks == b.hyperlinks && a.conditional_formats == b.conditional_formats && a.auto_filter == b.auto_filter && a.merges == b.merges
+        && a.col_widths.entries_cloned() == b.col_widths.entries_cloned() && a.row_heights.entries_cloned() == b.row_heights.entries_cloned()
+        && a.hidden_col_widths.entries_cloned() == b.hidden_col_widths.entries_cloned() && a.hidden_row_heights.entries_cloned() == b.hidden_row_heights.entries_cloned()
+}
+
+/// Puts a cell in place, or takes it out, and gives the way back.
+fn Session.swap_cell(mut s: Session, sheet: u32, row: u32, col: u32, cell: Option<bloodsheet.model.Cell>) -> Restore {
+    let old = s.book.sheets[sheet.to_u64()].cell(row, col)
+    if cell is .Some(own) && !own.is_blank() { s.book.sheets[sheet.to_u64()].set_cell(row, own) } else { s.book.sheets[sheet.to_u64()].remove_cell(row, col) }
+    .Cell { sheet, row, col, cell: old }
+}

@@ -1,0 +1,322 @@
+/// Makes single changes to a workbook, and notes how to take each of them back.
+namespace bloodsheet.edit
+
+const WIDEST_COLUMN: f64 = 255.0
+const TALLEST_ROW: f64 = 409.5
+const LONGEST_TEXT: u64 = 32_767
+const LONGEST_FORMULA: u64 = 8_192
+const LONGEST_SHEET_NAME: u64 = 31
+const USUAL_HEIGHT: f64 = 15.0
+
+fn Session.check_sheet(s: Session, sheet: u32) fails { BadEdit } { if sheet.to_u64() >= s.book.sheets.len() { fail BadEdit { reason: "sheet $sheet not found" } } }
+
+fn check_cell(at: bloodsheet.model.CellRef) fails { BadEdit } { if at.row >= bloodsheet.model.MAX_ROWS || at.col >= bloodsheet.model.MAX_COLS { fail BadEdit { reason: "cell ${at.a1()} is out of range" } } }
+
+fn check_size(size: Option<f64>, most: f64, what: str) fails { BadEdit } { if size is .Some(own) && !(own >= 0.0 && own <= most) { fail BadEdit { reason: "$what must be between 0 and $most" } } }
+
+/// A range without dollar signs.
+fn plain_range(range: bloodsheet.model.CellRange) -> bloodsheet.model.CellRange {
+    bloodsheet.model.CellRange {
+        start: bloodsheet.model.CellRef { row: range.start.row, col: range.start.col }
+        end: bloodsheet.model.CellRef { row: range.end.row, col: range.end.col }
+    }
+}
+
+fn Session.make(mut s: Session, edit: Edit, mut steps: Vec<Restore>) fails { BadEdit } {
+    match edit {
+        .SetCell { sheet, at, content, formula, style } => {
+            s.check_sheet(sheet)?
+            check_cell(at)?
+            s.set_cell(sheet, at, content, formula, style, mut steps)?
+        }
+        .SetColumnWidth { sheet, col, width } => {
+            check_size(width, WIDEST_COLUMN, "column width")?
+            let own = s.frame(sheet, col < bloodsheet.model.MAX_COLS, mut steps)?
+            resize(mut s.book.sheets[own].col_widths, mut s.book.sheets[own].hidden_col_widths, col, width)
+        }
+        .SetRowHeight { sheet, row, height } => {
+            check_size(height, TALLEST_ROW, "row height")?
+            let own = s.frame(sheet, row < bloodsheet.model.MAX_ROWS, mut steps)?
+            resize(mut s.book.sheets[own].row_heights, mut s.book.sheets[own].hidden_row_heights, row, height)
+        }
+        .HideColumn { sheet, col, is_hidden } => {
+            let own = s.frame(sheet, col < bloodsheet.model.MAX_COLS, mut steps)?
+            hide(mut s.book.sheets[own].col_widths, mut s.book.sheets[own].hidden_col_widths, col, is_hidden)
+        }
+        .HideRow { sheet, row, is_hidden } => {
+            let own = s.frame(sheet, row < bloodsheet.model.MAX_ROWS, mut steps)?
+            s.hide_row(own, row, is_hidden)
+        }
+        .Freeze { sheet, pane } => {
+            let own = s.frame(sheet, true, mut steps)?
+            s.book.sheets[own].frozen = pane
+        }
+        .SetLink { sheet, link } => {
+            let own = s.frame(sheet, true, mut steps)?
+            set_link(mut s.book.sheets[own].hyperlinks, link)
+        }
+        .RemoveLink { sheet, range } => {
+            let own = s.frame(sheet, true, mut steps)?
+            let wanted = plain_range(range)
+            s.book.sheets[own].hyperlinks = s.book.sheets[own].hyperlinks.filter { link => link.range != wanted }.map { link => link.clone() }
+        }
+        .Merge { sheet, range } => {
+            let own = s.frame(sheet, true, mut steps)?
+            let wanted = plain_range(range)
+            let kept: Vec<bloodsheet.model.CellRange> = [merged for merged in s.book.sheets[own].merges if !merged.overlaps(wanted)]
+            kept.push(wanted)
+            s.book.sheets[own].merges = kept
+        }
+        .Unmerge { sheet, range } => {
+            let own = s.frame(sheet, true, mut steps)?
+            let wanted = plain_range(range)
+            let kept: Vec<bloodsheet.model.CellRange> = [merged for merged in s.book.sheets[own].merges if merged != wanted]
+            s.book.sheets[own].merges = kept
+        }
+        .ChangeLook { sheet, range, patch } => { patch.check()?; s.change_looks(sheet, plain_range(range), .Look { patch: patch.clone() }, mut steps)? }
+        .ChangeFormat { sheet, range, choice } => s.change_looks(sheet, plain_range(range), .Format { choice: choice.clone() }, mut steps)?
+        .SetName { name, formula, sheet, is_hidden } => s.set_name(name, formula, sheet, is_hidden, mut steps)?
+        .RemoveName { name, sheet } => {
+            let .Some(place) = s.place_of_name(name, sheet)? else { return }
+            steps.push(.Names { names: s.book.names.clone() })
+            let _ = bloodsheet.model.take_out(mut s.book.names, place)
+        }
+        .AddSheet { index, name } => {
+            s.check_sheet_name(name)?
+            let place = std.num.min(index, s.book.sheets.len().to_u32())
+            s.give_sheet(place, bloodsheet.model.Sheet { name: name.clone() })
+            steps.push(.TakeSheet { index: place })
+        }
+        .MoveSheet { from, to } => {
+            s.check_sheet(from)?
+            s.check_sheet(to)?
+            s.move_sheet(from, to)
+            steps.push(.MoveSheet { from: to, to: from })
+        }
+    }
+}
+
+/// Notes everything about a sheet apart from its cells, before some of it is changed.
+fn Session.frame(mut s: Session, sheet: u32, is_inside: bool, mut steps: Vec<Restore>) -> u64 fails { BadEdit } {
+    s.check_sheet(sheet)?
+    if !is_inside { fail BadEdit { reason: "the row or column is out of range" } }
+    steps.push(.Frame { sheet, frame: frame_of(s.book.sheets[sheet.to_u64()]) })
+    sheet.to_u64()
+}
+
+/// Gives a row or column a size, or takes the one it has away. Hidden ones remember theirs.
+fn resize(mut sizes: std.BTreeMap<u32, f64>, mut hidden: std.BTreeMap<u32, f64>, at: u32, size: Option<f64>) {
+    let .Some(own) = size else {
+        let _ = sizes.remove(at)
+        let _ = hidden.remove(at)
+        return
+    }
+    if own != 0.0 { let _ = hidden.remove(at) } else if sizes.get_cloned(at) is .Some(old) && old > 0.0 { hidden.insert(at, old) }
+    sizes.insert(at, own)
+}
+
+fn hide(mut sizes: std.BTreeMap<u32, f64>, mut hidden: std.BTreeMap<u32, f64>, at: u32, is_hidden: bool) {
+    if is_hidden {
+        if sizes.get_cloned(at) is .Some(old) && old > 0.0 { hidden.insert(at, old) }
+        sizes.insert(at, 0.0)
+        return
+    }
+    if sizes.get_cloned(at) != .Some(0.0) { return }
+    if hidden.get_cloned(at) is .Some(old) { sizes.insert(at, old) } else { let _ = sizes.remove(at) }
+    let _ = hidden.remove(at)
+}
+
+/// Rows can also be hidden because all of a sheet's are.
+fn Session.hide_row(mut s: Session, sheet: u64, row: u32, is_hidden: bool) {
+    let format = s.book.sheets[sheet].format
+    let has_height = s.book.sheets[sheet].row_heights.contains(row)
+    hide(mut s.book.sheets[sheet].row_heights, mut s.book.sheets[sheet].hidden_row_heights, row, is_hidden)
+    if is_hidden || !format.hides_rows { return }
+    if s.book.sheets[sheet].row_heights.contains(row) && has_height { return }
+    s.book.sheets[sheet].row_heights.insert(row, if (format.row_height ?? 0.0) > 0.0 { format.row_height ?? USUAL_HEIGHT } else { USUAL_HEIGHT })
+}
+
+/// Links can't overlap. A new one for the very same cells takes the place of the old one.
+fn set_link(mut links: Vec<bloodsheet.model.Hyperlink>, link: bloodsheet.model.Hyperlink) {
+    let own = link.clone()
+    own.range = plain_range(link.range)
+    let met: Vec<u64> = [i for i in 0..links.len() if links[i].range.overlaps(own.range)]
+    if met.len() == 1 && links[met[0]].range == own.range { links[met[0]] = own; return }
+    links = links.filter { known => !known.range.overlaps(own.range) }.map { known => known.clone() }
+    links.push(own)
+}
+
+enum LookChange {
+    Look { patch: LookPatch }
+    Format { choice: FormatChoice }
+}
+
+fn Session.change_looks(mut s: Session, sheet: u32, range: bloodsheet.model.CellRange, change: LookChange, mut steps: Vec<Restore>) fails { BadEdit } {
+    s.check_sheet(sheet)?
+    check_cell(range.end)?
+    for row in range.start.row..=range.end.row {
+        for col in range.start.col..=range.end.col {
+            let at = bloodsheet.model.CellRef { row, col }
+            let own = s.book.sheets[sheet.to_u64()].cell(row, col)
+            let old = if own is .Some(cell) { cell.style } else { s.book.sheets[sheet.to_u64()].inherited_style(row, col) }
+            let new = match change {
+                .Look { patch } => {
+                    let look = look_of(s.book.styles, .Some(old ?? 0))
+                    look.change(patch, range, at)
+                    style_with_look(mut s.book.styles, old, look)
+                }
+                .Format { choice } => style_with_format(mut s.book.styles, old, choice)
+            }
+            if new == (old ?? 0) { continue }
+            let cell = own ?? bloodsheet.model.Cell { col }
+            cell.style = .Some(new)
+            steps.push(s.swap_cell(sheet, row, col, .Some(cell)))
+        }
+    }
+}
+
+/// The style a cell keeps when something is written into it. Emptied cells stay as they look.
+fn Session.kept_style(s: Session, sheet: u32, at: bloodsheet.model.CellRef, is_emptied: bool) -> Option<u32> {
+    let own = s.book.sheets[sheet.to_u64()]
+    let inherited = own.inherited_style(at.row, at.col)
+    let .Some(cell) = own.cell(at.row, at.col) else { return if is_emptied { .None } else { inherited } }
+    if is_emptied && cell.style is .None && (inherited ?? 0) != 0 { .Some(0) } else { cell.style }
+}
+
+fn Session.add_text(mut s: Session, text: str) -> bloodsheet.model.Value {
+    s.book.texts.push(text.clone())
+    .Text { id: s.book.texts.len().to_u32() - 1 }
+}
+
+fn Session.add_formula(mut s: Session, formula: str) -> u32 {
+    s.book.formulas.push(formula.clone())
+    s.book.formulas.len().to_u32() - 1
+}
+
+fn check_text(text: str) fails { BadEdit } { if text.len() > LONGEST_TEXT && std.text.char_count(text) > LONGEST_TEXT { fail BadEdit { reason: "cell text exceeds Excel's length limit" } } }
+
+fn check_formula(formula: str) fails { BadEdit } { if formula.len() > LONGEST_FORMULA { fail BadEdit { reason: "formula exceeds the length limit" } } }
+
+fn Session.set_cell(mut s: Session, sheet: u32, at: bloodsheet.model.CellRef, content: Content, formula: Option<str>, style: Option<u32>, mut steps: Vec<Restore>) fails { BadEdit } {
+    let value: bloodsheet.model.Value = match content {
+        .Empty => .Empty
+        .Number { value } => {
+            if !value.is_finite() { fail BadEdit { reason: "cell number must be finite" } }
+            .Number { value }
+        }
+        .Text { text } => { check_text(text)?; s.add_text(text) }
+        .Bool { value } => .Bool { value }
+        .Error { kind } => .Error { kind }
+    }
+    let cell = bloodsheet.model.Cell { col: at.col, style, value }
+    if formula is .Some(own) { check_formula(own)?; cell.formula = .Some(s.add_formula(own)) }
+    steps.push(s.swap_cell(sheet, at.row, at.col, .Some(cell)))
+}
+
+/// Types `entry` into its cell. What it means depends on the format the cell has.
+fn Session.enter_one(mut s: Session, sheet: u32, entry: Entry, mut steps: Vec<Restore>) fails { BadEdit } {
+    let at = entry.at
+    let own = s.book.sheets[sheet.to_u64()].cell(at.row, at.col)
+    let looks = if own is .Some(cell) { cell.style } else { s.book.sheets[sheet.to_u64()].inherited_style(at.row, at.col) }
+    let cell = bloodsheet.model.Cell { col: at.col, style: s.kept_style(sheet, at, entry.text.len() == 0) }
+    let format: Option<u32> = .None
+    match read_typed(entry.text, code_of(s.book.styles, looks), s.book.date_system, s.calculation.now) {
+        .Nothing => ()
+        .Text { text } => { check_text(text)?; cell.value = s.add_text(text) }
+        .Bool { value } => { cell.value = .Bool { value } }
+        .Number { number } => { cell.value = .Number { value: number.value }; format = number.format }
+        .Formula { text } => {
+            check_formula(text)?
+            if bloodsheet.calc.is_formula(text) { cell.formula = .Some(s.add_formula(text)) } else { check_text(entry.text)?; cell.value = s.add_text(entry.text) }
+        }
+    }
+    if format is .Some(id) { cell.style = .Some(style_with_format(mut s.book.styles, looks, .Builtin { id })) }
+    if own is .None && cell.is_blank() { return }
+    steps.push(s.swap_cell(sheet, at.row, at.col, .Some(cell)))
+}
+
+fn Session.place_of_name(s: Session, name: str, sheet: Option<u32>) -> Option<u64> fails { BadEdit } {
+    if sheet is .Some(own) { s.check_sheet(own)? }
+    let wanted = std.text.ascii_lower_str(name)
+    for i in 0..s.book.names.len() { if s.book.names[i].sheet == sheet && std.text.ascii_lower_str(s.book.names[i].name) == wanted { return .Some(i) } }
+    .None
+}
+
+fn Session.set_name(mut s: Session, name: str, formula: str, sheet: Option<u32>, is_hidden: Option<bool>, mut steps: Vec<Restore>) fails { BadEdit } {
+    let place = s.place_of_name(name, sheet)?
+    if place is .None { s.check_new_name(name)? }
+    if formula.len() == 0 || formula.starts_with("=") || !bloodsheet.calc.is_formula(formula) { fail BadEdit { reason: "invalid defined name formula" } }
+    steps.push(.Names { names: s.book.names.clone() })
+    if place is .Some(at) {
+        s.book.names[at].formula = formula.clone()
+        if is_hidden is .Some(own) { s.book.names[at].is_hidden = own }
+    } else { s.book.names.push(bloodsheet.model.DefinedName { name: name.clone(), formula: formula.clone(), sheet, is_hidden: is_hidden ?? false }) }
+}
+
+const LONGEST_NAME: u64 = 255
+
+/// A name can't look like a number or a cell, or be one Excel uses itself.
+fn Session.check_new_name(s: Session, name: str) fails { BadEdit } {
+    let is_fine = name.len() > 0 && std.text.char_count(name) <= LONGEST_NAME
+    let at: u64 = 0
+    for letter in std.text.chars(name) {
+        let is_letter = std.text.is_alphabetic(letter) || letter == '_' || (at == 0 && letter == '\\')
+        if !is_letter && (at == 0 || !((letter >= '0' && letter <= '9') || letter == '.')) { is_fine = false }
+        at += 1
+    }
+    let upper = std.text.ascii_upper_str(name)
+    let is_cell = try { let _ = bloodsheet.model.CellRef.parse(upper)?; true } catch { bloodsheet.model.BadAddress => false }
+    if !is_fine || is_cell || is_row_and_column(upper) || upper.starts_with("_XLNM.") { fail BadEdit { reason: "invalid or reserved defined name" } }
+    for table in s.book.tables { if std.text.ascii_upper_str(table.name) == upper { fail BadEdit { reason: "defined name conflicts with a table name" } } }
+}
+
+/// `R`, `C` or `R1C1`.
+fn is_row_and_column(upper: str) -> bool {
+    if upper == "R" || upper == "C" { return true }
+    if !upper.starts_with("R") { return false }
+    let middle = upper.find("C") ?? return false
+    for i in 1..upper.len() { if i != middle && !std.text.is_ascii_digit(upper.byte(i)) { return false } }
+    true
+}
+
+const FORBIDDEN_IN_SHEET_NAMES: str = "[]:*?/\\"
+
+fn Session.check_sheet_name(s: Session, name: str) fails { BadEdit } {
+    let is_fine = name.trim().len() > 0 && std.text.char_count(name) <= LONGEST_SHEET_NAME && !name.starts_with("'") && !name.ends_with("'")
+    for i in 0..FORBIDDEN_IN_SHEET_NAMES.len() { if name.contains(FORBIDDEN_IN_SHEET_NAMES[i..i + 1]) { is_fine = false } }
+    if !is_fine { fail BadEdit { reason: "invalid sheet name" } }
+    for sheet in s.book.sheets { if sheet.name.lower() == name.lower() { fail BadEdit { reason: "there is already a sheet named $name" } } }
+}
+
+/// Puts a sheet in, and moves everything on that names sheets by their number.
+fn Session.give_sheet(mut s: Session, index: u32, move sheet: bloodsheet.model.Sheet) {
+    s.book.sheets.insert(index.to_u64(), sheet) ?? ()
+    for i in 0..s.book.names.len() { if s.book.names[i].sheet is .Some(own) && own >= index { s.book.names[i].sheet = .Some(own + 1) } }
+    for i in 0..s.book.tables.len() { if s.book.tables[i].sheet >= index { s.book.tables[i].sheet += 1 } }
+    if s.book.active_sheet >= index && s.book.sheets.len() > 1 { s.book.active_sheet += 1 }
+}
+
+/// Takes a sheet out again that nothing belongs to yet.
+fn Session.take_sheet(mut s: Session, index: u32) -> bloodsheet.model.Sheet {
+    let sheet = s.book.sheets.remove(index.to_u64()) ?? bloodsheet.model.Sheet { name: "" }
+    s.book.names = s.book.names.filter { name => name.sheet != .Some(index) }.map { name => name.clone() }
+    for i in 0..s.book.names.len() { if s.book.names[i].sheet is .Some(own) && own > index { s.book.names[i].sheet = .Some(own - 1) } }
+    for i in 0..s.book.tables.len() { if s.book.tables[i].sheet > index { s.book.tables[i].sheet -= 1 } }
+    if s.book.active_sheet > index || (s.book.active_sheet == index && index > 0) { s.book.active_sheet -= 1 }
+    sheet
+}
+
+/// Where sheet `own` is after the one at `from` went to `to`.
+fn moved_place(own: u32, from: u32, to: u32) -> u32 {
+    if own == from { return to }
+    if from < to && own > from && own <= to { return own - 1 }
+    if from > to && own >= to && own < from { own + 1 } else { own }
+}
+
+fn Session.move_sheet(mut s: Session, from: u32, to: u32) {
+    let sheet = s.book.sheets.remove(from.to_u64()) ?? return
+    s.book.sheets.insert(to.to_u64(), sheet) ?? ()
+    for i in 0..s.book.names.len() { if s.book.names[i].sheet is .Some(own) { s.book.names[i].sheet = .Some(moved_place(own, from, to)) } }
+    for i in 0..s.book.tables.len() { s.book.tables[i].sheet = moved_place(s.book.tables[i].sheet, from, to) }
+    s.book.active_sheet = moved_place(s.book.active_sheet, from, to)
+}

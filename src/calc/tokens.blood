@@ -252,7 +252,7 @@ fn Splitter.word_or_place(mut s: Splitter, mut script: Script) -> Part fails { B
         s.at += 1
         return s.place_on(mut script, word)?
     }
-    if s.peek() == ':' && s.is_sheet_span(word) { fail BadFormula {} }
+    if s.peek() == ':' && s.is_sheet_span(script, word) { fail BadFormula {} }
     if s.peek() == '[' { return s.table(mut script, word)? }
     if s.peek() == '(' { return .Word { word: script.word(word) } }
     let upper = std.text.ascii_upper_str(word)
@@ -262,8 +262,9 @@ fn Splitter.word_or_place(mut s: Splitter, mut script: Script) -> Part fails { B
     .Word { word: script.word(word) }
 }
 
-/// `Sheet1:Sheet3!`, a reference through several sheets.
-fn Splitter.is_sheet_span(s: Splitter, first: str) -> bool {
+/// Whether `Sheet1:Sheet3!` comes next, a reference through several sheets. Without quotes it is
+/// one only if there are such sheets.
+fn Splitter.is_sheet_span(s: Splitter, script: Script, first: str) -> bool {
     if known_cell(first) is .Some(_) || !std.text.is_ascii_alpha(first.byte(0)) && first.byte(0) != '_' && first.byte(0) < 0x80 { return false }
     let at = s.at + 1
     if s.byte(at) == '\'' {
@@ -272,7 +273,9 @@ fn Splitter.is_sheet_span(s: Splitter, first: str) -> bool {
         return s.byte(at + 1) == '!'
     }
     while is_word_byte(s.byte(at)) { at += 1 }
-    s.byte(at) == '!' && at > s.at + 1
+    if s.byte(at) != '!' || at == s.at + 1 { return false }
+    let own = first.lower()
+    script.sheets.contains_str(own) && script.sheets.contains_str(s.source[s.at + 1..at].lower()) && !script.names.contains_str(own)
 }
 
 /// The cell or range `word` starts, and whether it is a single cell.

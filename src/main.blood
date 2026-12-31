@@ -7,29 +7,49 @@
 /// for, just as the engine this one is compared with, and `cells` moreover keeps the results in
 /// the file unless some are missing. `bloodsheet looks FILE` prints everything around the cells
 /// and `bloodsheet time FILE` only calculates it.
+///
+/// `bloodsheet edit FILE STEPS OUTPUT` makes the changes in the JSON file STEPS and saves the result.
 namespace bloodsheet
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
-        if args.len() != 2 {
-            std.sys.Stdio.eprintln("usage: bloodsheet formats|cells|calculate|recalculate|time|looks FILE")
+        if args.len() < 2 || (args.len() != 2 && !(args[0] == "edit" && args.len() == 4)) {
+            std.sys.Stdio.eprintln("usage: bloodsheet formats|cells|calculate|recalculate|time|looks FILE\n       bloodsheet edit FILE STEPS OUTPUT")
             return 2
         }
         try {
-            std.sys.Stdio.write_out(run(args[0], std.sys.Fs.read(args[1])?)?)?
+            let file = std.sys.Fs.read(args[1])?
+            if args[0] == "edit" { std.sys.Fs.write(args[3], edited(file, std.text.from_utf8_lossy(std.sys.Fs.read(args[2])?.view_of()))?)? } else { std.sys.Stdio.write_out(run(args[0], file)?)? }
             0
         } catch {
-            std.sys.IoError { path, .. } => {
-                std.sys.Stdio.eprintln("Couldn't read or write $path")
-                1
-            }
-            bloodsheet.read.BadWorkbook { reason } => {
-                std.sys.Stdio.eprintln(reason)
-                1
-            }
+            std.sys.IoError { path, .. } => complain("Couldn't read or write $path")
+            bloodsheet.read.BadWorkbook { reason } => complain(reason)
+            bloodsheet.edit.BadEdit { reason } => complain(reason)
+            bloodsheet.write.CantSave { reason } => complain(reason)
         }
     }
+}
+
+fn complain(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(reason)
+    1
+}
+
+/// The file after the steps, which `edits_json` tells about.
+fn edited(file: Vec<u8>, steps: str) -> Vec<u8> needs { std.sys.Clock } fails { bloodsheet.read.BadWorkbook, bloodsheet.edit.BadEdit, bloodsheet.write.CantSave, std.sys.IoError } {
+    let calculation = bloodsheet.calc.CalcOptions { now: .Some(local_now()?), seed: .None, waits: false }
+    let book = open_workbook(file.view_of(), OpenOptions { recalculation: .All, calculation })?
+    let session = bloodsheet.edit.Session.start(book, file.clone(), calculation)
+    for step in read_steps(steps)? {
+        match step {
+            .Edits { edits } => session.apply(edits)?
+            .Entries { sheet, entries } => session.enter(sheet, entries)?
+            .Undo => { if session.can_undo() { let _ = session.undo() } }
+            .Redo => { if session.can_redo() { let _ = session.redo() } }
+        }
+    }
+    session.save()?
 }
 
 fn run(command: str, file: Vec<u8>) -> str needs { std.sys.Clock } fails { bloodsheet.read.BadWorkbook, std.sys.IoError } {
