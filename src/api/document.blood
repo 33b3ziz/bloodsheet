@@ -284,11 +284,11 @@ fn Document.lay_out(mut d: Document, sheet: u32) -> u64 {
 /// Forgets what was worked out about sheets as they were.
 fn Document.note_changes(mut d: Document) {
     d.laid_out.clear()
+    d.printed = .None
     d.forget_drawings()
 }
 
 fn Document.forget_drawings(mut d: Document) {
-    d.printed = .None
     d.charts.clear()
     d.session.engine.note_changes()
 }
@@ -300,6 +300,7 @@ const MOST_FOLLOWED_CELLS: u64 = 256
 fn Document.note_new_contents(mut d: Document, places: Vec<bloodsheet.calc.CellPlace>) {
     d.forget_drawings()
     if places.len() > MOST_FOLLOWED_CELLS { d.laid_out.clear() }
+    d.printed = .None
     let kept: Vec<LaidOut> = []
     loop {
         let laid = d.laid_out.pop() ?? break
