@@ -60,7 +60,7 @@ pub fn Follower.followed(mut f: Follower, formula: str) -> Option<str> {
             if before > 0 && out[before - 1] == '@' { out.truncate(before - 1); out.push_bytes(BROKEN) }
         }
     }
-    if f.has_change { .Some(out.into_str_lossy()) } else { .None }
+    if f.has_change { .Some(std.text.from_utf8_lossy(out.view_of())) } else { .None }
 }
 
 /// The sheet `part` names before its `!`, without quotes.

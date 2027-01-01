@@ -13,8 +13,6 @@ pub struct Engine {
     suspects: Vec<CellPlace> = []
     /// Formulas that took the place of others only because cells they refer to moved.
     followed: Vec<(u32, u32)> = []
-    /// What formulas that a change brought back had come to, as `answer_of` tells it.
-    answers: Vec<(u32, bloodsheet.model.Value)> = []
     painter: Painter = Painter {}
 }
 
@@ -34,19 +32,16 @@ pub fn Engine.note_new_formula(mut e: Engine, place: CellPlace) {
 /// Tells that formula `new` is formula `old`, spelled for where its cells are now.
 pub fn Engine.note_followed(mut e: Engine, old: u32, new: u32) { e.followed.push((old, new)) }
 
-/// Whether a formula kept its value last time because it can't be worked out here.
-pub fn Engine.has_kept(e: Engine, formula: u32) -> bool { formula.to_u64() < e.calc.cells.len() && e.calc.cells[formula.to_u64()].is_kept }
+/// Whether a formula came to something although it depends on functions nobody knows.
+pub fn Engine.has_answer(e: Engine, formula: u32) -> bool { formula.to_u64() < e.calc.cells.len() && e.calc.cells[formula.to_u64()].answer is .Some(_) }
 
-/// What a formula came to although it depends on functions nobody knows. Without that, whatever
-/// its cell holds counts as saved, and stays.
-pub fn Engine.answer_of(e: Engine, formula: u32) -> Option<bloodsheet.model.Value> { if formula.to_u64() < e.calc.cells.len() { e.calc.cells[formula.to_u64()].answer } else { .None } }
-
-/// Tells what `answer_of` a formula that just came back has to be.
-pub fn Engine.note_answer(mut e: Engine, formula: u32, answer: bloodsheet.model.Value) { e.answers.push((formula, answer)) }
-
-/// Forgets everything about formulas that are in no cell and never come back. Others may take
-/// their places.
-pub fn Engine.drop_formulas(mut e: Engine, formulas: Vec<u32>) { for formula in formulas { if formula.to_u64() < e.calc.cells.len() { e.calc.cells[formula.to_u64()] = FormulaCell {} } } }
+/// Forgets all formulas but those in `is_kept`, which has to hold all that are in cells. Others may
+/// take their places.
+pub fn Engine.keep_formulas(mut e: Engine, is_kept: Vec<bool>) {
+    e.forget()
+    e.followed.retain({ pair => is_kept[pair.1.to_u64()] })
+    for i in 0..e.calc.cells.len() { if i >= is_kept.len() || !is_kept[i] { e.calc.cells[i] = FormulaCell {} } }
+}
 
 /// Whether formulas have to be worked out because the workbook's formats have other currency
 /// signs in them than last time.
@@ -114,11 +109,9 @@ fn Engine.connect(mut e: Engine) {
     let old = std.mem.replace(mut e.calc, Calc {})
     let c = Calc { book: old.book, now: old.now, seed: old.seed, waits: old.waits, groups: old.groups, script: if old.script.is_overgrown(old.placed.len()) { Script {} } else { old.script } }
     c.prepare()
-    for i in 0..std.num.min(old.cells.len(), c.cells.len()) { if old.cells[i].has_memories() { c.cells[i].inherit(old.cells[i]) } }
+    for i in 0..std.num.min(old.cells.len(), c.cells.len()) { c.cells[i].inherit(old.cells[i]) }
     for (from, to) in e.followed { if from.to_u64() < old.cells.len() { c.cells[to.to_u64()].inherit(old.cells[from.to_u64()]) } }
     e.followed.clear()
-    for (formula, answer) in e.answers { c.cells[formula.to_u64()].answer = .Some(answer) }
-    e.answers.clear()
     c.forget_used()
     c.note_fills()
     e.network = c.network()
@@ -132,9 +125,6 @@ fn Engine.connect(mut e: Engine) {
 const MOST_STALE_FORMULAS: u64 = 1_000
 
 fn Script.is_overgrown(script: Script, formulas: u64) -> bool { script.formulas.len() > 2 * formulas + MOST_STALE_FORMULAS }
-
-/// Whether anything is known about a formula that isn't about where it is.
-fn FormulaCell.has_memories(cell: FormulaCell) -> bool { cell.is_kept || cell.missing.len() > 0 || cell.answer is .Some(_) }
 
 fn FormulaCell.inherit(mut cell: FormulaCell, old: FormulaCell) {
     cell.missing = old.missing.clone()

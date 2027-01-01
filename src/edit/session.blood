@@ -96,6 +96,8 @@ pub struct Session {
     fixed_formulas: u32
     /// Places among the workbook's formulas that can be used again.
     spare_formulas: Vec<u32> = []
+    /// How many cells of layouts are kept in full, to take changes back with them.
+    pub most_whole_cells: u64 = MOST_WHOLE_CELLS
     undo_steps: Vec<Vec<Restore>> = []
     redo_steps: Vec<Vec<Restore>> = []
     /// Changes that wait to be accepted.
@@ -171,7 +173,6 @@ pub fn Session.apply_under(mut s: Session, edits: Vec<Edit>, protection: Protect
     } }
     if !s.record(steps, styles)? { return }
     s.catch_up_with(false, ends)
-    s.fold_last(.Back)
 }
 
 /// Types text into cells of a sheet.
@@ -269,27 +270,27 @@ fn Session.are_same_cells(s: Session, a: bloodsheet.model.Sheet, b: bloodsheet.m
 
 /// Takes the last change back. False if there is none.
 pub fn Session.undo(mut s: Session) -> bool {
-    let steps = s.undo_steps.pop() ?? return false
+    let steps = s.take_last(.Back) ?? return false
     let ends = s.used_ends()
-    let ways = s.put_back(s.unfolded_steps(steps))
+    let ways = s.put_back(steps)
     s.tell_step(ways)
     s.redo_steps.push(ways)
+    s.fold_steps()
     s.count_change()
     s.catch_up_with(true, ends)
-    s.fold_last(.Forward)
     true
 }
 
 /// Makes the change again that was taken back last.
 pub fn Session.redo(mut s: Session) -> bool {
-    let steps = s.redo_steps.pop() ?? return false
+    let steps = s.take_last(.Forward) ?? return false
     let ends = s.used_ends()
-    let ways = s.put_back(s.unfolded_steps(steps))
+    let ways = s.put_back(steps)
     s.tell_step(ways)
     s.undo_steps.push(ways)
+    s.fold_steps()
     s.count_change()
     s.catch_up_with(false, ends)
-    s.fold_last(.Back)
     true
 }
 
@@ -332,7 +333,8 @@ fn Session.put_one_back(mut s: Session, move step: Restore) -> Restore {
             .Structure { layout: Apart.of(old) }
         }
         .Folded { layout } => {
-            let whole = s.unfolded(layout_of(s.book), layout.view())
+            // Never the case, because `take_last` has them whole already.
+            let whole = s.unfolded(layout.view(), layout_of(s.book))
             s.put_one_back(.Structure { layout: Apart.of(whole) })
         }
         .MoveSheet { from, to } => {
@@ -380,7 +382,7 @@ fn Session.changes_something(s: Session, step: Restore) -> bool {
         .Names { names } => names != s.book.names
         .Tables { tables } => tables != s.book.tables
         .Structure { layout } => !s.is_same_layout(layout.view())
-        // Only changes that made a difference are kept, and only those are folded.
+        // Only what made a difference is kept, and only that is folded.
         .Folded { .. } => true
         .MoveSheet { .. } | .TakeSheet { .. } | .GiveSheet { .. } => step.moves_sheets()
         .Proposals { kept, .. } => kept != s.proposals

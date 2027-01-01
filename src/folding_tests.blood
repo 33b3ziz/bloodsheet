@@ -1,0 +1,387 @@
+/// Taking back changes that move rows and columns, with layouts that are folded in the meantime.
+namespace bloodsheet
+
+priv fn shift_at(sheet: u32, is_row: bool, is_insert: bool, at: u32, count: u32) -> bloodsheet.edit.Edit { .ShiftCells { sheet, shift: bloodsheet.model.Shift { is_row, is_insert, at, count } } }
+
+fn range_at(text: str) -> bloodsheet.model.CellRange fails { bloodsheet.model.BadAddress } { bloodsheet.model.CellRange.parse(text)? }
+
+/// Two sheets with something of everything that follows cells when rows and columns come and go.
+fn busy_session() -> bloodsheet.edit.Session fails { zip.Error, bloodsheet.read.BadWorkbook, bloodsheet.edit.BadEdit, bloodsheet.model.BadAddress } { busy_session_with("</sheetData>")? }
+
+/// The same, with `rows` in the file that it starts from.
+fn busy_session_with(rows: str) -> bloodsheet.edit.Session fails { zip.Error, bloodsheet.read.BadWorkbook, bloodsheet.edit.BadEdit, bloodsheet.model.BadAddress } {
+    let session = session_of(file_of(SHEET.replace("</sheetData>", rows))?)?
+    session.enter(0, [entry(2, 0, "Name"), entry(3, 0, "a"), entry(4, 0, "b"), entry(2, 1, "Price"), entry(3, 1, "3"), entry(4, 1, "=B4*A$$1")], .Respected)?
+    session.enter(0, [entry(6, 1, "=SUM(B4:B5)+SUM(Sales[Price])"), entry(7, 1, "=SEQUENCE(3)"), entry(7, 2, "=SUM(B:B)+ROW()"), entry(7, 3, "=OFFSET(B8,1,0)"), entry(11, 3, "=WEBSERVICE(B8)&\"x\""), entry(11, 0, "=A12+1")], .Respected)?
+    session.apply([.AddSheet { index: 1, name: "More" }])?
+    session.enter(1, [entry(0, 0, "=Data!B8+Limit"), entry(5, 5, "=SUM(Data!A1:C9)"), entry(12, 6, "=Data!A5&A1")], .Respected)?
+    let table = bloodsheet.edit.NewTable { range: range_at("A3:B5")?, name: "Sales", style: .None, has_header: true, has_totals: false }
+    let rule = bloodsheet.edit.NewRule { range: range_at("A1:C9")?, kind: "expression", operator: .None, formulas: ["=A1>$$B$$8"], look: bloodsheet.edit.RuleLook { fill: .Some(0xff0000) } }
+    let link = bloodsheet.model.Hyperlink { range: range_at("C2:D3")?, target: .Some("https://example.com/"), location: .None, tooltip: .None, display: .None }
+    session.apply([
+        .AddTable { sheet: 0, table }
+        .AddRule { sheet: 0, rule }
+        .SetLink { sheet: 0, link }
+        .Merge { sheet: 0, range: range_at("E5:F8")? }
+        .SetFilter { sheet: 1, range: .Some(range_at("F6:G9")?) }
+        .SetName { name: "Limit", formula: "Data!$$B$$8", sheet: .None, is_hidden: .None }
+        .ChangeLook { sheet: 0, range: range_at("C4:E8")?, patch: bloodsheet.edit.LookPatch { fill: .Some(0x00ff00) } }
+        .SetRowHeight { sheet: 0, row: 4, height: .Some(40.0) }
+        .HideRow { sheet: 0, row: 8, is_hidden: true }
+        .SetColumnWidth { sheet: 0, col: 2, width: .Some(20.0) }
+        .HideColumn { sheet: 0, col: 3, is_hidden: true }
+    ])?
+    // It is too small for anything to be folded otherwise.
+    session.most_whole_cells = 0
+    session
+}
+
+/// Changes that take every kind of thing apart, each of them one step.
+fn shifts_of_all_kinds() -> Vec<Vec<bloodsheet.edit.Edit>> {
+    [
+        // The first ones leave nothing of a link, a filter and the last row of a table.
+        [shift_at(0, false, false, 2, 2)]
+        [shift_at(1, true, false, 5, 4)]
+        [shift_at(0, true, false, 4, 1)]
+        [shift_at(0, true, true, 4, 1)]
+        [shift_at(0, true, false, 7, 2)]
+        [shift_at(0, false, true, 2, 2)]
+        [shift_at(0, false, false, 3, 1)]
+        [shift_at(0, true, true, 0, 3), shift_at(0, true, false, 7, 1), shift_at(1, true, false, 0, 1)]
+        [.SetColumnWidth { sheet: 0, col: 1, width: .Some(30.0) }, shift_at(0, false, false, 2, 3), .SetRowHeight { sheet: 0, row: 2, height: .Some(9.0) }]
+        [shift_at(1, false, true, 0, 1)]
+        [.RenameSheet { sheet: 0, name: "It's" }, shift_at(0, true, true, 2, 1)]
+        [shift_at(0, true, false, 0, 4)]
+    ]
+}
+
+fn whole_steps(session: bloodsheet.edit.Session) -> u64 {
+    let count: u64 = 0
+    for steps in session.undo_steps { for step in steps { if step is .Structure { .. } { count += 1 } } }
+    count
+}
+
+test "rows and columns that come and go leave no trace once they are taken back" {
+    let session = busy_session()?
+    let files: Vec<Vec<u8>> = [session.save()?]
+    let changes = shifts_of_all_kinds()
+    let start = session.undo_depth()
+    for i in 0..changes.len() {
+        session.apply(changes[i])?
+        // Something typed in between has to be told apart from what moved.
+        session.enter(0, [entry(i.to_u32(), 9, "=A1+$i")], .Respected)?
+        assert session.undo_depth() == start + 2 * i + 2
+        files.push(session.save()?)
+    }
+    // All are folded but the last one and what gave a sheet another name.
+    assert whole_steps(session) == 2
+    for _ in 0..2 {
+        for i in 1..files.len() {
+            assert session.undo() && session.undo()
+            assert session.save()? == files[files.len() - 1 - i]
+        }
+        for i in 1..files.len() {
+            assert session.redo() && session.redo()
+            assert session.save()? == files[i]
+        }
+    }
+}
+
+/// Formulas whose values come from elsewhere, a row with a look of its own, and two cells that
+/// share a formula that other engines would spell in another way.
+const SAVED_VALUES: str = "<row r=\"2\" s=\"0\" customFormat=\"1\"><c r=\"A2\"><f>WEBSERVICE(B1)</f><v>7</v></c><c r=\"B2\"><f ca=\"1\">B1+A2</f><v>17</v></c><c r=\"D2\"><v>1</v></c></row><row r=\"3\"><c r=\"A3\"><f ca=\"1\">IF(COUNT(D2:D3)&gt;1,WEBSERVICE(1),3)</f><v>8</v></c><c r=\"D3\"><v>1</v></c></row><row r=\"4\"><c r=\"A4\" t=\"str\"><f t=\"shared\" ref=\"A4:B4\" si=\"0\">CONCAT(A1,1)</f><v>51</v></c><c r=\"B4\" t=\"str\"><f t=\"shared\" si=\"0\"/><v>101</v></c></row></sheetData>"
+
+test "what only the file knows is back after its rows were gone" {
+    let file = file_of(SHEET.replace("</sheetData>", SAVED_VALUES))?
+    let session = session_of(file.clone())?
+    session.most_whole_cells = 0
+    let peer = session_of(file)?
+    let saved = session.save()?
+    for at in [1u32, 0] {
+        session.apply([shift_at(0, true, false, at, 1)])?
+        session.calculate()
+        session.apply([shift_at(0, false, true, 0, 1)])?
+    }
+    for _ in 0..4 { assert session.undo() }
+    assert session.save()? == saved
+    assert number_at(session.book, 1, 0) == 7.0
+    assert number_at(session.book, 2, 0) == 8.0
+    session.enter(0, [entry(3, 0, "x")], .Respected)?
+    peer.enter(0, [entry(3, 0, "x")], .Respected)?
+    assert session.save()? == peer.save()?
+}
+
+test "formulas that change never take the place of one from the file" {
+    let session = session_of(file_of(SHEET.replace("</sheetData>", SAVED_VALUES))?)?
+    session.most_whole_cells = 0
+    let from_file = session.book.formulas.len()
+    session.enter(0, [entry(row, 5, "=CONCAT(A1,$row)") for row in 0..9u32], .Respected)?
+    for _ in 0..3 {
+        session.apply([shift_at(0, true, true, 0, 1)])?
+        for row in session.book.sheets[0].rows { for cell in row.cells { if cell.formula is .Some(id) { assert id.to_u64() >= from_file } } }
+    }
+}
+
+test "what formulas with unknown functions came to is known again" {
+    let session = small_session()?
+    session.enter(0, [entry(2, 1, "=COUNTA(A1:A9,FOOBAR(1))")], .Respected)?
+    let peer = small_session()?
+    peer.enter(0, [entry(2, 1, "=COUNTA(A1:A9,FOOBAR(1))")], .Respected)?
+    session.most_whole_cells = 0
+    for _ in 0..3 { session.apply([shift_at(0, true, true, 1, 1)])? }
+    session.calculate()
+    for _ in 0..3 { assert session.undo() }
+    session.enter(0, [entry(4, 0, "one more")], .Respected)?
+    peer.enter(0, [entry(4, 0, "one more")], .Respected)?
+    assert number_at(session.book, 2, 1) == number_at(peer.book, 2, 1)
+    assert session.report.kept == peer.report.kept
+}
+
+test "layouts are folded around removed sheets, other looks and arrays that have another size then" {
+    let session = busy_session()?
+    session.enter(0, [entry(0, 7, "=SEQUENCE(ROWS(A3:A9))")], .Respected)?
+    session.apply([shift_at(0, true, true, 8, 1)])?
+    session.apply([.ChangeLook { sheet: 0, range: range_at("A1:C9")?, patch: bloodsheet.edit.LookPatch { fill: .Some(0x0000ff) } }])?
+    session.apply([shift_at(0, true, true, 1, 1)])?
+    assert whole_steps(session) == 1
+    session.apply([.RemoveSheet { index: 1 }])?
+    session.apply([shift_at(0, true, true, 1, 1)])?
+    assert whole_steps(session) == 2
+}
+
+test "a new sheet that can't be taken back is gone with what was done before it" {
+    let session = busy_session()?
+    let start = session.save()?
+    session.apply([shift_at(0, true, true, 1, 1)])?
+    session.change_for_good(.AddSheet { index: 2, name: "Last" })?
+    for _ in 0..2 { session.apply([shift_at(0, true, true, 1, 1)])? }
+    for _ in 0..3 { assert session.undo() }
+    assert session.save()? == start
+}
+
+test "a suggestion still knows its cell after many changes" {
+    let session = busy_session()?
+    let wanted = bloodsheet.edit.Suggestion { sheet: 0, at: bloodsheet.model.CellRef { row: 4, col: 1 }, text: "1" }
+    let proposal = session.propose("someone", .None, [wanted])?
+    for _ in 0..8 { session.apply([shift_at(0, true, true, 0, 1)])? }
+    for _ in 0..8 {
+        assert session.undo()
+        assert !session.is_stale(session.proposals[0].edits[0])
+    }
+    assert session.accept(proposal.id, false)?.len() == 1
+}
+
+test "formulas on a sheet that is gone for now stay what they were" {
+    let session = busy_session()?
+    for at in 0..4u32 { session.apply([shift_at(0, true, true, at, 1)])? }
+    session.apply([.AddSheet { index: 2, name: "Last" }])?
+    session.enter_for_good(2, entry(0, 0, "=12+3"))?
+    for _ in 0..5 { assert session.undo() }
+    for _ in 0..5 { assert session.redo() }
+    let .Some(cell) = session.book.sheets[2].cell(0, 0) else { fail std.NotFound {} }
+    let .Some(id) = cell.formula else { fail std.NotFound {} }
+    assert session.book.formulas[id.to_u64()] == "12+3"
+}
+
+test "formulas that other changes know stay what they were" {
+    let session = busy_session()?
+    let start = session.save()?
+    session.enter(0, [entry(6, 1, "=B4+B5+1")], .Respected)?
+    let typed = session.save()?
+    for at in 0..6u32 { session.apply([shift_at(0, true, true, at, 1)])? }
+    session.enter(0, [entry(12, 1, "=B10+2")], .Respected)?
+    for at in 0..6u32 { session.apply([shift_at(0, false, true, at, 1)])? }
+    for _ in 0..13 { assert session.undo() }
+    assert session.save()? == typed
+    assert session.undo()
+    assert session.save()? == start
+}
+
+test "a day of new rows takes no more formulas than its first hour" {
+    let session = small_session()?
+    session.most_whole_cells = 0
+    session.enter(0, [entry(row, 1, "=A$row+B1") for row in 1..30u32], .Respected)?
+    let formulas: u64 = 0
+    for hour in 0..3u32 {
+        for _ in 0..10 { session.apply([shift_at(0, true, true, 0, 1)])? }
+        for _ in 0..9 { assert session.undo() }
+        for _ in 0..9 { assert session.redo() }
+        if hour == 0 { formulas = session.book.formulas.len() }
+    }
+    assert session.book.formulas.len() == formulas
+}
+
+test "a layout that wouldn't come back exactly stays whole" {
+    let session = busy_session()?
+    let own = bloodsheet.edit.layout_of(session.book)
+    session.apply([shift_at(0, true, true, 4, 1)])?
+    let next = bloodsheet.edit.layout_of(session.book)
+    assert session.folded(own, next.clone()) is .Some(_)
+    // Rows without cells are left out on the way back.
+    own.sheets[0].rows[0].cells.clear()
+    assert session.folded(own, next) is .None
+}
+
+test "a layout is never told from one that isn't the next" {
+    let session = small_session()?
+    session.most_whole_cells = 0
+    for _ in 0..3 { session.apply([shift_at(0, true, true, 0, 1)])? }
+    assert bloodsheet.edit.whole_after(session.undo_steps, 1, 0) is .Some(_)
+    assert bloodsheet.edit.whole_after(session.undo_steps, 0, 0) is .None
+}
+
+test "nothing stays known about formulas that are freed" {
+    let session = small_session()?
+    session.enter(0, [entry(2, 1, "=COUNTA(A1:A9,FOOBAR(1))")], .Respected)?
+    let last = session.book.formulas.len() - 1
+    assert session.undo() && session.engine.has_answer(last.to_u32())
+    let .Some(own) = session.book.sheets[0].cell(0, 1) else { fail std.NotFound {} }
+    assert own.formula == .Some(0)
+    session.book.formulas[0] = "A1*3"
+    session.engine.note_followed(0, last.to_u32())
+    session.engine.keep_formulas([id < last for id in 0..last + 1])
+    assert !session.engine.has_answer(last.to_u32())
+    session.book.formulas.truncate(last)
+    session.enter(0, [entry(0, 0, "6")], .Respected)?
+    assert number_at(session.book, 0, 1) == 18.0
+}
+
+/// An array formula that fills one more column than is used each time it is worked out.
+const GROWING_ARRAY: str = "<row r=\"2\"><c r=\"B2\"><f t=\"array\" ref=\"B2\">1:1</f><v>5</v></c></row></sheetData>"
+
+test "an array formula that grows by itself doesn't get in its own way" {
+    let session = session_of(file_of(SHEET.replace("</sheetData>", GROWING_ARRAY))?)?
+    session.most_whole_cells = 0
+    for width in [8.0f64, 7.0, 6.0] { session.apply([.SetColumnWidth { sheet: 0, col: 5, width: .Some(width) }])? }
+    for _ in 0..2 { session.apply([shift_at(0, false, false, 3, 1)])? }
+    for width in [8.0f64, 7.0, 6.0] { session.apply([.SetColumnWidth { sheet: 0, col: 5, width: .Some(width) }])? }
+    for _ in 0..5 { assert session.undo() }
+    let .Some(range) = session.book.sheets[0].arrays.get_cloned((1, 1)) else { fail std.NotFound {} }
+    assert range.area() > 1
+    for own in session.book.sheets[0].rows[1].cells { assert own.col <= range.end.col || own.is_blank() }
+}
+
+/// Numbers that look random and are the same each time.
+@derive(Copy)
+struct Dice { state: u64 }
+
+fn Dice.roll(mut dice: Dice, sides: u64) -> u64 {
+    dice.state = (dice.state * 48_271) % 2_147_483_647
+    dice.state % sides
+}
+
+fn Dice.index(mut dice: Dice, sides: u64) -> u32 { dice.roll(sides).to_u32() }
+
+/// What people type, and formulas that are hard to bring back: with functions nobody knows, about
+/// themselves, and about what others fill.
+const TYPED: [str; 20] = ["3", "x", "", "=A1+1", "=B4*A$$1", "=SUM(B4:B5)", "=SUM(B:B)+ROW()", "=Data!B2&A3", "=SUM(Data!A1:C9)", "=SEQUENCE(3)", "=SEQUENCE(A1)", "=SEQUENCE(1,A2)", "=FOOBAR(1)", "=COUNTA(A1:A9,FOOBAR(1))", "=WEBSERVICE(A1)", "=A5+A6", "=A4+A7", "=OFFSET(A1,2,1)", "=IF(A1>3,WEBSERVICE(1),B2)", "=Limit+SUM(Sales[Price])"]
+
+/// How many of the first rows and columns get random changes.
+const AREA: u64 = 12
+
+fn Dice.range(mut dice: Dice) -> bloodsheet.model.CellRange {
+    let start = bloodsheet.model.CellRef { row: dice.index(AREA), col: dice.index(AREA) }
+    bloodsheet.model.CellRange { start, end: bloodsheet.model.CellRef { row: start.row + dice.index(4), col: start.col + dice.index(3) } }
+}
+
+fn Dice.entry(mut dice: Dice) -> bloodsheet.edit.Entry { entry(dice.index(AREA), dice.index(AREA), TYPED[dice.roll(TYPED.len())]) }
+
+fn Dice.suggestion(mut dice: Dice) -> bloodsheet.edit.Suggestion { bloodsheet.edit.Suggestion { sheet: dice.index(2), at: bloodsheet.model.CellRef { row: dice.index(AREA), col: dice.index(AREA) }, text: "1" } }
+
+fn Dice.edit(mut dice: Dice) -> bloodsheet.edit.Edit {
+    let sheet = dice.index(2)
+    let index = dice.index(AREA)
+    match dice.roll(28) {
+        0 => .Merge { sheet, range: dice.range() }
+        1 => .SetRowHeight { sheet, row: index, height: .Some(30.0) }
+        2 => .HideColumn { sheet, col: index, is_hidden: true }
+        3 => .SetLink { sheet, link: bloodsheet.model.Hyperlink { range: dice.range(), target: .None, location: .Some("Data!B3"), tooltip: .None, display: .None } }
+        4 => .AddRule { sheet, rule: bloodsheet.edit.NewRule { range: dice.range(), kind: "expression", operator: .None, formulas: ["=A1>$$B$$8"], look: bloodsheet.edit.RuleLook { fill: .Some(0xff0000) } } }
+        5 => .SetFilter { sheet: 1, range: .Some(dice.range()) }
+        6 => .SetName { name: "Limit", formula: "Data!$$B$$8", sheet: .None, is_hidden: .None }
+        7 => .ChangeLook { sheet, range: dice.range(), patch: bloodsheet.edit.LookPatch { fill: .Some(0x00ff00) } }
+        8 => .RenameSheet { sheet: 1, name: "More $index" }
+        9 => .MoveSheet { from: 1, to: dice.index(2) }
+        10 => .AddSheet { index: 2, name: "New $index" }
+        11 => .RemoveSheet { index: 2 }
+        _ => shift_at(sheet, dice.roll(3) > 0, dice.roll(2) > 0, index, 1 + dice.index(3))
+    }
+}
+
+/// Does what the dice say, and tells whether that was possible.
+fn bloodsheet.edit.Session.go_on(mut s: bloodsheet.edit.Session, mut dice: Dice) -> bool {
+    try {
+        match dice.roll(15) {
+            0 | 1 | 2 => s.enter(dice.index(2), [dice.entry()], .Respected)?
+            3 => s.apply([dice.edit(), dice.edit()])?
+            4 => s.change_for_good(dice.edit())?
+            5 => s.calculate()
+            6 | 7 => { for _ in 0..1 + dice.roll(6) { let _ = s.undo() } }
+            8 => { for _ in 0..1 + dice.roll(6) { let _ = s.redo() } }
+            9 => s.enter_for_good(dice.index(3), dice.entry())?
+            10 => { let _ = s.propose("someone", .None, [dice.suggestion()])? }
+            11 => { if s.proposals.len() > 0 { let _ = s.accept(s.proposals[0].id.clone(), false)? } }
+            _ => s.apply([dice.edit()])?
+        }
+        true
+    } catch {
+        bloodsheet.edit.BadEdit { .. } => false
+        bloodsheet.edit.StaleProposal { .. } => false
+    }
+}
+
+/// Makes a change that can't be taken back by itself.
+fn bloodsheet.edit.Session.change_for_good(mut s: bloodsheet.edit.Session, edit: bloodsheet.edit.Edit) fails { bloodsheet.edit.BadEdit } {
+    let batch = s.start_batch()
+    let has_change = try { s.changes_structure(mut batch, edit)? } catch { bloodsheet.edit.BadEdit { .. } => false }
+    if has_change { s.keep_batch(batch, .Lasting, [], true)? } else { s.drop_batch(batch) }
+}
+
+fn bloodsheet.edit.Session.enter_for_good(mut s: bloodsheet.edit.Session, sheet: u32, typed: bloodsheet.edit.Entry) fails { bloodsheet.edit.BadEdit } {
+    s.check_worksheet(sheet)?
+    let batch = s.start_batch()
+    try { s.enter_one(sheet, typed, bloodsheet.format.Locale {}, mut batch.steps)? } catch { bloodsheet.edit.BadEdit { reason } => {
+        s.drop_batch(batch)
+        fail bloodsheet.edit.BadEdit { reason }
+    } }
+    s.keep_batch(batch, .Lasting, [], false)?
+}
+
+fn stale_edits(session: bloodsheet.edit.Session) -> Vec<bool> { [session.is_stale(proposal.edits[0]) for proposal in session.proposals] }
+
+fn are_alike(a: bloodsheet.edit.Session, b: bloodsheet.edit.Session) -> bool fails { bloodsheet.read.BadWorkbook, bloodsheet.write.CantSave } { a.save()? == b.save()? && a.undo_depth() == b.undo_depth() && a.redo_depth() == b.redo_depth() && a.report.kept == b.report.kept && a.report.circles == b.report.circles && a.report.changed == b.report.changed && stale_edits(a) == stale_edits(b) && a.book.active_sheet == b.book.active_sheet }
+
+test "layouts that were folded come back as those that stayed whole" {
+    let files: Vec<str> = ["</sheetData>", SAVED_VALUES, GROWING_ARRAY]
+    for seed in 1..13u64 {
+        let folding = busy_session_with(files[seed % 3])?
+        let whole = busy_session_with(files[seed % 3])?
+        whole.most_whole_cells = std.u64.MAX
+        let dice = Dice { state: seed }
+        for _ in 0..150 {
+            let same_dice = Dice { state: dice.state }
+            assert folding.go_on(mut dice) == whole.go_on(mut same_dice)
+            assert are_alike(folding, whole)?
+        }
+        while folding.undo() { assert whole.undo() && are_alike(folding, whole)? }
+        while folding.redo() { assert whole.redo() && are_alike(folding, whole)? }
+    }
+}
+
+/// Addresses of all kinds, some of which only look like one.
+const ADDRESSES: [str; 16] = ["A3", "$$C$$4", "c$$5", "B3:D9", "D9:B3", "$$B$$4:C4", "A3:A4", "B:D", "3:4", "XFD1048576", "XFE3", "A0", "12.5", "1E5", "TRUE", "Sales"]
+
+test "references without a sheet follow like those that name theirs" {
+    let sheets: Vec<str> = [name.clone() for name in THREE_SHEETS]
+    for is_row in [true, false] {
+        for is_insert in [true, false] {
+            let change: bloodsheet.model.Move = .Shifted { sheet: "Data", origin: .Some(0), shift: bloodsheet.model.Shift { is_row, is_insert, at: 2, count: 2 } }
+            for address in ADDRESSES {
+                let named = followed_on_data("Data!$address", change)
+                let expected = if named == "#REF!" { named } else { named.replace("Data!", "") }
+                assert followed_on_data(address, change) == expected
+                assert bloodsheet.formula.followed(address, change, .Some("Last"), sheets) is .None
+            }
+        }
+    }
+}

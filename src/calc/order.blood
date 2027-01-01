@@ -34,7 +34,7 @@ fn Calc.prepare(mut c: Calc) {
     }
     for sheet in c.book.sheets { let _ = c.script.sheets.put(sheet.name.lower(), true) }
     for name in c.book.names { let _ = c.script.names.put(name.name.lower(), true) }
-    c.cells = std.Vec.filled(c.book.formulas.len(), FormulaCell {})
+    for _ in 0..c.book.formulas.len() { c.cells.push(FormulaCell {}) }
     for sheet in 0..c.book.sheets.len() {
         let _ = c.sheets.put(c.book.sheets[sheet].name.lower(), sheet.to_u32())
         c.columns.push([])

@@ -2,6 +2,7 @@
 namespace bloodsheet.edit
 
 /// Where the cells of a layout are in the one it takes the place of.
+@derive(bind.Pack)
 struct Trace {
     /// The change between the two, or none if everything is where it was.
     record: Option<bloodsheet.model.MoveRecord> = .None
@@ -22,7 +23,7 @@ fn Trace.origin(trace: Trace, sheet: u32, at: bloodsheet.model.CellRef) -> Optio
     match record.change {
         .Shifted { sheet: name, shift, .. } => {
             if sheet.to_u64() >= record.sheets.len() || record.sheets[sheet.to_u64()] != name { return .Some((sheet, at)) }
-            let own = if trace.is_undone { shift } else { shift.opposite() }
+            let own = if trace.is_undone { shift } else { bloodsheet.model.Shift { is_insert: !shift.is_insert, ..shift } }
             .Some((sheet, own.cell(at)?))
         }
         .Removed { sheet: name, .. } => {
@@ -50,7 +51,8 @@ fn Session.carry_values(mut s: Session, old: Layout) {
                 let (sheet, at) = trace.origin(i.to_u32(), bloodsheet.model.CellRef { row: s.book.sheets[i].rows[j].row, col: cell.col }) ?? continue
                 if sheet.to_u64() >= old.sheets.len() { continue }
                 let was = old.sheets[sheet.to_u64()].cell(at.row, at.col) ?? continue
-                if was.formula == cell.formula { s.book.sheets[i].rows[j].cells[k].value = was.value }
+                // A layout that was folded names other places for formulas that are the same.
+                if was.formula == cell.formula || s.has_same_formula(was, cell) { s.book.sheets[i].rows[j].cells[k].value = was.value }
             }
         }
     }

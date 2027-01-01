@@ -58,6 +58,7 @@ fn Session.keep_steps(mut s: Session, move steps: Vec<Restore>) {
     if s.is_shared() { s.undo_steps.clear() }
     s.undo_steps.push(steps)
     s.redo_steps.clear()
+    s.fold_steps()
 }
 
 /// Has the shared document follow the change that `steps` lead back from.

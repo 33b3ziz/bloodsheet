@@ -69,14 +69,21 @@ test "another copy of the same file can take over what a workbook came to" {
 
 const INSERT_ROW: str = "{'ops':[{'type':'insertRows','sheet':0,'at':2,'count':1}]}"
 
+/// The byte that tells how to read a copy, and what it is in copies that earlier releases can read.
+const VERSION_AT: u64 = 8
+const KNOWN_TO_ALL: u8 = 8
+
 test "a copy made after many new rows can take them all back, and is hardly larger" {
     let document = chart_document()?
+    document.session.most_whole_cells = 0
     let start = everything_about(mut document)?
     let _ = proposal_answer(mut document, "applyOpsJson", "{'ops':[{'type':'renameSheet','sheet':0,'name':'Other'}]}")?
     for _ in 0..3 { let _ = proposal_answer(mut document, "applyOpsJson", INSERT_ROW)? }
     let size = document.checkpoint(PLACE, .Kept).len()
     for _ in 0..20 { let _ = proposal_answer(mut document, "applyOpsJson", INSERT_ROW)? }
     let copy = document.checkpoint(PLACE, .Kept)
+    assert copy[VERSION_AT] != KNOWN_TO_ALL
+    assert document.checkpoint(PLACE, .Dropped)[VERSION_AT] == KNOWN_TO_ALL
     assert copy.len() - size < size / 4
     let restored = bloodsheet.api.Document.restore(copy.view_of(), PLACE)?
     for _ in 0..24 {
@@ -84,4 +91,10 @@ test "a copy made after many new rows can take them all back, and is hardly larg
         assert everything_about(mut restored)? == everything_about(mut document)?
     }
     assert answer(mut restored, "[\"saveBytes\"]")? == start[start.len() - 1]
+}
+
+test "earlier releases can read a copy in which nothing had to be folded" {
+    let document = chart_document()?
+    for _ in 0..20 { let _ = proposal_answer(mut document, "applyOpsJson", INSERT_ROW)? }
+    assert document.checkpoint(PLACE, .Kept)[VERSION_AT] == KNOWN_TO_ALL
 }
