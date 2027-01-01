@@ -165,12 +165,15 @@ fn Memory.pick_key(m: Memory, picking: Picking, trail: Trail) -> (u64, u64, u64)
     (start, values, PICKS_PER_TRAIL - 1)
 }
 
+/// Counts what going over all ranges takes. It has to be the same whether anything is kept or not.
+fn Calc.must_spend_picking(mut c: Calc, picking: Picking) fails { Wrong } { for area in picking.areas { c.must_spend_part(area.count(), 1)? } }
+
 /// What the cells come to where all conditions hold, if many have to be looked at to find out. It
 /// goes on from where the last formula stopped that asked for the same.
 fn Calc.kept_pick(mut c: Calc, picking: Picking, route: Option<Route>) -> Option<Kept> fails { Wrong } {
     let .Some(.Trail { trail }) = route else { return .None }
     if trail.count <= FEW_CANDIDATES || !c.may_remember(picking.values) { return .None }
-    for area in picking.areas { c.must_spend_part(area.count(), 1)? }
+    c.must_spend_picking(picking)?
     let key = c.memory.pick_key(picking, trail)
     let kept = Kept {}
     if c.memory.picks.get_view(key) is .Some(pick) && picking.goes_on_from(pick.picking) { kept = pick.kept }

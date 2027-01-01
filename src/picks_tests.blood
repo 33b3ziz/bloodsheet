@@ -10,8 +10,8 @@ fn Chances.below(mut chances: Chances, limit: u64) -> u64 {
     chances.state / 65_536 % limit
 }
 
-const SEEDS: u64 = 6
-const STEPS: u64 = 700
+const PICKING_SEEDS: u64 = 6
+const PICKING_STEPS: u64 = 700
 const PICKED_ROWS: u32 = 420
 /// A to C hold what conditions are about, D and E what gets added up. Only E has errors.
 const SUMS: u32 = 3
@@ -73,12 +73,12 @@ fn Chances.picking(mut chances: Chances, c: bloodsheet.calc.Calc, last: u32) -> 
     bloodsheet.calc.Picking { areas, criteria, values, unread: 0 }
 }
 
-const KINDS: [bloodsheet.calc.Total; 4] = [.Sum, .Average, .Least, .Most]
+const PICKED_KINDS: [bloodsheet.calc.Total; 4] = [.Sum, .Average, .Least, .Most]
 
 /// Everything `picking` comes to, and how much a formula is charged for each.
 fn told(mut c: bloodsheet.calc.Calc, picking: bloodsheet.calc.Picking, is_quick: bool) -> Vec<str> {
     let all: Vec<str> = []
-    for kind in KINDS {
+    for kind in PICKED_KINDS {
         c.reads_left = bloodsheet.calc.MOST_READS
         let value = try { if is_quick { c.picked_total(picking, kind)? } else { bloodsheet.calc.reduced(kind, c.picked_numbers(picking, .None)?) } } catch { bloodsheet.calc.Wrong { kind: error } => .Error { kind: error } }
         all.push("${bits_of(value)} for ${bloodsheet.calc.MOST_READS - c.reads_left}")
@@ -91,12 +91,12 @@ fn told(mut c: bloodsheet.calc.Calc, picking: bloodsheet.calc.Picking, is_quick:
 
 /// As if so many more formulas ask for each range, which makes indexes worth it soon.
 const MANY_ASKERS: u64 = 1_000
-const ASKING_COLUMN: u32 = 9
+const PICKING_COLUMN: u32 = 9
 
 /// A calculation in the middle of a formula that asks, with all others done.
 fn asking(move book: bloodsheet.model.Workbook) -> bloodsheet.calc.Calc {
     let current = book.formulas.len().to_u32()
-    put_formula(mut book, 0, ASKING_COLUMN, "=1")
+    put_formula(mut book, 0, PICKING_COLUMN, "=1")
     let c = bloodsheet.calc.Calc { book, current }
     c.prepare()
     c.note_fills()
@@ -114,11 +114,11 @@ fn has_joint(c: bloodsheet.calc.Calc) -> bool {
 }
 
 test "random conditions come to the same with what is kept, whatever changes in between" {
-    for seed in 1..=SEEDS {
+    for seed in 1..=PICKING_SEEDS {
         let chances = Chances { state: seed }
         let c = asking(chances.book())
         let (joints, picks): (u64, u64) = (0, 0)
-        for step in 0..STEPS {
+        for step in 0..PICKING_STEPS {
             if chances.below(STEPS_PER_CHANGE) == 0 {
                 let row = chances.below(PICKED_ROWS.to_u64()).to_u32()
                 let col = chances.below(PICKED_COLS.to_u64()).to_u32()
@@ -135,7 +135,7 @@ test "random conditions come to the same with what is kept, whatever changes in 
             if c.memory.picks.len() > 0 { picks += 1 }
         }
         // It proves nothing unless much of it came from there.
-        assert joints > STEPS / 4 && picks > STEPS / 2
+        assert joints > PICKING_STEPS / 4 && picks > PICKING_STEPS / 2
     }
 }
 

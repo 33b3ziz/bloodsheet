@@ -360,7 +360,7 @@ fn Criterion.hash(criterion: Criterion) -> Option<u64> {
 fn Calc.indexed_places(mut c: Calc, picking: Picking, route: Option<Route>) -> Option<Vec<u64>> fails { Wrong } {
     let places: Vec<u64> = []
     for place in c.places_along(route ?? return .None)? { if c.meets_all(picking, place) { places.push(place) } }
-    for own in picking.areas { c.must_spend_part(own.count(), 1)? }
+    c.must_spend_picking(picking)?
     .Some(places)
 }
 
