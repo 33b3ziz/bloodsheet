@@ -111,7 +111,14 @@ fn mixed_sheet() -> bloodsheet.model.Workbook fails { bloodsheet.model.BadAddres
         if row % 7 == 2 { cells.push(("G$row", "1E+308")) }
         if row % 4 != 0 { cells.push(("F$row", "${row}.7")) }
     }
-    sheet_of(cells)?
+    with_table(sheet_of(cells)?, 199)
+}
+
+/// `book` with a table called Sales in A, B and C.
+fn with_table(move book: bloodsheet.model.Workbook, rows: u32) -> bloodsheet.model.Workbook {
+    let range = bloodsheet.model.CellRange { start: bloodsheet.model.CellRef { row: 0, col: 0 }, end: bloodsheet.model.CellRef { row: rows - 1, col: 2 } }
+    book.tables.push(bloodsheet.model.Table { name: "Sales", sheet: 0, range, header_rows: 0, total_rows: 0, columns: ["Key", "Amount", "Kind"] })
+    book
 }
 
 /// What the last of some cells with `formula` comes to, to the last digit.
@@ -136,7 +143,7 @@ test "products come to the same by an index as by going over all cells" {
             // Too large to count with, where the key isn't
             "G1:G199*G1:G199*(A1:A199=KEY)", "G1:G199,G1:G199,--(A1:A199=KEY)", "(G1:G199+G1:G199)*(A1:A199=KEY)", "1E-308*(G1:G199*G1:G199)*(A1:A199=KEY)"
             // Sizes that don't go together, blocks and whole columns
-            "(A1:A199=KEY)*F1:F100", "--(A1:A199=KEY),F1:F100", "--(A1:A199=KEY),2", "--(A1:A199=KEY),2*3", "--(A1:A199=KEY),-2", "(A1:C80=KEY)*B1:D80", "(A:A=KEY)*F:F", "--(A:A=KEY),F:F", "(A1:A199=KEY)/C1:C199"
+            "(A1:A199=KEY)*F1:F100", "--(A1:A199=KEY),F1:F100", "--(A1:A199=KEY),2", "--(A1:A199=KEY),2*3", "--(A1:A199=KEY),-2", "(A1:C80=KEY)*B1:D80", "(A:A=KEY)*F:F", "(Sales[Key]=KEY)*Sales[Amount]*(Sales[Kind]=2)", "--(A:A=KEY),F:F", "(A1:A199=KEY)/C1:C199"
         ] {
             // The index is only made once a second formula asks for it.
             let own = "=SUMPRODUCT(${std.text.replace(formula, "KEY", key)})"
@@ -211,10 +218,11 @@ test "products hear of cells that an array formula fills later" {
 
 test "products with conditions don't read all cells for each formula" {
     // The long way would take more than one formula may read, and then more than all of them may.
-    let cells: Vec<(str, str)> = [("A7", "3"), ("B7", "5"), ("A390000", "3"), ("B390000", "6"), ("D1", "=SUMPRODUCT((A1:A400000=3)*B1:B400000)")]
+    let cells: Vec<(str, str)> = [("A7", "3"), ("B7", "5"), ("A390000", "3"), ("B390000", "6"), ("D1", "=SUMPRODUCT((A1:A400000=3)*B1:B400000)"), ("D2", "=SUMPRODUCT((Sales[Key]=3)*Sales[Amount])")]
     for row in 1..4200 { cells.push(("E$row", if row < 1200 { "=SUMPRODUCT((A$$1:A$$250000=3)*B$$1:B$$250000)" } else { "=SUMPRODUCT((A$$1:A$$250000=\"\")*1)" })) }
-    let book = sheet_of(cells)?
+    let book = with_table(sheet_of(cells)?, 400_000)
     assert result(book.clone(), "D1")? == "11"
+    assert result(book.clone(), "D2")? == "11"
     assert result(book.clone(), "E1199")? == "5"
     assert result(book, "E4199")? == "249999"
 }
