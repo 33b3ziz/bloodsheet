@@ -185,7 +185,7 @@ fn Network.keep_links(old: Network, mut w: Weaving, nodes: [u32]) {
 fn Calc.link_new(mut c: Calc, mut w: Weaving, mut areas: Vec<ReadArea>, network: Network, reader: u32) -> bool {
     let formula = network.formulas[reader.to_u64()]
     let reached = c.references(formula)
-    c.cells[formula.to_u64()].is_loose = reached.is_loose
+    c.note_reached(formula, reached)
     for area in reached.areas {
         areas.push(ReadArea { reader, area })
         let sources = c.formulas_in(area)

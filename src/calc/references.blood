@@ -5,6 +5,8 @@ struct Reached {
     areas: Vec<Area> = []
     /// Whether that isn't all, or the value can change by itself.
     is_loose: bool = false
+    /// Whether `areas` may not be all it sees, looks of cells included.
+    is_vague: bool = false
     /// Whether random numbers are drawn.
     is_random: bool = false
     names: Vec<(u64, u32)> = []
@@ -28,6 +30,13 @@ fn Calc.references(mut c: Calc, formula: u32) -> Reached {
     reached
 }
 
+/// Remembers what kind of references a formula has.
+fn Calc.note_reached(mut c: Calc, formula: u32, reached: Reached) {
+    c.cells[formula.to_u64()].is_loose = reached.is_loose
+    c.cells[formula.to_u64()].is_vague = reached.is_vague
+    if reached.is_vague { c.has_met_vague = true }
+}
+
 fn Calc.reach(mut c: Calc, mut reached: Reached, place: u32) {
     match c.node(place) {
         .Range { sheet, range, .. } => { if c.sheet_of(sheet) is .Some(id) { reached.add(area_of(id, range)) } }
@@ -42,14 +51,22 @@ fn Calc.reach(mut c: Calc, mut reached: Reached, place: u32) {
             c.reach(mut reached, start)
             c.reach(mut reached, end)
             // The ends alone miss the cells between them.
-            if c.widest_place(place) is .Some(widest) { reached.add(widest.1) } else { reached.is_loose = true }
+            if c.widest_place(place) is .Some(widest) { reached.add(widest.1) } else {
+                reached.is_loose = true
+                reached.is_vague = true
+            }
         }
         .Constant { items, .. } => { for i in 0..items.count { c.reach(mut reached, c.arg(items, i)) } }
         .Call { function, args, .. } => {
-            for i in 0..args.count { if !c.is_only_place(function, i, c.arg(args, i)) { c.reach(mut reached, c.arg(args, i)) } }
+            for i in 0..args.count {
+                let own = c.arg(args, i)
+                if !c.is_only_place(function, i, own) { c.reach(mut reached, own) } else if !c.is_plain_place(own) { reached.is_vague = true }
+            }
             let is_fixed_offset = function == .Offset && c.is_fixed_place(place)
             if is_fixed_offset && c.area_at(place) is .Some(area) { reached.add(area) }
             if (function == .Offset && !is_fixed_offset) || function.is_ever_new() { reached.is_loose = true }
+            let sight = function.sight()
+            if (sight == .Anywhere && !is_fixed_offset) || (sight == .Stretched && c.may_stretch(args)) { reached.is_vague = true }
             if function == .Rand || function == .Randbetween || function == .Randarray { reached.is_random = true }
         }
         .Number { .. } | .Text { .. } | .Bool { .. } | .Error { .. } | .Omitted => {}
@@ -83,7 +100,11 @@ fn Calc.widest_place(mut c: Calc, place: u32) -> Option<(Option<u32>, Area)> {
 
 fn Calc.reach_name(mut c: Calc, mut reached: Reached, sheet: Option<u32>, name: u32) {
     let .Some(from) = c.sheet_of(sheet) else { return }
-    let .Some(place) = c.named(from, name) else { return }
+    let .Some(place) = c.named(from, name) else {
+        // Functions can be handed to others by their names.
+        if c.script.function(handed_function(c.script.words[name.to_u64()])).sight() == .Anywhere { reached.is_vague = true }
+        return
+    }
     if reached.names.contains((place, from)) { return }
     reached.names.push((place, from))
     let formula = c.book.names[place].formula.clone()
@@ -95,10 +116,31 @@ fn Calc.reach_name(mut c: Calc, mut reached: Reached, sheet: Option<u32>, name: 
 }
 
 /// Whether a function can give something else each time without its arguments changing.
-fn Func.is_ever_new(function: Func) -> bool {
-    match function {
-        .Today | .Now | .Rand | .Randbetween | .Randarray | .Indirect => true
-        _ => false
+fn Func.is_ever_new(function: Func) -> bool { function.sight() == .Anew || function == .Indirect }
+
+/// Whether SUMIF or AVERAGEIF may take values from beyond the range it is given, to have as many as
+/// there are cells to test.
+fn Calc.may_stretch(mut c: Calc, args: Args) -> bool {
+    if args.count < 3 { return false }
+    let tested = c.written_area(c.arg(args, 0))
+    let values = c.written_area(c.arg(args, 2))
+    if tested is .Some(a) && values is .Some(b) { a.rows != b.rows || a.cols != b.cols } else { true }
+}
+
+/// Whether a reference is written out, be it as a name, so that no cell has a say in where it is.
+fn Calc.is_plain_place(mut c: Calc, place: u32) -> bool {
+    let .Name { sheet, name } = c.node(place) else { return true }
+    let named = c.named(c.sheet_of(sheet) ?? return true, name) ?? return true
+    let formula = c.book.names[named].formula.clone()
+    let root = c.script.read(std.text.strip_prefix(formula, "=") ?? formula) ?? return true
+    c.node(root) is .Range { .. } | .Table { .. }
+}
+
+/// The area of a plain reference.
+fn Calc.written_area(mut c: Calc, place: u32) -> Option<Area> {
+    match c.node(place) {
+        .Range { .. } | .Table { .. } => c.area_at(place)
+        _ => .None
     }
 }
 

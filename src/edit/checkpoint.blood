@@ -69,6 +69,8 @@ fn engine_for(book: bloodsheet.model.Workbook, has_run: bool, calculation: blood
     if has_run {
         let copy_of_book = book.clone()
         let _ = engine.calculate(mut copy_of_book, calculation)
+        // What `book` holds may be older than that.
+        engine.doubt()
     }
     engine.note_money(book)
     engine
