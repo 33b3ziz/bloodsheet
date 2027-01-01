@@ -55,10 +55,19 @@ function installTools() {
   run(workshop, 'npm', 'install', '--ignore-scripts', '--no-audit', '--no-fund', '--silent')
 }
 
-/** Starts from the original's files each time, as they may have the option already. */
+/** Whether taking the option out again would work, so whether an earlier build added it. */
+function hasOption() {
+  try {
+    execFileSync('git', ['apply', '--reverse', '--check', OPTION], { cwd: workshop, stdio: 'ignore' })
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Leaves everything else alone that somebody may have changed in the original's files. */
 function addOption() {
-  run(workshop, 'git', 'checkout', '--quiet', '--', 'packages/xlsx/src')
-  run(workshop, 'git', 'apply', OPTION)
+  if (!hasOption()) run(workshop, 'git', 'apply', OPTION)
 }
 
 function putInEngine() {
