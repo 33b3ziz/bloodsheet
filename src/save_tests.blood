@@ -4,20 +4,20 @@ namespace bloodsheet.save_tests
 
 /// Numbers that look random and are the same every time.
 @derive(Copy)
-struct Dice { state: u64 }
+struct SavingDice { state: u64 }
 
 const DICE_FACTOR: u64 = 48_271
 const DICE_LIMIT: u64 = 2_147_483_647
 
 /// One of the numbers below `count`.
-fn Dice.roll(mut dice: Dice, count: u32) -> u32 {
+fn SavingDice.roll(mut dice: SavingDice, count: u32) -> u32 {
     dice.state = dice.state * DICE_FACTOR % DICE_LIMIT
     (dice.state / 7 % count.to_u64()).to_u32()
 }
 
-fn Dice.place(mut dice: Dice) -> bloodsheet.model.CellRef { bloodsheet.model.CellRef { row: dice.roll(8), col: dice.roll(6) } }
+fn SavingDice.place(mut dice: SavingDice) -> bloodsheet.model.CellRef { bloodsheet.model.CellRef { row: dice.roll(8), col: dice.roll(6) } }
 
-fn Dice.range(mut dice: Dice) -> bloodsheet.model.CellRange {
+fn SavingDice.range(mut dice: SavingDice) -> bloodsheet.model.CellRange {
     let start = dice.place()
     bloodsheet.cells_from((start.row, start.col), (start.row + dice.roll(3), start.col + 1 + dice.roll(2)))
 }
@@ -36,7 +36,7 @@ const FIRST_ROW: str = "<c r=\"H1\" t=\"inlineStr\"><is><t>k</t></is></c><c r=\"
 const SECOND_ROW: str = "<c r=\"H2\" t=\"inlineStr\"><is><t>x</t></is></c><c r=\"K2\" t=\"str\"><f t=\"shared\" si=\"0\"/><v>x</v></c><c r=\"L2\"><f t=\"array\" ref=\"L2:L3\">{1;2}*2</f><v>2</v></c></row>"
 const THIRD_ROW: str = "<c r=\"L3\"><v>4</v></c></row>"
 
-priv fn cell_in_file(mut dice: Dice, place: str, is_styled: bool, has_formulas: bool) -> str {
+priv fn cell_in_file(mut dice: SavingDice, place: str, is_styled: bool, has_formulas: bool) -> str {
     let style = if is_styled && dice.roll(3) == 0 { " s=\"1\"" } else { "" }
     match dice.roll(if has_formulas { 9 } else { 7 }) {
         0 => ""
@@ -50,7 +50,7 @@ priv fn cell_in_file(mut dice: Dice, place: str, is_styled: bool, has_formulas: 
     }
 }
 
-fn sheet_in_file(mut dice: Dice, number: u32, is_styled: bool) -> str {
+fn sheet_in_file(mut dice: SavingDice, number: u32, is_styled: bool) -> str {
     let rows = ""
     let has_formulas = dice.roll(3) == 0
     for row in 1u32..=8 {
@@ -68,7 +68,7 @@ fn sheet_in_file(mut dice: Dice, number: u32, is_styled: bool) -> str {
 }
 
 /// A file with something of everything. A sheet has a chart, the next a table and the third a note.
-fn mixed_file(mut dice: Dice, is_styled: bool) -> Vec<u8> fails { zip.Error } {
+fn mixed_file(mut dice: SavingDice, is_styled: bool) -> Vec<u8> fails { zip.Error } {
     let archive = zip.Archive.new()
     let (listed, relations) = ("", bloodsheet.PACKAGE_RELATIONS.clone())
     for i in 1u32..=SHEETS_IN_FILE {
@@ -97,13 +97,13 @@ fn mixed_file(mut dice: Dice, is_styled: bool) -> Vec<u8> fails { zip.Error } {
     archive.to_bytes()
 }
 
-fn session_of(file: Vec<u8>) -> bloodsheet.edit.Session fails { bloodsheet.read.BadWorkbook } {
+fn session_to_save(file: Vec<u8>) -> bloodsheet.edit.Session fails { bloodsheet.read.BadWorkbook } {
     bloodsheet.edit.Session.start(bloodsheet.api.open_workbook(file.view_of(), bloodsheet.api.OpenOptions {})?, file.clone(), bloodsheet.calc.CalcOptions { now: .Some(45_292.0) })
 }
 
 const TYPED: [str; 12] = ["", "0", "-0", "7", "7.5", "one", "own 1", "TRUE", "=Data!A1*2", "=CONCAT(A1,\"x\")", "=RAND()", "=SUM(OFFSET(A1,1,0,2,1))"]
 
-fn random_edit(mut dice: Dice, sheets: u32) -> bloodsheet.edit.Edit {
+fn random_edit(mut dice: SavingDice, sheets: u32) -> bloodsheet.edit.Edit {
     let (sheet, at, range) = (dice.roll(sheets), dice.place(), dice.range())
     let is_on = dice.roll(2) == 0
     let size: Option<f64> = if is_on { .Some(5.0 + dice.roll(20).to_f64()) } else { .None }
@@ -134,7 +134,7 @@ fn random_edit(mut dice: Dice, sheets: u32) -> bloodsheet.edit.Edit {
 
 /// After these every sheet has to follow. Most are about the first cells of the first sheet, which
 /// the others look at.
-fn random_move(mut dice: Dice, sheets: u32) -> bloodsheet.edit.Edit {
+fn random_move(mut dice: SavingDice, sheets: u32) -> bloodsheet.edit.Edit {
     let (sheet, at) = (if dice.roll(3) == 0 { dice.roll(sheets) } else { 0 }, dice.roll(3))
     match dice.roll(4) {
         0 => .RenameSheet { sheet, name: "Name ${dice.roll(1_000)}" }
@@ -145,7 +145,7 @@ fn random_move(mut dice: Dice, sheets: u32) -> bloodsheet.edit.Edit {
 }
 
 /// Does something random to a workbook. What can't be done changes nothing.
-fn take_step(mut session: bloodsheet.edit.Session, mut dice: Dice, moves_cells: bool) {
+fn take_saving_step(mut session: bloodsheet.edit.Session, mut dice: SavingDice, moves_cells: bool) {
     let sheets = session.book.sheets.len().to_u32()
     let _ = try { match dice.roll(12) {
         0 | 1 | 2 => { session.enter(dice.roll(sheets), [bloodsheet.edit.Entry { at: dice.place(), text: TYPED[dice.roll(TYPED.len().to_u32()).to_u64()].clone() }], .Respected)?; true }
@@ -163,10 +163,10 @@ const STEPS: u32 = 16
 
 test "saving again gives the same bytes as looking into every sheet" {
     for seed in 1u64..=BOOKS {
-        let dice = Dice { state: seed * 7_919 }
-        let session = session_of(mixed_file(mut dice, seed % 3 != 0)?)?
+        let dice = SavingDice { state: seed * 7_919 }
+        let session = session_to_save(mixed_file(mut dice, seed % 3 != 0)?)?
         for step in 0..STEPS {
-            take_step(mut session, mut dice, seed % 2 == 0)
+            take_saving_step(mut session, mut dice, seed % 2 == 0)
             let again = session.save_again()?
             assert (seed, step, again == session.save()?) == (seed, step, true)
         }
@@ -175,7 +175,7 @@ test "saving again gives the same bytes as looking into every sheet" {
 }
 
 test "saving a shared workbook again gives the same bytes" {
-    let dice = Dice { state: 11 }
+    let dice = SavingDice { state: 11 }
     let file = settled_session()?.source.clone()
     let (ann, ben) = provide { bloodsheet.model.Patience.Alone } { (bloodsheet.api.Document.open_shared(file.clone(), 11, bloodsheet.SHARED_ID, bloodsheet.SOME_MOMENT)?, bloodsheet.api.Document.open_shared(file, 22, bloodsheet.SHARED_ID, bloodsheet.SOME_MOMENT)?) }
     let _ = (bloodsheet.answer(mut ann, "[\"startUpdateObservation\"]")?, bloodsheet.answer(mut ben, "[\"startUpdateObservation\"]")?)
@@ -183,8 +183,8 @@ test "saving a shared workbook again gives the same bytes" {
     ann.session.save_again()?
     assert passed_sheets(ann.session) == SHEETS_IN_FILE - 1
     for _ in 0..STEPS {
-        take_step(mut ann.session, mut dice, true)
-        take_step(mut ben.session, mut dice, true)
+        take_saving_step(mut ann.session, mut dice, true)
+        take_saving_step(mut ben.session, mut dice, true)
         bloodsheet.pass_on(mut ann, mut ben)?
         bloodsheet.pass_on(mut ben, mut ann)?
         assert ann.session.save_again()? == ann.session.save()?
@@ -205,10 +205,10 @@ fn passed_sheets(session: bloodsheet.edit.Session) -> u32 {
 
 /// A session with a file in which all formulas have the right results.
 fn settled_session() -> bloodsheet.edit.Session fails { zip.Error, bloodsheet.read.BadWorkbook, bloodsheet.write.CantSave, bloodsheet.edit.BadEdit } {
-    let dice = Dice { state: 1 }
-    let session = session_of(mixed_file(mut dice, true)?)?
+    let dice = SavingDice { state: 1 }
+    let session = session_to_save(mixed_file(mut dice, true)?)?
     session.enter(0, [bloodsheet.entry(0, 0, "7")], .Respected)?
-    session_of(session.save()?)?
+    session_to_save(session.save()?)?
 }
 
 test "only the sheet that was typed in is looked into" {
