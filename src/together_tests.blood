@@ -119,3 +119,148 @@ test "a copy of a shared workbook goes on with the others" {
     assert shown_in(mut restored, 1)?.contains("ann") && shown_in(mut restored, 2)?.contains("more")
     assert restored.share("encodeStateAsUpdate", [])? == ann.share("encodeStateAsUpdate", [])?
 }
+
+/// A formula in H4 that depends on nothing another person types into, with a result that nobody
+/// but a calculation of everything would put right.
+fn with_wrong_result(mut document: bloodsheet.api.Document) fails { bloodsheet.api.BadRequest, std.json.Bad } {
+    let _ = proposal_answer(mut document, "editCellJson", "{'sheet':0,'row':3,'col':7,'input':'=1+1'}")?
+    let _ = document.session.book.sheets[0].set_value(3, 7, .Number { value: -7.0 })
+}
+
+test "hearing others and taking back only have formulas worked out that depend on it" {
+    let ann = shared_copy_for(11)?
+    let ben = shared_copy_for(22)?
+    let _ = type_into(mut ben, 3, "=G2*2")?
+    with_wrong_result(mut ben)?
+    let inputs: [(str, f64); 2] = [("4", 8.0), ("5", 10.0)]
+    for (input, twice) in inputs {
+        let _ = type_into(mut ann, 1, input)?
+        pass_on(mut ann, mut ben)?
+        assert number_at(ben.session.book, 3, 6) == twice
+    }
+    let _ = type_into(mut ben, 1, "6")?
+    let _ = answer(mut ben, "[\"undoJson\"]")?
+    assert number_at(ben.session.book, 3, 6) == 10.0
+    let _ = answer(mut ben, "[\"redoJson\"]")?
+    assert number_at(ben.session.book, 3, 6) == 12.0
+    assert number_at(ben.session.book, 3, 7) == -7.0
+}
+
+/// What one person did in turn, each as an update of its own, and that person's copy at the end.
+fn busy_updates() -> (bloodsheet.api.Document, Vec<Vec<u8>>) fails { zip.Error, bloodsheet.api.BadRequest, bloodsheet.read.BadWorkbook, std.json.Bad } {
+    let ann = shared_copy_for(11)?
+    for input in ["2", "=SUM(H:H)", "", "=COUNTBLANK(H:H)", "9"] { let _ = type_into(mut ann, 1, input)? }
+    for input in ["=G2+1", "=G9*2"] { let _ = type_into(mut ann, 8, input)? }
+    let _ = answer(mut ann, "[\"undoJson\"]")?
+    let _ = proposal_answer(mut ann, "applyOpsJson", "{'ops':[{'type':'addSheet','index':1,'name':'New'},{'type':'setRangeNumberFormat','sheet':0,'range':{'start':{'row':1,'col':6},'end':{'row':2,'col':7}},'format':{'type':'percent'}}]}")?
+    let _ = type_into(mut ann, 2, "=G2*3")?
+    let _ = answer(mut ann, "[\"undoJson\"]")?
+    let _ = answer(mut ann, "[\"redoJson\"]")?
+    let updates: Vec<Vec<u8>> = []
+    while true {
+        let event = ann.share("drainUpdateEvent", [])?
+        if event.len() == 0 { break }
+        updates.push(event.view_of()[1..].to_vec())
+    }
+    (ann, updates)
+}
+
+/// The cells people typed into, and around them.
+fn cells_in(mut document: bloodsheet.api.Document) -> str fails { bloodsheet.api.BadRequest, std.json.Bad } {
+    let cells = proposal_answer(mut document, "readCellsJson", "{'ranges':[{'sheetId':'sheet:0','range':{'kind':'a1','a1':'A1:H12'}}]}")?
+    cells[(cells.find("\"ranges\"") ?? 0)..].clone()
+}
+
+test "updates in any order, some of them twice, come to the same" {
+    let (ann, updates) = busy_updates()?
+    let count = updates.len()
+    assert count == 12
+    let in_order = shared_copy_for(22)?
+    for update in updates { let _ = in_order.apply_update(update.view_of(), SOME_MOMENT)? }
+    assert in_order.share("encodeStateVector", [])? == ann.share("encodeStateVector", [])?
+    assert cells_in(mut in_order)? == cells_in(mut ann)?
+    for stride in [1u64, 5, 7, 11] {
+        for first in 0..count {
+            let ben = shared_copy_for(22)?
+            for i in 0..count {
+                let _ = ben.apply_update(updates[(first + i * stride) % count].view_of(), SOME_MOMENT)?
+                let _ = ben.apply_update(updates[(first + i / 2 * stride) % count].view_of(), SOME_MOMENT)?
+                assert stale_cells(ben.session) == 0
+            }
+            assert ben.share("encodeStateAsUpdate", [])? == in_order.share("encodeStateAsUpdate", [])?
+            assert cells_in(mut ben)? == cells_in(mut in_order)?
+        }
+    }
+}
+
+test "an update that one that waited takes back leaves nothing different" {
+    let ann = shared_copy_for(11)?
+    let ben = shared_copy_for(22)?
+    let _ = type_into(mut ann, 1, "here")?
+    let _ = type_into(mut ann, 1, "")?
+    let updates = [ann.share("drainUpdateEvent", [])?, ann.share("drainUpdateEvent", [])?]
+    let _ = ben.apply_update(updates[1].view_of()[1..], SOME_MOMENT)?
+    let _ = ben.apply_update(updates[0].view_of()[1..], SOME_MOMENT)?
+    assert ben.session.report.changed == []
+    assert ben.share("encodeStateVector", [])? == ann.share("encodeStateVector", [])?
+}
+
+test "what waits is only tried again when something new was taken in" {
+    let ann = shared_copy_for(11)?
+    let ben = shared_copy_for(22)?
+    let updates: Vec<Vec<u8>> = []
+    for input in ["one", "two", "three"] {
+        let _ = type_into(mut ann, 1, input)?
+        updates.push(ann.share("drainUpdateEvent", [])?)
+    }
+    let _ = ben.apply_update(updates[1].view_of()[1..], SOME_MOMENT)?
+    // No update looks like this, so it is dropped as soon as it is tried.
+    ben.session.waiting.push([1])
+    let _ = ben.apply_update(updates[2].view_of()[1..], SOME_MOMENT)?
+    assert ben.session.waiting.len() == 3
+    let _ = ben.apply_update(updates[0].view_of()[1..], SOME_MOMENT)?
+    assert ben.session.waiting.len() == 0
+}
+
+const MANY_CHANGES: str = "{'ops':[{'type':'addSheet','index':1,'name':'New'},{'type':'setCell','sheet':1,'at':{'row':0,'col':0},'cell':{'value':{'kind':'number','value':1}}},{'type':'setRangeNumberFormat','sheet':0,'range':{'start':{'row':1,'col':6},'end':{'row':2,'col':7}},'format':{'type':'percent'}},{'type':'setColWidth','sheet':0,'col':2,'width':40},{'type':'addConditionalFormat','sheet':0,'range':{'start':{'row':0,'col':0},'end':{'row':4,'col':4}},'kind':'cellIs','operator':'greaterThan','formulas':['1'],'format':{'fill':'#FFCC00','bold':true}}]}"
+
+/// Everything `from` did that `to` doesn't know, together with a name that nobody could have made.
+fn with_impossible_name(mut from: bloodsheet.api.Document, mut to: bloodsheet.api.Document) -> Vec<u8> fails { bloodsheet.api.BadRequest, bloodsheet.share.BadUpdate } {
+    let doc = bloodsheet.share.Doc.start(44)
+    doc.begin()
+    let _ = doc.apply(read_update(from.share("encodeStateAsUpdate", [])?.view_of())?)?
+    doc.set(doc.root_or_new("xlsx:defined-names", .Map), "set:*/bad", .Text("{\"name\":\"bad\",\"formula\":\"=\",\"hidden\":false,\"seq\":1}"))
+    let _ = doc.commit(.Untracked)
+    let known = to.share("encodeStateVector", [])?
+    doc.write_since(bloodsheet.share.read_known(known.view_of())?)
+}
+
+test "nothing stays of an update that is refused when most of it was taken in" {
+    let ann = shared_copy_for(11)?
+    let ben = shared_copy_for(22)?
+    let cat = shared_copy_for(33)?
+    let _ = type_into(mut ben, 5, "own")?
+    pass_on(mut ben, mut cat)?
+    let _ = proposal_answer(mut ann, "applyOpsJson", MANY_CHANGES)?
+    let _ = type_into(mut ann, 1, "7")?
+    let styles = ben.session.book.styles.cells.len()
+    let rules = ben.session.book.styles.changes.len()
+    let reason = try {
+        let _ = ben.apply_update(with_impossible_name(mut ann, mut ben)?.view_of(), SOME_MOMENT)?
+        ""
+    } catch { bloodsheet.api.BadRequest { reason } => reason, _ => ? }
+    assert reason.contains("invalid defined name formula")
+    assert ben.session.book.styles.cells.len() == styles
+    assert ben.session.book.styles.changes.len() == rules
+    assert ben.share("encodeStateAsUpdate", [])? == cat.share("encodeStateAsUpdate", [])?
+    assert ben.saved()? == cat.saved()?
+    // What is fine about it can still come, and both end up with the same.
+    let missing = ann.share("encodeDiff", cat.share("encodeStateVector", [])?.view_of())?
+    let _ = ben.apply_update(missing.view_of(), SOME_MOMENT)?
+    let _ = cat.apply_update(missing.view_of(), SOME_MOMENT)?
+    assert ben.session.book.styles.changes.len() == rules + 1
+    // Of the sheets that were there, only what is different is told.
+    assert [(at.sheet, at.row, at.col) for at in ben.session.report.changed] == [(0u32, 1u32, 6u32), (0, 1, 7), (0, 2, 6), (0, 2, 7), (1, 0, 0)]
+    assert ben.share("encodeStateAsUpdate", [])? == cat.share("encodeStateAsUpdate", [])?
+    assert ben.saved()? == cat.saved()?
+}

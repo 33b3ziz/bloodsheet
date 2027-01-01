@@ -1,0 +1,42 @@
+/// Telling whether an update brings anything, without applying it.
+namespace bloodsheet.share
+
+/// What becomes of an update if the document stays as it is: everything in it is known, or what it
+/// builds on isn't. Nothing if some of it may be taken in.
+pub fn Doc.idle_outcome(d: Doc, update: Update) -> Option<Outcome> {
+    let outcome: Outcome = .Complete
+    for client in update.clients {
+        let known = d.known_of(client.client)
+        for block in client.blocks {
+            if block.clock + block.len <= known { continue }
+            if block.clock <= known && d.has_all_before(block) { return .None }
+            outcome = .Waiting
+        }
+    }
+    for far in update.removed {
+        if far.span.end > d.known_of(far.client) { outcome = .Waiting }
+        if d.holds_any_of(far) { return .None }
+    }
+    .Some(outcome)
+}
+
+/// How many changes of a client are known, who may not have been heard of.
+fn Doc.known_of(d: Doc, client: u64) -> u32 { if d.peer_of.get_cloned(client) is .Some(peer) { d.clock_of(peer) } else { 0 } }
+
+/// Whether everything that a block of an update builds on is known.
+fn Doc.has_all_before(d: Doc, block: NewBlock) -> bool {
+    for needed in block.needs() { if needed.client != NO_CLIENT && needed.clock >= d.known_of(needed.client) { return false } }
+    true
+}
+
+/// Whether something of what others removed is still there.
+fn Doc.holds_any_of(d: Doc, far: NewSpan) -> bool {
+    let peer = d.peer_of.get_cloned(far.client) ?? return false
+    let blocks = d.peers[peer.to_u64()].blocks.view_of()
+    let place = d.place(Id { peer, clock: far.span.start }) ?? return false
+    while place < blocks.len() && d.block(blocks[place]).id.clock < far.span.end {
+        if !d.block(blocks[place]).is_deleted { return true }
+        place += 1
+    }
+    false
+}

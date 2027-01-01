@@ -60,6 +60,12 @@ pub fn Styles.keep_first(mut styles: Styles, counts: StyleCounts) {
     styles.sources.truncate(counts.cells)
 }
 
+/// Drops what conditional formats change about cells, apart from the first `count` of those changes.
+pub fn Styles.keep_first_changes(mut styles: Styles, count: u64) {
+    for place in count..styles.changes.len() { let _ = styles.patterned_changes.remove(place.to_u32()) }
+    styles.changes.truncate(count)
+}
+
 /// Adds a style that wasn't in the file, and tells its number.
 pub fn Styles.add(mut styles: Styles, move style: CellStyle, source: StyleSource) -> u32 {
     while styles.sources.len() < styles.cells.len() { styles.sources.push(.File) }

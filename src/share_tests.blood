@@ -84,3 +84,67 @@ test "damaged updates are refused" {
         assert is_refused
     }
 }
+
+fn read_update(bytes: [u8]) -> bloodsheet.share.Update fails { bloodsheet.share.BadUpdate } {
+    let update = bloodsheet.share.Update {}
+    update.read(bytes, .Anyone)?
+    update
+}
+
+/// What the document itself says about an update when it is applied: how that went, if nothing came of it.
+fn outcome_of_nothing(doc: bloodsheet.share.Doc, bytes: [u8]) -> Option<bloodsheet.share.Outcome> fails { bloodsheet.share.BadUpdate } {
+    let changed = doc.clone()
+    changed.begin()
+    let outcome = changed.apply(read_update(bytes)?)?
+    let touched = changed.commit(.Untracked)
+    if touched.len() > 0 || changed.known() != doc.known() { .None } else { .Some(outcome) }
+}
+
+/// What two people did, each change as an update of its own. Most of them build on others.
+fn updates_of_two() -> Vec<Vec<u8>> fails { bloodsheet.share.BadUpdate } {
+    let ann = shared_notes(1)
+    let ben = shared_notes(2)
+    let updates: Vec<Vec<u8>> = []
+    for i in 0u32..8 {
+        let known = ann.known()
+        match i % 4 {
+            0 => note(mut ann, "color", "red $i")
+            1 => line_up(mut ann, i / 4, "ann's $i")
+            2 => {
+                ann.begin()
+                ann.unset(ann.root("notes") ?? 0, "color")
+                let _ = ann.commit(.Tracked)
+            }
+            _ => { assert ann.step(.Back) is .Some(_) }
+        }
+        updates.push(ann.write_since(known))
+        send(ann, mut ben)?
+        let of_ben = ben.known()
+        if i % 2 == 0 { note(mut ben, "color", "blue $i") } else { line_up(mut ben, 1, "ben's $i") }
+        updates.push(ben.write_since(of_ben))
+        send(ben, mut ann)?
+    }
+    updates.push(ann.write())
+    updates
+}
+
+test "whether an update brings anything can be told without applying it" {
+    let updates = updates_of_two()?
+    let found: Vec<Option<bloodsheet.share.Outcome>> = []
+    // Each stride comes past all of them, in another order, and some come twice.
+    for stride in [1u64, 2, 3, 5, 16] {
+        let doc = shared_notes(3)
+        for i in 0..2 * updates.len() {
+            let bytes = updates[(i * stride) % updates.len()].view_of()
+            for other in updates {
+                let told = doc.idle_outcome(read_update(other.view_of())?)
+                assert told == outcome_of_nothing(doc, other.view_of())?
+                if !found.contains(told) { found.push(told) }
+            }
+            doc.begin()
+            let _ = doc.apply(read_update(bytes)?)?
+            let _ = doc.commit(.Untracked)
+        }
+    }
+    assert found.len() == 3
+}
