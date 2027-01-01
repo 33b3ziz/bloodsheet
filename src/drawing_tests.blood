@@ -78,3 +78,133 @@ test "pictures and pages are drawn from ranges, but not from too much" {
     }
     assert refusal.contains("displayTooLarge")
 }
+
+/// A sheet with a cell for each letter of `picture`: `#` holds something, `o` only has a style. Hidden rows and columns are 0 high or wide.
+fn pictured(picture: [str], corner: bloodsheet.model.CellRef, hidden_rows: [u32], hidden_cols: [u32], merges: [bloodsheet.model.CellRange]) -> bloodsheet.model.Sheet {
+    let sheet = bloodsheet.model.Sheet { name: "Data" }
+    for i in 0..picture.len() {
+        for k in 0..picture[i].len() {
+            let letter = picture[i].byte(k)
+            if letter == '.' { continue }
+            sheet.set_cell(corner.row + i.to_u32(), bloodsheet.model.Cell { col: corner.col + k.to_u32(), style: .Some(0), value: if letter == '#' { .Number { value: 1.0 } } else { .Empty } })
+        }
+    }
+    for row in hidden_rows { sheet.row_heights.insert(corner.row + row, 0.0) }
+    for col in hidden_cols { sheet.col_widths.insert(corner.col + col, 0.0) }
+    for range in merges { sheet.merges.push(range) }
+    sheet
+}
+
+fn box_of(top: u32, left: u32, bottom: u32, right: u32) -> bloodsheet.model.CellRange {
+    bloodsheet.model.CellRange { start: bloodsheet.model.CellRef { row: top, col: left }, end: bloodsheet.model.CellRef { row: bottom, col: right } }
+}
+
+/// The block around a cell the long way: cell after cell, until none that can be seen touches it.
+/// Only for sheets that hide nothing outside of their first `SMALL` rows and columns.
+fn slowly_around(sheet: bloodsheet.model.Sheet, at: bloodsheet.model.CellRef) -> Option<bloodsheet.model.CellRange> {
+    let shown_rows: Vec<u32> = [row for row in 0..SMALL if !sheet.hides_row(row)]
+    let shown_cols: Vec<u32> = [col for col in 0..SMALL if !sheet.hides_col(col)]
+    let filled: Vec<(i64, i64)> = []
+    let start: Option<(i64, i64)> = .None
+    for i in 0..shown_rows.len() {
+        for k in 0..shown_cols.len() {
+            let own = bloodsheet.model.CellRef { row: shown_rows[i], col: shown_cols[k] }
+            if own == at { start = .Some((i.to_i64(), k.to_i64())) }
+            let holds_something = if sheet.cell(own.row, own.col) is .Some(cell) { !(cell.value is .Empty) } else { false }
+            if holds_something || bloodsheet.layout.merge_at(sheet, own) is .Some(_) { filled.push((i.to_i64(), k.to_i64())) }
+        }
+    }
+    let (top, left) = start?
+    let (bottom, right) = (top, left)
+    let has_found = false
+    loop {
+        let before = (top, left, bottom, right)
+        for (row, col) in filled {
+            if row < top - 1 || row > bottom + 1 || col < left - 1 || col > right + 1 { continue }
+            has_found = true
+            top = std.num.min(top, row)
+            left = std.num.min(left, col)
+            bottom = std.num.max(bottom, row)
+            right = std.num.max(right, col)
+        }
+        if before == (top, left, bottom, right) { break }
+    }
+    if has_found { .Some(box_of(shown_rows[top.to_u64()], shown_cols[left.to_u64()], shown_rows[bottom.to_u64()], shown_cols[right.to_u64()])) } else { .None }
+}
+
+const SMALL: u32 = 9
+const RANDOM_SHEETS: u64 = 400
+const ORIGIN: bloodsheet.model.CellRef = bloodsheet.model.CellRef { row: 0, col: 0 }
+
+fn assert_same_blocks(sheet: bloodsheet.model.Sheet) {
+    for row in 0..SMALL {
+        for col in 0..SMALL {
+            let at = bloodsheet.model.CellRef { row, col }
+            assert bloodsheet.layout.data_around(sheet, at) == slowly_around(sheet, at)
+        }
+    }
+}
+
+test "the data around a cell ends where nothing touches it" {
+    assert_same_blocks(pictured([], ORIGIN, [], [], []))
+    assert_same_blocks(pictured(["#"], ORIGIN, [], [], []))
+    assert_same_blocks(pictured(["ooo", "ooo"], ORIGIN, [], [], []))
+    // A hole, neighbours at a corner only, and islands.
+    assert_same_blocks(pictured(["###", "#.#", "###"], ORIGIN, [], [], []))
+    assert_same_blocks(pictured(["##......", "##......", "..##....", "..##...#", "........", "######.#"], ORIGIN, [], [], []))
+    // Equal rows with an empty or a hidden one between them.
+    assert_same_blocks(pictured(["##.##", "##.##", ".....", "##.##", "##o##"], ORIGIN, [], [], []))
+    assert_same_blocks(pictured(["##.##", "##.##", ".....", "##.##"], ORIGIN, [2], [2], []))
+    assert_same_blocks(pictured(["#.#.#", "#.#.#", ".#.#."], ORIGIN, [1], [0, 3], []))
+    // Merged ranges that reach out of a block, join two, or are all there is.
+    assert_same_blocks(pictured(["##....##", "##....##", "........", "........", "##......"], ORIGIN, [], [], [box_of(1, 1, 3, 2)]))
+    assert_same_blocks(pictured(["##....##", "##....##"], ORIGIN, [0], [3], [box_of(1, 1, 1, 5), box_of(5, 5, 7, 7)]))
+}
+
+/// A number below `most`, always the same one after the same `state`.
+fn random(mut state: u64, most: u64) -> u64 {
+    state = (state * 48_271) % 2_147_483_647
+    state % most
+}
+
+test "the data around a cell is the same the long way, whatever the sheet looks like" {
+    let state: u64 = 1
+    for i in 0..RANDOM_SHEETS {
+        // From sheets with few cells to those with few holes.
+        let filled = 1 + i % 9
+        let picture: Vec<str> = []
+        for row in 0..7 {
+            // Many rows look like the one above.
+            if row > 0 && random(mut state, 2) == 0 { let same = picture[row - 1].clone(); picture.push(same); continue }
+            let letters = ""
+            for _ in 0..7 { letters = "$letters${if random(mut state, 10) < filled { "#" } else if random(mut state, 4) == 0 { "o" } else { "." }}" }
+            picture.push(letters)
+        }
+        let hidden_rows: Vec<u32> = [row for row in 0..SMALL if random(mut state, 6) == 0]
+        let hidden_cols: Vec<u32> = [col for col in 0..SMALL if random(mut state, 8) == 0]
+        let (top, left) = (random(mut state, 7).to_u32(), random(mut state, 7).to_u32())
+        let merges: Vec<bloodsheet.model.CellRange> = if random(mut state, 2) == 0 { [] } else { [box_of(top, left, top + random(mut state, 3).to_u32(), left + random(mut state, 3).to_u32())] }
+        assert_same_blocks(pictured(picture, ORIGIN, hidden_rows, hidden_cols, merges))
+    }
+}
+
+test "data is found around the very last cell of a sheet" {
+    let last = bloodsheet.model.CellRef { row: bloodsheet.model.MAX_ROWS - 1, col: bloodsheet.model.MAX_COLS - 1 }
+    let corner = bloodsheet.model.CellRef { row: last.row - 2, col: last.col - 2 }
+    let sheet = pictured([".##", ".##", ".##"], corner, [], [], [])
+    assert bloodsheet.layout.data_around(sheet, last) == .Some(box_of(corner.row, corner.col + 1, last.row, last.col))
+    assert bloodsheet.layout.data_around(sheet, corner) == .Some(box_of(corner.row, corner.col, last.row, last.col))
+    assert bloodsheet.layout.data_around(sheet, ORIGIN) is .None
+}
+
+fn areas_of(sheet: bloodsheet.model.Sheet) -> u64 {
+    let rows = bloodsheet.layout.ShownAxis.of(bloodsheet.layout.hidden_rows(sheet))
+    let cols = bloodsheet.layout.ShownAxis.of(bloodsheet.layout.hidden_cols(sheet))
+    bloodsheet.layout.filled_areas(sheet, rows, cols).len()
+}
+
+test "a table counts as one area, however long it is" {
+    assert areas_of(pictured(["####", "####", "####", "####"], ORIGIN, [1], [2], [])) == 1
+    assert areas_of(pictured(["##.#", "##.#", "##.#"], ORIGIN, [], [], [])) == 2
+    assert areas_of(pictured(["####", "####", "##.#", "####"], ORIGIN, [], [], [])) == 4
+}
