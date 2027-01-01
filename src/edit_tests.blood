@@ -319,6 +319,102 @@ test "a new name for a sheet can't make what uses it too long" {
     assert session.book.sheets[0].name == "Data"
 }
 
+const LINK_RELATION: str = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"w1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"http://x.y/\" TargetMode=\"External\"/></Relationships>"
+
+/// The small file with links in its sheet, which has `w1` to lead to a web page, and with names.
+fn linked_file(links: Vec<str>, names: Vec<str>) -> Vec<u8> fails { zip.Error } {
+    let tail = "<hyperlinks xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">${std.text.join(links, "")}</hyperlinks>"
+    let archive = zip.Archive.new()
+    archive.put("[Content_Types].xml", TYPES, .Stored)?
+    archive.put("xl/workbook.xml", BOOK.replace("</sheets>", "</sheets><definedNames>${std.text.join(names, "")}</definedNames>"), .Stored)?
+    archive.put("xl/_rels/workbook.xml.rels", RELATIONS, .Stored)?
+    archive.put("xl/worksheets/sheet1.xml", SHEET.replace("<pageMargins", "$tail<pageMargins"), .Stored)?
+    archive.put("xl/worksheets/_rels/sheet1.xml.rels", LINK_RELATION, .Stored)?
+    archive.to_bytes()
+}
+
+fn linked_session(links: Vec<str>, names: Vec<str>) -> bloodsheet.edit.Session fails { zip.Error, bloodsheet.read.BadWorkbook } {
+    let file = linked_file(links, names)?
+    let opened = bloodsheet.api.open_workbook(file.view_of(), bloodsheet.api.OpenOptions {})?
+    bloodsheet.edit.Session.start(opened, file, bloodsheet.calc.CalcOptions { now: .Some(45_292.0) })
+}
+
+fn shifted_rows(is_insert: bool, at: u32, count: u32) -> bloodsheet.edit.Edit {
+    .ShiftCells { sheet: 0, shift: bloodsheet.model.Shift { is_row: true, is_insert, at, count } }
+}
+
+/// The tags in an element of a part.
+fn tags_in(part: str, name: str) -> Vec<str> {
+    let inside = part.split("</$name>")[0].split("<$name>")
+    [tag.clone() for tag in inside[inside.len() - 1].replace("><", ">\n<").split("\n")]
+}
+
+test "links keep what the file says about them wherever they go" {
+    let links: Vec<str> = [
+        "<hyperlink ref=\"A3\" r:id=\"w1\" note=\"first\"/>"
+        "<hyperlink ref=\"A3\" r:id=\"w1\" note=\"second\"/>"
+        "<hyperlink ref=\"A3\" r:id=\"w1\" tooltip=\"tip\" note=\"third\"/>"
+        "<hyperlink ref=\"$$A$$3\" r:id=\"w1\" note=\"fixed\"/>"
+        "<hyperlink ref=\"C5:C6\" location=\"Data!A9\" note=\"wide\"/>"
+        "<hyperlink ref=\"C5\" location=\"Data!A1\" note=\"met\"/>"
+        "<hyperlink ref=\"D6\" location=\"Data!A1\" note=\"gone\"/>"
+        "<hyperlink ref=\"D8\" location=\"Data!A1\" display=\"shown\" note=\"removed\"/>"
+    ]
+    let session = linked_session(links, [])?
+    session.apply([shifted_rows(true, 0, 2), shifted_rows(false, 7, 1)])?
+    session.apply([.RemoveLink { sheet: 0, range: bloodsheet.model.CellRange.parse("D9")? }])?
+    let expected: Vec<str> = [
+        "<hyperlink ref=\"A5\" r:id=\"w1\" note=\"first\"/>"
+        "<hyperlink ref=\"A5\" r:id=\"w1\" note=\"first\"/>"
+        "<hyperlink ref=\"A5\" r:id=\"w1\" tooltip=\"tip\" note=\"third\"/>"
+        "<hyperlink ref=\"$$A$$5\" r:id=\"w1\" note=\"fixed\"/>"
+        "<hyperlink ref=\"C7\" location=\"Data!A10\" note=\"wide\"/>"
+        "<hyperlink ref=\"C7\" location=\"Data!A3\" note=\"wide\"/>"
+    ]
+    assert tags_in(part_of(session.save()?, "xl/worksheets/sheet1.xml")?, "hyperlinks") == expected
+    assert session.undo()
+    assert session.undo()
+    assert session.save()? == linked_file(links, [])?
+}
+
+/// More than it takes for 2,000 links or names, and far less than comparing each with every other one does.
+@budget(max_steps: 140_000_000)
+fn saved_in_few_steps(session: bloodsheet.edit.Session) -> Vec<u8> fails { bloodsheet.read.BadWorkbook, bloodsheet.write.CantSave } { session.save()? }
+
+test "many links that moved aren't all compared with each other" {
+    let links: Vec<str> = ["<hyperlink ref=\"A$row\" location=\"Data!B$row\"/>" for row in 1..2001]
+    let session = linked_session(links, [])?
+    session.apply([shifted_rows(true, 0, 2)])?
+    assert tags_in(part_of(saved_in_few_steps(session)?, "xl/worksheets/sheet1.xml")?, "hyperlinks")[1999] == "<hyperlink ref=\"A2002\" location=\"Data!B2002\"/>"
+}
+
+test "names keep what the file says about them when others change" {
+    let names: Vec<str> = [
+        "<definedName name=\"Twice\" comment=\"first\">5</definedName>"
+        "<definedName name=\"Twice\" comment=\"second\">5</definedName>"
+        "<definedName name=\"Twice\" comment=\"own\" localSheetId=\"0\">5</definedName>"
+        "<definedName name=\"Moved\" comment=\"moved\">Data!$$A$$4</definedName>"
+        "<definedName name=\"Still\" comment=\"still\">Data!$$A$$1</definedName>"
+    ]
+    let session = linked_session([], names)?
+    session.apply([shifted_rows(true, 2, 1)])?
+    let expected: Vec<str> = [
+        "<definedName name=\"Twice\" comment=\"second\">5</definedName>"
+        "<definedName name=\"Twice\" comment=\"second\">5</definedName>"
+        "<definedName name=\"Twice\" comment=\"own\" localSheetId=\"0\">5</definedName>"
+        "<definedName name=\"Moved\">Data!$$A$$5</definedName>"
+        "<definedName name=\"Still\" comment=\"still\">Data!$$A$$1</definedName>"
+    ]
+    assert tags_in(part_of(session.save()?, "xl/workbook.xml")?, "definedNames") == expected
+}
+
+test "many names that moved aren't all compared with each other" {
+    let names: Vec<str> = ["<definedName name=\"Name_$row\">Data!$$A$$$row</definedName>" for row in 1..2001]
+    let session = linked_session([], names)?
+    session.apply([shifted_rows(true, 0, 2)])?
+    assert tags_in(part_of(saved_in_few_steps(session)?, "xl/workbook.xml")?, "definedNames")[1999] == "<definedName name=\"Name_2000\">Data!$$A$$2002</definedName>"
+}
+
 /// Whether a text looks like a date, found by taking its parts out.
 fn looks_like_date_by_parts(date: str, puts_day_first: bool) -> bool {
     let fields: Vec<str> = [""]
