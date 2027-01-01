@@ -54,7 +54,8 @@ pub fn Session.apply_update(mut s: Session, bytes: [u8]) -> Arrival fails { bloo
 /// Forgets the cells that are what they were in `first` again.
 fn Session.keep_different(s: Session, first: Vec<bloodsheet.model.Sheet>, mut changed: Changed) {
     for (sheet, row, col) in changed.places.keys_cloned() {
-        if s.is_same_cell(first[sheet.to_u64()].cell(row, col), s.book.sheets[sheet.to_u64()].cell(row, col)) { let _ = changed.places.remove((sheet, row, col)) }
+        // A sheet may have come and gone again meanwhile.
+        if sheet.to_u64() >= first.len() || s.is_same_cell(first[sheet.to_u64()].cell(row, col), s.book.sheets[sheet.to_u64()].cell(row, col)) { let _ = changed.places.remove((sheet, row, col)) }
     }
 }
 
