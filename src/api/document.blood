@@ -293,7 +293,8 @@ const MOST_FOLLOWED_CELLS: u64 = 256
 
 /// The same when only the cells in `places` hold something else.
 fn Document.note_new_contents(mut d: Document, places: Vec<bloodsheet.calc.CellPlace>) {
-    d.forget_drawings()
+    d.charts.clear()
+    d.session.engine.note_new_contents(places)
     if places.len() > MOST_FOLLOWED_CELLS { d.laid_out.clear() }
     let kept: Vec<LaidOut> = []
     loop {

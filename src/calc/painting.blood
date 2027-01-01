@@ -45,15 +45,9 @@ struct Rule {
     stops: bool
     priority: u32
     totals: Option<RuleTotals> = .None
+    /// The cells `totals` are about.
+    totaled: Vec<Area> = []
 }
-
-/// The conditional formats that were asked about since the workbook last changed.
-struct Painter {
-    sheets: std.Map<u32, Vec<Rule>> = std.Map.new()
-}
-
-/// Has to be called when anything in the workbook changed. Calculating does it as well.
-pub fn Engine.note_changes(mut e: Engine) { e.painter.sheets.clear() }
 
 /// What conditional formats change about the cells where `rows` and `cols` cross.
 pub fn Engine.painted(mut e: Engine, mut book: bloodsheet.model.Workbook, sheet: u32, rows: Vec<bloodsheet.layout.Run>, cols: Vec<bloodsheet.layout.Run>, options: CalcOptions) -> std.BTreeMap<(u32, u32), bloodsheet.model.StyleChange> {
@@ -64,6 +58,7 @@ pub fn Engine.painted(mut e: Engine, mut book: bloodsheet.model.Workbook, sheet:
     let rules = if e.painter.sheets.remove(sheet) is .Some(known) { known } else { e.calc.rules_of(sheet) }
     for run in rows { for row in run.first..=run.last { e.calc.paint_row(mut painted, mut rules, sheet, row, cols) } }
     let _ = e.painter.sheets.put(sheet, rules)
+    e.painter.take_memory_back(mut e.calc)
     e.calc.is_apart = false
     book = std.mem.replace(mut e.calc.book, bloodsheet.model.Workbook {})
     painted
@@ -71,12 +66,8 @@ pub fn Engine.painted(mut e: Engine, mut book: bloodsheet.model.Workbook, sheet:
 
 fn Engine.get_ready(mut e: Engine, options: CalcOptions) {
     if !e.is_current { e.connect() }
-    if e.painter.sheets.len() == 0 {
-        // Cells may have changed since the last formulas were worked out.
-        e.calc.memory = Memory {}
-        e.calc.forget_used()
-    }
     if e.calc.now is .None { e.calc.now = options.now }
+    e.painter.lend_memory(mut e.calc)
     e.calc.is_apart = true
     e.calc.all_reads_left = MOST_READS_IN_ALL
 }
@@ -127,11 +118,12 @@ fn Calc.read_rule(mut c: Calc, sheet: u32, rule: bloodsheet.model.ConditionalRul
     }
     let reads_all = kind is .IsExtreme { .. } || kind is .IsBeyondAverage { .. } || kind is .IsRepeated { .. } || kind is .IsOnScale { .. }
     if is_random || (reads_all && have_overlaps(ranges)) { kind = .Unclear }
+    let totaled: Vec<Area> = if reads_all { [area_of(sheet, range) for range in ranges] } else { c.totaled_areas(sheet, first, formulas) }
     let change = bloodsheet.model.StyleChange {}
     if rule.change is .Some(id) && id.to_u64() < c.book.styles.changes.len() { change = c.book.styles.changes[id.to_u64()] }
     let has_pattern = rule.change is .Some(id) && c.book.styles.patterned_changes.contains(id)
     if has_pattern { change.fill = .None }
-    .Some(Rule { ranges: ranges.clone(), first, kind, formulas, change, is_scale, has_pattern, stops: facts.stops && !is_scale, priority: rule.priority })
+    .Some(Rule { ranges: ranges.clone(), first, kind, formulas, change, is_scale, has_pattern, stops: facts.stops && !is_scale, priority: rule.priority, totaled })
 }
 
 /// Whether a formula comes out differently each time.

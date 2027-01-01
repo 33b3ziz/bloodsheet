@@ -21,6 +21,8 @@ pub fn Engine.forget(mut e: Engine) {
     e.is_current = false
     e.is_wired = false
     e.calc.script = Script {}
+    // The rules had their formulas in there.
+    e.note_changes()
 }
 
 /// Has to be called when a cell got another formula, or lost the one it had.
@@ -78,7 +80,7 @@ fn Engine.filled_from(e: Engine, touched: Vec<CellPlace>) -> Vec<Area> {
 }
 
 fn Engine.begin(mut e: Engine, mut book: bloodsheet.model.Workbook, options: CalcOptions) {
-    e.note_changes()
+    e.painter.expect_news()
     e.calc.book = std.mem.replace(mut book, bloodsheet.model.Workbook {})
     e.calc.now = options.now
     e.calc.seed = options.seed
@@ -96,7 +98,9 @@ fn Engine.finish(mut e: Engine, mut book: bloodsheet.model.Workbook) -> Report {
 /// Finds out anew what all formulas refer to. What is known about their values stays.
 fn Engine.connect(mut e: Engine) {
     let old = std.mem.replace(mut e.calc, Calc {})
-    let c = Calc { book: old.book, now: old.now, seed: old.seed, waits: old.waits, groups: old.groups, script: if old.script.is_overgrown(old.placed.len()) { Script {} } else { old.script } }
+    let is_overgrown = old.script.is_overgrown(old.placed.len())
+    if is_overgrown { e.note_changes() }
+    let c = Calc { book: old.book, now: old.now, seed: old.seed, waits: old.waits, groups: old.groups, script: if is_overgrown { Script {} } else { old.script } }
     c.prepare()
     for i in 0..std.num.min(old.cells.len(), c.cells.len()) { c.cells[i].inherit(old.cells[i]) }
     for (from, to) in e.followed { if from.to_u64() < old.cells.len() { c.cells[to.to_u64()].inherit(old.cells[from.to_u64()]) } }

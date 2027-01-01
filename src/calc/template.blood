@@ -108,6 +108,29 @@ fn Func.reads_range(function: Func, i: u32) -> bool {
     }
 }
 
+/// The cells that the fixed totals in `formulas` are about, which are written for the cell `at`.
+fn Calc.totaled_areas(mut c: Calc, sheet: u32, at: bloodsheet.model.CellRef, formulas: Vec<Option<Template>>) -> Vec<Area> {
+    c.restart(sheet, at)
+    let reached = Reached {}
+    for formula in formulas {
+        let .Some(template) = formula else { continue }
+        for part in template.fixed {
+            c.reach(mut reached, part.node)
+            if c.stretched_area(part.first) is .Some(area) { reached.add(area) }
+        }
+    }
+    reached.areas
+}
+
+/// SUMIF and AVERAGEIF take as many values as there are cells to test, however many they are given.
+fn Calc.stretched_area(mut c: Calc, call: Node) -> Option<Area> {
+    let .Call { function, args, .. } = call else { return .None }
+    if (function != .SumIf && function != .AverageIf) || args.count < 3 { return .None }
+    let tested = c.area_at(c.arg(args, 0))?
+    let values = c.area_at(c.arg(args, 2))?
+    .Some(Area { rows: tested.rows, cols: tested.cols, ..values })
+}
+
 /// Puts the value of a total in the place of the call.
 fn Script.settle_part(mut script: Script, part: TemplatePart, value: bloodsheet.model.Value, words: str) {
     let node: Node = match value {
