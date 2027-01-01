@@ -3,7 +3,7 @@ namespace bloodsheet.share
 
 /// What one change made and removed.
 @derive(Eq)
-pub struct Step { made: Ranges, removed: Ranges }
+pub struct Step { made: SparseRanges, removed: SparseRanges }
 
 pub fn Doc.undo_depth(d: Doc) -> u64 { d.undo_steps.len() }
 
@@ -26,8 +26,8 @@ fn Doc.is_undoable(d: Doc, shared: u32) -> bool {
 fn Doc.note_step(mut d: Doc, change: Change, history: History) {
     if history == .Untracked || !change.touched.any({ touch => d.is_undoable(touch.shared) }) { return }
     if history == .Tracked { d.drop_redo() }
-    d.keep(change.removed, .Needed)
-    let step = Step { made: change.made.clone(), removed: change.removed.clone() }
+    let step = Step { made: change.made.sparse(), removed: change.removed.sparse() }
+    d.keep(step.removed, .Needed)
     if history == .Undoing { d.redo_steps.push(step) } else { d.undo_steps.push(step) }
 }
 
@@ -43,7 +43,7 @@ fn Doc.drop_redo(mut d: Doc) {
 }
 
 /// Says whether undo needs the content of what was removed.
-fn Doc.keep(mut d: Doc, removed: Ranges, use: Use) {
+fn Doc.keep(mut d: Doc, removed: SparseRanges, use: Use) {
     for at in d.blocks_in(removed) { if d.is_undoable(d.block(at).parent) { d.keep_block(at, use == .Needed) } }
 }
 
@@ -57,12 +57,13 @@ fn Doc.keep_block(mut d: Doc, at: u32, is_kept: bool) {
 }
 
 /// All blocks with something in `ranges`, those of small client numbers first.
-fn Doc.blocks_in(d: Doc, ranges: Ranges) -> Vec<u32> {
+fn Doc.blocks_in(d: Doc, ranges: SparseRanges) -> Vec<u32> {
     let found: Vec<u32> = []
-    for entry in d.known() {
-        let peer = (d.peer_of.get_cloned(entry.client) ?? continue).to_u64()
-        if peer >= ranges.by_peer.len() { continue }
-        for span in ranges.by_peer[peer] {
+    let by_client = [(d.peers[ranges.by_peer[i].peer.to_u64()].client, i) for i in 0..ranges.by_peer.len()]
+    by_client.sort_by({ a, b => a.0.cmp(b.0) })
+    for (_, i) in by_client {
+        let peer = ranges.by_peer[i].peer.to_u64()
+        for span in ranges.by_peer[i].spans {
             let place = d.place(Id { peer: peer.to_u32(), clock: span.start }) ?? continue
             while place < d.peers[peer].blocks.len() {
                 let at = d.peers[peer].blocks[place]
@@ -76,11 +77,11 @@ fn Doc.blocks_in(d: Doc, ranges: Ranges) -> Vec<u32> {
 }
 
 /// Cuts blocks so that `ranges` has only whole ones.
-fn Doc.cut_at(mut d: Doc, ranges: Ranges) {
-    for peer in 0..ranges.by_peer.len() {
-        for span in ranges.by_peer[peer] {
-            let _ = d.item_from(Id { peer: peer.to_u32(), clock: span.start })
-            let _ = d.item_up_to(Id { peer: peer.to_u32(), clock: span.end - 1 })
+fn Doc.cut_at(mut d: Doc, ranges: SparseRanges) {
+    for own in ranges.by_peer {
+        for span in own.spans {
+            let _ = d.item_from(Id { peer: own.peer, clock: span.start })
+            let _ = d.item_up_to(Id { peer: own.peer, clock: span.end - 1 })
         }
     }
 }
@@ -93,7 +94,7 @@ pub enum Direction {
 }
 
 /// What a redone item is not to be put next to: whatever was deleted by the steps at hand.
-struct Leaving { again: Set<u32>, made: Ranges }
+struct Leaving { again: Set<u32>, made: SparseRanges }
 
 /// Takes back the last step that still has an effect, or does it again. Gives what was touched, or
 /// nothing if there was no such step.
@@ -122,7 +123,7 @@ fn Doc.reverse(mut d: Doc, step: Step) -> bool {
 }
 
 /// What is left of what a step made, or of what was restored for it later.
-fn Doc.still_made(mut d: Doc, made: Ranges) -> Vec<u32> {
+fn Doc.still_made(mut d: Doc, made: SparseRanges) -> Vec<u32> {
     d.cut_at(made)
     let left: Vec<u32> = []
     for at in d.blocks_in(made) {

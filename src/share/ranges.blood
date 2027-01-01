@@ -9,6 +9,15 @@ pub struct Span { start: u32, end: u32 }
 @derive(Eq)
 pub struct Ranges { by_peer: Vec<Vec<Span>> = [] }
 
+/// The spans of one client, by its place in the document.
+@derive(Eq)
+struct PeerSpans { peer: u32, spans: Vec<Span> }
+
+/// The same as `Ranges`, but only the clients with spans are listed, in the order of their places.
+/// Every step of undo keeps two of these, and thousands may have changed a document over time.
+@derive(Eq)
+pub struct SparseRanges { by_peer: Vec<PeerSpans> = [] }
+
 /// How many of `spans` end before `clock`.
 fn spans_before(spans: Vec<Span>, clock: u32) -> u64 {
     let low: u64 = 0
@@ -18,6 +27,11 @@ fn spans_before(spans: Vec<Span>, clock: u32) -> u64 {
         if spans[middle].end < clock { low = middle + 1 } else { high = middle }
     }
     low
+}
+
+fn has_clock(spans: Vec<Span>, clock: u32) -> bool {
+    let at = spans_before(spans, clock + 1)
+    at < spans.len() && spans[at].start <= clock
 }
 
 fn add_span(mut spans: Vec<Span>, span: Span) {
@@ -45,11 +59,24 @@ pub fn Ranges.add(mut r: Ranges, peer: u32, span: Span) {
 
 fn Ranges.holds(r: Ranges, id: Id) -> bool {
     if id.peer.to_u64() >= r.by_peer.len() { return false }
-    let at = spans_before(r.by_peer[id.peer.to_u64()], id.clock + 1)
-    at < r.by_peer[id.peer.to_u64()].len() && r.by_peer[id.peer.to_u64()][at].start <= id.clock
+    has_clock(r.by_peer[id.peer.to_u64()], id.clock)
 }
 
 pub fn Ranges.is_empty(r: Ranges) -> bool {
     for spans in r.by_peer { if spans.len() > 0 { return false } }
     true
+}
+
+fn Ranges.sparse(r: Ranges) -> SparseRanges {
+    SparseRanges { by_peer: [PeerSpans { peer: peer.to_u32(), spans: r.by_peer[peer].clone() } for peer in 0..r.by_peer.len() if r.by_peer[peer].len() > 0] }
+}
+
+fn SparseRanges.holds(r: SparseRanges, id: Id) -> bool {
+    let low: u64 = 0
+    let high = r.by_peer.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if r.by_peer[middle].peer < id.peer { low = middle + 1 } else { high = middle }
+    }
+    low < r.by_peer.len() && r.by_peer[low].peer == id.peer && has_clock(r.by_peer[low].spans, id.clock)
 }
