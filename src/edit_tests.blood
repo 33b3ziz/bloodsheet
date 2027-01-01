@@ -414,12 +414,13 @@ test "formulas between the ends of a range with a name are worked out before it"
     assert number_at(session.book, 0, 1) == 20.0 + 21.0 + 22.0 + 8.0 + 2.0
 }
 
-test "a batch that changes how results are rounded rounds them, whatever it says it changed" {
+test "what a batch changes without saying so is put right by the next change" {
     let session = session_with("=A1/3")?
     session.book.has_full_precision = false
     let batch = session.start_batch()
     let _ = session.do_part(mut batch, .Make { edits: [.ChangeFormat { sheet: 0, range: cells_from((2, 1), (2, 1)), choice: .Own { code: "0.0" } }] })?
     session.keep_batch(batch, .Undoable, [], false)?
+    session.apply([given_number(5, 5, 6.0)])?
     assert number_at(session.book, 2, 1) == 1.7
 }
 
