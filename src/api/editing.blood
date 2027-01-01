@@ -42,6 +42,24 @@ fn Document.outcome_told(mut d: Document, was_applied: bool, edited: Vec<bloodsh
     json.key("limitedCells"); json.texts(if was_applied { [d.address(place) for place in d.session.report.limited] } else { [] })
 }
 
+/// What came of a change that was made or taken back here, which may be about cells alone.
+fn Document.outcome_of_step(mut d: Document, changes_before: u64, direction: bloodsheet.edit.Direction, edited: Vec<bloodsheet.calc.CellPlace>) -> str {
+    let was_applied = d.session.changes != changes_before
+    if was_applied { d.note_step(direction) }
+    let json = JsonWriter {}
+    json.open('{')
+    d.outcome_told(was_applied, edited, mut json)
+    json.close('}')
+    json.text_of()
+}
+
+/// Other contents and looks mostly leave the sheets laid out as they were.
+fn Document.note_step(mut d: Document, direction: bloodsheet.edit.Direction) {
+    let .Some(touched) = d.session.touched_places(direction, MOST_FOLLOWED_CELLS) else { d.note_changes(); return }
+    for place in d.session.report.changed { touched.push(place) }
+    d.note_new_contents(touched)
+}
+
 fn is_among(places: Vec<bloodsheet.calc.CellPlace>, wanted: bloodsheet.calc.CellPlace) -> bool {
     for place in places { if place == wanted { return true } }
     false
@@ -83,26 +101,13 @@ fn Document.type_in(mut d: Document, locale: bloodsheet.format.Locale, sheet: u3
     d.check_protection(protection)?
     let before = d.session.changes
     try { d.session.enter_in(locale, sheet, entries, protection)? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_edit(reason) } }
-    let was_applied = d.session.changes != before
-    if was_applied { d.note_typing() }
-    let json = JsonWriter {}
-    json.open('{')
-    d.outcome_told(was_applied, [bloodsheet.calc.CellPlace { sheet, row: entry.at.row, col: entry.at.col } for entry in entries], mut json)
-    json.close('}')
-    json.text_of()
-}
-
-/// Typing mostly leaves the sheets laid out as they were.
-fn Document.note_typing(mut d: Document) {
-    let .Some(typed) = d.session.typed_places() else { d.note_changes(); return }
-    for place in d.session.report.changed { typed.push(place) }
-    d.note_new_contents(typed)
+    d.outcome_of_step(before, .Forward, [bloodsheet.calc.CellPlace { sheet, row: entry.at.row, col: entry.at.col } for entry in entries])
 }
 
 fn Document.make(mut d: Document, edits: Vec<bloodsheet.edit.Edit>) -> str fails { BadRequest } {
     let before = d.session.changes
     try { d.session.apply(edits)? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_edit(reason) } }
-    d.outcome(before, [])
+    d.outcome_of_step(before, .Forward, [])
 }
 
 fn Document.apply_edits(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
@@ -164,7 +169,8 @@ fn Document.apply_format(mut d: Document, args: std.json.Value) -> str fails { B
 fn Document.step(mut d: Document, direction: bloodsheet.edit.Direction) -> str fails { BadRequest } {
     let before = d.session.changes
     try { let _ = d.session.step(direction)? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_edit(reason) } }
-    d.outcome(before, [])
+    // A shared document goes back and forth itself, and doesn't tell which cells that was about.
+    if d.session.is_shared() { d.outcome(before, []) } else { d.outcome_of_step(before, direction, []) }
 }
 
 /// Shows another sheet.

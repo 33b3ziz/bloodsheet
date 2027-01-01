@@ -3,9 +3,15 @@ namespace bloodsheet.api
 
 struct LaidOut {
     sheet: u32
+    /// The printer it is for, or none if it is for the screen.
+    printer: Option<bloodsheet.layout.PrintMetrics> = .None
+    /// How often the workbook had been changed. It is no good after any other change.
+    changes: u64
     grid: bloodsheet.layout.Grid
     /// The part of the sheet that has something in it.
     used: Option<bloodsheet.model.CellRange>
+    /// How many styles there were.
+    styles: bloodsheet.model.StyleCounts
 }
 
 pub struct Document {
@@ -15,7 +21,7 @@ pub struct Document {
     display: bloodsheet.format.Display = bloodsheet.format.Display {}
     /// The same for the last locale that something was drawn for.
     local_display: bloodsheet.format.Display = bloodsheet.format.Display {}
-    /// How sheets that were asked about are laid out.
+    /// How sheets that were asked about are laid out, on the screen and for the last printed page.
     laid_out: Vec<LaidOut> = []
     charts: bloodsheet.draw.ChartKeeper = bloodsheet.draw.ChartKeeper {}
     printing: Vec<KnownPrinting> = []
@@ -257,6 +263,8 @@ fn Document.adopt_version(mut d: Document, version: str) -> str fails { BadReque
     if split == 0 { fail BadRequest { reason: "Invalid peer nonce" } }
     d.id = version[0..split].clone()
     d.session.changes = changes
+    // Changes are counted from somewhere else now.
+    d.laid_out.clear()
     "null"
 }
 
@@ -272,9 +280,18 @@ fn Document.sheet_at(d: Document, sheet: u32) -> u64 fails { BadRequest } {
 
 /// Lays a sheet out unless that is done already, and tells where in `laid_out` it is.
 fn Document.lay_out(mut d: Document, sheet: u32) -> u64 {
-    for i in 0..d.laid_out.len() { if d.laid_out[i].sheet == sheet { return i } }
-    d.laid_out.push(LaidOut { sheet, grid: bloodsheet.layout.screen_grid(d.session.book, sheet), used: d.session.book.sheets[sheet.to_u64()].used_range() })
+    if d.find_layout(sheet, .None) is .Some(at) { return at }
+    d.laid_out.push(LaidOut { sheet, changes: d.session.changes, grid: bloodsheet.layout.screen_grid(d.session.book, sheet), used: d.session.book.sheets[sheet.to_u64()].used_range(), styles: d.session.book.styles.counts() })
     d.laid_out.len() - 1
+}
+
+/// Where in `laid_out` a sheet is as it is now. Layouts that didn't follow a change are dropped,
+/// so a change that nobody told them of costs time and nothing else.
+fn Document.find_layout(mut d: Document, sheet: u32, printer: Option<bloodsheet.layout.PrintMetrics>) -> Option<u64> {
+    let changes = d.session.changes
+    d.laid_out.retain({ laid => laid.changes == changes })
+    for i in 0..d.laid_out.len() { if d.laid_out[i].sheet == sheet && d.laid_out[i].printer == printer { return .Some(i) } }
+    .None
 }
 
 /// Forgets what was worked out about sheets as they were.
@@ -291,21 +308,26 @@ fn Document.forget_drawings(mut d: Document) {
 /// How many cells can change before it's quicker to lay sheets out anew.
 const MOST_FOLLOWED_CELLS: u64 = 256
 
-/// The same when only the cells in `places` hold something else.
+/// The same when only the cells in `places` hold something else or look different.
 fn Document.note_new_contents(mut d: Document, places: Vec<bloodsheet.calc.CellPlace>) {
     d.forget_drawings()
     if places.len() > MOST_FOLLOWED_CELLS { d.laid_out.clear() }
     let kept: Vec<LaidOut> = []
     loop {
         let laid = d.laid_out.pop() ?? break
-        if laid.follows(d.session.book, places) { kept.push(laid) }
+        if laid.follows(d.session.book, d.session.changes, places) { kept.push(laid) }
     }
     d.laid_out = kept
 }
 
-/// Brings a layout up to date. False if it has to be made anew.
-fn LaidOut.follows(mut laid: LaidOut, book: bloodsheet.model.Workbook, places: Vec<bloodsheet.calc.CellPlace>) -> bool {
+/// Brings a layout up to date with the last of `changes`. False if it has to be made anew, as on
+/// paper, where how high a row is depends on the others.
+fn LaidOut.follows(mut laid: LaidOut, book: bloodsheet.model.Workbook, changes: u64, places: Vec<bloodsheet.calc.CellPlace>) -> bool {
+    if laid.printer is .Some(_) || laid.changes + 1 != changes { return false }
+    laid.changes = changes
     let sheet = book.sheets[laid.sheet.to_u64()]
+    if book.styles.fills_gaps_since(laid.styles, sheet) { return false }
+    laid.styles = book.styles.counts()
     let rows = std.Set.new<u32>()
     for place in places {
         if place.sheet != laid.sheet { continue }

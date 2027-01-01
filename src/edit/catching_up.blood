@@ -140,11 +140,14 @@ fn Session.tell_engine(mut s: Session, wake: Wake) {
 /// Works out what depends on the cells in `touched`.
 fn Session.follow_cells(mut s: Session, touched: Vec<bloodsheet.calc.CellPlace>) { s.report = s.engine.follow(mut s.book, touched, s.calculation) }
 
-/// The cells that were just typed into, if everything else is as it was.
-pub fn Session.typed_places(s: Session) -> Option<Vec<bloodsheet.calc.CellPlace>> {
-    if s.undo_steps.len() == 0 { return .None }
+/// The cells that the last change was about, if everything else is as it was and there are at most
+/// `most` of them. A change that was taken back waits to be made again.
+pub fn Session.touched_places(s: Session, direction: Direction, most: u64) -> Option<Vec<bloodsheet.calc.CellPlace>> { if direction == .Back { last_places(s.redo_steps, most) } else { last_places(s.undo_steps, most) } }
+
+fn last_places(history: Vec<Vec<Restore>>, most: u64) -> Option<Vec<bloodsheet.calc.CellPlace>> {
+    if history.len() == 0 || history[history.len() - 1].len() > most { return .None }
     let places: Vec<bloodsheet.calc.CellPlace> = []
-    for step in s.undo_steps[s.undo_steps.len() - 1] {
+    for step in history[history.len() - 1] {
         let .Cell { sheet, row, col, .. } = step else { return .None }
         places.push(bloodsheet.calc.CellPlace { sheet, row, col })
     }
