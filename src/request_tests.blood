@@ -76,3 +76,57 @@ test "numbers and dates are read and shown the way of a country" {
     assert drawing.ends_with("\"numberDecimal\":\",\"}")
     assert proposal_answer(mut document, "displayListJson", "{'x':0,'y':0,'width':600,'height':400}")?.contains("1,234.50")
 }
+
+/// The cells of a range that array formulas fill, found by asking each cell about each of them.
+fn filled_one_by_one(sheet: bloodsheet.model.Sheet, range: bloodsheet.model.CellRange) -> Vec<bool> {
+    let filled: Vec<bool> = []
+    for row in range.start.row..=range.end.row {
+        for col in range.start.col..=range.end.col {
+            let is_inside = false
+            for (_, own) in sheet.arrays.entries_cloned() { if own.contains(bloodsheet.model.CellRef { row, col }) { is_inside = true } }
+            filled.push(is_inside)
+        }
+    }
+    filled
+}
+
+test "copied cells know the array formulas that fill them" {
+    let document = chart_document()?
+    for own in ["A1:A1", "B2:C4", "C3:E3", "A6:F7", "G1:G9", "D5:D5"] {
+        let filled = bloodsheet.model.CellRange.parse(own)?
+        document.session.book.sheets[0].arrays.insert((filled.start.row, filled.start.col), filled)
+    }
+    for range in ["A1", "B3", "D4", "A1:H10", "C3:D6", "B2:C4", "C4:G6", "E4:F5", "G9:H12", "A8:F12", "XFD1048576"] {
+        let asked = bloodsheet.model.CellRange.parse(range)?
+        let wanted = filled_one_by_one(document.session.book.sheets[0], asked)
+        assert bloodsheet.api.filled_by_arrays(document.session.book.sheets[0], asked) == wanted
+        let rows: Vec<str> = []
+        for row in asked.start.row..=asked.end.row {
+            let cells: Vec<str> = []
+            for col in asked.start.col..=asked.end.col { cells.push(proposal_answer(mut document, "cellJson", "{'sheet':0,'row':$row,'col':$col}")?) }
+            rows.push("[${std.text.join(cells, ",")}]")
+        }
+        let copied = proposal_answer(mut document, "rangeCellsJson", "{'sheet':0,'range':'$range'}")?
+        assert copied == "{\"cells\":[${std.text.join(rows, ",")}]}"
+        assert count_of(copied, "isArrayFormula") == (wanted.filter { is_inside => is_inside }).len()
+    }
+}
+
+fn count_of(text: str, part: str) -> u64 {
+    let pieces: Vec<str> = [piece.clone() for piece in text.split(part)]
+    pieces.len() - 1
+}
+
+const MANY_ARRAYS: u32 = 2_000
+
+@budget(max_steps: 50_000_000)
+fn copied_in_few_steps(mut document: bloodsheet.api.Document, range: str) -> str fails { bloodsheet.api.BadRequest, std.json.Bad } { proposal_answer(mut document, "rangeCellsJson", "{'sheet':0,'range':'$range'}")? }
+
+test "copying doesn't ask every cell about every array formula" {
+    let document = chart_document()?
+    for row in 0..MANY_ARRAYS {
+        let at = bloodsheet.model.CellRef { row, col: 1 }
+        document.session.book.sheets[0].arrays.insert((row, at.col), bloodsheet.model.CellRange { start: at, end: at })
+    }
+    assert count_of(copied_in_few_steps(mut document, "A1:C$MANY_ARRAYS")?, "isArrayFormula") == MANY_ARRAYS.to_u64()
+}
