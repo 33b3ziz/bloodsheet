@@ -173,7 +173,7 @@ test "what was remembered is forgotten when an array formula fills more cells" {
 test "ranges whose formulas aren't done yet are waited for" {
     let book = sheet_to_rank()?
     // Only working D1 out tells that it needs the cells below it, which need all of column C.
-    add_formula(mut book, 0, 3, "=SUM(OFFSET(D1,1,0,4,1))")
+    add_formula(mut book, 0, 3, "=SUM(OFFSET(D1,COUNT(A1),0,4,1))")
     for row in 1u32..5 { add_formula(mut book, row, 3, "=LARGE(C1:C200,$row)") }
     let expected = side_by_side(sheet_to_rank()?, ["=LARGE(C1:C200,1)+LARGE(C1:C200,2)+LARGE(C1:C200,3)+LARGE(C1:C200,4)"])[0]
     let done = bloodsheet.calc.calculate(book, bloodsheet.calc.CalcOptions {}).book
@@ -198,6 +198,238 @@ test "a column of formulas about one range doesn't read it again each time" {
         let after = bloodsheet.calc.calculate(book, bloodsheet.calc.CalcOptions {}).engine.calc.all_reads_left
         assert before - after < MANY_READS
     }
+}
+
+test "a formula that asks for too much is given up whether others asked for the same or not" {
+    let book = long_sheet()?
+    for row in 0u32..4 { add_formula(mut book, row, 4, "=LARGE(A1:A400000,1)+LARGE(A1:A400000,2)+LARGE(A1:A400000,3)") }
+    for at in ["E1", "E4"] { assert result(book.clone(), at)? == "#NUM!" }
+}
+
+test "what is remembered in order takes only so much room" {
+    let orders = bloodsheet.calc.Orders {}
+    let few_formulas: u64 = 10
+    for range in 0u64..10_000 {
+        let bytes = 1_000 + range * 7
+        orders.make_room(bytes, few_formulas)
+        orders.all.push(bloodsheet.calc.Kept {})
+        assert orders.bytes >= bytes && orders.bytes <= bloodsheet.calc.KEPT_BYTES
+        assert orders.all.len() <= orders.bytes / 1_000
+        assert !orders.is_worth_keeping((range, 0))
+        assert orders.uses.len() <= bloodsheet.calc.MOST_KEPT_RANGES
+    }
+    // Many formulas may have more.
+    orders.make_room(bloodsheet.calc.KEPT_BYTES / 2, 400_000)
+    orders.make_room(bloodsheet.calc.KEPT_BYTES, 400_000)
+    assert orders.bytes > bloodsheet.calc.KEPT_BYTES
+}
+
+test "values that stay the same don't hide one that is still to come" {
+    let book = sheet_to_rank()?
+    add_formula(mut book, 0, 3, "=SUM(OFFSET(D1,COUNT(A1),0,4,1))")
+    for row in 1u32..5 { add_formula(mut book, row, 3, "=LARGE(C1:C200,$row)") }
+    let saved = bloodsheet.calc.calculate(book, bloodsheet.calc.CalcOptions {}).book
+    // All of column C comes to what the file has for it but its last number, which is the largest now.
+    saved.sheets[0].set_cell(199, bloodsheet.model.Cell { col: 0, value: .Number { value: 1_000.0 } })
+    add_formula(mut saved, 199, 2, "=A200*3")
+    assert result(saved, "D2")? == "3000"
+}
+
+test "cells that seem not to count still tell about functions nobody knows" {
+    let book = long_sheet()?
+    add_formula(mut book, 2, 0, "=CUBEVALUE(1)")
+    let _ = book.sheets[0].set_value(2, 0, .Number { value: 3.0 })
+    book.sheets[0].set_cell(0, bloodsheet.model.Cell { col: 5, value: .Number { value: 200.0 } })
+    for row in 0u32..5 {
+        add_formula(mut book, row, 4, "=MATCH(150,OFFSET(A1,0,0,F1,1),1)")
+        let _ = book.sheets[0].set_value(row, 4, .Number { value: 7.0 })
+    }
+    for row in 1..6 { assert result(book.clone(), "E$row")? == "7" }
+}
+
+test "rules about cells see what was typed since they were last drawn" {
+    let book = long_sheet()?
+    let rule = bloodsheet.model.ConditionalRule { id: 1, kind: "expression", operator: .None, formulas: ["RANK(A1,$$A$$1:$$A$$200)<=9"], priority: 1, change: .Some(0), source: "" }
+    book.styles.changes.push(bloodsheet.model.StyleChange { is_bold: .Some(true) })
+    book.sheets[0].conditional_formats.push(bloodsheet.model.ConditionalFormat { ranges: "A1:A200", rules: [rule] })
+    let done = bloodsheet.calc.calculate(book, bloodsheet.calc.CalcOptions {})
+    for typed in [1_000.0f64, 2_000.0, 0.0] {
+        let _ = done.book.sheets[0].set_value(0, 0, .Number { value: typed })
+        done.engine.note_changes()
+        let rows: Vec<bloodsheet.layout.Run> = [bloodsheet.layout.Run { first: 0, last: LONG_COLUMN - 1 }]
+        let cols: Vec<bloodsheet.layout.Run> = [bloodsheet.layout.Run { first: 0, last: 0 }]
+        let painted = done.engine.painted(mut done.book, 0, rows, cols, bloodsheet.calc.CalcOptions {})
+        assert painted.len() == 9
+        assert painted.contains((0, 0)) == (typed > 200.0)
+        assert painted.contains((191, 0)) == (typed < 200.0)
+    }
+}
+
+// What is remembered against working it out, after random changes
+
+const RANKED_ROWS: u32 = 90
+const ASKING_ROWS: u32 = 40
+const ASKING_COLUMN: u32 = 7
+const RANKING_SEEDS: u64 = 10
+const RANKING_STEPS: u64 = 25
+
+/// Random choices that come out the same for the same seed.
+@derive(Copy)
+struct RankingDice { state: u64 }
+
+fn RankingDice.below(mut dice: RankingDice, count: u64) -> u64 {
+    dice.state = dice.state * 48_271 % 2_147_483_647
+    dice.state % count
+}
+
+/// Mostly numbers, many of them twice, among everything else a cell may have.
+fn RankingDice.value(mut dice: RankingDice) -> bloodsheet.model.Value {
+    match dice.below(16) {
+        0 => .Empty
+        1 => .Text { id: dice.below(3).to_u32() }
+        2 => .Bool { value: dice.below(2) == 0 }
+        3 => if dice.below(6) == 0 { .Error { kind: if dice.below(2) == 0 { .Div0 } else { .NotAvailable } } } else { .Number { value: -0.0 } }
+        4 | 5 => .Number { value: dice.below(1_000_000).to_f64() / 7.0 - 50_000.0 }
+        6 => .Number { value: 0.1 * dice.below(4).to_f64() }
+        _ => .Number { value: dice.below(12).to_f64() - 3.0 }
+    }
+}
+
+const RANKED_RANGES: [str; 8] = ["A1:A90", "B1:B90", "C1:C90", "A1:B90", "A1:A70", "A:A", "A3:A80", "F6:F95"]
+const SOUGHT: [str; 9] = ["A4", "B7", "C9", "2", "0.3", "-99", "\"pear\"", "\"zoo\"", "TRUE"]
+const RANKERS: [str; 20] = [
+    "MEDIAN(@)", "PERCENTILE(@,0.37)", "_xlfn.PERCENTILE.EXC(@,0.6)", "PERCENTILE(@,PERCENTILE(C1:C90,0.5)/9)", "QUARTILE(@,3)", "_xlfn.QUARTILE.EXC(@,1)", "LARGE(@,7)", "SMALL(@,A2)"
+    "RANK(#,@)", "RANK(#,@,1)", "_xlfn.RANK.AVG(#,@)", "PERCENTRANK(@,#)", "_xlfn.PERCENTRANK.EXC(@,#)", "STDEV(@)", "STDEVP(@)", "VAR(@)", "VARP(@)"
+    "MATCH(#,@,1)", "MATCH(#,@,-1)", "IFERROR(MATCH(#,@),-1)"
+]
+
+fn RankingDice.formula(mut dice: RankingDice) -> str {
+    let call = RANKERS[dice.below(RANKERS.len())].replace("@", RANKED_RANGES[dice.below(RANKED_RANGES.len())])
+    "=${call.replace("#", SOUGHT[dice.below(SOUGHT.len())])}"
+}
+
+/// A and B hold anything, C and F are worked out, F by an array formula that fills more or fewer
+/// cells each time, and column H asks about all of them.
+fn RankingDice.sheet(mut dice: RankingDice) -> bloodsheet.model.Workbook fails { bloodsheet.model.BadAddress } {
+    let book = sheet_of([("F5", "=SEQUENCE(40+MOD(N(B1),9)*5)"), ("G1", "=SUM(OFFSET(H1,COUNT(A1:A9),0,9,1))")])?
+    book.texts = ["pear", "Apple", "12"]
+    let start = bloodsheet.model.CellRef { row: 4, col: 5 }
+    book.sheets[0].arrays.insert((4, 5), bloodsheet.model.CellRange { start, end: start })
+    for row in 0..RANKED_ROWS {
+        for col in 0u32..2 { book.sheets[0].set_cell(row, bloodsheet.model.Cell { col, value: dice.value() }) }
+        add_formula(mut book, row, 2, if row % 2 == 0 { "=A${row + 1}" } else { "=IF(ISNUMBER(B${row + 1}),B${row + 1}*3,A${row + 1})" })
+    }
+    for row in 0..ASKING_ROWS { add_formula(mut book, row, ASKING_COLUMN, dice.formula()) }
+    book
+}
+
+/// Whether two values are the same to the last bit.
+fn are_same_bits(a: bloodsheet.model.Value, b: bloodsheet.model.Value) -> bool { if a is .Number { value: x } && b is .Number { value: y } { x.to_bits() == y.to_bits() } else { a == b } }
+
+/// What a formula comes to now, or nothing if it is given up. All cells have to be done.
+fn worked_out_now(mut c: bloodsheet.calc.Calc, formula: u32) -> Option<bloodsheet.model.Value> {
+    let answer = c.worked_out(formula).answer
+    if c.spent_errors > 0 { return .None }
+    if answer is .Some(.One { value }) { .Some(c.as_stored(0, 0, 0, value)) } else { .Some(.Empty) }
+}
+
+@derive(Copy)
+enum Remembering {
+    Nothing
+    Everything
+    /// What was remembered before as well.
+    More
+    /// So little that each range that is added takes the room of all others.
+    OneRange
+}
+
+/// What the formulas in column H come to one after another, with so many reads for all of them.
+fn answers_when(mut c: bloodsheet.calc.Calc, remembering: Remembering, reads: u64) -> Vec<Option<bloodsheet.model.Value>> {
+    let answers: Vec<Option<bloodsheet.model.Value>> = []
+    if !(remembering is .More) { c.memory = bloodsheet.calc.Memory {} }
+    c.all_reads_left = reads
+    for _ in 0..REPEATS {
+        for row in 0..ASKING_ROWS {
+            let .Some(cell) = c.book.sheets[0].cell(row, ASKING_COLUMN) else { continue }
+            let .Some(formula) = cell.formula else { continue }
+            if remembering is .Nothing { c.memory = bloodsheet.calc.Memory {} }
+            if remembering is .OneRange { c.memory.orders.bytes = bloodsheet.calc.KEPT_BYTES }
+            answers.push(worked_out_now(mut c, formula))
+        }
+    }
+    answers
+}
+
+const ENOUGH_READS: u64 = 1_000_000_000
+
+/// Checks that writing to a cell forgets all that was remembered about it.
+fn check_forgetting(mut c: bloodsheet.calc.Calc, mut dice: RankingDice) {
+    let (row, col) = (dice.below(RANKED_ROWS.to_u64()).to_u32(), dice.below(3).to_u32())
+    let before = c.held_value(0, row, col)
+    for value in [dice.value(), before] {
+        let _ = c.put_value(0, row, col, value)
+        let remembered = answers_when(mut c, .More, ENOUGH_READS)
+        let memory = std.mem.replace(mut c.memory, bloodsheet.calc.Memory {})
+        let long = answers_when(mut c, .Nothing, ENOUGH_READS)
+        c.memory = memory
+        for i in 0..long.len() { assert are_same_bits(remembered[i] ?? .Empty, long[i] ?? .Empty) }
+    }
+}
+
+/// Checks all that is in column H, and gives back how many answers only came for what was remembered.
+fn check_rankings(mut c: bloodsheet.calc.Calc, mut dice: RankingDice) -> u64 {
+    let long = answers_when(mut c, .Nothing, ENOUGH_READS)
+    let remembered = answers_when(mut c, .Everything, ENOUGH_READS)
+    check_forgetting(mut c, mut dice)
+    let crowded = answers_when(mut c, .OneRange, ENOUGH_READS)
+    for i in 0..long.len() {
+        let expected = long[i] ?? .Empty
+        let .Some(cell) = c.book.sheets[0].cell((i % ASKING_ROWS.to_u64()).to_u32(), ASKING_COLUMN) else { continue }
+        assert are_same_bits(cell.value, expected)
+        assert are_same_bits(remembered[i] ?? .Empty, expected)
+        assert are_same_bits(crowded[i] ?? .Empty, expected)
+    }
+    // With too few reads for all, whatever still has an answer has to have the right one, and nothing
+    // may be given up that wasn't before.
+    let few = 500 + dice.below(8_000)
+    let long_till_spent = answers_when(mut c, .Nothing, few)
+    let remembered_till_spent = answers_when(mut c, .Everything, few)
+    let won: u64 = 0
+    for i in 0..long.len() {
+        if remembered_till_spent[i] is .Some(value) {
+            assert are_same_bits(value, long[i] ?? .Empty)
+            if long_till_spent[i] is .None { won += 1 }
+        } else { assert long_till_spent[i] is .None }
+    }
+    won
+}
+
+test "what is remembered in order comes to the same as working it out after random changes" {
+    let won: u64 = 0
+    for seed in 1..=RANKING_SEEDS {
+        let dice = RankingDice { state: seed * 7_919 }
+        let done = bloodsheet.calc.calculate(dice.sheet()?, bloodsheet.calc.CalcOptions {})
+        for _ in 0..RANKING_STEPS {
+            let touched: Vec<bloodsheet.calc.CellPlace> = []
+            for _ in 0..1 + dice.below(3) {
+                let place = bloodsheet.calc.CellPlace { sheet: 0, row: dice.below(RANKED_ROWS.to_u64()).to_u32(), col: dice.below(2).to_u32() }
+                if dice.below(4) == 0 { place.row = 0 }
+                done.book.sheets[0].set_cell(place.row, bloodsheet.model.Cell { col: place.col, value: dice.value() })
+                touched.push(place)
+            }
+            if dice.below(3) == 0 {
+                let place = bloodsheet.calc.CellPlace { sheet: 0, row: dice.below(ASKING_ROWS.to_u64()).to_u32(), col: ASKING_COLUMN }
+                add_formula(mut done.book, place.row, place.col, dice.formula())
+                done.engine.note_new_formula(place)
+                touched.push(place)
+            }
+            let _ = done.engine.follow(mut done.book, touched, bloodsheet.calc.CalcOptions {})
+            done.engine.calc.book = std.mem.replace(mut done.book, bloodsheet.model.Workbook {})
+            won += check_rankings(mut done.engine.calc, mut dice)
+            done.book = std.mem.replace(mut done.engine.calc.book, bloodsheet.model.Workbook {})
+        }
+    }
+    assert won > 0
 }
 
 test "numbers too large to count with give an answer all the same" {
