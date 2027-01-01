@@ -78,7 +78,7 @@ fn Memory.forget(mut m: Memory, sheet: u32, row: u32, col: u32) {
     m.longest.clear()
     m.finders.clear()
     m.covers.clear()
-    m.orders.clear()
+    m.orders = Orders {}
 }
 
 /// Whether what was read from `area`, which is bounded, may be remembered.

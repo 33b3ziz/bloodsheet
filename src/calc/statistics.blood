@@ -308,9 +308,8 @@ struct Standing {
 
 /// Where `target` stands among the numbers in the cells of an argument.
 fn Calc.standing(mut c: Calc, place: u32, target: f64) -> Standing fails { Wrong } {
-    if c.ranked_area(place)? is .Some(area) {
-        let ranked = Ranked.Remembered { area }
-        let numbers = c.in_order(ranked)
+    if c.kept_argument(place, .Ranking)? is .Some(own) {
+        let numbers = c.memory.orders.all[own].ranking
         let below = count_below(numbers, target)
         let through = count_through(numbers, target)
         return Standing { below, same: through - below, above: numbers.len() - through }
