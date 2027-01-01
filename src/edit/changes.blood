@@ -39,6 +39,8 @@ fn Session.make(mut s: Session, edit: Edit, mut steps: Vec<Restore>) fails { Bad
 
 /// Makes a change without having the proposals follow it.
 fn Session.make_only(mut s: Session, edit: Edit, mut steps: Vec<Restore>) fails { BadEdit } {
+    // What takes these back is a copy of all cells, which gets the room of what the file says.
+    if edit is .ShiftCells { .. } | .MoveCells { .. } | .RenameSheet { .. } | .RemoveSheet { .. } { s.file = .None }
     match edit {
         .SetCell { sheet, at, content, formula, style } => {
             s.check_sheet(sheet)?

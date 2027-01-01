@@ -16,14 +16,19 @@ struct Changes {
     removed: Vec<str> = []
     /// The type of every added part.
     types: Vec<(str, str)> = []
+    /// Whether sheets that hold the same as in the file are left alone without looking into their parts.
+    passes_same: bool = false
 }
 
 /// `book` as a file, made from `source`, which is the file it was read from.
-pub fn save_workbook(source: [u8], book: bloodsheet.model.Workbook) -> Vec<u8> fails { bloodsheet.read.BadWorkbook, CantSave } {
+pub fn save_workbook(source: [u8], book: bloodsheet.model.Workbook) -> Vec<u8> fails { bloodsheet.read.BadWorkbook, CantSave } { save_with(Changes {}, source, bloodsheet.read.read_workbook(source)?, book)? }
+
+/// The same bytes sooner, for who keeps `before`, which is what `read_workbook` gives for `source`.
+pub fn save_compared(source: [u8], before: bloodsheet.model.Workbook, book: bloodsheet.model.Workbook) -> Vec<u8> fails { bloodsheet.read.BadWorkbook, CantSave } { save_with(Changes { passes_same: true }, source, before, book)? }
+
+fn save_with(move changes: Changes, source: [u8], before: bloodsheet.model.Workbook, book: bloodsheet.model.Workbook) -> Vec<u8> fails { bloodsheet.read.BadWorkbook, CantSave } {
     let package = bloodsheet.read.Package.open(source)?
-    let before = bloodsheet.read.read_workbook(source)?
     let paths = package.sheet_paths()?
-    let changes = Changes {}
     let book_relations = package.relations(bloodsheet.read.WORKBOOK_PART)?
     let added: Vec<NewRelation> = []
     let ids: Vec<Option<str>> = []
@@ -64,12 +69,19 @@ fn Changes.select_tabs(mut changes: Changes, package: bloodsheet.read.Package, p
     .Some(plan)
 }
 
+/// Whether a sheet holds just what the file has for it. All there is about the two is compared,
+/// also what is added to `Sheet` later, so it doesn't matter who changed what.
+fn is_as_in_file(before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook, pair: SheetPair, trail: Trail) -> bool {
+    trail.moves.len() == 0 && before.sheets[pair.before] == after.sheets[pair.after] && !has_changed_rows(before, after, pair, trail)
+}
+
 fn Changes.write_sheet(mut changes: Changes, package: bloodsheet.read.Package, path: str, before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook, pair: SheetPair) fails { bloodsheet.read.BadWorkbook } {
     let .Some(at) = package.find(path) else { return }
     let added: Vec<NewRelation> = []
     let trail = trail_of(after.moves, .Some(pair.before.to_u32()))
     let relations = package.relations(path)?
-    if sheet_part(package.bytes(at)?, before, after, pair, trail, relations, mut added)? is .Some(part) { changes.written.insert(package.name(at), part) }
+    let is_passed = changes.passes_same && is_as_in_file(before, after, pair, trail)
+    if !is_passed && sheet_part(package.bytes(at)?, before, after, pair, trail, relations, mut added)? is .Some(part) { changes.written.insert(package.name(at), part) }
     if added.len() > 0 { changes.write_relations(package, path, added, [])? }
     changes.write_drawings(package, path, relations, trail, before.sheets[pair.before], after.sheets[pair.after])?
     if trail.moves.len() > 0 { changes.follow_related(package, path, relations, trail)? }

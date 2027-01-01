@@ -21,7 +21,7 @@ fn answer(mut document: bloodsheet.api.Document, call: str) -> str fails { blood
     document.call(bloodsheet.api.Call.of(std.json.Value.parse(call)?), bloodsheet.api.Moment { now: 45_292.0 })?
 }
 
-fn saved_part(document: bloodsheet.api.Document, name: str) -> str fails { zip.Error, bloodsheet.api.BadRequest } {
+fn saved_part(mut document: bloodsheet.api.Document, name: str) -> str fails { zip.Error, bloodsheet.api.BadRequest } {
     let archive = zip.Archive.from_bytes(document.saved()?.view_of())?
     std.text.from_utf8_lossy(archive.bytes(name, zip.Options {})?.view_of())
 }
@@ -40,7 +40,7 @@ test "a chart's new title is shown, saved and taken back" {
     let document = chart_document()?
     answer(mut document, "[\"editChartsJson\",\"[{\\\"action\\\":\\\"set_chart_title\\\",\\\"sheet\\\":0,\\\"chart\\\":0,\\\"title\\\":\\\"Sales\\\"}]\"]")?
     assert answer(mut document, LIST)?.contains("\"title\":\"Sales\"")
-    assert saved_part(document, "xl/charts/chart1.xml")?.contains("Sales")
+    assert saved_part(mut document, "xl/charts/chart1.xml")?.contains("Sales")
     answer(mut document, "[\"undoJson\"]")?
     assert !answer(mut document, LIST)?.contains("Sales")
 }
@@ -51,5 +51,5 @@ test "charts and what they refer to follow new rows" {
     let charts = answer(mut document, LIST)?
     assert charts.contains("\"anchorRange\":\"D7:G12\"")
     assert charts.contains("Data!$$A$$3:$$A$$4")
-    assert saved_part(document, "xl/drawings/drawing1.xml")?.contains("<xdr:row>6</xdr:row>")
+    assert saved_part(mut document, "xl/drawings/drawing1.xml")?.contains("<xdr:row>6</xdr:row>")
 }

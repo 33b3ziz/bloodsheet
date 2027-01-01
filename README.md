@@ -59,6 +59,7 @@ blood test src/share_tests.blood
 blood test src/together_tests.blood
 blood test src/hearing_tests.blood
 blood test src/older_tests.blood
+blood test src/save_tests.blood
 blood build src/main.blood -o build/bloodsheet --release
 
 # For browsers and Node, next to web/engine.js. This takes a clang that knows wasm32, and wasm-ld.
