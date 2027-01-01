@@ -107,7 +107,7 @@ fn text_in(mut book: bloodsheet.model.Workbook, move text: str) -> bloodsheet.mo
 
 /// Values of all kinds in column A that compare in different ways, two kinds of keys in column B,
 /// and numbers in column C whose sum depends on the order they are added in.
-fn mixed_sheet() -> bloodsheet.model.Workbook {
+fn sheet_to_search() -> bloodsheet.model.Workbook {
     let book = bloodsheet.model.Workbook { sheets: [bloodsheet.model.Sheet { name: "Data" }] }
     for row in 0..LONG_COLUMN {
         let number = ((row * 37) % 101).to_f64()
@@ -181,7 +181,7 @@ fn unlike_neighbours(move book: bloodsheet.model.Workbook) -> str {
 test "conditions come to the same with and without what is remembered" {
     for is_running in [false, true] {
         for shape in CONDITIONAL {
-            let book = mixed_sheet()
+            let book = sheet_to_search()
             let row: u32 = 0
             for time in 0..MANY_TIMES {
                 for condition in CONDITIONS {
@@ -208,7 +208,7 @@ fn add_pair(mut book: bloodsheet.model.Workbook, row: u32, first: u32, last: u32
 }
 
 test "conditions see cells that were worked out in between" {
-    let book = mixed_sheet()
+    let book = sheet_to_search()
     add_formula(mut book, 0, 3, "=5")
     add_pair(mut book, 0, 1, 1)
     for row in 1..LONG_COLUMN {
@@ -221,7 +221,7 @@ test "conditions see cells that were worked out in between" {
 }
 
 test "conditions see what array formulas filled after all" {
-    let book = mixed_sheet()
+    let book = sheet_to_search()
     // Its turn comes after the conditions, which can't know yet that it fills what they are about.
     let start = bloodsheet.model.CellRef { row: MANY_TIMES, col: 3 }
     add_formula(mut book, start.row, start.col, "=SEQUENCE($LONG_COLUMN)")
@@ -233,7 +233,7 @@ test "conditions see what array formulas filled after all" {
 }
 
 test "conditions see cells that wait for each other" {
-    let book = mixed_sheet()
+    let book = sheet_to_search()
     for row in 0..LONG_COLUMN { book.sheets[0].set_cell(row, bloodsheet.model.Cell { col: 3, value: .Number { value: (row % 9).to_f64() } }) }
     add_formula(mut book, 150, 3, "=H1+1")
     add_formula(mut book, 0, 7, "=COUNTIF(D$1:D$LONG_COLUMN,\">3\")+COUNTIF(D$1:D$LONG_COLUMN,1)")
@@ -245,7 +245,7 @@ test "conditions see cells that wait for each other" {
     assert result(book, "E13")? == "654"
 }
 
-/// A condition on one of the columns of `mixed_sheet`, as if a conditional format asked.
+/// A condition on one of the columns of `sheet_to_search`, as if a conditional format asked.
 fn picking_of(c: bloodsheet.calc.Calc, conditions: [(u32, str)]) -> bloodsheet.calc.Picking {
     let areas = [bloodsheet.calc.Area { sheet: 0, row: 0, col: condition.0, rows: LONG_COLUMN.to_u64(), cols: 1 } for condition in conditions]
     bloodsheet.calc.Picking { areas: areas.clone(), criteria: [c.criterion_from(condition.1) for condition in conditions], values: areas[0], unread: 0 }
@@ -253,7 +253,7 @@ fn picking_of(c: bloodsheet.calc.Calc, conditions: [(u32, str)]) -> bloodsheet.c
 
 /// How many cells are still looked at once the conditions were asked about many times.
 fn looked_at(conditions: [(u32, str)]) -> u64 {
-    let c = bloodsheet.calc.Calc { book: mixed_sheet(), is_apart: true }
+    let c = bloodsheet.calc.Calc { book: sheet_to_search(), is_apart: true }
     c.prepare()
     c.note_fills()
     let picking = picking_of(c, conditions)
@@ -273,7 +273,7 @@ test "the condition that leaves the fewest cells is looked up" {
 
 /// How many cells are read to work out one formula in each row, in which `@` is the row.
 fn reads_of(formula: str) -> u64 {
-    let book = mixed_sheet()
+    let book = sheet_to_search()
     for row in 0..LONG_COLUMN { add_formula(mut book, row, FORMULA_COLUMN, formula.replace("@", "${row + 1}")) }
     bloodsheet.calc.MOST_READS_IN_ALL - bloodsheet.calc.calculate(book, bloodsheet.calc.CalcOptions {}).engine.calc.all_reads_left
 }

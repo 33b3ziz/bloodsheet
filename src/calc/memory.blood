@@ -89,7 +89,7 @@ struct Memory {
     finders: Vec<Finder> = []
     finder_places: std.Map<(u64, u64), u64> = std.Map.new()
     uses: std.Map<(u64, u64), u64> = std.Map.new()
-    orders: std.Map<(u64, u64), Order> = std.Map.new()
+    limit_orders: std.Map<(u64, u64), Order> = std.Map.new()
     /// By the keys of finders and orders, which never are the same.
     wants: std.Map<(u64, u64), Want> = std.Map.new()
     covers: std.Map<u64, Cover> = std.Map.new()
@@ -113,7 +113,7 @@ fn Memory.forget(mut m: Memory, sheet: u32, row: u32, col: u32) {
     m.longest.clear()
     m.finders.clear()
     m.finder_places.clear()
-    m.orders.clear()
+    m.limit_orders.clear()
     m.covers.clear()
 }
 

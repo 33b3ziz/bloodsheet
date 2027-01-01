@@ -38,11 +38,11 @@ fn Criterion.is_limit(criterion: Criterion) -> bool { criterion.kind != .Same &&
 fn Calc.has_order(mut c: Calc, area: Area, looks: u64) -> bool {
     if !c.may_remember(area) { return false }
     let key = order_key(area)
-    if c.memory.orders.contains(key) { return true }
+    if c.memory.limit_orders.contains(key) { return true }
     let want = c.memory.wants.get_cloned(key) ?? Want {}
     let may_sort = want.is_enough(area)
     if (may_sort || (want.looks > 0 && !want.is_mixed)) && c.ordered(area, may_sort) is .Some(order) {
-        let _ = c.memory.orders.put(key, order)
+        let _ = c.memory.limit_orders.put(key, order)
         c.memory.cover(area)
         return true
     }
@@ -72,7 +72,7 @@ fn cells_through(cells: [Ordered], limit: f64) -> u64 { std.slice.partition_poin
 
 /// What is left of the numbers of `area` by all conditions that limit them, if they are in order.
 fn Calc.portion_of(c: Calc, picking: Picking, area: Area) -> Option<Portion> {
-    let .Some(order) = c.memory.orders.get_view(order_key(area)) else { return .None }
+    let .Some(order) = c.memory.limit_orders.get_view(order_key(area)) else { return .None }
     let start: u64 = 0
     let end = order.cells.len()
     for i in 0..picking.areas.len() {
@@ -117,7 +117,7 @@ fn Calc.shortest_portion(mut c: Calc, picking: Picking, fewest: Option<u64>) -> 
 /// The places of a portion the way they follow each other on the sheet, which sums depend on.
 fn Calc.places_in(c: Calc, portion: Portion) -> Vec<u64> {
     let places: Vec<u64> = []
-    let .Some(order) = c.memory.orders.get_view(order_key(portion.area)) else { return places }
+    let .Some(order) = c.memory.limit_orders.get_view(order_key(portion.area)) else { return places }
     for i in portion.start..portion.end { places.push(order.cells[i].place.to_u64()) }
     std.slice.sort_u64(mut places)
     places
