@@ -266,6 +266,7 @@ fn Calc.factors(mut c: Calc, place: u32, area: Option<Area>, cut: Option<Area>) 
 
 fn Calc.sum_product(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
     if args.count == 0 { fail Wrong { kind: .Value } }
+    if c.product_by_places(args)? is .Some(value) { return value }
     let areas: Vec<Option<Area>> = []
     for i in 0..args.count { areas.push(c.area_at(c.arg(args, i))) }
     let cut = c.cut_together(areas)

@@ -22,7 +22,7 @@ enum Answer {
 }
 
 /// A rectangle on a sheet.
-@derive(Copy, Eq)
+@derive(Copy, Eq, Show)
 struct Area {
     sheet: u32
     row: u32

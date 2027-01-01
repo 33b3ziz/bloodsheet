@@ -73,7 +73,7 @@ fn Calc.constant_answer(mut c: Calc, cols: u64, items: Args) -> Answer {
     block_answer(items.count.to_u64() / cols, cols, cells)
 }
 
-@derive(Copy)
+@derive(Copy, Show)
 enum Change {
     Negate
     Hundredth

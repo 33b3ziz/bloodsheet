@@ -95,3 +95,90 @@ test "numbers too large to count with give an answer all the same" {
     assert result(sheet_of([("A1", "=OFFSET(A2,-1E+300,1)")])?, "A1")? == "#REF!"
     assert result(sheet_of([("A1", "=INDEX(B1:C3,4294967297,1)")])?, "A1")? == "#REF!"
 }
+
+const KEYS: [str; 8] = ["=5", "=0", "=\"\"", "=\"Ab\"", "=\"aB\"", "=FALSE", "=\"5\"", "=1/0"]
+const AMOUNTS: [str; 5] = ["0.1", "-2.7", "0", "1200", "33.3"]
+
+/// Keys of all kinds in A, numbers in B, C and F, a text at the end of D, errors down in E, and
+/// numbers in G whose squares are too large.
+fn mixed_sheet() -> bloodsheet.model.Workbook fails { bloodsheet.model.BadAddress } {
+    let cells: Vec<(str, str)> = [("J1", "5"), ("J2", "=\"ab\""), ("J4", "=\"\""), ("J5", "=1=2"), ("J6", "=1/0"), ("D180", "=\"12/31/2024\""), ("E90", "=1/0"), ("E120", "=NA()")]
+    for row in 1..LONG_COLUMN {
+        // Every ninth key is an empty cell.
+        if row % 9 != 8 && row % 50 != 49 { cells.push(("A$row", KEYS[(row % 7).to_u64()].clone())) }
+        cells.push(("B$row", AMOUNTS[(row % 5).to_u64()].clone()))
+        cells.push(("C$row", "${row % 3}"))
+        if row % 7 == 2 { cells.push(("G$row", "1E+308")) }
+        if row % 4 != 0 { cells.push(("F$row", "${row}.7")) }
+    }
+    sheet_of(cells)?
+}
+
+/// What the last of some cells with `formula` comes to, to the last digit.
+fn last_of(move book: bloodsheet.model.Workbook, formula: str, copies: u32) -> str {
+    for row in 0..copies {
+        book.sheets[0].set_cell(row, bloodsheet.model.Cell { col: 11, formula: .Some(book.formulas.len().to_u32()) })
+        book.formulas.push(formula.clone())
+    }
+    let done = bloodsheet.calc.calculate(book, bloodsheet.calc.CalcOptions {}).book
+    if done.sheets[0].cell(copies - 1, 11) is .Some(cell) { "${cell.value}" } else { "nothing" }
+}
+
+test "products come to the same by an index as by going over all cells" {
+    let book = mixed_sheet()?
+    for key in ["J1", "J2", "J3", "J4", "J5", "J6", "0", "\"AB\"", "FALSE", "J1&\"\"", "LEFT(J2,1)&\"B\"", "9"] {
+        for formula in [
+            "(A1:A199=KEY)*B1:B199", "B1:B199*(KEY=A1:A199)", "(A1:A199=KEY)*1", "--(A1:A199=KEY),B1:B199", "--(A1:A199=KEY)", "A1:A199=KEY"
+            "(A1:A199=KEY)*(C1:C199=2)*F1:F199", "--(A1:A199=KEY),--(C1:C199=2),F1:F199", "(A1:A199=KEY)*(F1:F199>50)*(F1:F199-C1:C199)", "-(A1:A199=KEY)%*B1:B199"
+            // Texts and errors among the cells, in an order that matters
+            "(A1:A199=KEY)*D1:D199", "--(A1:A199=KEY),D1:D199", "(A1:A199=KEY)*E1:E199", "--(A1:A199=KEY),E1:E199", "E1:E199,--(A1:A199=KEY)", "(E1:E199=KEY)*F1:F199", "(E1:E80=KEY)*F1:F80"
+            "(A1:A199=KEY)*A1:A199", "(A1:A199=KEY)*\"x\"", "(A1:A199=KEY)*\"2\""
+            // Too large to count with, where the key isn't
+            "G1:G199*G1:G199*(A1:A199=KEY)", "G1:G199,G1:G199,--(A1:A199=KEY)", "(G1:G199+G1:G199)*(A1:A199=KEY)"
+            // Sizes that don't go together, blocks and whole columns
+            "(A1:A199=KEY)*F1:F100", "--(A1:A199=KEY),F1:F100", "--(A1:A199=KEY),2", "(A1:C80=KEY)*B1:D80", "(A:A=KEY)*F:F", "--(A:A=KEY),F:F", "(A1:A199=KEY)/C1:C199"
+        ] {
+            // The index is only made once a second formula asks for it.
+            let own = "=SUMPRODUCT(${std.text.replace(formula, "KEY", key)})"
+            assert last_of(book.clone(), own, 1) == last_of(book.clone(), own, 3)
+        }
+    }
+}
+
+test "products follow ranges that grow, and cells that change" {
+    let cells: Vec<(str, str)> = []
+    for row in 1..LONG_COLUMN {
+        cells.push(("A$row", "${row % 2}"))
+        cells.push(("B$row", "=SUMPRODUCT((A$$1:A$row=A$row)*1)"))
+        // Each one reads the ones above it.
+        cells.push(("C$row", if row == 1 { "1" } else { "=SUMPRODUCT((A$$1:A${row - 1}=1)*C$$1:C${row - 1})" }))
+    }
+    assert result(sheet_of(cells)?, "B199")? == "100"
+    assert result(sheet_of(cells)?, "B100")? == "50"
+    assert result(sheet_of(cells)?, "C7")? == "4"
+}
+
+test "products of different conditions are told apart" {
+    let cells: Vec<(str, str)> = []
+    for row in 1..LONG_COLUMN { cells.push(("A$row", if row % 2 == 0 { "=\"even\"" } else { "=\"odd\"" })) }
+    for row in 1..5 { for (col, key) in [("B", "even"), ("C", "odd")] { cells.push(("$col$row", "=SUMPRODUCT((A$$1:A$$199=\"$key\")*1)")) } }
+    assert result(sheet_of(cells)?, "B4")? == "99"
+    assert result(sheet_of(cells)?, "C4")? == "100"
+}
+
+test "products hear of cells that an array formula fills later" {
+    let book = sheet_of([("A1", "=SUMPRODUCT((B6:B100=5)*1)"), ("A2", "=SUMPRODUCT((B6:B100=5)*1)"), ("A3", "=SUMPRODUCT((B6:B100=5)*1)"), ("B5", "=SEQUENCE(100)")])?
+    let start = bloodsheet.model.CellRef { row: 4, col: 1 }
+    book.sheets[0].arrays.insert((4, 1), bloodsheet.model.CellRange { start, end: start })
+    assert result(book, "A3")? == "1"
+}
+
+test "products with conditions don't read all cells for each formula" {
+    // The long way would take more than one formula may read, and then more than all of them may.
+    let cells: Vec<(str, str)> = [("A7", "3"), ("B7", "5"), ("A390000", "3"), ("B390000", "6"), ("D1", "=SUMPRODUCT((A1:A400000=3)*B1:B400000)")]
+    for row in 1..4200 { cells.push(("E$row", if row < 1200 { "=SUMPRODUCT((A$$1:A$$250000=3)*B$$1:B$$250000)" } else { "=SUMPRODUCT((A$$1:A$$250000=\"\")*1)" })) }
+    let book = sheet_of(cells)?
+    assert result(book.clone(), "D1")? == "11"
+    assert result(book.clone(), "E1199")? == "5"
+    assert result(book, "E4199")? == "249999"
+}
