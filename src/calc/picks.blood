@@ -1,0 +1,171 @@
+/// What makes conditions quick that many formulas ask about together: one index of several
+/// conditions, and totals for conditions that many cells meet.
+///
+/// Like everything that is remembered, this never changes what a formula comes to.
+namespace bloodsheet.calc
+
+/// Any number whose bits are well mixed will do.
+const JOINT_SEED: u64 = 0xa076_1d64_78bd_642f
+/// A whole range and one that reaches further down in each row often ask for the same.
+const PICKS_PER_TRAIL: u64 = 2
+
+/// An index of several ranges at once, if there is one yet.
+@derive(Copy)
+struct JointIndex {
+    /// How many cells were looked at for want of it.
+    looks: u64 = 0
+    finder: Option<u64> = .None
+}
+
+/// What the cells come to where some conditions hold.
+struct Pick {
+    picking: Picking
+    totals: RangeTotals
+    /// The last place on the trail that was looked at.
+    last: u32
+}
+
+/// The way to the fewest places that have to be looked at.
+@derive(Copy)
+enum Route {
+    Trail { trail: Trail }
+    Portion { portion: Portion }
+}
+
+/// Adds what one more range is asked for. A cell with TRUE counts as 1 and as a text, so both are
+/// one here. Whoever follows a trail looks at each cell on it anyway.
+fn joint_with(known: u64, hash: u64) -> u64 {
+    let own = if hash == text_hash("true") { number_hash(1.0) } else if hash == text_hash("false") { number_hash(0.0) } else { hash }
+    std.hash.wymix(known ^ own, JOINT_SEED)
+}
+
+/// What a place is found by when conditions ask for a certain value in each of `areas`. Cells that
+/// are empty or hold an error meet none of those.
+fn Calc.joint_hash(c: Calc, areas: Vec<Area>, place: u64) -> Option<u64> {
+    let hash = JOINT_SEED
+    for area in areas { hash = joint_with(hash, c.counted_hashes(c.value_in(area, place)).0 ?? return .None) }
+    .Some(hash)
+}
+
+/// Where the candidates start for all conditions together that ask for a certain value. `left` is
+/// how many cells have to be looked at otherwise.
+fn Calc.joint_trail(mut c: Calc, picking: Picking, left: u64) -> Option<Trail> {
+    let areas: Vec<Area> = []
+    let wanted = JOINT_SEED
+    for i in 0..picking.areas.len() {
+        wanted = joint_with(wanted, picking.criteria[i].hash() ?? continue)
+        areas.push(picking.areas[i])
+    }
+    if areas.len() < 2 { return .None }
+    let finder = c.joint_finder(areas, left) ?? return .None
+    .Some(c.trail_of(finder, areas[0], wanted))
+}
+
+/// The place of an index of `areas`, which is made once it is worth it and grows like the others.
+fn Calc.joint_finder(mut c: Calc, areas: Vec<Area>, left: u64) -> Option<u64> {
+    let key = [finder_key(area, .Condition) for area in areas]
+    let joint = c.memory.joints.get_cloned(key) ?? JointIndex {}
+    if joint.finder is .None {
+        joint.looks += left
+        if joint.looks >= LOOKS_PER_INDEXED * areas.len() * areas[0].count() {
+            joint.finder = .Some(c.memory.finders.len())
+            c.memory.finders.push(Finder {})
+        }
+        let _ = c.memory.joints.put(key, joint)
+    }
+    let place = joint.finder ?? return .None
+    if c.memory.finders[place].rows < areas[0].rows {
+        let finder = std.mem.replace(mut c.memory.finders[place], Finder {})
+        c.extend_jointly(mut finder, areas)
+        c.memory.finders[place] = finder
+        for area in areas { c.memory.cover(area) }
+    }
+    .Some(place)
+}
+
+fn Calc.extend_jointly(mut c: Calc, mut finder: Finder, areas: Vec<Area>) {
+    let area = areas[0]
+    let sheet = c.book.sheets[area.sheet.to_u64()]
+    let walk = Walk { area, at: sheet.first_row_from(area.row + finder.rows.to_u32()), end: sheet.rows.len() }
+    while walk.next(mut c) is .Some(found) {
+        let place = found.row * area.cols + found.col
+        finder.add(c.joint_hash(areas, place), place)
+    }
+    finder.rows = area.rows
+}
+
+/// Whether an area is another one that may reach further down.
+fn Area.goes_on_from(area: Area, other: Area) -> bool {
+    let cut = area
+    cut.rows = other.rows
+    cut == other && area.rows >= other.rows
+}
+
+/// Whether the same is asked as in `other`, but for how far down the ranges reach.
+fn Picking.goes_on_from(picking: Picking, other: Picking) -> bool {
+    if picking.criteria != other.criteria || !picking.values.goes_on_from(other.values) { return false }
+    for i in 0..picking.areas.len() { if !picking.areas[i].goes_on_from(other.areas[i]) { return false } }
+    true
+}
+
+/// Where a pick is kept that `picking` goes on from, or takes the place of.
+fn Memory.pick_key(m: Memory, picking: Picking, trail: Trail) -> (u64, u64, u64) {
+    let start = (trail.finder << 32) | trail.first.to_u64()
+    let values = place_key(picking.values.sheet, picking.values.row, picking.values.col)
+    for slot in 0..(PICKS_PER_TRAIL - 1) {
+        let .Some(pick) = m.picks.get_view((start, values, slot)) else { return (start, values, slot) }
+        if picking.goes_on_from(pick.picking) { return (start, values, slot) }
+    }
+    (start, values, PICKS_PER_TRAIL - 1)
+}
+
+/// What the cells come to where all conditions hold, if many have to be looked at to find out. It
+/// goes on from where the last formula stopped that asked for the same.
+fn Calc.kept_totals(mut c: Calc, picking: Picking, route: Option<Route>) -> Option<RangeTotals> fails { Wrong } {
+    let .Some(.Trail { trail }) = route else { return .None }
+    if trail.count <= FEW_CANDIDATES || !c.may_remember(picking.values) { return .None }
+    for area in picking.areas { c.must_spend_part(area.count(), 1)? }
+    let key = c.memory.pick_key(picking, trail)
+    let totals = RangeTotals {}
+    let last = NO_CANDIDATE
+    if c.memory.picks.get_view(key) is .Some(pick) && picking.goes_on_from(pick.picking) {
+        totals = pick.totals
+        last = pick.last
+    }
+    if totals.rows == picking.values.rows { return .Some(totals) }
+    c.follow_trail(mut totals, mut last, picking, trail)
+    for area in picking.areas { c.memory.cover(area) }
+    c.memory.cover(picking.values)
+    let _ = c.memory.picks.put(key, Pick { picking: picking.clone(), totals, last })
+    .Some(totals)
+}
+
+/// Takes in the cells behind the `last` one on the trail where all conditions hold.
+fn Calc.follow_trail(c: Calc, mut totals: RangeTotals, mut last: u32, picking: Picking, trail: Trail) {
+    let at = if last == NO_CANDIDATE { trail.first } else { c.memory.finders[trail.finder].entries[last.to_u64()].next }
+    while at != NO_CANDIDATE {
+        let link = c.memory.finders[trail.finder].entries[at.to_u64()]
+        let place = link.place.to_u64()
+        if place >= trail.end { break }
+        if c.meets_all(picking, place) { totals.add(c.value_in(picking.values, place)) }
+        last = at
+        at = link.next
+    }
+    totals.rows = picking.values.rows
+}
+
+/// How many cells there are where all conditions hold.
+fn Calc.picked_count(mut c: Calc, picking: Picking) -> u64 fails { Wrong } {
+    let route = c.shortest_route(picking)
+    if c.kept_totals(picking, route)? is .Some(totals) { return totals.filled }
+    c.picked_places(picking, route)?.len()
+}
+
+/// What the numbers come to where all conditions hold.
+fn Calc.picked_total(mut c: Calc, picking: Picking, kind: Total) -> bloodsheet.model.Value fails { Wrong } {
+    let route = c.shortest_route(picking)
+    let .Some(totals) = c.kept_totals(picking, route)? else { return reduced(kind, c.picked_numbers(picking, route)?) }
+    if totals.error is .Some(error) { fail Wrong { kind: error } }
+    c.must_spend_part(totals.filled, 1)?
+    totals.reduced(kind)
+}
