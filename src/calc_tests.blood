@@ -95,3 +95,36 @@ test "numbers too large to count with give an answer all the same" {
     assert result(sheet_of([("A1", "=OFFSET(A2,-1E+300,1)")])?, "A1")? == "#REF!"
     assert result(sheet_of([("A1", "=INDEX(B1:C3,4294967297,1)")])?, "A1")? == "#REF!"
 }
+
+/// Twice a text, in a workbook with these number formats and styles that use these ones.
+fn twice_money(text: str, formats: [(u32, str)], used: [u32]) -> str fails { bloodsheet.model.BadAddress } {
+    let book = sheet_of([("B1", "=A1*2")])?
+    book.texts.push(text.clone())
+    book.sheets[0].set_cell(0, bloodsheet.model.Cell { col: 0, value: .Text { id: book.texts.len().to_u32() - 1 } })
+    for (id, code) in formats { book.styles.formats.push(bloodsheet.model.NumberFormat { id, code: code.clone() }) }
+    for id in used { book.styles.cells.push(bloodsheet.model.CellStyle { format: .Some(id) }) }
+    result(book, "B1")?
+}
+
+const DATE_FORMAT: u32 = 14
+const DOLLAR_FORMAT: u32 = 7
+const OTHER_DOLLAR_FORMAT: u32 = 44
+const OWN_FORMAT: u32 = bloodsheet.model.FIRST_OWN_FORMAT
+
+test "texts are money when a number format has their sign" {
+    assert twice_money("$$5", [], [])? == "#VALUE!"
+    assert twice_money("$$5", [], [DATE_FORMAT, OWN_FORMAT])? == "#VALUE!"
+    assert twice_money("$$5", [], [DATE_FORMAT, DATE_FORMAT, DOLLAR_FORMAT])? == "10"
+    assert twice_money("€5", [(OWN_FORMAT, "0 €")], [])? == "10"
+    assert twice_money("€5", [(OWN_FORMAT + 1, "0"), (OWN_FORMAT, "0 €")], [OWN_FORMAT])? == "10"
+}
+
+test "a built-in format that the workbook has a code for doesn't bring its usual sign" {
+    assert twice_money("$$5", [(DOLLAR_FORMAT, "0 €")], [DOLLAR_FORMAT, DATE_FORMAT])? == "#VALUE!"
+    assert twice_money("€5", [(DOLLAR_FORMAT, "0 €")], [DOLLAR_FORMAT])? == "10"
+    assert twice_money("$$5", [(DOLLAR_FORMAT, "0 €")], [DOLLAR_FORMAT, OTHER_DOLLAR_FORMAT])? == "10"
+}
+
+test "the workbook's own formats start after the built-in ones" {
+    for id in OWN_FORMAT..2 * OWN_FORMAT { assert bloodsheet.format.builtin_code(id) is .None }
+}
