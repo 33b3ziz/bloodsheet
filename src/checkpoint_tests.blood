@@ -67,6 +67,180 @@ test "another copy of the same file can take over what a workbook came to" {
     assert answer(mut peer, "[\"peerHydrationJson\"]")? == hydration
 }
 
+const MOST_FROM_OTHERS: u64 = 1_000_000
+const MOST_OF_OURS: u64 = 5_000_000
+const LARGE_CLIENT: u8 = 7
+const NOTHING_VALUE: u8 = 126
+const LIST_VALUE: u8 = 117
+
+/// `start`, `count` as a number, `next`, and then `filling` that many times.
+priv fn many(start: [u8], count: u64, next: [u8], filling: [u8]) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(start)
+    bloodsheet.share.put_number(mut bytes, count)
+    bytes.push_bytes(next)
+    for _ in 0..count { bytes.push_bytes(filling) }
+    bytes
+}
+
+priv fn many_blocks(count: u64) -> Vec<u8> {
+    let bytes = many([1], count, [LARGE_CLIENT, 0], [0, 1])
+    bytes.push(0)
+    bytes
+}
+
+priv fn many_spans(count: u64) -> Vec<u8> { many([0, 1, LARGE_CLIENT], count, [], [0, 1]) }
+
+/// What comes before a block of values for the list "x".
+const BEFORE_VALUES: [u8; 8] = [1, 1, LARGE_CLIENT, 0, 8, 1, 1, 120]
+
+priv fn many_values(count: u64) -> Vec<u8> {
+    let bytes = many(BEFORE_VALUES[..], count, [], [NOTHING_VALUE])
+    bytes.push(0)
+    bytes
+}
+
+/// A single value: a list of two lists with `count` values each.
+priv fn many_inside(count: u64) -> Vec<u8> {
+    let bytes = BEFORE_VALUES[..].to_vec()
+    bytes.push_bytes([1, LIST_VALUE, 2])
+    for _ in 0..2 { bytes.push_bytes(many([LIST_VALUE], count, [], [NOTHING_VALUE]).view_of()) }
+    bytes.push(0)
+    bytes
+}
+
+/// So many in both lists that there are as many as may be in one value, with the three lists, or one less.
+const MOST_IN_TWO_LISTS: u64 = (MOST_FROM_OTHERS - 3) / 2
+
+/// Why `bytes` can't be read, or nothing if they can.
+priv fn problem_in(bytes: [u8], source: bloodsheet.share.Source) -> str {
+    let update = bloodsheet.share.Update {}
+    try {
+        update.read(bytes, source)?
+        ""
+    } catch { bloodsheet.share.BadUpdate { reason } => reason }
+}
+
+test "only a document of our own may be larger than what others may send" {
+    let count = MOST_FROM_OTHERS + 1
+    for (bytes, problem) in [(many_blocks(count), "too many blocks"), (many_spans(count), "too many delete ranges"), (many_values(count), "too many values")] {
+        assert problem_in(bytes.view_of(), .Anyone).contains(problem)
+        assert problem_in(bytes.view_of(), .Ourselves) == ""
+    }
+    for bytes in [many_blocks(MOST_FROM_OTHERS), many_spans(MOST_FROM_OTHERS), many_values(MOST_FROM_OTHERS), many_inside(MOST_IN_TWO_LISTS)] { assert problem_in(bytes.view_of(), .Anyone) == "" }
+}
+
+test "a document of our own can't ask for more memory than there is either" {
+    assert problem_in(many_blocks(MOST_OF_OURS + 1).view_of(), .Ourselves).contains("too many blocks")
+    assert problem_in(many_spans(MOST_OF_OURS + 1).view_of(), .Ourselves).contains("too many delete ranges")
+    // A value takes far more room while it is read than afterwards, so what is in a single one still counts.
+    assert problem_in(many_inside(MOST_IN_TWO_LISTS).view_of(), .Ourselves) == ""
+    assert problem_in(many_inside(MOST_IN_TWO_LISTS + 1).view_of(), .Ourselves) != ""
+    // Nothing can tell of more than it has bytes for, and no room is made before that is clear.
+    for (bytes, problem) in [(many_blocks(999), "too many blocks"), (many_spans(999), "too many delete ranges"), (many_values(999), "too many values"), (many_inside(999), "exceeds its payload")] { assert problem_in(bytes.view_range(0, 500), .Ourselves).contains(problem) }
+    for whole in [many_blocks(9), many_spans(9), many_values(9), many_inside(9)] {
+        for source in [bloodsheet.share.Source.Anyone, bloodsheet.share.Source.Ourselves] {
+            assert problem_in(whole.view_of(), source) == ""
+            for end in 0..whole.len() { assert problem_in(whole.view_range(0, end), source) != "" }
+        }
+    }
+}
+
+const FILLED_ROWS: u32 = 18_001
+/// Ranges down to that row, 72,000 cells each, and where what they are filled with comes from. Every cell has five values.
+const FILLED: [(str, str); 3] = [("G2:J2", "G2:J18001"), ("K2:N2", "K2:N18001"), ("O2:R2", "O2:R18001")]
+
+test "a shared workbook with very many cells can be opened from its copy, and goes on with the others" {
+    let ann = shared_copy_for(11)?
+    let _ = type_into(mut ann, 1, "1.5")?
+    for col in 7..18 { let _ = proposal_answer(mut ann, "editCellJson", "{'sheet':0,'row':1,'col':$col,'input':'$col'}")? }
+    for (source, destination) in FILLED { let _ = proposal_answer(mut ann, "fillRangeJson", "{'sheet':0,'source':'$source','destination':'$destination'}")? }
+    let all = ann.share("encodeStateAsUpdate", [])?
+    assert problem_in(all.view_of(), .Anyone) != ""
+    let restored = bloodsheet.api.Document.restore(ann.checkpoint(PLACE, .Dropped).view_of(), PLACE)?
+    assert restored.share("encodeStateAsUpdate", [])? == all
+    while ann.share("drainUpdateEvent", [])?.len() > 0 {}
+    let _ = type_into(mut ann, FILLED_ROWS, "more")?
+    pass_on(mut ann, mut restored)?
+    assert shown_in(mut restored, FILLED_ROWS)?.contains("more")
+    assert restored.share("encodeStateAsUpdate", [])? == ann.share("encodeStateAsUpdate", [])?
+}
+
+/// Numbers that look random and are the same every time.
+@derive(Copy)
+struct Damage { state: u64 = 1 }
+
+fn Damage.below(mut damage: Damage, count: u64) -> u64 {
+    damage.state = damage.state * 48_271 % 2_147_483_647
+    damage.state / 7 % count
+}
+
+/// A copy of `bytes` that is cut off, or in which some bytes are others, missing or there twice.
+fn Damage.done_to(mut damage: Damage, bytes: [u8]) -> Vec<u8> {
+    let damaged = bytes.to_vec()
+    if damage.below(4) == 0 { damaged.truncate(damage.below(bytes.len())) }
+    for _ in 0..damage.below(4) {
+        if damaged.len() == 0 { break }
+        let place = damage.below(damaged.len())
+        match damage.below(3) {
+            0 => { let _ = damaged.remove(place) ?? 0 }
+            1 => damaged.insert(place, damaged[place]) ?? ()
+            _ => { damaged[place] = damage.below(256).to_u8() }
+        }
+    }
+    damaged
+}
+
+/// What two people came to who replaced and removed each other's cells.
+priv fn document_of_two() -> bloodsheet.api.Document fails { zip.Error, bloodsheet.api.BadRequest, bloodsheet.read.BadWorkbook, std.json.Bad } {
+    let ann = shared_copy_for(11)?
+    let ben = shared_copy_for(22)?
+    for input in ["one", "=1+2", "", "4"] {
+        for row in 1u32..4 { let _ = type_into(mut ann, row, input)? }
+        pass_on(mut ann, mut ben)?
+        for row in 2u32..6 { let _ = type_into(mut ben, row, "$input$row")? }
+        pass_on(mut ben, mut ann)?
+    }
+    ann
+}
+
+/// Puts `part` into a copy instead of the shared document `old`, as somebody would who wants it to pass.
+priv fn forged(copy: Vec<u8>, old: [u8], part: [u8]) -> Vec<u8> {
+    let body = copy[bloodsheet.api.BODY_START..]
+    let size: Vec<u8> = []
+    bloodsheet.share.put_number(mut size, old.len())
+    // The copy ends with the shared document and a zero, for no updates that wait.
+    let start = body.len() - 1 - old.len() - size.len()
+    let changed: Vec<u8> = body[0..start].to_vec()
+    bloodsheet.share.put_number(mut changed, part.len())
+    changed.push_bytes(part)
+    changed.push(0)
+    let out = copy[0..bloodsheet.api.DIGEST_START].to_vec()
+    out.push_bytes(bloodsheet.api.digest_of(changed.view_of())[..])
+    out.push_bytes(changed.view_of())
+    out
+}
+
+test "copies with a damaged shared document are refused or opened, with the limits for others as with our own" {
+    let document = document_of_two()?
+    let shared = document.share("encodeStateAsUpdate", [])?
+    let copy = document.checkpoint(PLACE, .Dropped)
+    assert forged(copy, shared.view_of(), shared.view_of()) == copy
+    let damage = Damage {}
+    let refused: u64 = 0
+    let opened: u64 = 0
+    for _ in 0..1_500 {
+        let damaged = damage.done_to(shared.view_of())
+        let problem = problem_in(damaged.view_of(), .Anyone)
+        assert problem_in(damaged.view_of(), .Ourselves) == problem
+        let bytes = forged(copy, shared.view_of(), damaged.view_of())
+        let refusal = refusal_of(bytes.view_of(), PLACE)
+        if problem != "" { assert refusal.contains(problem) }
+        if refusal == "" { opened += 1 } else { refused += 1 }
+    }
+    assert refused > 100 && opened > 100
+}
+
 test "a copy has everything worked out at its first change, as it may hold older results" {
     let document = chart_document()?
     let _ = proposal_answer(mut document, "editCellJson", "{'sheet':0,'row':20,'col':5,'input':'=1+1'}")?

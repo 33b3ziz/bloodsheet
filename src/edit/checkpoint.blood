@@ -56,7 +56,7 @@ pub fn Session.share_again(mut s: Session) fails { bloodsheet.live.BadShare } {
     let book = try { bloodsheet.read.read_workbook(s.source.view_of())? } catch { bloodsheet.read.BadWorkbook { reason } => { fail bloodsheet.live.BadShare { reason } } }
     let r = shared_from(book, s.client)?
     let before = r.clone()
-    let received = r.receive(std.mem.replace(mut s.shared, []).view_of())?
+    let received = r.receive_own(std.mem.replace(mut s.shared, []).view_of())?
     // The workbook has all of that already. Only the document has to learn it.
     let _ = r.hear(before, received.touched, mut s.book.styles)?
     s.share_with(r)

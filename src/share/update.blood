@@ -63,13 +63,16 @@ const MAP_TYPE: u8 = 1
 const MOST_CLIENTS: u64 = 65_536
 const MOST_BLOCKS: u64 = 1_000_000
 const MOST_SPANS: u64 = 1_000_000
+/// More blocks than this could take all the memory that WebAssembly has. No workbook that fits in there needs as many.
+const MOST_OWN_BLOCKS: u64 = 5_000_000
 
 /// Who made an update decides how large it may be.
 @derive(Copy, Eq)
 pub enum Source {
     /// Anyone: there are limits.
     Anyone
-    /// This library, from a document it had checked.
+    /// This library, from a document it had checked. Somebody may have altered it since then, so
+    /// there are limits that keep it from taking all the memory.
     Ourselves
 }
 
@@ -81,9 +84,8 @@ pub fn Update.changers(u: Update) -> Vec<u64> { [own.client for own in u.clients
 
 /// Adds the changes in `bytes` to an update.
 pub fn Update.read(mut u: Update, bytes: [u8], source: Source) fails { BadUpdate } {
-    let most = if source == .Anyone { MOST_VALUES } else { bytes.len() }
-    let r = Reader { most_values: most }
-    let counts = Counts { most }
+    let r = Reader { counts_each: source == .Ourselves }
+    let counts = Counts { most: if source == .Anyone { MOST_BLOCKS } else { MOST_OWN_BLOCKS } }
     let clients = r.small(bytes)?
     if clients > MOST_CLIENTS { fail bad("update contains too many clients") }
     for _ in 0..clients { u.read_client(bytes, mut r, mut counts)? }
@@ -171,7 +173,7 @@ fn Update.read_content(mut u: Update, bytes: [u8], mut r: Reader, mut block: New
         }
         .Values => {
             let count = r.small(bytes)?
-            if count > r.most_values || count > r.left(bytes) { fail bad("update contains too many values") }
+            if (count > r.most_values && !r.counts_each) || count > r.left(bytes) { fail bad("update contains too many values") }
             block.at = u.pool.len().to_u32()
             for _ in 0..count { put_any(mut u.pool, r.any(bytes, 0)?) }
             block.size = u.pool.len().to_u32() - block.at
