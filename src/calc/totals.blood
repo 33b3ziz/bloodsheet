@@ -35,11 +35,14 @@ fn Calc.numbers_in(mut c: Calc, args: Args, i: u32) -> Vec<f64> fails { Wrong } 
     numbers
 }
 
-fn Calc.add_numbers(mut c: Calc, mut numbers: Vec<f64>, place: u32) fails { Wrong } {
-    if c.all_areas(place)? is .Some(areas) {
+fn Calc.add_numbers(mut c: Calc, mut numbers: Vec<f64>, place: u32) fails { Wrong } { c.add_numbers_of(mut numbers, place, c.all_areas(place)?)? }
+
+/// The same for an argument that covers `found`. Finding that out again could draw other random numbers.
+fn Calc.add_numbers_of(mut c: Calc, mut numbers: Vec<f64>, place: u32, found: Option<Vec<Area>>) fails { Wrong } {
+    if found is .Some(areas) {
         for area in areas {
             let walk = c.walk(area)?
-            while walk.next(mut c) is .Some(found) { add_found(mut numbers, found.value)? }
+            while walk.next(mut c) is .Some(own) { add_found(mut numbers, own.value)? }
         }
         return
     }
@@ -61,8 +64,11 @@ fn Calc.numbers_of_any_kind(mut c: Calc, args: Args) -> Vec<f64> fails { Wrong }
 }
 
 /// Every value of an argument, and whether they come from cells or a block.
-fn Calc.argument_values(mut c: Calc, place: u32) -> (Vec<bloodsheet.model.Value>, bool) fails { Wrong } {
-    if c.all_areas(place)? is .Some(areas) {
+fn Calc.argument_values(mut c: Calc, place: u32) -> (Vec<bloodsheet.model.Value>, bool) fails { Wrong } { c.argument_values_of(place, c.all_areas(place)?)? }
+
+/// The same for an argument that covers `found`.
+fn Calc.argument_values_of(mut c: Calc, place: u32, found: Option<Vec<Area>>) -> (Vec<bloodsheet.model.Value>, bool) fails { Wrong } {
+    if found is .Some(areas) {
         let values: Vec<bloodsheet.model.Value> = []
         for area in areas { for value in c.area_values(area)? { values.push(value) } }
         return (values, true)
@@ -111,8 +117,13 @@ fn reduced(kind: Total, numbers: Vec<f64>) -> bloodsheet.model.Value {
 
 /// SUM and the like where only single values and ranges are given.
 fn Calc.total_of(mut c: Calc, args: Args, kind: Total) -> bloodsheet.model.Value fails { Wrong } {
-    if args.count == 1 && kind != .Product && c.plain_area(c.arg(args, 0)) is .Some(area) && c.range_totals(area)? is .Some(totals) { return totals.reduced(kind) }
-    reduced(kind, c.numbers(args)?)
+    if args.count != 1 || kind == .Product { return reduced(kind, c.numbers(args)?) }
+    let place = c.arg(args, 0)
+    let areas = c.all_areas(place)?
+    if c.totals_of_one(areas)? is .Some(totals) { return totals.reduced(kind) }
+    let numbers: Vec<f64> = []
+    c.add_numbers_of(mut numbers, place, areas)?
+    reduced(kind, numbers)
 }
 
 /// The same where any argument may be a block.
@@ -149,9 +160,10 @@ fn Calc.count_numbers(mut c: Calc, args: Args) -> bloodsheet.model.Value fails {
 
 /// How many values of an argument COUNT counts.
 fn Calc.countable(mut c: Calc, place: u32) -> u64 fails { Wrong } {
-    if c.plain_area(place) is .Some(area) && c.range_totals(area)? is .Some(totals) { return totals.numbers }
+    let areas = c.all_areas(place)?
+    if c.totals_of_one(areas)? is .Some(totals) { return totals.numbers }
     let found: u64 = 0
-    let (values, is_found) = c.argument_values(place)?
+    let (values, is_found) = c.argument_values_of(place, areas)?
     for value in values {
         let is_counted = match value {
             .Number { .. } => true

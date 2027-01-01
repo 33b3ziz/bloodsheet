@@ -123,6 +123,9 @@ fn Calc.range_totals(mut c: Calc, area: Area) -> Option<RangeTotals> fails { Wro
     .Some(totals)
 }
 
+/// The same for what an argument covers, if that is one range.
+fn Calc.totals_of_one(mut c: Calc, areas: Option<Vec<Area>>) -> Option<RangeTotals> fails { Wrong } { if areas is .Some(own) && own.len() == 1 { c.range_totals(own[0])? } else { .None } }
+
 fn RangeTotals.add(mut totals: RangeTotals, value: bloodsheet.model.Value) {
     totals.filled += 1
     if value is .Error { kind } && totals.error is .None { totals.error = .Some(kind) }
