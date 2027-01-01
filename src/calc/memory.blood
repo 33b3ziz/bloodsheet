@@ -247,12 +247,6 @@ fn finder_key(area: Area, matching: Matching) -> (u64, u64) {
     if matching == .Lookup { (top, extent_of(area) << 1) } else { (top, (area.cols << 1) | 1) }
 }
 
-/// The place of the index of `area`, if there is one that reaches far enough down.
-fn Calc.known_finder(c: Calc, area: Area, matching: Matching) -> Option<u64> {
-    let place = c.memory.finder_places.get_cloned(finder_key(area, matching))?
-    if c.memory.finders[place].rows < area.rows { .None } else { .Some(place) }
-}
-
 /// Makes an index of `area`, or has the one from its top on reach further down.
 fn Calc.make_finder(mut c: Calc, area: Area, matching: Matching) -> u64 {
     let key = finder_key(area, matching)
@@ -276,17 +270,23 @@ fn Memory.is_used_again(mut m: Memory, area: Area, matching: Matching) -> bool {
     uses >= USES_BEFORE_INDEX
 }
 
-/// Whether to make an index for a condition on `area` that leaves about `with` cells, or to have
-/// the one there is reach further down. `fewest` is how many cells another condition leaves.
-fn Calc.is_finder_worth_it(mut c: Calc, area: Area, with: u64, fewest: Option<u64>) -> bool {
-    let key = finder_key(area, .Condition)
-    let known = if c.memory.finder_places.get_cloned(key) is .Some(place) { c.memory.finders[place].rows } else { 0 }
-    let cost = (area.rows - known) * area.cols * LOOKS_PER_INDEXED
-    let without = fewest ?? area.count() / COMPARED_PER_LOOK
-    if known > 0 && cost <= without { return true }
-    if fewest is .None && c.memory.is_used_again(area, .Condition) { return true }
-    c.is_worth_it(key, without - std.num.min(with, without), cost)
+/// The place of the index for conditions on `area`, if there is one that reaches far enough down or
+/// gets there in less time than it saves. `fewest` is how many cells another condition leaves.
+fn Calc.grown_finder(mut c: Calc, area: Area, fewest: Option<u64>) -> Option<u64> {
+    let place = c.memory.finder_places.get_cloned(finder_key(area, .Condition))?
+    if c.memory.finders[place].rows >= area.rows { return .Some(place) }
+    if c.cost_to_index(area) > looks_without(area, fewest) { return .None }
+    .Some(c.make_finder(area, .Condition))
 }
+
+/// How many looks it takes to have an index for conditions on all of `area`.
+fn Calc.cost_to_index(c: Calc, area: Area) -> u64 {
+    let known = if c.memory.finder_places.get_cloned(finder_key(area, .Condition)) is .Some(place) { c.memory.finders[place].rows } else { 0 }
+    (area.rows - std.num.min(known, area.rows)) * area.cols * LOOKS_PER_INDEXED
+}
+
+/// How many looks it takes to find what meets a condition on `area` without an index of it.
+fn looks_without(area: Area, fewest: Option<u64>) -> u64 { fewest ?? area.count() / COMPARED_PER_LOOK }
 
 /// Adds the rows of `area` that an index doesn't know about yet.
 fn Calc.extend(mut c: Calc, mut finder: Finder, area: Area, matching: Matching) {
@@ -328,7 +328,7 @@ fn Calc.value_in(c: Calc, area: Area, place: u64) -> bloodsheet.model.Value { c.
 /// Where `target` is in a bounded area, by its index. The outer value is missing without one.
 fn Calc.indexed_hit(mut c: Calc, area: Area, target: bloodsheet.model.Value, is_reverse: bool) -> Option<Option<u64>> fails { Wrong } {
     if target is .Empty || !c.may_remember(area) { return .None }
-    let known = c.known_finder(area, .Lookup)
+    let known = c.memory.finder_places.get_cloned(finder_key(area, .Lookup))
     if known is .None && !c.memory.is_used_again(area, .Lookup) { return .None }
     let finder = known ?? c.make_finder(area, .Lookup)
     c.must_spend_part(area.count(), 1)?
@@ -359,42 +359,56 @@ fn Calc.indexed_places(mut c: Calc, picking: Picking) -> Option<Vec<u64>> fails 
     .Some(places)
 }
 
-/// A condition on a range that has no index yet, and about how many cells it leaves.
+/// A condition on a range that has no index yet, and about how many looks one would save.
 @derive(Copy)
 struct Unindexed {
     area: Area
     hash: u64
-    expected: u64
+    saved: u64
 }
 
 /// The places that the condition leaves which narrows it down the most, in order.
 fn Calc.fewest_candidates(mut c: Calc, picking: Picking) -> Option<Vec<u64>> {
     let best: Option<Trail> = .None
-    let other: Option<Unindexed> = .None
+    for i in 0..picking.areas.len() {
+        let hash = picking.criteria[i].hash() ?? continue
+        let finder = c.grown_finder(picking.areas[i], cells_on(best)) ?? continue
+        best = shorter_trail(best, c.trail_of(finder, picking.areas[i], hash))
+        if best is .Some(own) && is_few(own) { return .Some(c.candidates(own)) }
+    }
+    if c.most_saving(picking, cells_on(best)) is .Some(own) && c.is_finder_worth_it(own, cells_on(best)) {
+        let finder = c.make_finder(own.area, .Condition)
+        best = shorter_trail(best, c.trail_of(finder, own.area, own.hash))
+        if best is .Some(short) && is_few(short) { return .Some(c.candidates(short)) }
+    }
+    if c.shortest_portion(picking, cells_on(best)) is .Some(portion) { return c.places_in(portion) }
+    .Some(c.candidates(best ?? return .None))
+}
+
+/// The condition without an index for which one would save the most.
+fn Calc.most_saving(c: Calc, picking: Picking, fewest: Option<u64>) -> Option<Unindexed> {
+    let most: Option<Unindexed> = .None
     for i in 0..picking.areas.len() {
         let hash = picking.criteria[i].hash() ?? continue
         let area = picking.areas[i]
-        if c.known_finder(area, .Condition) is .Some(finder) {
-            best = shorter_trail(best, c.trail_of(finder, area, hash))
-            if is_few(best) { break }
-            continue
-        }
-        let expected = c.expected_within(picking, area)
-        if !(other is .Some(known) && known.expected <= expected) { other = .Some(Unindexed { area, hash, expected }) }
+        if c.cost_to_index(area) == 0 { continue }
+        let saved = c.expected_saving(picking, area, finder_key(area, .Condition), looks_without(area, fewest))
+        if !(most is .Some(known) && known.saved >= saved) { most = .Some(Unindexed { area, hash, saved }) }
     }
-    if !is_few(best) && other is .Some(own) && c.is_finder_worth_it(own.area, own.expected, cells_on(best)) {
-        let finder = c.make_finder(own.area, .Condition)
-        best = shorter_trail(best, c.trail_of(finder, own.area, own.hash))
-    }
-    if !is_few(best) && c.shortest_portion(picking, cells_on(best)) is .Some(portion) { return c.places_in(portion) }
-    .Some(c.candidates(best ?? return .None))
+    most
+}
+
+/// Whether to make the index that is missing. `fewest` is how many cells another condition leaves.
+fn Calc.is_finder_worth_it(mut c: Calc, own: Unindexed, fewest: Option<u64>) -> bool {
+    if fewest is .None && c.memory.is_used_again(own.area, .Condition) { return true }
+    c.is_worth_it(finder_key(own.area, .Condition), own.saved, c.cost_to_index(own.area))
 }
 
 fn shorter_trail(known: Option<Trail>, other: Trail) -> Option<Trail> { if known is .Some(own) && own.count <= other.count { known } else { .Some(other) } }
 
 fn cells_on(trail: Option<Trail>) -> Option<u64> { if trail is .Some(own) { .Some(own.count) } else { .None } }
 
-fn is_few(trail: Option<Trail>) -> bool { if trail is .Some(own) { own.count <= FEW_CANDIDATES } else { false } }
+fn is_few(trail: Trail) -> bool { trail.count <= FEW_CANDIDATES }
 
 fn Calc.meets_all(c: Calc, picking: Picking, place: u64) -> bool {
     for i in 0..picking.areas.len() { if !c.meets(c.value_in(picking.areas[i], place), picking.criteria[i]) { return false } }
