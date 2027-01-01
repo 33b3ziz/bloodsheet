@@ -1,0 +1,210 @@
+/// Many shifts or new names for columns in one change, which is taken back with a single layout.
+namespace bloodsheet
+
+priv fn one_shift(sheet: u32, is_row: bool, is_insert: bool, at: u32) -> bloodsheet.edit.Edit { .ShiftCells { sheet, shift: bloodsheet.model.Shift { is_row, is_insert, at, count: 1 } } }
+
+priv fn renamed_column(col: u32, name: str) -> bloodsheet.edit.Edit { .SetCell { sheet: 0, at: bloodsheet.model.CellRef { row: 2, col }, content: .Text { text: name.clone() }, formula: .None, style: .None } }
+
+/// `edits` with something after each that changes nothing, but after which a layout of its own is
+/// kept again.
+priv fn kept_apart(move edits: Vec<bloodsheet.edit.Edit>) -> Vec<bloodsheet.edit.Edit> fails { bloodsheet.model.BadAddress } {
+    let apart: Vec<bloodsheet.edit.Edit> = []
+    for edit in move edits {
+        apart.push(edit)
+        apart.push(.Unmerge { sheet: 0, range: range_at("Z98:Z99")? })
+    }
+    apart
+}
+
+/// How many layouts are kept to take the last change back.
+priv fn last_layouts(session: bloodsheet.edit.Session) -> u64 {
+    let count: u64 = 0
+    for step in session.undo_steps[session.undo_steps.len() - 1] { if step is .Structure { .. } | .Folded { .. } { count += 1 } }
+    count
+}
+
+priv const MOST_MOVES: u64 = 12
+
+/// Shifts that mostly go one way, or new names for columns, and now and then something else between
+/// them or one that can't be made.
+priv fn FoldingDice.moves(mut dice: FoldingDice, tables: Vec<bloodsheet.model.Table>) -> Vec<bloodsheet.edit.Edit> {
+    let is_insert = dice.roll(2) > 0
+    let has_names = dice.roll(3) == 0
+    let edits: Vec<bloodsheet.edit.Edit> = []
+    for _ in 0..1 + dice.roll(MOST_MOVES) {
+        match dice.roll(24) {
+            0 => edits.push(one_shift(dice.index(2), true, !is_insert, dice.index(AREA)))
+            1 => edits.push(.SetCell { sheet: dice.index(2), at: bloodsheet.model.CellRef { row: dice.index(AREA), col: dice.index(AREA) }, content: .Number { value: 7.0 }, formula: .None, style: .None })
+            2 => edits.push(.MoveCells { sheet: 0, source: dice.range(), target: bloodsheet.model.CellRef { row: dice.index(AREA), col: dice.index(AREA) } })
+            _ => edits.push(if has_names && tables.len() > 0 { new_header(tables[0], mut dice) } else { one_shift(dice.index(2), dice.roll(6) > 0, is_insert, dice.index(AREA)) })
+        }
+    }
+    if dice.roll(10) == 0 { edits.push(.RemoveRule { sheet: 0, id: "none" }) }
+    edits
+}
+
+priv fn new_header(table: bloodsheet.model.Table, mut dice: FoldingDice) -> bloodsheet.edit.Edit {
+    let at = bloodsheet.model.CellRef { row: table.range.start.row, col: table.range.start.col + dice.index(2) }
+    .SetCell { sheet: table.sheet, at, content: .Text { text: ["Name", "PRICE", "Price", "Cost", "x"][dice.roll(5)].clone() }, formula: .None, style: .None }
+}
+
+/// Many formulas that are the same wherever their cells are, and come to something else after most
+/// changes.
+priv fn crowded_session(rows: str) -> bloodsheet.edit.Session fails { zip.Error, bloodsheet.read.BadWorkbook, bloodsheet.edit.BadEdit, bloodsheet.model.BadAddress } {
+    let session = busy_session_with(rows)?
+    for row in 0..16u32 { session.enter(0, [entry(row, 9, "=COUNTA(A:C)+ROW()"), entry(row, 10, "=SUM(Sales[Price])+COUNTA(More!A:H)"), entry(row, 11, "=A$$9+SUM(B:B)")], .Respected)? }
+    session.enter(0, [entry(1, 7, "=COUNTA(Sales[[Name]:[Price]],FOOBAR(1))")], .Respected)?
+    session
+}
+
+priv fn is_made(mut session: bloodsheet.edit.Session, edits: Vec<bloodsheet.edit.Edit>) -> bool { try { session.apply(edits)?; true } catch { bloodsheet.edit.BadEdit { .. } => false } }
+
+priv fn is_typed(mut session: bloodsheet.edit.Session, sheet: u32, typed: bloodsheet.edit.Entry) -> bool { try { session.enter(sheet, [typed.clone()], .Respected)?; true } catch { bloodsheet.edit.BadEdit { .. } => false } }
+
+priv fn is_suggested(mut session: bloodsheet.edit.Session, wanted: bloodsheet.edit.Suggestion) -> bool { try { let _ = session.propose("someone", .None, [wanted.clone()])?; true } catch { bloodsheet.edit.BadEdit { .. } => false } }
+
+/// A session that goes on from a copy.
+priv fn gone_on_from(session: bloodsheet.edit.Session) -> bloodsheet.edit.Session fails { std.Malformed, bind.TooLarge } {
+    let bytes: buf<u8> = std.buf.new()
+    session.pack_state(.Kept, mut bytes)
+    let reader = bind.reader_with_limit(bytes.view_of(), 1_000_000_000)?
+    let copy = bloodsheet.edit.Session.unpack_state(session.source.clone(), session.calculation, bytes.view_of(), mut reader)?
+    copy.most_whole_cells = session.most_whole_cells
+    copy
+}
+
+priv fn suggestions_in(session: bloodsheet.edit.Session) -> Vec<(bloodsheet.edit.Suggestion, bool, bool)> { [(proposal.edits[0].wanted.clone(), proposal.edits[0].is_lost, session.is_stale(proposal.edits[0])) for proposal in session.proposals] }
+
+test "many moves at once are taken back as if each kept a layout" {
+    let files: Vec<str> = ["</sheetData>", SAVED_VALUES, GROWING_ARRAY]
+    for seed in 1..13u64 {
+        let short = crowded_session(files[seed % 3])?
+        let long = crowded_session(files[seed % 3])?
+        if seed % 4 == 0 { short.most_whole_cells = std.u64.MAX; long.most_whole_cells = std.u64.MAX }
+        let dice = FoldingDice { state: seed * 7_919 }
+        let has_texts = seed % 2 == 0
+        for _ in 0..60 {
+            match dice.roll(9) {
+                0 => {
+                    let sheet = dice.index(2)
+                    let typed = dice.entry()
+                    assert is_typed(mut short, sheet, typed) == is_typed(mut long, sheet, typed)
+                }
+                1 => {
+                    let edits: Vec<bloodsheet.edit.Edit> = [dice.edit(), dice.edit()]
+                    assert is_made(mut short, edits) == is_made(mut long, edits)
+                }
+                2 => { assert short.undo() == long.undo() }
+                3 => { assert short.redo() == long.redo() }
+                4 => {
+                    let wanted = bloodsheet.edit.Suggestion { text: "=A9*2", ..dice.suggestion() }
+                    assert is_suggested(mut short, wanted) == is_suggested(mut long, wanted)
+                }
+                5 => { short = gone_on_from(short)?; long = gone_on_from(long)? }
+                6 => {
+                    if has_texts {
+                        let edit: bloodsheet.edit.Edit = .ChangeFormat { sheet: dice.index(2), range: dice.range(), choice: .Own { code: "@" } }
+                        assert is_made(mut short, [edit.clone()]) == is_made(mut long, [edit])
+                    }
+                }
+                _ => {
+                    let edits = dice.moves(short.book.tables)
+                    assert is_made(mut short, edits) == is_made(mut long, kept_apart(edits.clone())?)
+                }
+            }
+            assert are_alike(short, long)?
+            assert suggestions_in(short) == suggestions_in(long)
+        }
+        while short.undo() { assert long.undo() && are_alike(short, long)? }
+        while short.redo() { assert long.redo() && are_alike(short, long)? }
+    }
+}
+
+/// Whether `edits` are taken back as if each kept a layout. Whether `formula`, which comes to
+/// something else after them, is told to have changed then depends on which layouts it was found in
+/// on the way.
+priv fn is_taken_back_alike(formula: str, edits: Vec<bloodsheet.edit.Edit>) -> bool fails { zip.Error, bloodsheet.write.CantSave, bloodsheet.read.BadWorkbook, bloodsheet.edit.BadEdit, bloodsheet.model.BadAddress } {
+    let short = crowded_session("</sheetData>")?
+    let long = crowded_session("</sheetData>")?
+    short.enter(0, [entry(3, 12, formula)], .Respected)?
+    long.enter(0, [entry(3, 12, formula)], .Respected)?
+    short.apply(edits)?
+    long.apply(kept_apart(edits.clone())?)?
+    short.undo() && long.undo() && are_alike(short, long)?
+}
+
+test "what is written between shifts is never put back where other cells are now" {
+    let edits = [one_shift(0, true, true, 0) for _ in 0..6u32]
+    edits.push(.SetCell { sheet: 0, at: bloodsheet.model.CellRef { row: 10, col: 12 }, content: .Number { value: 7.0 }, formula: .None, style: .None })
+    edits.push(one_shift(0, true, true, 0))
+    assert is_taken_back_alike("=COUNTA(B:B)+ROW()", edits)?
+}
+
+test "formulas that become again what they were are not taken for the same all the time" {
+    assert is_taken_back_alike("=COUNTA(J:L)+SUM(B9:B90)", [one_shift(0, true, at % 2 == 0, at % 2) for at in 0..8u32])?
+}
+
+test "suggestions follow many shifts back the same way in cells that take formulas for text" {
+    let short = busy_session()?
+    let long = busy_session()?
+    let texts: bloodsheet.edit.Edit = .ChangeFormat { sheet: 0, range: range_at("G6:G9")?, choice: .Own { code: "@" } }
+    short.apply([texts.clone()])?
+    long.apply([texts])?
+    let edits = [one_shift(0, true, true, 0) for _ in 0..6u32]
+    short.apply(edits)?
+    long.apply(kept_apart(edits)?)?
+    for row in 6..18u32 {
+        let wanted = bloodsheet.edit.Suggestion { sheet: 0, at: bloodsheet.model.CellRef { row, col: 6 }, text: "=C20*2" }
+        assert is_suggested(mut short, wanted) && is_suggested(mut long, wanted)
+    }
+    assert short.undo() && long.undo()
+    assert suggestions_in(short) == suggestions_in(long)
+}
+
+test "formulas with unknown functions come to the same after one or many layouts" {
+    let short = crowded_session("</sheetData>")?
+    let long = crowded_session("</sheetData>")?
+    let edits: Vec<bloodsheet.edit.Edit> = [renamed_column(0, "First"), renamed_column(1, "Second")]
+    short.apply(edits)?
+    long.apply(kept_apart(edits)?)?
+    for text in ["", "8"] {
+        short.enter(0, [entry(3, 1, text)], .Respected)?
+        long.enter(0, [entry(3, 1, text)], .Respected)?
+        assert are_alike(short, long)?
+    }
+}
+
+test "of many moves in a row only the first keeps a layout" {
+    let session = busy_session()?
+    let start = session.save()?
+    session.apply([one_shift(0, true, false, 20 - at) for at in 0..12u32])?
+    assert last_layouts(session) == 1
+    session.apply([one_shift(0, true, true, at) for at in 0..12u32])?
+    assert last_layouts(session) == 1
+    assert session.undo() && session.undo()
+    assert session.save()? == start
+    session.apply([renamed_column(0, "First"), renamed_column(1, "Second")])?
+    assert last_layouts(session) == 1
+    // So few can still be folded.
+    session.apply([one_shift(0, true, true, at) for at in 0..4u32])?
+    assert last_layouts(session) == 4
+}
+
+test "many moves at once take no more formulas than some" {
+    let counts: Vec<u64> = []
+    for moves in [8u32, 40] {
+        let session = busy_session()?
+        session.apply([one_shift(0, true, true, 0) for _ in 0..moves])?
+        counts.push(session.book.formulas.len())
+    }
+    assert counts[0] == counts[1]
+}
+
+test "each of many shifts in a batch makes a difference" {
+    let session = busy_session()?
+    let start = session.save()?
+    let batch = session.start_batch()
+    for _ in 0..8 { assert session.changes_structure(mut batch, one_shift(0, true, true, 0))? }
+    session.drop_batch(batch)
+    assert session.save()? == start
+}

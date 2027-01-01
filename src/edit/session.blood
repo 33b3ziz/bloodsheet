@@ -96,6 +96,8 @@ pub struct Session {
     fixed_formulas: u32
     /// Places among the workbook's formulas that can be used again.
     spare_formulas: Vec<u32> = []
+    /// What became of formulas since a change last kept a layout, by their place.
+    passing: Vec<Passing> = []
     /// How many cells of layouts are kept in full, to take changes back with them.
     pub most_whole_cells: u64 = MOST_WHOLE_CELLS
     undo_steps: Vec<Vec<Restore>> = []

@@ -171,8 +171,10 @@ pub fn Session.sheets_with_other_formulas(s: Session, batch: Batch) -> Vec<u32> 
 /// Makes a change to the structure as part of a batch, and tells whether it makes a difference.
 pub fn Session.changes_structure(mut s: Session, mut batch: Batch, edit: Edit) -> bool fails { BadEdit } {
     let start = batch.steps.len()
+    let moves = s.book.moves.len()
     s.make(edit, mut batch.steps)?
-    batch.steps.len() > start && s.has_change(batch.steps)
+    // Of many shifts in a row, not each leaves a step.
+    (batch.steps.len() > start || s.book.moves.len() > moves) && s.has_change(batch.steps)
 }
 
 /// The sheets on which the last change had references follow it, or changed a name.
