@@ -1,11 +1,15 @@
 // Makes the JavaScript package in build/package: the original's own TypeScript, as it is, around
-// our engine. It is meant to take the place of @betteroffice/xlsx and is not published.
+// our engine. It can take the place of @betteroffice/xlsx, and is published under our own name.
 //   node npm/build.mjs      after building build/bloodsheet.wasm and build/preflight.wasm
+//   npm publish ./build/package
 import { execFileSync } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+const NAME = '@33b3ziz/bloodsheet'
+/** Our own count. npm takes every version only once, so raise it before each release. */
+const VERSION = '0.1.0'
 const ORIGINAL = 'https://github.com/openooxml/betteroffice.git'
 /** The state of the original that the engine is checked against, version 0.8.1. */
 const COMMIT = '6de5941dd46d9123a71d5538e5c25bc5685d346d'
@@ -16,7 +20,7 @@ const TOOLS = {
 }
 /** The parts of the original that the package is made from, as patterns for git. */
 const PARTS = ['/shared/', '/scripts/*.ts', '/packages/xlsx/', '/packages/fonts*/', '!*.zst', '!*.ttf', '!*.test.ts', '!test-fixtures']
-const FROM_THE_ORIGINAL = ['name', 'version', 'type', 'sideEffects', 'main', 'module', 'types', 'imports', 'exports', 'license']
+const FROM_THE_ORIGINAL = ['type', 'sideEffects', 'main', 'module', 'types', 'imports', 'exports', 'license']
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const engine = join(root, 'build/bloodsheet.wasm')
@@ -71,12 +75,17 @@ function writePackage() {
   cpSync(join(source, 'dist'), join(target, 'dist'), { recursive: true })
   const original = JSON.parse(readFileSync(join(source, 'package.json'), 'utf8'))
   writeJson(join(target, 'package.json'), {
+    name: NAME,
+    version: VERSION,
+    description: 'Opens, calculates, draws, edits and saves Excel workbooks in browsers and Node. Bloodsheet, a port of the engine of @betteroffice/xlsx to Blood, with the same API.',
+    keywords: ['xlsx', 'excel', 'spreadsheet', 'formula', 'viewer', 'collaborative', 'wasm', 'blood'],
     ...Object.fromEntries(FROM_THE_ORIGINAL.map((field) => [field, original[field]])),
-    private: true,
-    description: 'The API of @betteroffice/xlsx around Bloodsheet, a port of its engine to Blood.',
+    engines: { node: '>=20' },
+    publishConfig: { access: 'public' },
     dependencies: FONTS,
   })
   for (const file of ['LICENSE', 'NOTICE']) cpSync(join(root, file), join(target, file))
+  cpSync(join(root, 'npm/README.md'), join(target, 'README.md'))
   cpSync(join(source, 'LICENSES'), join(target, 'LICENSES'), { recursive: true })
 }
 

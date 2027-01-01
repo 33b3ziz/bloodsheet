@@ -37,6 +37,90 @@ together with others, and saves them.
 Not ported is what the original has in its Rust code but not in its package: dividing sheets into
 printed pages with their headers and footers, and drawing PNG files without a browser.
 
+## Installing
+
+```sh
+npm install @33b3ziz/bloodsheet
+pnpm add @33b3ziz/bloodsheet     # with pnpm
+```
+
+It runs in browsers and in Node 20 or later, and brings its own types.
+
+An app that already uses `@betteroffice/xlsx` can keep its imports. This installs Bloodsheet under
+the original's name, with the API of its version 0.8.1:
+
+```sh
+npm install @betteroffice/xlsx@npm:@33b3ziz/bloodsheet
+npm install @betteroffice/xlsx@0.8.1     # to go back
+```
+
+### Using it
+
+In Node:
+
+```js
+import { readFile, writeFile } from 'node:fs/promises'
+import { initWasm, openWorkbook } from '@33b3ziz/bloodsheet'
+
+await initWasm()
+const book = openWorkbook(new Uint8Array(await readFile('book.xlsx')))
+book.editCell(0, 9, 2, '=SUM(C1:C9)') // first sheet, row 10, column C: all counted from 0
+await writeFile('changed.xlsx', book.save())
+book.dispose()
+```
+
+In a browser, drawing the top of the active sheet into `<canvas id="sheet"></canvas>`:
+
+```js
+import { initWasm, openWorkbook, paintDisplayList } from '@33b3ziz/bloodsheet'
+
+await initWasm()
+const file = await fetch('/book.xlsx')
+const book = openWorkbook(new Uint8Array(await file.arrayBuffer()))
+
+const canvas = document.querySelector('#sheet')
+const ratio = window.devicePixelRatio || 1
+canvas.width = 800 * ratio
+canvas.height = 600 * ratio
+canvas.style.width = '800px'
+canvas.style.height = '600px'
+paintDisplayList(canvas.getContext('2d'), book.displayList({ x: 0, y: 0, width: 800, height: 600 }), ratio)
+```
+
+Vite 8 needs no settings for this. The engine is a file of 5.8 MB, or 2.1 MB with gzip, so let your
+server compress `.wasm` files. Everything else is as in the
+[original's guide](https://github.com/openooxml/betteroffice/tree/main/packages/xlsx#readme).
+
+### Making the package yourself
+
+You need [Blood](https://github.com/anomalyco/blood) 0.0.30, Node with npm, git, a clang that knows
+wasm32, and `wasm-ld`. On a Mac, Homebrew has the last two:
+
+```sh
+brew install llvm lld
+export PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH"
+```
+
+Then, in this folder:
+
+```sh
+blood build bloodsheet_web --target wasm32-unknown-unknown --emit cdylib --release -o build/bloodsheet.wasm
+blood build bloodsheet_preflight --target wasm32-unknown-unknown --emit cdylib --release -o build/preflight.wasm
+node npm/build.mjs
+npm pack ./build/package --pack-destination build   # makes a file that npm install takes
+```
+
+To release it, raise `VERSION` in `npm/build.mjs`, make the package again, and run
+`npm publish ./build/package`.
+
+### If it doesn't work
+
+| What you see | What to do |
+| --- | --- |
+| `could not start wasm-ld` | Install `lld`, or set `BLOOD_WASM_LD` to where `wasm-ld` is |
+| `blood check` refuses `package.lock` | Look at `blood --version`: the lock file belongs to 0.0.30 |
+| `Build … first, as README.md tells` | Make both `.wasm` files before running `npm/build.mjs` |
+
 ## Building
 
 ```sh
@@ -57,6 +141,8 @@ blood test src/batch_tests.blood
 blood test src/proposal_tests.blood
 blood test src/request_tests.blood
 blood test src/checkpoint_tests.blood
+blood test src/folding_tests.blood
+blood test src/following_tests.blood
 blood test src/font_tests.blood
 blood test src/name_tests.blood
 blood test src/moving_tests.blood
@@ -84,14 +170,10 @@ build/bloodsheet api book.xlsx calls.json   # answers the original's JSON calls
 
 ## The package
 
-`npm/build.mjs` makes a package that takes the place of `@betteroffice/xlsx`. It fetches the
+`npm/build.mjs` makes the package, which can take the place of `@betteroffice/xlsx`. It fetches the
 original's TypeScript in the state this engine is checked against, puts both WebAssembly modules
-into it, and builds it as the original does. The package isn't published.
-
-```sh
-node npm/build.mjs        # after the two WebAssembly builds above; makes build/package
-npm install ./build/package
-```
+into it, and builds it as the original does, in `build/package`. [Installing](#installing) tells how
+to use it.
 
 ## Checking against the original
 
