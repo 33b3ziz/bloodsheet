@@ -213,7 +213,7 @@ test "cells that the engine writes itself are forgotten without anybody telling"
 }
 
 test "rules go on from what is kept, each sheet once it is drawn" {
-    let chance = Chance { state: 1 }
+    let chance = RuleChance { state: 1 }
     let document = random_document(random_file(mut chance)?)?
     for sheet in 0..2u32 { document.session.book.sheets[sheet.to_u64()].conditional_formats = ruled_document("A1:A70", rule_of("duplicateValues"))?.session.book.sheets[0].conditional_formats.clone() }
     let before = [whole_sheet(mut document, 0, IN_2024), whole_sheet(mut document, 1, IN_2024)]
@@ -251,17 +251,17 @@ test "what was found out for a rule is of no use to another one" {
 
 /// Numbers that only look random, the same ones each time.
 @derive(Copy)
-struct Chance { state: u64 }
+struct RuleChance { state: u64 }
 
 const CHANCE_FACTOR: u64 = 48_271
 const CHANCE_LIMIT: u64 = 2_147_483_647
 
-fn Chance.below(mut chance: Chance, limit: u64) -> u64 {
+fn RuleChance.below(mut chance: RuleChance, limit: u64) -> u64 {
     chance.state = chance.state * CHANCE_FACTOR % CHANCE_LIMIT
     chance.state % limit
 }
 
-fn Chance.of(mut chance: Chance, choices: [str]) -> str { choices[chance.below(choices.len())].clone() }
+fn RuleChance.of(mut chance: RuleChance, choices: [str]) -> str { choices[chance.below(choices.len())].clone() }
 
 /// Rules of every kind, without the number that says how important they are. Formulas are for A1.
 const ANY_RULE: [str; 32] = [
@@ -301,7 +301,7 @@ const RULED_BOOKS: u64 = 30
 const RULED_STEPS: u64 = 40
 const RULES_PER_SHEET: u64 = 4
 
-fn random_sheet(mut chance: Chance) -> str {
+fn random_sheet(mut chance: RuleChance) -> str {
     let rows = ""
     for row in 1..=70 {
         rows.push("<row r=\"$row\">")
@@ -320,7 +320,7 @@ fn random_sheet(mut chance: Chance) -> str {
 }
 
 /// A workbook with two sheets that have rules of any kind, which may look at the other one.
-fn random_file(mut chance: Chance) -> Vec<u8> fails { zip.Error } {
+fn random_file(mut chance: RuleChance) -> Vec<u8> fails { zip.Error } {
     let changes = ""
     for color in COLORS { changes.push("<dxf><fill><patternFill><bgColor rgb=\"FF$color\"/></patternFill></fill></dxf>") }
     let archive = zip.Archive.new()
@@ -333,10 +333,10 @@ fn random_file(mut chance: Chance) -> Vec<u8> fails { zip.Error } {
     archive.to_bytes()
 }
 
-fn random_entry(mut chance: Chance) -> str { "'row':${chance.below(74)},'col':${chance.below(7)},'input':${std.json.encode(chance.of(ANY_INPUT))}" }
+fn random_entry(mut chance: RuleChance) -> str { "'row':${chance.below(74)},'col':${chance.below(7)},'input':${std.json.encode(chance.of(ANY_INPUT))}" }
 
 /// Mostly typing, and now and then all else that can happen.
-fn random_change(mut chance: Chance) -> TimedCall {
+fn random_change(mut chance: RuleChance) -> TimedCall {
     let sheet = chance.below(5) / 4
     let now = if chance.below(12) == 0 { IN_2025 + chance.below(3).to_f64() } else { IN_2024 }
     match chance.below(20) {
@@ -361,7 +361,7 @@ fn random_document(file: Vec<u8>) -> bloodsheet.api.Document fails { bloodsheet.
 test "whatever happens, rules paint what they do when nothing is kept" {
     let kept: u64 = 0
     for seed in 1..=RULED_BOOKS {
-        let chance = Chance { state: seed }
+        let chance = RuleChance { state: seed }
         let file = random_file(mut chance)?
         let document = random_document(file)?
         let forgetful = random_document(file)?
