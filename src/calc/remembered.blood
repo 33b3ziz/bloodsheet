@@ -1,0 +1,219 @@
+/// Ranges whose numbers are remembered in order, for functions that a whole column of formulas asks
+/// about the same range: MEDIAN, PERCENTILE, LARGE, RANK, STDEV and MATCH.
+///
+/// `Calc.kept_place` is the only way in and `Calc.keep` the only place where anything is added, so
+/// what holds for one kind holds for all: only ranges whose formulas are done count, and the first
+/// change to a cell of one of them forgets everything in `Orders`.
+namespace bloodsheet.calc
+
+/// How much room all of it may take together in any workbook. When there is no room for the next
+/// range, the others go.
+const KEPT_BYTES: u64 = 4_194_304
+/// How much it may take for each formula. That is enough for a column of formulas to ask about one as
+/// long, however many of them there are, and little next to what a formula takes itself.
+const KEPT_BYTES_PER_FORMULA: u64 = 32
+/// Which time the same range is asked for it gets remembered. A formula often asks twice, as in
+/// `IF(ISNA(MATCH(…)),"",MATCH(…))`, and that is no sign that others will.
+const USES_BEFORE_KEPT: u64 = 3
+/// For how many ranges it is known how often they were asked for.
+const MOST_KEPT_RANGES: u64 = 1_024
+
+/// A value that is past all those of its kind before it, and where the last of these is.
+@derive(Copy)
+struct ClimbStep {
+    value: bloodsheet.model.Value
+    before: u32
+}
+
+/// The steps in which the values of a range go up, or down, and where the last value of the kind is.
+struct Climb {
+    steps: Vec<ClimbStep> = []
+    last: u32 = NO_CANDIDATE
+}
+
+/// What can be remembered about a range.
+@derive(Copy)
+enum Wanted {
+    Ranking
+    Distances
+    /// Only the values of the same kind as `target` count.
+    Climb { target: bloodsheet.model.Value, is_rising: bool }
+}
+
+/// What is remembered about a range. Only what was wanted is filled in.
+struct Kept {
+    /// The numbers from the smallest to the largest.
+    ranking: Vec<f64> = []
+    /// How far the numbers are from their mean, up to the first error.
+    distances: Distances = Distances { squares: 0.0, count: 0 }
+    climb: Climb = Climb {}
+    /// The first error among the cells.
+    error: Option<bloodsheet.model.ErrorKind> = .None
+}
+
+fn Kept.bytes(kept: Kept) -> u64 { std.mem.size_of<Kept>() + kept.ranking.len() * std.mem.size_of<f64>() + kept.climb.steps.len() * std.mem.size_of<ClimbStep>() }
+
+/// All of it is forgotten together, whatever gets added here.
+struct Orders {
+    all: Vec<Kept> = []
+    /// Where among them a range is.
+    places: std.Map<(u64, u64), u64> = std.Map.new()
+    bytes: u64 = 0
+    /// How often ranges were asked for.
+    uses: std.Map<(u64, u64), u64> = std.Map.new()
+}
+
+/// Takes the room for `bytes` more in a workbook with so many formulas.
+fn Orders.make_room(mut o: Orders, bytes: u64, formulas: u64) {
+    if o.bytes + bytes > std.num.max(KEPT_BYTES, formulas * KEPT_BYTES_PER_FORMULA) {
+        o.all.clear()
+        o.places.clear()
+        o.bytes = 0
+    }
+    o.bytes += bytes
+}
+
+/// Notes that a range was asked for, and tells whether that was often enough to remember it. Where
+/// each formula looks at the rows above it, for example, all ranges differ and none is worth it.
+fn Orders.is_worth_keeping(mut o: Orders, key: (u64, u64)) -> bool {
+    if o.uses.len() >= MOST_KEPT_RANGES { o.uses.clear() }
+    let uses = (o.uses.get_cloned(key) ?? 0) + 1
+    let _ = o.uses.put(key, uses)
+    uses >= USES_BEFORE_KEPT
+}
+
+const WANTED_BITS: u32 = 3
+
+/// What is remembered about a range is found by the range and by what it is.
+fn Wanted.key(wanted: Wanted, area: Area) -> (u64, u64) {
+    let own: u64 = match wanted {
+        .Ranking => 0
+        .Distances => 1
+        .Climb { target, is_rising } => 2 + kind_rank(target) * 2 + (if is_rising { 1 } else { 0 })
+    }
+    (place_key(area.sheet, area.row, area.col), (extent_of(area) << WANTED_BITS) | own)
+}
+
+/// Where what is wanted about `area` is remembered. Nothing if that isn't safe or not worth it yet:
+/// then the formula has to read the range itself.
+fn Calc.kept_place(mut c: Calc, area: Area, wanted: Wanted) -> Option<u64> fails { Wrong } {
+    if !c.may_remember(area) { return .None }
+    let key = wanted.key(area)
+    let is_known = c.memory.orders.places.contains(key)
+    if !is_known && !c.memory.orders.is_worth_keeping(key) { return .None }
+    c.must_spend_part(area.count(), if is_known { 1 } else { area.count() })?
+    .Some(c.keep(area, wanted))
+}
+
+/// Remembers what is wanted about `area`, which is done and counted as read, unless it is already.
+fn Calc.keep(mut c: Calc, area: Area, wanted: Wanted) -> u64 {
+    let key = wanted.key(area)
+    if c.memory.orders.places.get_cloned(key) is .Some(known) { return known }
+    let sheet = c.book.sheets[area.sheet.to_u64()]
+    let walk = Walk { area, at: sheet.first_row_from(area.row), end: sheet.rows.len() }
+    let kept = match wanted {
+        .Ranking => c.ranking_of(walk)
+        .Distances => c.distances_in(walk)
+        .Climb { target, is_rising } => Kept { climb: c.climb_of(walk, target, is_rising) }
+    }
+    c.memory.cover(area)
+    c.memory.orders.make_room(kept.bytes(), c.cells.len())
+    let place = c.memory.orders.all.len()
+    let _ = c.memory.orders.places.put(key, place)
+    c.memory.orders.all.push(kept)
+    place
+}
+
+/// The same for the range an argument plainly names.
+fn Calc.kept_argument(mut c: Calc, place: u32, wanted: Wanted) -> Option<u64> fails { Wrong } {
+    let area = c.bounded(c.plain_area(place) ?? return .None)
+    c.kept_place(area, wanted)?
+}
+
+// Numbers in order
+
+fn Calc.ranking_of(mut c: Calc, move walk: Walk) -> Kept {
+    let kept = Kept {}
+    while walk.next(mut c) is .Some(found) {
+        if found.value is .Number { value } { kept.ranking.push(value) }
+        if found.value is .Error { kind } && kept.error is .None { kept.error = .Some(kind) }
+    }
+    kept.ranking = sorted(kept.ranking)
+    kept
+}
+
+/// The numbers of an argument from the smallest to the largest: remembered ones, or its own.
+enum Ranked {
+    Remembered { area: Area }
+    Own { numbers: Vec<f64> }
+}
+
+/// The numbers of argument `i` in order. Fails if there is an error among its cells.
+fn Calc.ranked_numbers(mut c: Calc, args: Args, i: u32) -> Ranked fails { Wrong } {
+    if c.plain_area(c.arg(args, i)) is .Some(named) {
+        let area = c.bounded(named)
+        if c.kept_place(area, .Ranking)? is .Some(place) {
+            if c.memory.orders.all[place].error is .Some(kind) { fail Wrong { kind } }
+            return .Remembered { area }
+        }
+    }
+    .Own { numbers: sorted(c.numbers_in(args, i)?) }
+}
+
+/// The list itself. What was worked out since may have taken its room, and then it is made again.
+fn Calc.in_order(mut c: Calc, ranked: Ranked) -> [f64] {
+    match ranked {
+        .Own { numbers } => numbers.view_of()
+        .Remembered { area } => {
+            let place = c.keep(area, .Ranking)
+            c.memory.orders.all[place].ranking.view_of()
+        }
+    }
+}
+
+// Spreads
+
+fn Calc.distances_in(mut c: Calc, move walk: Walk) -> Kept {
+    let numbers: Vec<f64> = []
+    let error: Option<bloodsheet.model.ErrorKind> = try {
+        while walk.next(mut c) is .Some(found) { add_found(mut numbers, found.value)? }
+        .None
+    } catch { Wrong { kind } => .Some(kind) }
+    Kept { distances: distances_of(numbers), error }
+}
+
+/// How far the numbers of an argument are from their mean, if that is remembered.
+fn Calc.remembered_distances(mut c: Calc, place: u32) -> Option<Distances> fails { Wrong } {
+    let own = c.kept_argument(place, .Distances)? ?? return .None
+    if c.memory.orders.all[own].error is .Some(kind) { fail Wrong { kind } }
+    .Some(c.memory.orders.all[own].distances)
+}
+
+// Nearest values
+
+fn is_past(order: std.Ordering, is_rising: bool) -> bool { if is_rising { order is .Greater } else { order is .Less } }
+
+/// The steps among the values that can be compared with `target`.
+fn Calc.climb_of(mut c: Calc, move walk: Walk, target: bloodsheet.model.Value, is_rising: bool) -> Climb {
+    let climb = Climb {}
+    while walk.next(mut c) is .Some(found) {
+        if !is_comparable(found.value, target) { continue }
+        let count = climb.steps.len()
+        if count == 0 || is_past(c.compare(found.value, climb.steps[count - 1].value), is_rising) { climb.steps.push(ClimbStep { value: found.value, before: climb.last }) }
+        climb.last = (found.row * walk.area.cols + found.col).to_u32()
+    }
+    climb
+}
+
+/// Where MATCH finds the last value before the first that is past `target`, if the area is worth
+/// remembering. The outer value is missing otherwise.
+///
+/// The first value past `target` is past everything before it as well, so it is among the steps,
+/// whether the cells are in order or not.
+fn Calc.remembered_match(mut c: Calc, area: Area, target: bloodsheet.model.Value, is_rising: bool) -> Option<Option<u64>> fails { Wrong } {
+    let own = c.kept_place(area, .Climb { target, is_rising })? ?? return .None
+    let steps = c.memory.orders.all[own].climb.steps
+    let at = std.slice.partition_point(steps, { step => !is_past(c.compare(step.value, target), is_rising) })
+    let place = if at < steps.len() { steps[at].before } else { c.memory.orders.all[own].climb.last }
+    .Some(if place == NO_CANDIDATE { .None } else { .Some(place.to_u64()) })
+}

@@ -134,6 +134,7 @@ fn Calc.match_value(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { W
     let own_kind: i64 = if kind == 0 || kind == 1 { kind } else { -1 }
     if c.area_at(c.arg(args, 1)) is .Some(area) {
         if own_kind == 0 && (area.rows == 1 || area.cols == 1) { return placed_or_missing(c.exact_line(area, target)?) }
+        if own_kind != 0 && c.remembered_match(c.bounded(area), target, own_kind > 0)? is .Some(place) { return placed_or_missing(place) }
         return placed_or_missing(c.match_place(c.area_values(c.bounded(area))?, target, own_kind, true, area.rows == 1 || area.cols == 1))
     }
     let block = c.block(args, 1)?

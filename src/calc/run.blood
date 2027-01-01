@@ -254,7 +254,7 @@ fn Calc.run(mut c: Calc, function: Func, args: Args) -> bloodsheet.model.Value f
         .PercentileExc => c.percentile(args, true)?
         .Quartile => c.quartile(args, false)?
         .QuartileExc => c.quartile(args, true)?
-        .Median => num(median_of(c.numbers(args)?)?)
+        .Median => c.median(args)?
         .Mode => num(modes(c.numbers(args)?)?[0])
         .Large => c.nth_number(args, true)?
         .Small => c.nth_number(args, false)?
