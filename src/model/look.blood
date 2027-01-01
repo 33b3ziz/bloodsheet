@@ -45,7 +45,7 @@ pub enum StyleSource {
 pub fn Styles.source(styles: Styles, style: u32) -> StyleSource { if style.to_u64() < styles.sources.len() { styles.sources[style.to_u64()] } else { .File } }
 
 /// How many styles there are, and how many parts of styles.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct StyleCounts { fonts: u64, fills: u64, borders: u64, formats: u64, cells: u64 }
 
 pub fn Styles.counts(styles: Styles) -> StyleCounts { StyleCounts { fonts: styles.fonts.len(), fills: styles.fills.len(), borders: styles.borders.len(), formats: styles.formats.len(), cells: styles.cells.len() } }

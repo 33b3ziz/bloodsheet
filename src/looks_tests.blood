@@ -1,0 +1,174 @@
+/// What new looks do to styles. Looking at each case once has to come to the same as looking at
+/// each cell, down to the order in which styles are added, since files show it.
+namespace bloodsheet
+
+const ROWS_LOOKED_AT: u64 = 9
+const COLS_LOOKED_AT: u64 = 7
+const RED: u32 = 0xFF_0000
+const GREEN: u32 = 0x00_FF00
+
+/// Numbers that look random, and are the same each time.
+@derive(Copy)
+struct LooksDice {
+    state: u64
+}
+
+fn LooksDice.below(mut dice: LooksDice, limit: u64) -> u64 {
+    dice.state = (dice.state * 1_103_515_245 + 12_345) % 2_147_483_648
+    (dice.state >> 8) % limit
+}
+
+fn LooksDice.number(mut dice: LooksDice, limit: u64) -> u32 { dice.below(limit).to_u32() }
+
+fn LooksDice.happens(mut dice: LooksDice, percent: u64) -> bool { dice.below(100) < percent }
+
+fn LooksDice.maybe(mut dice: LooksDice, limit: u64) -> Option<u32> { if dice.happens(50) { .Some(dice.number(limit)) } else { .None } }
+
+/// Some of the cells that are looked at.
+fn LooksDice.range(mut dice: LooksDice) -> bloodsheet.model.CellRange {
+    let (row, col) = (dice.number(ROWS_LOOKED_AT), dice.number(COLS_LOOKED_AT))
+    cells_from((row, col), (row + dice.number(ROWS_LOOKED_AT - row.to_u64()), col + dice.number(COLS_LOOKED_AT - col.to_u64())))
+}
+
+/// Gives a workbook styles, several of which look the same, and has cells, rows and columns use them.
+fn dress(mut dice: LooksDice, mut session: bloodsheet.edit.Session) {
+    let styles = bloodsheet.model.Styles {}
+    styles.fonts = [bloodsheet.model.Font {}, bloodsheet.model.Font { is_bold: true }, bloodsheet.model.Font { is_bold: true }, bloodsheet.model.Font { points: .Some(0.0 / 0.0) }]
+    styles.borders = [bloodsheet.model.Border {}, bloodsheet.model.Border { left: .Some(bloodsheet.model.Line { style: .Thin, color: .None }) }]
+    styles.formats = [bloodsheet.model.NumberFormat { id: 2, code: "0.0" }, bloodsheet.model.NumberFormat { id: 164, code: "0.00" }]
+    let count = dice.below(8)
+    for i in 0..count {
+        let style = bloodsheet.model.CellStyle { border: dice.maybe(3), has_quote_prefix: dice.happens(10) }
+        // The last font is equal to nothing, not even to itself.
+        if i > 0 || dice.happens(40) { style.font = if dice.happens(4) { .Some(3) } else { dice.maybe(3) } }
+        if dice.happens(30) { style.format = .Some(if dice.happens(50) { 2 } else { 164 }) }
+        styles.cells.push(style)
+    }
+    session.book.styles = styles
+    let sheet = session.book.sheets[0].clone()
+    for row in 0..ROWS_LOOKED_AT {
+        if dice.happens(30) { sheet.row_styles.insert(row.to_u32(), dice.number(count + 1)) }
+        for col in 0..COLS_LOOKED_AT {
+            if dice.happens(70) { sheet.set_cell(row.to_u32(), bloodsheet.model.Cell { col: col.to_u32(), value: .Number { value: 1.0 }, style: dice.maybe(count + 1) }) }
+        }
+    }
+    sheet.col_styles.push(bloodsheet.model.ColumnStyle { first: 1, last: 3, style: dice.number(count + 1) })
+    session.book.sheets[0] = sheet
+}
+
+const BORDER_CHOICES: [bloodsheet.edit.BorderChoice; 10] = [.All, .Inner, .Horizontal, .Vertical, .Outer, .Left, .Top, .Right, .Bottom, .None]
+
+/// A change with borders, which depend on where a cell is.
+fn some_patch(mut dice: LooksDice) -> bloodsheet.edit.LookPatch {
+    let choice: Option<bloodsheet.edit.BorderChoice> = if dice.happens(85) { .Some(BORDER_CHOICES[dice.below(BORDER_CHOICES.len())]) } else { .None }
+    let patch = bloodsheet.edit.LookPatch { border: .Some(bloodsheet.edit.BorderPatch { choice, color: if dice.happens(40) { .Some(RED) } else { .None } }) }
+    if dice.happens(40) { patch.is_bold = .Some(dice.happens(50)) }
+    if dice.happens(20) { patch.clear = [if dice.happens(50) { .Borders } else { .FontSize }] }
+    patch
+}
+
+/// Looks as they are copied here or elsewhere, where styles can have the same numbers and look
+/// different, or come from styles that this workbook doesn't have, or not yet.
+fn some_looks(mut dice: LooksDice, styles: bloodsheet.model.Styles) -> bloodsheet.edit.CopiedLooks {
+    let copied = bloodsheet.edit.CopiedLooks { rows: dice.number(4) + 1, cols: dice.number(4) + 1, cells: [] }
+    let count = styles.cells.len() + 4
+    for _ in 0..copied.rows * copied.cols {
+        let style = dice.maybe(count)
+        let source = bloodsheet.edit.source_of(styles, style)
+        if dice.happens(30) { source.look.font.color = .Some(.Rgb { value: if dice.happens(50) { RED } else { GREEN } }) }
+        if dice.happens(20) { source.in_file = .None; source.derived_from = dice.maybe(count) }
+        if dice.happens(20) { source.is_known = false }
+        let cell = bloodsheet.edit.CopiedLook { look: source.look.clone() }
+        if dice.happens(20) { cell.kept.quote_prefix = true }
+        if dice.happens(20) { cell.look.font.is_italic = true }
+        if dice.happens(80) { cell.source = .Some(source) }
+        copied.cells.push(cell)
+    }
+    copied
+}
+
+/// The same as `change_looks`, with every cell looked at for itself.
+fn change_each(mut session: bloodsheet.edit.Session, range: bloodsheet.model.CellRange, change: bloodsheet.edit.LookChange) {
+    for row in range.start.row..=range.end.row {
+        for col in range.start.col..=range.end.col {
+            let at = bloodsheet.model.CellRef { row, col }
+            let own = session.book.sheets[0].cell(row, col)
+            let copied: u64 = if change is .Copied { looks } { looks.place(range, at) } else { 0 }
+            let case = bloodsheet.edit.LookCase { old: session.book.sheets[0].effective_style(row, col), inherited: session.book.sheets[0].inherited_style(row, col), edges: bloodsheet.edit.Edges.of(range, at), copied }
+            if session.restyled(case, change) is .Changed { style } {
+                let cell = own ?? bloodsheet.model.Cell { col }
+                cell.style = style
+                let _ = session.swap_cell(0, row, col, .Some(cell))
+            }
+        }
+    }
+}
+
+fn styles_used(session: bloodsheet.edit.Session) -> Vec<Option<u32>> {
+    let used: Vec<Option<u32>> = []
+    for row in 0..ROWS_LOOKED_AT { for col in 0..COLS_LOOKED_AT { used.push(if session.book.sheets[0].cell(row.to_u32(), col.to_u32()) is .Some(cell) { cell.style } else { .None }) } }
+    used
+}
+
+/// Fonts are only counted, since some are equal to nothing.
+fn has_same_styles(one: bloodsheet.model.Styles, other: bloodsheet.model.Styles) -> bool {
+    one.counts() == other.counts() && one.cells == other.cells && one.sources == other.sources && one.borders == other.borders && one.fills == other.fills
+}
+
+test "looking at each case once adds the same styles as looking at each cell" {
+    let wrong: Vec<str> = []
+    for seed in 1u64..=1500 {
+        let dice = LooksDice { state: seed * 7919 }
+        let session = small_session()?
+        dress(mut dice, mut session)
+        let slow = session.clone()
+        for step in 0..6 {
+            let range = dice.range()
+            let change: bloodsheet.edit.LookChange = if dice.happens(50) { .Look { patch: some_patch(mut dice) } } else { .Copied { looks: some_looks(mut dice, session.book.styles) } }
+            let steps: Vec<bloodsheet.edit.Restore> = []
+            session.change_looks(0, range, change, mut steps)?
+            change_each(mut slow, range, change)
+            if styles_used(session) != styles_used(slow) || !has_same_styles(session.book.styles, slow.book.styles) { wrong.push("seed $seed, step $step"); break }
+        }
+    }
+    assert wrong == []
+}
+
+test "what was found before a style was added doesn't count after" {
+    let session = small_session()?
+    let bold = bloodsheet.model.Look { font: bloodsheet.model.Font { is_bold: true } }
+    let italic = bloodsheet.model.Look { font: bloodsheet.model.Font { is_italic: true } }
+    session.book.styles.fonts = [bloodsheet.model.Font {}, bold.font.clone()]
+    session.book.styles.cells = [bloodsheet.model.CellStyle {}, bloodsheet.model.CellStyle { font: .Some(1) }]
+    // All come from style 2, which is only there once the third one is.
+    let cells = [bloodsheet.edit.CopiedLook { look: look.clone(), source: .Some(bloodsheet.edit.LookSource { look: look.clone(), derived_from: .Some(2), is_known: false }) } for look in [bold.clone(), bold.clone(), italic, bold.clone(), bold]]
+    session.apply([.CopyLooks { sheet: 0, range: cells_from((5, 0), (5, 4)), looks: bloodsheet.edit.CopiedLooks { rows: 1, cols: 5, cells } }])?
+    let expected: Vec<Option<u32>> = [.Some(1), .Some(1), .Some(2), .Some(3), .Some(3)]
+    assert [session.book.sheets[0].effective_style(5, col) for col in 0u32..5] == expected
+}
+
+test "a case is looked at once" {
+    let session = small_session()?
+    let change = bloodsheet.edit.LookChange.Look { patch: bloodsheet.edit.LookPatch { is_bold: .Some(true) } }
+    let only = cells_from((0, 0), (0, 0))
+    let case = bloodsheet.edit.LookCase { old: .None, inherited: .None, edges: bloodsheet.edit.Edges.of(only, only.start) }
+    let settled: std.Map<bloodsheet.edit.LookCase, bloodsheet.edit.Restyled> = std.Map.new()
+    // The first time a style is added, which may matter to what is found.
+    for known in [0u64, 1, 1] {
+        assert session.settle(case, change, mut settled).style() == .Some(1)
+        assert settled.len() == known
+    }
+    let _ = settled.put(case, .Changed { style: .Some(7) })
+    assert session.settle(case, change, mut settled).style() == .Some(7)
+}
+
+test "copied looks are only taken for the same if they are" {
+    let session = small_session()?
+    let plain = bloodsheet.edit.source_of(session.book.styles, .Some(0))
+    let red = bloodsheet.edit.source_of(session.book.styles, .Some(0))
+    red.look.font.color = .Some(.Rgb { value: RED })
+    let cells = [bloodsheet.edit.CopiedLook { look: source.look.clone(), source: .Some(source.clone()) } for source in [plain.clone(), red.clone(), plain, red]]
+    let looks = bloodsheet.edit.CopiedLooks { rows: 2, cols: 2, cells }
+    let firsts: std.Map<Option<u32>, u64> = std.Map.new()
+    assert [looks.first_alike(place, mut firsts) for place in 0u64..4] == [0, 1, 0, 3]
+}

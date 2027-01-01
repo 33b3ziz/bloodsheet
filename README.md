@@ -46,6 +46,7 @@ blood test src/engine_tests.blood
 blood test src/calc_tests.blood
 blood test src/spill_tests.blood
 blood test src/edit_tests.blood
+blood test src/looks_tests.blood
 blood test src/drawing_tests.blood
 blood test src/rule_tests.blood
 blood test src/chart_tests.blood
