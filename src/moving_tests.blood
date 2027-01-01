@@ -1,0 +1,142 @@
+/// Ranges that only working out a formula tells, such as those of OFFSET. What is remembered about
+/// them must never show, and neither may cells that weren't worked out yet.
+namespace bloodsheet
+
+/// Ranges in which formulas may have to wait for others. `#` stands for the formula's own row.
+const MOVING: [str; 11] = [
+    "OFFSET($$A$$1,0,0,COUNTA($$A:$$A),1)", "OFFSET($$A$$1,COUNT($$A$$1:$$A$$3),0,80,1)", "INDIRECT(\"A1:A90\")", "INDIRECT(\"A\"&MOD(#,5)+1&\":A95\")", "OFFSET(Data!$$C$$1,0,-1,90)"
+    "INDEX(Prices[Price],1):Prices[[#This Row],[Price]]", "INDEX($$A$$1:$$A$$95,1):$$A#", "$$B$$2:INDEX($$A$$1:$$B$$95,90,2)", "INDEX($$A$$1:$$A$$95,RANDBETWEEN(1,5)):$$A$$90", "Growing", "Drawn"
+]
+/// `@` stands for such a range of one column.
+const ABOUT_MOVING: [str; 12] = [
+    "=SUM(@)", "=AVERAGE(@)", "=MAX(@)", "=COUNT(@)", "=COUNTA(@)", "=MATCH($$A#,@,0)", "=COUNTIF(@,$$A#)", "=COUNTIFS(@,\">1\",@,$$B#)"
+    "=SUMIF(@,$$A#)", "=VLOOKUP($$B#,@,1,FALSE)", "=XLOOKUP(5,@,@)", "=SUM(@)-SUM($$A$$1:$$A$$90)"
+]
+
+/// Searches of A1:A90, which are so many that they get an index after all.
+const SEARCHED_MOVING: [str; 4] = ["INDIRECT(\"A1:A90\")", "OFFSET($$A$$1,0,0,90+0*#,1)", "OFFSET(Data!$$B$$1,0,-1,90)", "$$A$$1:$$A$$90"]
+const MOVING_SEARCHES: [str; 6] = ["=MATCH($$A#,@,0)", "=VLOOKUP($$B#,@,1,FALSE)", "=MATCH($$C#,@,0)", "=COUNTIF(@,$$A#)", "=COUNTIF(@,$$C#)", "=COUNTIFS(@,$$B#,@,\">1\")"]
+
+/// Puts in the formula's own row, but not in `#This Row`.
+fn in_row(formula: str, row: u32) -> str { formula.replace("#", "${row + 1}").replace("[${row + 1}This", "[#This") }
+
+fn NameDice.search(mut dice: NameDice, row: u32) -> str {
+    let shape = MOVING_SEARCHES[dice.below(MOVING_SEARCHES.len())]
+    in_row(shape.replace("@", SEARCHED_MOVING[dice.below(SEARCHED_MOVING.len())]), row)
+}
+
+fn NameDice.about_moving(mut dice: NameDice, row: u32) -> str {
+    let shape = ABOUT_MOVING[dice.below(ABOUT_MOVING.len())]
+    in_row(shape.replace("@", MOVING[dice.below(MOVING.len())]), row)
+}
+
+/// A value, or a formula that calls a function nobody knows or depends on a cell that may do so.
+fn NameDice.doubtful(mut dice: NameDice) -> str {
+    match dice.below(90) {
+        0 => "=NOBODYKNOWS(1)"
+        1 => "=CUBEVALUE(1)"
+        2 | 3 | 4 | 5 => "=C${dice.below(NAMED_ROWS) + 1}+1"
+        _ => "${dice.below(10)}"
+    }
+}
+
+fn NameDice.moving_step(mut dice: NameDice, is_doubtful: bool) -> NamedStep {
+    let (row, col) = (dice.below(NAMED_ROWS).to_u32(), dice.below(7).to_u32())
+    match dice.below(4) {
+        0 | 1 => .Type { sheet: 0, entries: [entry(row, col, dice.about_moving(row))] }
+        2 => if is_doubtful { .Type { sheet: 0, entries: [entry(row, col % 3, dice.doubtful())] } } else { dice.step() }
+        _ => dice.step()
+    }
+}
+
+/// The workbook with all names. A cell on its last sheet calls a function nobody knows if it
+/// `has_gap`, and then no such range is remembered. Otherwise it only holds what that comes to.
+priv fn moving_session(has_gap: bool, waits: bool) -> bloodsheet.edit.Session fails { zip.Error, bloodsheet.read.BadWorkbook, bloodsheet.edit.BadEdit } {
+    let session = named_session(false)?
+    session.calculation.waits = waits
+    session.enter(2, [entry(0, 0, if has_gap { CALL_NOBODY_KNOWS } else { ANSWER_NOBODY_KNOWS })], .Respected)?
+    session
+}
+
+/// The cells of the first two sheets that depend on functions nobody knows.
+fn doubts(report: bloodsheet.calc.Report) -> Vec<bloodsheet.calc.KeptCell> { [bloodsheet.calc.KeptCell { place: kept.place, functions: kept.functions.clone() } for kept in report.kept if kept.place.sheet < 2] }
+
+test "ranges that move come to the same whether or not they are remembered" {
+    for seed in 1u64..13 {
+        let is_doubtful = seed % 2 == 0
+        let dice = NameDice { state: seed * 104_729 }
+        let waits = seed % 4 < 2
+        let (quick, slow) = (moving_session(false, waits)?, moving_session(true, waits)?)
+        let entries: Vec<bloodsheet.edit.Entry> = []
+        for row in 0..NAMED_ROWS.to_u32() {
+            for col in 0u32..3 { entries.push(entry(row, col, if dice.below(30) == 0 { dice.about_moving(row) } else if is_doubtful { dice.doubtful() } else { dice.content() })) }
+            for col in 4u32..6 { entries.push(entry(row, col, dice.about_moving(row))) }
+            for col in 7u32..10 { entries.push(entry(row, col, dice.search(row))) }
+        }
+        fill_first(mut quick, [0], entries)?
+        fill_first(mut slow, [0], entries)?
+        for _ in 0..40 {
+            assert unlike_cells(quick.book, slow.book) == ""
+            assert doubts(quick.report) == doubts(slow.report)
+            let step = dice.moving_step(is_doubtful)
+            assert take_step(mut quick, step, false) == take_step(mut slow, step, false)
+        }
+    }
+}
+
+/// The first ones go over the range until there is an index, and the others only use that.
+const ONES_IN_MOVING: str = "=COUNTIF(OFFSET(A$$1,0,0,COUNT(A$$1)*100,1),1)"
+const TIMES_ASKED: u64 = 80
+
+test "a formula keeps its value because of a cell in a range that moves" {
+    let session = small_session()?
+    let entries = [entry(row, 0, "1") for row in 0u32..100]
+    entries.push(entry(90, 0, "=CUBEVALUE(1)"))
+    for row in 0..TIMES_ASKED { entries.push(entry(row.to_u32(), 5, ONES_IN_MOVING)) }
+    session.enter(0, entries, .Respected)?
+    assert session.report.kept.len() == TIMES_ASKED + 1
+    // Only those with OFFSET are worked out again, which the other one has no part in.
+    session.enter(0, [entry(0, 9, "1")], .Respected)?
+    assert session.report.kept.len() == TIMES_ASKED + 1
+}
+
+test "without waiting, a formula still hears of a cell in a range that moves" {
+    let cells: Vec<(str, str)> = [("A${row}", "1") for row in 1..=100]
+    cells[90] = ("A91", "=CUBEVALUE(1)")
+    for row in 1..=TIMES_ASKED { cells.push(("F$row", ONES_IN_MOVING)) }
+    assert bloodsheet.calc.calculate(sheet_of(cells)?, bloodsheet.calc.CalcOptions { waits: false }).report.kept.len() == TIMES_ASKED + 1
+}
+
+test "formulas wait for an array formula that fills a range that moves once more" {
+    let cells: Vec<(str, str)> = [("A1", "1"), ("D150", "=SEQUENCE(90)*H171"), ("H170", "=SEQUENCE(3)")]
+    for row in 1..=TIMES_ASKED { cells.push(("F$row", "=COUNTIF(OFFSET(D$$160,0,0,COUNT(A$$1)*70+0*H$$171,1),40)")) }
+    let book = sheet_of(cells)?
+    // What these fill is only found out after the others were worked out. D160:D229 is 0 until H171 is 2,
+    // and then one of them is 40.
+    for (row, col) in [(149u32, 3u32), (169, 7)] {
+        let start = bloodsheet.model.CellRef { row, col }
+        book.sheets[0].arrays.insert((row, col), bloodsheet.model.CellRange { start, end: start })
+    }
+    for row in 1..=TIMES_ASKED { assert result(book.clone(), "F$row")? == "1" }
+}
+
+/// How many cells are read once something is typed that has nothing to do with `formula`, which is
+/// in every row three times.
+priv fn reads_elsewhere(formula: str, has_gap: bool, waits: bool) -> u64 fails { zip.Error, bloodsheet.read.BadWorkbook, bloodsheet.edit.BadEdit } {
+    let session = moving_session(has_gap, waits)?
+    let entries: Vec<bloodsheet.edit.Entry> = []
+    for row in 0u32..90 {
+        for col in 0u32..3 { entries.push(entry(row, col, "$row")) }
+        for col in 5u32..8 { entries.push(entry(row, col, in_row(formula, row))) }
+    }
+    session.enter(0, entries, .Respected)?
+    session.enter(1, [entry(0, 9, "1")], .Respected)?
+    bloodsheet.calc.MOST_READS_IN_ALL - session.engine.calc.all_reads_left
+}
+
+test "typing elsewhere doesn't read ranges that move for every formula" {
+    for formula in ["=VLOOKUP(A#,Growing,1,FALSE)", "=SUM(INDEX(Prices[Price],1):Prices[[#This Row],[Price]])", "=COUNTIF(INDIRECT(\"A1:A90\"),A#)"] {
+        // Ranges of a few cells are read again all the same.
+        for waits in [false, true] { assert reads_elsewhere(formula, false, waits)? * 3 < reads_elsewhere(formula, true, waits)? * 2 }
+    }
+}

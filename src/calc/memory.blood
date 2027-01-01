@@ -79,11 +79,16 @@ fn Memory.forget(mut m: Memory, sheet: u32, row: u32, col: u32) {
     m.covers.clear()
 }
 
+/// Which time the same cells are searched formulas whose ranges move get an index. Each of them may
+/// ask for other cells, and making an index takes as long as searching several times.
+const USES_BEFORE_MOVING_INDEX: u64 = 64
+
 /// Whether what was read from `area`, which is bounded, may be remembered.
 fn Calc.may_remember(mut c: Calc, area: Area) -> bool {
     if area.count() < FEWEST_REMEMBERED || c.group != NO_GROUP { return false }
     if c.is_apart { return true }
-    if c.cells[c.current.to_u64()].is_loose { return false }
+    // Such a formula has to note which cells it reads too early, and which depend on unknown functions.
+    if c.cells[c.current.to_u64()].is_loose { return !c.has_gaps && c.is_all_done(area) }
     c.first_awaited(area) is .None
 }
 
@@ -198,7 +203,8 @@ fn Calc.has_finder(mut c: Calc, area: Area, matching: Matching) -> bool {
     if c.memory.finders.contains(key) { return true }
     let uses = (c.memory.uses.get_cloned(key) ?? 0) + 1
     let _ = c.memory.uses.put(key, uses)
-    if uses < USES_BEFORE_INDEX { return false }
+    let is_moving = !c.is_apart && c.cells[c.current.to_u64()].is_loose
+    if uses < (if is_moving { USES_BEFORE_MOVING_INDEX } else { USES_BEFORE_INDEX }) { return false }
     let values: Vec<(u64, bloodsheet.model.Value)> = []
     let walk = Walk { area, at: c.book.sheets[area.sheet.to_u64()].first_row_from(area.row), end: c.book.sheets[area.sheet.to_u64()].rows.len() }
     while walk.next(mut c) is .Some(found) { values.push((found.row * area.cols + found.col, found.value)) }

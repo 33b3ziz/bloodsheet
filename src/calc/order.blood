@@ -238,6 +238,19 @@ fn Calc.first_awaited(mut c: Calc, area: Area) -> Option<Awaited> {
     found
 }
 
+/// Whether every formula in `area`, and every one that fills some of it, has been worked out.
+fn Calc.is_all_done(mut c: Calc, area: Area) -> bool {
+    let sheet = area.sheet.to_u64()
+    for column in column_from(c.columns[sheet], area.col)..c.columns[sheet].len() {
+        if c.columns[sheet][column].col > area.last_col() { break }
+        let first = c.columns[sheet][column].first_from(area.row)
+        let open = c.columns[sheet][column].next_open(first)
+        if open < c.columns[sheet][column].rows.len() && c.columns[sheet][column].rows[open] <= area.last_row() { return false }
+    }
+    for formula in c.array_cells(area) { if c.cells[formula.to_u64()].progress != .Done { return false } }
+    true
+}
+
 /// Whether the formula at hand has to wait for another one, which may be itself.
 fn Calc.awaits(c: Calc, formula: u32) -> bool {
     if c.cells[formula.to_u64()].progress == .Done { return false }

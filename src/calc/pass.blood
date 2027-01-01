@@ -109,6 +109,7 @@ fn Calc.write(mut c: Calc, mut pass: Pass, network: Network, formula: u32, move 
         else if worked.range is .Some(range) { c.fill(formula, range, own) } else { c.put_own_value(formula, own.first()) }
     }
     c.cells[formula.to_u64()].is_kept = gap is .Some(_)
+    c.has_gaps = c.has_gaps || has_names(gap)
     c.cells[formula.to_u64()].missing = gap ?? []
     c.cells[formula.to_u64()].is_answered = is_answered
     c.cells[formula.to_u64()].answer = if is_answered { .Some(c.own_value(formula)) } else { .None }

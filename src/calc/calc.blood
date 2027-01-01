@@ -118,6 +118,8 @@ pub struct Calc {
     used: Vec<Option<(u32, u32)>> = []
     /// The array formula that fills each cell of its range, by sheet and place.
     filled_by: std.Map<u64, u32> = std.Map.new()
+    /// Whether the value of any formula depends on a function nobody knows.
+    has_gaps: bool = false
     /// Whether to remember what cells held, in case a formula is to keep that after all.
     remembers: bool = true
     /// The ranges array formulas fill, by sheet.
