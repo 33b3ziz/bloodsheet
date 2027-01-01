@@ -1,0 +1,126 @@
+/// Which array formulas are found to fill an area. Going through all of them has to find the same.
+namespace bloodsheet
+
+const SPILL_ROWS: u64 = 40
+const SPILL_COLS: u64 = 12
+/// More areas than there are array formulas, so that each way to lie next to each other comes up.
+const AREAS_PER_BOOK: u64 = 300
+
+/// Numbers that look random, and are the same each time.
+@derive(Copy)
+struct SpillDice { state: u64 }
+
+fn SpillDice.below(mut dice: SpillDice, limit: u64) -> u64 {
+    dice.state = (dice.state * 1_103_515_245 + 12_345) % 2_147_483_648
+    dice.state / 65_536 % limit
+}
+
+/// Mostly small, and now and then up to `most` in size.
+fn SpillDice.size(mut dice: SpillDice, most: u64) -> u64 { 1 + dice.below(if dice.below(8) == 0 { most } else { 3 }) }
+
+fn SpillDice.area(mut dice: SpillDice) -> bloodsheet.calc.Area {
+    bloodsheet.calc.Area { sheet: dice.below(2).to_u32(), row: dice.below(SPILL_ROWS).to_u32(), col: dice.below(SPILL_COLS).to_u32(), rows: dice.size(SPILL_ROWS), cols: dice.size(SPILL_COLS) }
+}
+
+fn spill_range(area: bloodsheet.calc.Area) -> bloodsheet.model.CellRange {
+    bloodsheet.model.CellRange { start: bloodsheet.model.CellRef { row: area.row, col: area.col }, end: bloodsheet.model.CellRef { row: area.last_row(), col: area.last_col() } }
+}
+
+/// Two sheets with up to `count` formulas, most of which fill ranges that may well get in each
+/// other's way, or don't even start at the formula. Some are done, and some are worked out together.
+fn scattered_spills(mut dice: SpillDice, count: u64) -> bloodsheet.calc.Calc {
+    let book = bloodsheet.model.Workbook { sheets: [bloodsheet.model.Sheet { name: "One" }, bloodsheet.model.Sheet { name: "Two" }] }
+    for _ in 0..dice.below(count) + 1 {
+        let area = dice.area()
+        let sheet = area.sheet.to_u64()
+        if !(book.sheets[sheet].cell(area.row, area.col) is .None) { continue }
+        book.sheets[sheet].set_cell(area.row, bloodsheet.model.Cell { col: area.col, formula: .Some(book.formulas.len().to_u32()) })
+        book.formulas.push("=1")
+        let range = spill_range(if dice.below(10) == 0 { dice.area() } else { area })
+        if dice.below(5) > 0 { book.sheets[sheet].arrays.insert((area.row, area.col), range) }
+    }
+    let c = bloodsheet.calc.Calc { book }
+    c.prepare()
+    for i in 0..c.cells.len() {
+        if dice.below(2) == 0 { c.cells[i].progress = .Done }
+        c.cells[i].group = dice.below(3).to_u32()
+    }
+    c.note_fills()
+    // One fills other cells the next time.
+    let changed = c.cells[dice.below(c.cells.len())]
+    c.book.sheets[changed.sheet.to_u64()].arrays.insert((changed.row, changed.col), spill_range(dice.area()))
+    c.note_fills()
+    c.note_open()
+    c
+}
+
+/// Has one of the formulas ask next, as one of a group or for itself.
+fn let_another_ask(mut c: bloodsheet.calc.Calc, mut dice: SpillDice) {
+    c.current = dice.below(c.cells.len()).to_u32()
+    c.group = dice.below(3).to_u32()
+    c.waits = dice.below(4) > 0
+}
+
+fn all_array_cells(c: bloodsheet.calc.Calc, area: bloodsheet.calc.Area) -> Vec<u32> { [fill.formula for fill in c.fills[area.sheet.to_u64()] if fill.area.overlaps(area)] }
+
+/// The first formula to wait for, and its place, when each one is asked.
+fn first_of_all_awaited(c: bloodsheet.calc.Calc, area: bloodsheet.calc.Area) -> Option<(u32, u64)> {
+    let found: Option<(u32, u64)> = .None
+    let place = std.u64.MAX
+    for formula in c.placed {
+        let cell = c.cells[formula.to_u64()]
+        let own = bloodsheet.calc.place_key(0, cell.row, cell.col)
+        if cell.sheet != area.sheet || !area.holds(cell.row, cell.col) || !c.awaits(formula) || own >= place { continue }
+        found = .Some((formula, own))
+        place = own
+    }
+    for fill in c.fills[area.sheet.to_u64()] {
+        let own = bloodsheet.calc.place_key(0, std.num.max(area.row, fill.area.row), std.num.max(area.col, fill.area.col))
+        if !fill.area.overlaps(area) || !c.awaits_fill(fill.formula) || own >= place { continue }
+        found = .Some((fill.formula, own))
+        place = own
+    }
+    found
+}
+
+/// How many cells array formulas fill.
+fn count_spilled_cells(c: bloodsheet.calc.Calc) -> u64 {
+    let cells: std.Map<(u32, u32, u32), bool> = std.Map.new()
+    for fills in c.fills { for fill in fills { for row in fill.area.row..=fill.area.last_row() { for col in fill.area.col..=fill.area.last_col() { let _ = cells.put((fill.area.sheet, row, col), true) } } } }
+    cells.len()
+}
+
+test "the array formulas that fill an area are those that all of them show, in the same order" {
+    let dice = SpillDice { state: 1 }
+    let several: u64 = 0
+    let awaited: u64 = 0
+    for count in [1u64, 2, 5, 20, 60, 150] {
+        for _ in 0..10 {
+            let c = scattered_spills(mut dice, count)
+            assert c.filled_by.len() == count_spilled_cells(c)
+            for _ in 0..AREAS_PER_BOOK {
+                let area = dice.area()
+                let_another_ask(mut c, mut dice)
+                let formulas = all_array_cells(c, area)
+                if formulas.len() > 1 { several += 1 }
+                assert c.array_cells(area) == formulas
+                let first: Option<(u32, u64)> = if c.first_awaited(area) is .Some(found) { .Some((found.formula, found.place)) } else { .None }
+                if !(first is .None) { awaited += 1 }
+                assert first == first_of_all_awaited(c, area)
+            }
+        }
+    }
+    // Otherwise this wouldn't tell much.
+    assert several > 1_000
+    assert awaited > 1_000
+}
+
+test "one tall range doesn't have all below its start looked at" {
+    let fills: Vec<bloodsheet.calc.Fill> = [bloodsheet.calc.Fill { formula: 0, area: bloodsheet.calc.Area { sheet: 0, row: 0, col: 1, rows: 2_000, cols: 1 } }]
+    for row in 1u32..1_000 { fills.push(bloodsheet.calc.Fill { formula: row, area: bloodsheet.calc.Area { sheet: 0, row, col: 1, rows: 1, cols: 3 } }) }
+    let columns = bloodsheet.calc.fill_columns_of(fills)
+    assert columns.len() == 1
+    // Below all the short ones only the tall one is left, and it is next after each of them.
+    assert columns[0].reaching(fills.len(), 1_500) == 1
+    for place in 1..fills.len() { assert columns[0].reaches[place].before == 1 }
+}

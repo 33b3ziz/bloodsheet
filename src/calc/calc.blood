@@ -124,6 +124,8 @@ pub struct Calc {
     remembers: bool = true
     /// The ranges array formulas fill, by sheet.
     fills: Vec<Vec<Fill>> = []
+    /// The same by the columns they start in.
+    fill_columns: Vec<Vec<FillColumn>> = []
     columns: Vec<Vec<FormulaColumn>> = []
     memory: Memory = Memory {}
     kept: RuleMemory = RuleMemory {}
@@ -410,13 +412,6 @@ fn Calc.walk_lazily(mut c: Calc, area: Area) -> Walk fails { Wrong } {
     let sheet = c.book.sheets[own.sheet.to_u64()]
     let start = sheet.first_row_from(own.row)
     Walk { area: own, at: start, end: sheet.rows.len() }
-}
-
-/// The array formulas that fill some of an area.
-fn Calc.array_cells(c: Calc, area: Area) -> Vec<u32> {
-    let formulas: Vec<u32> = []
-    for fill in c.fills[area.sheet.to_u64()] { if fill.area.overlaps(area) { formulas.push(fill.formula) } }
-    formulas
 }
 
 /// Where a cell is within the area, and what it holds.

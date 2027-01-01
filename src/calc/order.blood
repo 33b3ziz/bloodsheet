@@ -150,7 +150,8 @@ const SEVERAL: u32 = 0xffff_ffff
 /// Notes which cells array formulas fill.
 fn Calc.note_fills(mut c: Calc) {
     c.fills.clear()
-    c.filled_by = std.Map.new()
+    c.fill_columns.clear()
+    c.filled_by.clear()
     c.moved.clear()
     for i in 0..c.book.sheets.len() {
         let fills: Vec<Fill> = []
@@ -170,6 +171,7 @@ fn Calc.note_fills(mut c: Calc) {
             }
         }
         std.slice.sort_by(mut fills, { a, b => compare_counts(place_key(0, a.area.row, a.area.col), place_key(0, b.area.row, b.area.col)) })
+        c.fill_columns.push(fill_columns_of(fills))
         c.fills.push(fills)
     }
 }
@@ -227,12 +229,21 @@ fn Calc.first_awaited(mut c: Calc, area: Area) -> Option<Awaited> {
         }
         column += 1
     }
-    for fill in c.fills[sheet] {
-        if !fill.area.overlaps(area) || !c.awaits_fill(fill.formula) { continue }
-        let own = place_key(0, std.num.max(area.row, fill.area.row), std.num.max(area.col, fill.area.col))
-        if own < place {
-            found = .Some(Awaited { formula: fill.formula, place: own })
-            place = own
+    // Of several that fill the same cell, the first one counts.
+    let first: u64 = 0
+    for column in c.fill_columns[sheet] {
+        let left = column.reaching_area(area)
+        while left > 0 {
+            let at = column.reaches[left - 1].place.to_u64()
+            left = column.reaching(left - 1, area.row)
+            let fill = c.fills[sheet][at]
+            if !fill.area.overlaps(area) || !c.awaits_fill(fill.formula) { continue }
+            let own = place_key(0, std.num.max(area.row, fill.area.row), std.num.max(area.col, fill.area.col))
+            if own < place || (own == place && at < first) {
+                found = .Some(Awaited { formula: fill.formula, place: own })
+                place = own
+                first = at
+            }
         }
     }
     found
