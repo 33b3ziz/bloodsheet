@@ -234,7 +234,7 @@ test "what rules read from large ranges is only read again when it has to be" {
 }
 
 test "ranges that only one cell of a rule asks for get no index" {
-    let document = ruled_document("A1:A80", rule_where("COUNTIF(A$$1:A80,A1)>8"))?
+    let document = ruled_document("A1:A80", rule_where("COUNTIF(A1:A$$80,A1)>8"))?
     for text in ["1", "2", "3"] {
         let _ = make_call(mut document, FIRST_ROWS)?
         let _ = make_call(mut document, typing("F1", text))?
