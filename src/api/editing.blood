@@ -38,7 +38,7 @@ fn Document.outcome_told(mut d: Document, was_applied: bool, edited: Vec<bloodsh
     let content = d.content(d.session.book.active_sheet)
     json.key("applied"); json.flag(was_applied)
     json.key("sheetInfo"); json.sheet_info(d.session.book, d.session.book.active_sheet, content)
-    json.key("changed"); json.texts(if was_applied { [d.address(place) for place in d.session.report.changed if !is_among(edited, place)] } else { [] })
+    json.key("changed"); json.texts(if was_applied { d.changed_besides(edited) } else { [] })
     json.key("limitedCells"); json.texts(if was_applied { [d.address(place) for place in d.session.report.limited] } else { [] })
 }
 
@@ -60,9 +60,12 @@ fn Document.note_step(mut d: Document, direction: bloodsheet.edit.Direction) {
     d.note_new_contents(touched)
 }
 
-fn is_among(places: Vec<bloodsheet.calc.CellPlace>, wanted: bloodsheet.calc.CellPlace) -> bool {
-    for place in places { if place == wanted { return true } }
-    false
+/// The cells that changed without being in `edited`. A paste and what depends on it can both be as large as a sheet.
+fn Document.changed_besides(d: Document, edited: Vec<bloodsheet.calc.CellPlace>) -> Vec<str> {
+    let changed = d.session.report.changed
+    if changed.len() == 0 { return [] }
+    let known = bloodsheet.export.cell_set(edited)
+    [d.address(place) for place in changed if !known.contains((place.sheet, place.row, place.col))]
 }
 
 fn Document.edit_cell(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
