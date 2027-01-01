@@ -302,7 +302,7 @@ fn Calc.total_ifs(mut c: Calc, args: Args, kind: Total) -> bloodsheet.model.Valu
 
 fn Calc.count_ifs(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
     let picking = c.picking(args, 0, .None)?
-    let found = c.picked_places(picking)?.len()
+    let found = if c.counted_by_limits(picking)? is .Some(known) { known } else { c.picked_places(picking)?.len() }
     let takes_empty = true
     for criterion in picking.criteria { if !c.meets(.Empty, criterion) { takes_empty = false } }
     count(found + (if takes_empty { picking.unread } else { 0 }))

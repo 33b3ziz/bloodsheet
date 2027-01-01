@@ -1,0 +1,135 @@
+/// Finding cells by conditions such as `">5"`, with the numbers of a range put in order.
+///
+/// Like everything that is remembered, this never changes what a formula comes to.
+namespace bloodsheet.calc
+
+/// Going over this many cells in a row takes about as long as looking up one.
+const CELLS_PER_LOOK: u64 = 4
+
+/// What a cell counts as in a condition, and where it is.
+@derive(Copy)
+struct Ordered {
+    number: f64
+    place: u32
+}
+
+/// The cells of a range that count as numbers, from the smallest to the largest.
+struct Order {
+    cells: Vec<Ordered> = []
+}
+
+/// Cells of `area` that follow each other in its order.
+@derive(Copy)
+struct Portion {
+    area: Area
+    start: u64
+    end: u64
+}
+
+fn Portion.len(portion: Portion) -> u64 { portion.end - portion.start }
+
+fn order_key(area: Area) -> (u64, u64) { (place_key(area.sheet, area.row, area.col), extent_of(area)) }
+
+/// Whether a condition asks for numbers on one side of another.
+fn Criterion.is_limit(criterion: Criterion) -> bool { criterion.kind != .Same && criterion.kind != .Other && criterion.number is .Some(_) }
+
+/// Puts the numbers of `area` in order once that is worth it, which it soon is if they are so
+/// already. False until then. `looks` is how many cells looking for them without takes.
+fn Calc.has_order(mut c: Calc, area: Area, looks: u64) -> bool {
+    if !c.may_remember(area) { return false }
+    let key = order_key(area)
+    if c.memory.orders.contains(key) { return true }
+    let want = c.memory.wants.get_cloned(key) ?? Want {}
+    let may_sort = want.is_enough(area)
+    if (may_sort || (want.looks > 0 && !want.is_mixed)) && c.ordered(area, may_sort) is .Some(order) {
+        let _ = c.memory.orders.put(key, order)
+        c.memory.cover(area)
+        return true
+    }
+    let _ = c.memory.wants.put(key, Want { looks: want.looks + looks, is_mixed: want.looks > 0 })
+    false
+}
+
+/// Nothing if the numbers of `area` would have to be sorted and may not be.
+fn Calc.ordered(mut c: Calc, area: Area, may_sort: bool) -> Option<Order> {
+    let cells: Vec<Ordered> = []
+    let sheet = c.book.sheets[area.sheet.to_u64()]
+    let walk = Walk { area, at: sheet.first_row_from(area.row), end: sheet.rows.len() }
+    while walk.next(mut c) is .Some(found) {
+        let number = c.counted_number(found.value) ?? continue
+        if !may_sort && cells.len() > 0 && number < cells[cells.len() - 1].number { return .None }
+        cells.push(Ordered { number, place: (found.row * area.cols + found.col).to_u32() })
+    }
+    if may_sort { std.slice.sort_by(mut cells, { a, b => compare_numbers(a.number, b.number) }) }
+    .Some(Order { cells })
+}
+
+/// How many of `cells`, which are in order, are less than `limit`.
+fn cells_below(cells: [Ordered], limit: f64) -> u64 { std.slice.partition_point(cells, { cell => cell.number < limit }) }
+
+/// How many of `cells`, which are in order, aren't more than `limit`.
+fn cells_through(cells: [Ordered], limit: f64) -> u64 { std.slice.partition_point(cells, { cell => cell.number <= limit }) }
+
+/// What is left of the numbers of `area` by all conditions that limit them, if they are in order.
+fn Calc.portion_of(c: Calc, picking: Picking, area: Area) -> Option<Portion> {
+    let .Some(order) = c.memory.orders.get_view(order_key(area)) else { return .None }
+    let start: u64 = 0
+    let end = order.cells.len()
+    for i in 0..picking.areas.len() {
+        if picking.areas[i] != area || !picking.criteria[i].is_limit() { continue }
+        let limit = picking.criteria[i].number ?? continue
+        let below = cells_below(order.cells, limit)
+        let through = cells_through(order.cells, limit)
+        match picking.criteria[i].kind {
+            .Above => { start = std.num.max(start, through) }
+            .AtLeast => { start = std.num.max(start, below) }
+            .Below => { end = std.num.min(end, below) }
+            .AtMost => { end = std.num.min(end, through) }
+            .Same | .Other => {}
+        }
+    }
+    .Some(Portion { area, start, end: std.num.max(start, end) })
+}
+
+/// Whether an earlier condition limits the same range as condition `i`.
+fn Picking.is_limited_before(picking: Picking, i: u64) -> bool {
+    for k in 0..i { if picking.areas[k] == picking.areas[i] && picking.criteria[k].is_limit() { return true } }
+    false
+}
+
+/// The shortest portion that the limits for one of the ranges leave, if it has fewer cells than the
+/// `fewest` known so far.
+fn Calc.shortest_portion(mut c: Calc, picking: Picking, fewest: Option<u64>) -> Option<Portion> {
+    let shortest: Option<Portion> = .None
+    let most = fewest ?? std.u64.MAX
+    for i in 0..picking.areas.len() {
+        let area = picking.areas[i]
+        if !picking.criteria[i].is_limit() || picking.is_limited_before(i) { continue }
+        if !c.has_order(area, fewest ?? area.count() / CELLS_PER_LOOK) { continue }
+        let own = c.portion_of(picking, area) ?? continue
+        if own.len() >= most { continue }
+        shortest = .Some(own)
+        most = own.len()
+    }
+    shortest
+}
+
+/// The places of a portion the way they follow each other on the sheet, which sums depend on.
+fn Calc.places_in(c: Calc, portion: Portion) -> Vec<u64> {
+    let places: Vec<u64> = []
+    let .Some(order) = c.memory.orders.get_view(order_key(portion.area)) else { return places }
+    for i in portion.start..portion.end { places.push(order.cells[i].place.to_u64()) }
+    std.slice.sort_u64(mut places)
+    places
+}
+
+/// How many cells meet conditions that do nothing but limit the numbers of one range, if those
+/// are in order.
+fn Calc.counted_by_limits(mut c: Calc, picking: Picking) -> Option<u64> fails { Wrong } {
+    let area = picking.areas[0]
+    for i in 0..picking.areas.len() { if picking.areas[i] != area || !picking.criteria[i].is_limit() { return .None } }
+    if !c.may_remember(area) { return .None }
+    let portion = c.portion_of(picking, area) ?? return .None
+    for own in picking.areas { c.must_spend_part(own.count(), 1)? }
+    .Some(portion.len())
+}
