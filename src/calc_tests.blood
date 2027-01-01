@@ -346,7 +346,7 @@ fn random_products(mut chance: std.rand.Rng, rows: u64) -> Vec<str> {
 
 /// `source` with the products in it. The index doesn't know what to do with `+`, which changes
 /// nothing else, so with that as their mark they are worked out the long way.
-fn session_with(move source: bloodsheet.model.Workbook, products: Vec<str>, mark: str) -> bloodsheet.edit.Session fails { zip.Error } {
+fn session_of_products(move source: bloodsheet.model.Workbook, products: Vec<str>, mark: str) -> bloodsheet.edit.Session fails { zip.Error } {
     for row in 0..RANDOM_PRODUCTS { add_formula(mut source, 0, row, PRODUCT_COLUMN, std.text.replace(products[row.to_u64()], "@", mark)) }
     bloodsheet.edit.Session.start(bloodsheet.calc.calculate(source, bloodsheet.calc.CalcOptions {}), small_file()?, bloodsheet.calc.CalcOptions {})
 }
@@ -369,8 +369,8 @@ test "random products come to the same by an index as by going over all cells" {
         let rows: u32 = if book % 3 == 0 { 300 } else { 90 + chance.below(40).to_u32() }
         let source = random_book(mut chance, rows)
         let products = random_products(mut chance, rows.to_u64())
-        let by_index = session_with(source.clone(), products, "")?
-        let by_cells = session_with(source, products, "+")?
+        let by_index = session_of_products(source.clone(), products, "")?
+        let by_cells = session_of_products(source, products, "+")?
         for step in 0..=RANDOM_STEPS {
             let way = chance.below(6)
             let sheet = chance.below(2).to_u32()
