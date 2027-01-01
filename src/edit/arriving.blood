@@ -131,8 +131,7 @@ fn Session.retry_waiting(mut s: Session, mut changed: Changed) {
 /// Goes on with `r`, in which `touched` is different from the document so far, or anything if `r`
 /// didn't grow from it. If the workbook can't be made to follow, everything stays as it was.
 fn Session.adopt(mut s: Session, move r: bloodsheet.live.Replica, touched: Option<Vec<bloodsheet.share.Touch>>, origin: bloodsheet.live.Origin, mut changed: Changed) fails { bloodsheet.live.BadShare } {
-    let styles = s.book.styles.counts()
-    let style_changes = s.book.styles.changes.len()
+    let start = s.before()
     let old_sheets: Vec<bloodsheet.model.Sheet> = []
     let ends = s.used_ends()
     let steps: Vec<Restore> = []
@@ -145,9 +144,7 @@ fn Session.adopt(mut s: Session, move r: bloodsheet.live.Replica, touched: Optio
         s.put_in(arrived, own, mut steps)?
     } catch { bloodsheet.live.BadShare { reason, kind } => {
         // The document so far is still in place, as `r` is only a copy.
-        let _ = s.put_back(steps)
-        s.book.styles.keep_first(styles)
-        s.book.styles.keep_first_changes(style_changes)
+        s.go_back(start, steps)
         fail bloodsheet.live.BadShare { reason, kind }
     } }
     if s.replica is .Some(before) { own.tell_since(before, origin) }
