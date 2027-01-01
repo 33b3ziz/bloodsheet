@@ -91,7 +91,7 @@ test "ranges asked for again come to the same" {
 
 /// Column A has numbers out of order with some twice, and texts, truth values and gaps between them.
 /// B comes to the same but for an error far down, and C are formulas.
-fn mixed_sheet() -> bloodsheet.model.Workbook fails { bloodsheet.model.BadAddress } {
+fn sheet_to_rank() -> bloodsheet.model.Workbook fails { bloodsheet.model.BadAddress } {
     let book = sheet_of([])?
     book.texts = ["pear", "Apple", "12"]
     for row in 0..LONG_COLUMN {
@@ -127,9 +127,9 @@ const REPEATS: u64 = 3
 fn first_disagreement(formulas: Vec<str>) -> Option<str> fails { bloodsheet.model.BadAddress } {
     let repeated: Vec<str> = []
     for _ in 0..REPEATS { for formula in formulas { repeated.push(formula.clone()) } }
-    let together = side_by_side(mixed_sheet()?, repeated)
+    let together = side_by_side(sheet_to_rank()?, repeated)
     for i in 0..formulas.len() {
-        let alone = side_by_side(mixed_sheet()?, [formulas[i].clone()])[0]
+        let alone = side_by_side(sheet_to_rank()?, [formulas[i].clone()])[0]
         for time in 0..REPEATS { if together[time * formulas.len() + i] != alone { return .Some(formulas[i].clone()) } }
     }
     .None
@@ -171,11 +171,11 @@ test "what was remembered is forgotten when an array formula fills more cells" {
 }
 
 test "ranges whose formulas aren't done yet are waited for" {
-    let book = mixed_sheet()?
+    let book = sheet_to_rank()?
     // Only working D1 out tells that it needs the cells below it, which need all of column C.
     add_formula(mut book, 0, 3, "=SUM(OFFSET(D1,1,0,4,1))")
     for row in 1u32..5 { add_formula(mut book, row, 3, "=LARGE(C1:C200,$row)") }
-    let expected = side_by_side(mixed_sheet()?, ["=LARGE(C1:C200,1)+LARGE(C1:C200,2)+LARGE(C1:C200,3)+LARGE(C1:C200,4)"])[0]
+    let expected = side_by_side(sheet_to_rank()?, ["=LARGE(C1:C200,1)+LARGE(C1:C200,2)+LARGE(C1:C200,3)+LARGE(C1:C200,4)"])[0]
     let done = bloodsheet.calc.calculate(book, bloodsheet.calc.CalcOptions {}).book
     assert (done.sheets[0].cell(0, 3) ?? bloodsheet.model.Cell { col: 0 }).value == expected
 }
