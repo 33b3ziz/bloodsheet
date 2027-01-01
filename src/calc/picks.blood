@@ -25,7 +25,7 @@ struct JointIndex {
 
 /// What the cells come to where some conditions hold, as far as a trail was followed.
 @derive(Copy)
-struct Kept {
+struct KeptTotal {
     totals: RangeTotals = RangeTotals {}
     /// How many of them have to be read for that, which is none after an error.
     reads: u64 = 0
@@ -35,7 +35,7 @@ struct Kept {
 
 struct Pick {
     picking: Picking
-    kept: Kept
+    kept: KeptTotal
 }
 
 /// The way to the fewest places that have to be looked at.
@@ -170,12 +170,12 @@ fn Calc.must_spend_picking(mut c: Calc, picking: Picking) fails { Wrong } { for 
 
 /// What the cells come to where all conditions hold, if many have to be looked at to find out. It
 /// goes on from where the last formula stopped that asked for the same.
-fn Calc.kept_pick(mut c: Calc, picking: Picking, route: Option<Route>) -> Option<Kept> fails { Wrong } {
+fn Calc.kept_pick(mut c: Calc, picking: Picking, route: Option<Route>) -> Option<KeptTotal> fails { Wrong } {
     let .Some(.Trail { trail }) = route else { return .None }
     if trail.count <= FEW_CANDIDATES || !c.may_remember(picking.values) { return .None }
     c.must_spend_picking(picking)?
     let key = c.memory.pick_key(picking, trail)
-    let kept = Kept {}
+    let kept = KeptTotal {}
     if c.memory.picks.get_view(key) is .Some(pick) && picking.goes_on_from(pick.picking) { kept = pick.kept }
     if kept.totals.rows == picking.values.rows { return .Some(kept) }
     c.follow_trail(mut kept, picking, trail)
@@ -186,7 +186,7 @@ fn Calc.kept_pick(mut c: Calc, picking: Picking, route: Option<Route>) -> Option
 }
 
 /// Takes in the cells on the rest of the trail where all conditions hold.
-fn Calc.follow_trail(c: Calc, mut kept: Kept, picking: Picking, trail: Trail) {
+fn Calc.follow_trail(c: Calc, mut kept: KeptTotal, picking: Picking, trail: Trail) {
     let at = if kept.last == NO_CANDIDATE { trail.first } else { c.memory.finders[trail.finder].entries[kept.last.to_u64()].next }
     while at != NO_CANDIDATE {
         let link = c.memory.finders[trail.finder].entries[at.to_u64()]
