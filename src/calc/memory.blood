@@ -110,6 +110,10 @@ struct Memory {
     covers: std.Map<u64, Cover> = std.Map.new()
     surveys: Surveys = Surveys {}
     orders: Orders = Orders {}
+    /// By the keys of single ranges.
+    joints: std.Map<Vec<(u64, u64)>, JointIndex> = std.Map.new()
+    /// By where their trail starts, where their values do, and a number of their own.
+    picks: std.Map<(u64, u64, u64), Pick> = std.Map.new()
 }
 
 fn Memory.cover(mut m: Memory, area: Area) {
@@ -136,6 +140,8 @@ fn Memory.forget(mut m: Memory, sheet: u32, row: u32, col: u32) {
     m.covers.clear()
     m.surveys.clear()
     m.orders = Orders {}
+    m.joints.clear()
+    m.picks.clear()
 }
 
 /// Which time the same cells are searched formulas whose ranges move get an index. Each of them may
@@ -404,19 +410,22 @@ fn Criterion.hash(criterion: Criterion) -> Option<u64> {
     .Some(text_hash(criterion.text))
 }
 
-/// The places where all conditions hold, if what is remembered leaves only some to look at.
-fn Calc.indexed_places(mut c: Calc, picking: Picking) -> Option<Vec<u64>> fails { Wrong } {
-    for area in picking.areas { if !c.may_remember(area) { return .None } }
-    let first = c.first_hashed(picking)
-    let is_again = if first is .Some(i) { c.asks_again(picking.areas[i], .Condition) } else { false }
-    // Other indexes may leave fewer places than the first, but whether they are there depends on
-    // other formulas. So the first is there as soon as it counts.
-    let looks: u64 = if is_again && first is .Some(i) { c.looks_of(picking, i) } else { 0 }
-    let candidates = c.fewest_candidates(picking) ?? return .None
-    for own in picking.areas { c.must_spend_looks(own.count(), looks, is_again)? }
+/// The places where all conditions hold, if there is a route to the ones to look at.
+fn Calc.indexed_places(mut c: Calc, picking: Picking, route: Option<Route>, looks: Option<u64>) -> Option<Vec<u64>> fails { Wrong } {
     let places: Vec<u64> = []
-    for place in candidates { if c.meets_all(picking, place) { places.push(place) } }
+    for place in c.places_along(route ?? return .None)? { if c.meets_all(picking, place) { places.push(place) } }
+    c.must_spend_picking(picking, looks)?
     .Some(places)
+}
+
+/// How many looks count if the formula at hand asked before. Other indexes may leave fewer places
+/// than the first, but whether they are there depends on other formulas. So the first is there as
+/// soon as it counts.
+fn Calc.looks_again(mut c: Calc, picking: Picking) -> Option<u64> {
+    let first = c.first_hashed(picking)?
+    if !c.asks_again(picking.areas[first], .Condition) { return .None }
+    for area in picking.areas { if !c.may_remember(area) { return .None } }
+    .Some(c.looks_of(picking, first))
 }
 
 /// The first condition that an index can find anything for.
@@ -443,22 +452,36 @@ struct Unindexed {
     saved: u64
 }
 
-/// The places that the condition leaves which narrows it down the most, in order.
-fn Calc.fewest_candidates(mut c: Calc, picking: Picking) -> Option<Vec<u64>> {
+/// The places on a route, in order.
+fn Calc.places_along(c: Calc, route: Route) -> Option<Vec<u64>> {
+    match route {
+        .Trail { trail } => .Some(c.candidates(trail))
+        .Portion { portion } => c.places_in(portion)
+    }
+}
+
+/// The way to the places that what is remembered leaves, by the condition which narrows it down
+/// the most or by several together.
+fn Calc.shortest_route(mut c: Calc, picking: Picking) -> Option<Route> {
+    for area in picking.areas { if !c.may_remember(area) { return .None } }
     let best: Option<Trail> = .None
     for i in 0..picking.areas.len() {
         let hash = picking.criteria[i].hash() ?? continue
         let finder = c.grown_finder(picking.areas[i], cells_on(best)) ?? continue
         best = shorter_trail(best, c.trail_of(finder, picking.areas[i], hash))
-        if best is .Some(own) && is_few(own) { return .Some(c.candidates(own)) }
+        if best is .Some(own) && is_few(own) { return .Some(.Trail { trail: own }) }
     }
     if c.most_saving(picking, cells_on(best)) is .Some(own) && c.is_finder_worth_it(own, cells_on(best)) {
         let finder = c.make_finder(own.area, .Condition)
         best = shorter_trail(best, c.trail_of(finder, own.area, own.hash))
-        if best is .Some(short) && is_few(short) { return .Some(c.candidates(short)) }
+        if best is .Some(short) && is_few(short) { return .Some(.Trail { trail: short }) }
     }
-    if c.shortest_portion(picking, cells_on(best)) is .Some(portion) { return c.places_in(portion) }
-    .Some(c.candidates(best ?? return .None))
+    if best is .Some(own) && c.joint_trail(picking, own.count) is .Some(trail) {
+        if is_few(trail) { return .Some(.Trail { trail }) }
+        best = shorter_trail(best, trail)
+    }
+    if c.shortest_portion(picking, cells_on(best)) is .Some(portion) { return .Some(.Portion { portion }) }
+    .Some(.Trail { trail: best ?? return .None })
 }
 
 /// The condition without an index for which one would save the most.

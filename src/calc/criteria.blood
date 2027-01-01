@@ -12,6 +12,7 @@ enum Test {
 }
 
 /// A condition such as `">5"` or `"a*"`.
+@derive(Eq)
 struct Criterion {
     kind: Test = .Same
     number: Option<f64> = .None
@@ -253,8 +254,8 @@ fn Calc.single_picking(mut c: Calc, area: Area, criterion: bloodsheet.model.Valu
 }
 
 /// The places, counted along the rows, where all conditions hold.
-fn Calc.picked_places(mut c: Calc, picking: Picking) -> Vec<u64> fails { Wrong } {
-    if c.indexed_places(picking)? is .Some(places) { return places }
+fn Calc.picked_places(mut c: Calc, picking: Picking, route: Option<Route>, looks: Option<u64> = .None) -> Vec<u64> fails { Wrong } {
+    if c.indexed_places(picking, route, looks)? is .Some(places) { return places }
     let count = picking.areas[0].count()
     let is_in: Vec<bool> = std.Vec.filled(count, true)
     for i in 0..picking.areas.len() {
@@ -267,10 +268,10 @@ fn Calc.picked_places(mut c: Calc, picking: Picking) -> Vec<u64> fails { Wrong }
 }
 
 /// The numbers at the places where all conditions hold.
-fn Calc.picked_numbers(mut c: Calc, picking: Picking) -> Vec<f64> fails { Wrong } {
+fn Calc.picked_numbers(mut c: Calc, picking: Picking, route: Option<Route>, looks: Option<u64> = .None) -> Vec<f64> fails { Wrong } {
     let numbers: Vec<f64> = []
     let cols = picking.values.cols
-    for at in c.picked_places(picking)? {
+    for at in c.picked_places(picking, route, looks)? {
         add_found(mut numbers, c.read(picking.values.sheet, picking.values.row + (at / cols).to_u32(), picking.values.col + (at % cols).to_u32()))?
     }
     numbers
@@ -282,7 +283,8 @@ fn Calc.sum_if(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong 
     let criterion = c.value(args, 1)
     let values = c.area_at(c.arg(args, if args.count == 3 { 2 } else { 0 })) ?? fail Wrong { kind: .Value }
     let picking = c.single_picking(area, criterion, values)
-    num(total(c.picked_numbers(picking)?) + 0.0)
+    let value = c.picked_total(picking, .Sum)?
+    if value is .Number { value: x } { num(x + 0.0) } else { value }
 }
 
 fn Calc.average_if(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
@@ -291,20 +293,20 @@ fn Calc.average_if(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wr
     let values = c.area_at(c.arg(args, if args.count == 3 { 2 } else { 0 })) ?? fail Wrong { kind: .Value }
     let criterion = c.value(args, 1)
     let picking = c.single_picking(area, criterion, values)
-    reduced(.Average, c.picked_numbers(picking)?)
+    c.picked_total(picking, .Average)?
 }
 
 /// SUMIFS, AVERAGEIFS, MAXIFS and MINIFS.
 fn Calc.total_ifs(mut c: Calc, args: Args, kind: Total) -> bloodsheet.model.Value fails { Wrong } {
     if args.count < 3 { fail Wrong { kind: .Value } }
     let picking = c.picking(args, 1, .Some(c.arg(args, 0)))?
-    let value = reduced(kind, c.picked_numbers(picking)?)
+    let value = c.picked_total(picking, kind)?
     if value is .Number { value: x } { num(x + 0.0) } else { value }
 }
 
 fn Calc.count_ifs(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
     let picking = c.picking(args, 0, .None)?
-    let found = if c.counted_by_limits(mut picking)? is .Some(known) { known } else { c.picked_places(picking)?.len() }
+    let found = if c.counted_by_limits(mut picking)? is .Some(known) { known } else { c.picked_count(picking)? }
     let takes_empty = true
     for criterion in picking.criteria { if !c.meets(.Empty, criterion) { takes_empty = false } }
     count(found + (if takes_empty { picking.unread } else { 0 }))

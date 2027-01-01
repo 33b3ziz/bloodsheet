@@ -678,8 +678,8 @@ fn looked_at(conditions: [(u32, str)]) -> u64 {
     c.prepare()
     c.note_fills()
     let picking = picking_of(c, conditions)
-    for _ in 0..MANY_CELLS { let _ = try { c.picked_places(picking)? } catch { bloodsheet.calc.Wrong { .. } => [] } }
-    if c.fewest_candidates(picking) is .Some(places) { places.len() } else { LONG_COLUMN.to_u64() }
+    for _ in 0..MANY_CELLS { let _ = try { c.picked_places(picking, c.shortest_route(picking))? } catch { bloodsheet.calc.Wrong { .. } => [] } }
+    if c.shortest_route(picking) is .Some(route) && c.places_along(route) is .Some(places) { places.len() } else { LONG_COLUMN.to_u64() }
 }
 
 test "the condition that leaves the fewest cells is looked up" {
@@ -687,7 +687,7 @@ test "the condition that leaves the fewest cells is looked up" {
     assert few > 0 && few < 10
     assert looked_at([(1, "common"), (0, ">95")]) == few
     assert looked_at([(0, ">=-200"), (1, "common"), (0, ">95")]) == few
-    assert looked_at([(1, "common"), (1, "rare")]) == looked_at([(1, "rare")])
+    assert looked_at([(1, "common"), (1, "rare")]) == 0
     assert looked_at([(1, "common"), (1, "nowhere")]) == 0
     assert looked_at([(1, "<>common")]) == LONG_COLUMN.to_u64()
 }

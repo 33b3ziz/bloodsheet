@@ -1,0 +1,237 @@
+/// Whether conditions come to the same with what is kept for them as by going through all cells.
+namespace bloodsheet
+
+/// Numbers that look random, and are the same each time.
+@derive(Copy)
+struct Chances { state: u64 }
+
+fn Chances.below(mut chances: Chances, limit: u64) -> u64 {
+    chances.state = (chances.state * 1_103_515_245 + 12_345) % 2_147_483_648
+    chances.state / 65_536 % limit
+}
+
+const PICKING_SEEDS: u64 = 6
+const PICKING_STEPS: u64 = 700
+const PICKED_ROWS: u32 = 420
+/// A to C hold what conditions are about, D and E what gets added up. Only E has errors.
+const SUMS: u32 = 3
+const PICKED_COLS: u32 = 5
+/// One in so many steps changes a cell.
+const STEPS_PER_CHANGE: u64 = 25
+
+/// A few things that conditions tell apart or take for the same, most of them the first two.
+fn Chances.key(mut chances: Chances, mut book: bloodsheet.model.Workbook) -> bloodsheet.model.Value {
+    match chances.below(16) {
+        0 | 1 | 2 | 3 | 4 => text_in(mut book, "North")
+        5 | 6 | 7 => .Number { value: 1.0 }
+        8 => .Bool { value: true }
+        9 => text_in(mut book, "true")
+        10 => text_in(mut book, "1")
+        11 => text_in(mut book, "NORTH")
+        12 => .Bool { value: false }
+        13 => .Number { value: if chances.below(2) == 0 { 0.0 } else { -0.0 } }
+        14 => .Error { kind: .Div0 }
+        _ => .Empty
+    }
+}
+
+/// Numbers whose sum depends on the order they are added in.
+fn Chances.amount(mut chances: Chances, mut book: bloodsheet.model.Workbook, has_errors: bool) -> bloodsheet.model.Value {
+    match chances.below(12) {
+        0 => .Number { value: 1.0e15 }
+        1 => .Number { value: -1.0e15 }
+        2 => text_in(mut book, "none")
+        3 => if has_errors && chances.below(8) == 0 { .Error { kind: if chances.below(2) == 0 { .NotAvailable } else { .Num } } } else { .Empty }
+        _ => .Number { value: chances.below(1_000).to_f64() * 0.1 - 30.0 }
+    }
+}
+
+fn Chances.content(mut chances: Chances, mut book: bloodsheet.model.Workbook, col: u32) -> bloodsheet.model.Value { if col < SUMS { chances.key(mut book) } else { chances.amount(mut book, col > SUMS) } }
+
+fn Chances.book(mut chances: Chances) -> bloodsheet.model.Workbook {
+    let book = bloodsheet.model.Workbook { sheets: [bloodsheet.model.Sheet { name: "Data" }] }
+    for row in 0..PICKED_ROWS { for col in 0..PICKED_COLS { book.sheets[0].set_cell(row, bloodsheet.model.Cell { col, value: chances.content(mut book, col) }) } }
+    book
+}
+
+const WANTED: [str; 16] = ["north", "North", "1", "=1", "TRUE", "true", "FALSE", "0", "north", "1", "<>1", "n*", "<1", ">=1", "<>", "nowhere"]
+
+fn area_from(row: u32, col: u32, rows: u32, cols: u64) -> bloodsheet.calc.Area { bloodsheet.calc.Area { sheet: 0, row, col, rows: rows.to_u64(), cols } }
+
+/// One to three conditions on ranges that start in few places, and reach down to `last` or to the end.
+fn Chances.picking(mut chances: Chances, c: bloodsheet.calc.Calc, last: u32) -> bloodsheet.calc.Picking {
+    let row: u32 = if chances.below(4) == 0 { 3 } else { 0 }
+    let rows = if chances.below(3) == 0 { PICKED_ROWS - row } else { last - row }
+    let cols: u64 = if chances.below(8) == 0 { 2 } else { 1 }
+    let areas: Vec<bloodsheet.calc.Area> = []
+    let criteria: Vec<bloodsheet.calc.Criterion> = []
+    for _ in 0..(chances.below(3) + 1) {
+        areas.push(area_from(row, chances.below(SUMS.to_u64() + 1 - cols).to_u32(), rows, cols))
+        criteria.push(c.criterion_from(WANTED[chances.below(WANTED.len())]))
+    }
+    let values = area_from(row, if cols == 2 { 2 } else { SUMS + chances.below(2).to_u32() }, rows, cols)
+    bloodsheet.calc.Picking { areas, criteria, values, unread: 0 }
+}
+
+const PICKED_KINDS: [bloodsheet.calc.Total; 4] = [.Sum, .Average, .Least, .Most]
+
+/// Everything `picking` comes to, and how much a formula is charged for each that didn't ask before.
+fn told(mut c: bloodsheet.calc.Calc, picking: bloodsheet.calc.Picking, is_quick: bool) -> Vec<str> {
+    let all: Vec<str> = []
+    for kind in PICKED_KINDS {
+        c.reads_left = bloodsheet.calc.MOST_READS
+        c.asked.clear()
+        let value = try { if is_quick { c.picked_total(picking, kind)? } else { bloodsheet.calc.reduced(kind, c.picked_numbers(picking, .None)?) } } catch { bloodsheet.calc.Wrong { kind: error } => .Error { kind: error } }
+        all.push("${bits_of(value)} for ${bloodsheet.calc.MOST_READS - c.reads_left}")
+    }
+    c.reads_left = bloodsheet.calc.MOST_READS
+    c.asked.clear()
+    let count = try { if is_quick { c.picked_count(picking)? } else { c.picked_places(picking, .None)?.len() } } catch { bloodsheet.calc.Wrong { .. } => std.u64.MAX }
+    all.push("$count for ${bloodsheet.calc.MOST_READS - c.reads_left}")
+    all
+}
+
+/// As if so many more formulas ask for each range, which makes indexes worth it soon.
+const MANY_ASKERS: u64 = 1_000
+const PICKING_COLUMN: u32 = 9
+
+/// A calculation in the middle of a formula that asks, with all others done.
+fn asking(move book: bloodsheet.model.Workbook) -> bloodsheet.calc.Calc {
+    let current = book.formulas.len().to_u32()
+    put_formula(mut book, 0, PICKING_COLUMN, "=1")
+    let c = bloodsheet.calc.Calc { book, current }
+    c.prepare()
+    c.note_fills()
+    for i in 0..c.cells.len() { c.cells[i].progress = if i == current.to_u64() { .Running } else { .Done } }
+    let askers: std.Map<(u64, u64), u64> = std.Map.new()
+    for row in [0u32, 3] { for col in 0..SUMS { for cols in [1u64, 2] { let _ = askers.put(bloodsheet.calc.finder_key(area_from(row, col, 1, cols), .Condition), MANY_ASKERS) } } }
+    c.memory.askers = .Some(askers)
+    c
+}
+
+/// Whether there is an index of several ranges.
+fn has_joint(c: bloodsheet.calc.Calc) -> bool {
+    for joint in c.memory.joints.values_view() { if joint.finder is .Some(_) { return true } }
+    false
+}
+
+test "random conditions come to the same with what is kept, whatever changes in between" {
+    for seed in 1..=PICKING_SEEDS {
+        let chances = Chances { state: seed }
+        let c = asking(chances.book())
+        let (joints, picks): (u64, u64) = (0, 0)
+        for step in 0..PICKING_STEPS {
+            if chances.below(STEPS_PER_CHANGE) == 0 {
+                let row = chances.below(PICKED_ROWS.to_u64()).to_u32()
+                let col = chances.below(PICKED_COLS.to_u64()).to_u32()
+                let value = chances.content(mut c.book, col)
+                let _ = c.book.sheets[0].set_value(row, col, value)
+                c.memory.forget(0, row, col)
+            }
+            // Mostly further down with each step, and now and then from the top again.
+            let last = 100 + ((step * 3) % 320).to_u32()
+            let picking = chances.picking(c, last)
+            let quick = told(mut c, picking, true)
+            assert quick == told(mut c, picking, false)
+            if has_joint(c) { joints += 1 }
+            if c.memory.picks.len() > 0 { picks += 1 }
+        }
+        // It proves nothing unless much of it came from there.
+        assert joints > PICKING_STEPS / 4 && picks > PICKING_STEPS / 2
+    }
+}
+
+test "conditions add up values that are only there after all" {
+    let book = sheet_to_search()
+    // Its turn comes after the sums, which can't know yet that it fills what they add up.
+    let start = bloodsheet.model.CellRef { row: MANY_TIMES, col: 3 }
+    put_formula(mut book, start.row, start.col, "=SEQUENCE($LONG_COLUMN)")
+    book.sheets[0].arrays.insert((start.row, start.col), bloodsheet.model.CellRange { start, end: start })
+    for row in 0..MANY_TIMES {
+        let source = "=SUMIF([B],\"common\",[D])+SUMIFS([D],[B],\"common\",[C],\"<>7\")"
+        for column in ["B", "C", "D"] { source = source.replace("[$column]", "$column$$1:$column$LONG_COLUMN") }
+        put_formula(mut book, row, FORMULA_COLUMN, source)
+    }
+    put_formula(mut book, 0, FORMULA_COLUMN + 1, "=SUMPRODUCT((B1:B200=\"common\")*ISNUMBER(D1:D200),D1:D200)*2")
+    put_formula(mut book, 0, FORMULA_COLUMN + 2, "=AND(F1>0,E1=F1,E12=F1)")
+    assert result(book, "G1")? == "TRUE"
+}
+
+test "what is kept goes when any cell it came from changes" {
+    let changed: bloodsheet.model.Value = .Number { value: 7.0 }
+    for col in 0..3u32 {
+        let c = asking(sheet_to_search())
+        let whole = [area_from(0, own, LONG_COLUMN, 1) for own in 0..3u32]
+        let picking = bloodsheet.calc.Picking { areas: [whole[1], whole[0]], criteria: [c.criterion_from("common"), c.criterion_from("<>7")], values: whole[2], unread: 0 }
+        for _ in 0..MANY_TIMES { let _ = told(mut c, picking, true) }
+        assert c.memory.picks.len() == 1
+        let _ = c.book.sheets[0].set_value(1, col, changed)
+        c.memory.forget(0, 1, col)
+        assert c.memory.picks.len() == 0
+        let quick = told(mut c, picking, true)
+        assert quick == told(mut c, picking, false)
+    }
+}
+
+test "an index of several ranges goes when any of them changes" {
+    for col in 0..2u32 {
+        let c = asking(sheet_to_search())
+        for _ in 0..MANY_TIMES { let _ = c.joint_finder([area_from(0, 0, LONG_COLUMN, 1), area_from(0, 1, LONG_COLUMN, 1)], LONG_COLUMN.to_u64()) }
+        assert has_joint(c)
+        // Cells that are empty or hold an error take no room in it.
+        assert c.memory.finders[0].entries.len() < LONG_COLUMN.to_u64() * 9 / 10
+        c.memory.forget(0, 1, col)
+        assert c.memory.joints.len() == 0
+    }
+}
+
+test "nothing is kept of values that have yet to be worked out" {
+    let book = sheet_to_search()
+    let waiting = book.formulas.len()
+    put_formula(mut book, 9, 2, "=1+1")
+    let c = asking(book)
+    let picking = common_until(c, LONG_COLUMN)
+    for is_done in [false, true] {
+        c.cells[waiting].progress = if is_done { .Done } else { .Waiting }
+        for _ in 0..MANY_TIMES { let _ = told(mut c, picking, true) }
+        assert (c.memory.picks.len() > 0) == is_done
+    }
+}
+
+/// A question about the first `rows` rows of `sheet_to_search`.
+fn common_until(c: bloodsheet.calc.Calc, rows: u32) -> bloodsheet.calc.Picking { bloodsheet.calc.Picking { areas: [area_from(0, 1, rows, 1)], criteria: [c.criterion_from("common")], values: area_from(0, 2, rows, 1), unread: 0 } }
+
+test "a whole range and ones that reach further down each go on from their own" {
+    let c = asking(sheet_to_search())
+    for rows in 120..LONG_COLUMN {
+        for picking in [common_until(c, rows), common_until(c, LONG_COLUMN)] { let _ = try { c.picked_count(picking)? } catch { bloodsheet.calc.Wrong { .. } => 0 } }
+        // By then there is an index.
+        if rows < 130 { continue }
+        for picking in [common_until(c, rows + 1), common_until(c, LONG_COLUMN)] {
+            let .Some(.Trail { trail }) = c.shortest_route(picking) else { assert false; return }
+            let .Some(pick) = c.memory.picks.get_view(c.memory.pick_key(picking, trail)) else { assert false; return }
+            assert picking.goes_on_from(pick.picking)
+        }
+    }
+}
+
+test "several conditions are looked up together once that is worth it" {
+    let chances = Chances { state: 1 }
+    let c = asking(chances.book())
+    let areas: Vec<bloodsheet.calc.Area> = [area_from(0, 0, PICKED_ROWS, 1), area_from(0, 1, PICKED_ROWS, 1)]
+    let picking = bloodsheet.calc.Picking { areas: areas.clone(), criteria: [c.criterion_from("north"), c.criterion_from("1")], values: areas[0], unread: 0 }
+    assert c.shortest_route(picking) is .None
+    for _ in 0..MANY_TIMES { let _ = c.shortest_route(picking) }
+    let .Some(route) = c.shortest_route(picking) else { assert false; return }
+    let .Some(places) = c.places_along(route) else { assert false; return }
+    let found = try { c.picked_places(picking, .None)?.len() } catch { bloodsheet.calc.Wrong { .. } => 0 }
+    // Nothing is on the way but cells with TRUE or "true", which are taken for 1 there.
+    assert places.len() < found * 2
+}
+
+test "what a condition comes to isn't read again for every formula" {
+    let most = LONG_COLUMN.to_u64() * LONG_COLUMN.to_u64() / 4
+    assert reads_of("=SUMIF(B$1:B$200,B@,C$1:C$200)") < most
+    assert reads_of("=SUMIF(B$1:B@,B@,C$1:C@)") < most
+    assert reads_of("=SUMIFS(C$1:C$200,B$1:B$200,B@,A$1:A$200,\"<>7\")") < most
+}
