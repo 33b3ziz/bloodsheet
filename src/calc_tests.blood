@@ -132,11 +132,11 @@ test "products come to the same by an index as by going over all cells" {
             "(A1:A199=KEY)*(C1:C199=2)*F1:F199", "--(A1:A199=KEY),--(C1:C199=2),F1:F199", "(A1:A199=KEY)*(F1:F199>50)*(F1:F199-C1:C199)", "-(A1:A199=KEY)%*B1:B199"
             // Texts and errors among the cells, in an order that matters
             "(A1:A199=KEY)*D1:D199", "--(A1:A199=KEY),D1:D199", "(A1:A199=KEY)*E1:E199", "--(A1:A199=KEY),E1:E199", "E1:E199,--(A1:A199=KEY)", "(E1:E199=KEY)*F1:F199", "(E1:E80=KEY)*F1:F80"
-            "(A1:A199=KEY)*A1:A199", "(A1:A199=KEY)*\"x\"", "(A1:A199=KEY)*\"2\""
+            "(A1:A199=KEY)*A1:A199", "(A1:A199=C1:C199)*F1:F199", "(A1:A199=KEY)*\"x\"", "(A1:A199=KEY)*\"2\""
             // Too large to count with, where the key isn't
-            "G1:G199*G1:G199*(A1:A199=KEY)", "G1:G199,G1:G199,--(A1:A199=KEY)", "(G1:G199+G1:G199)*(A1:A199=KEY)"
+            "G1:G199*G1:G199*(A1:A199=KEY)", "G1:G199,G1:G199,--(A1:A199=KEY)", "(G1:G199+G1:G199)*(A1:A199=KEY)", "1E-308*(G1:G199*G1:G199)*(A1:A199=KEY)"
             // Sizes that don't go together, blocks and whole columns
-            "(A1:A199=KEY)*F1:F100", "--(A1:A199=KEY),F1:F100", "--(A1:A199=KEY),2", "(A1:C80=KEY)*B1:D80", "(A:A=KEY)*F:F", "--(A:A=KEY),F:F", "(A1:A199=KEY)/C1:C199"
+            "(A1:A199=KEY)*F1:F100", "--(A1:A199=KEY),F1:F100", "--(A1:A199=KEY),2", "--(A1:A199=KEY),2*3", "--(A1:A199=KEY),-2", "(A1:C80=KEY)*B1:D80", "(A:A=KEY)*F:F", "--(A:A=KEY),F:F", "(A1:A199=KEY)/C1:C199"
         ] {
             // The index is only made once a second formula asks for it.
             let own = "=SUMPRODUCT(${std.text.replace(formula, "KEY", key)})"
@@ -166,6 +166,42 @@ test "products of different conditions are told apart" {
     assert result(sheet_of(cells)?, "C4")? == "100"
 }
 
+test "products that differ in one thing are told apart" {
+    let book = bloodsheet.model.Workbook { sheets: [bloodsheet.model.Sheet { name: "Data" }, bloodsheet.model.Sheet { name: "More" }] }
+    for row in 0..199u32 {
+        for (col, value) in [(0u32, row % 2), (1u32, row), (2u32, row * row)] {
+            for sheet in 0..2u64 { book.sheets[sheet].set_cell(row, bloodsheet.model.Cell { col, value: .Number { value: (value + sheet.to_u32()).to_f64() } }) }
+        }
+    }
+    let products: [str; 8] = [
+        "(@A1:A199=1)*B1:B199", "(@A1:A199=1)*C1:C199", "(@More!A1:A199=1)*B1:B199", "(@A3:A201=1)*B3:B201", "(@A1:A150=1)*B1:B150", "(@A1:A199=1)*-B1:B199"
+        "(@A1:A199=1)*(B1:B199>50)", "(@A1:A199=1)*(B1:B199<50)"
+    ]
+    for i in 0..products.len() {
+        // The index is only made once a second formula asks for it, and never with a `+`.
+        for (col, mark) in [(8u32, ""), (9u32, ""), (10u32, "+")] { add_formula(mut book, 0, i.to_u32(), col, "=SUMPRODUCT(${std.text.replace(products[i], "@", mark)})") }
+    }
+    for i in 1..=products.len() { assert "$i ${result(book.clone(), "J$i")?}" == "$i ${result(book.clone(), "K$i")?}" }
+}
+
+test "products find errors further down than the ones before them went" {
+    let cells: Vec<(str, str)> = [("B180", "=1/0"), ("D1", "=SUMPRODUCT((A1:A99=1)*B1:B99)"), ("D2", "=SUMPRODUCT((A1:A99=1)*B1:B99)"), ("D3", "=SUMPRODUCT((A1:A199=1)*B1:B199)")]
+    for row in 1..LONG_COLUMN { cells.push(("A$row", "${row % 2}")) }
+    assert result(sheet_of(cells)?, "D2")? == "0"
+    assert result(sheet_of(cells)?, "D3")? == "#DIV/0!"
+}
+
+test "products by an index count what they read like all others" {
+    // What one formula may read isn't enough for both of these.
+    assert result(sheet_of([("B1", "=SUMPRODUCT((A1:A600000=0)*1)")])?, "B1")? == "600000"
+    assert result(sheet_of([("B1", "=SUMPRODUCT((A1:A600000=0)*1)+SUMPRODUCT((A1:A600000=\"\")*1)")])?, "B1")? == "#NUM!"
+    // Nor is what all may read together for a new column each.
+    let cells: Vec<(str, str)> = [("A7", "3"), ("B2000", "5")]
+    for row in 1..1100 { cells.push(("E$row", "=SUMPRODUCT((A$$1:A$$1000000=3)*B$row:B${row + 999_999})")) }
+    assert result(sheet_of(cells)?, "E9")? == "0"
+    assert result(sheet_of(cells)?, "E1099")? == "#NUM!"
+}
+
 test "products hear of cells that an array formula fills later" {
     let book = sheet_of([("A1", "=SUMPRODUCT((B6:B100=5)*1)"), ("A2", "=SUMPRODUCT((B6:B100=5)*1)"), ("A3", "=SUMPRODUCT((B6:B100=5)*1)"), ("B5", "=SEQUENCE(100)")])?
     let start = bloodsheet.model.CellRef { row: 4, col: 1 }
@@ -181,4 +217,167 @@ test "products with conditions don't read all cells for each formula" {
     assert result(book.clone(), "D1")? == "11"
     assert result(book.clone(), "E1199")? == "5"
     assert result(book, "E4199")? == "249999"
+}
+
+const RANDOM_BOOKS: u64 = 60
+const RANDOM_STEPS: u64 = 6
+const RANDOM_PRODUCTS: u32 = 30
+const PRODUCT_COLUMN: u32 = 7
+const WORDS: [str; 6] = ["ab", "AB", "", "5", "1/5/2024", "zu"]
+/// Typed into columns and keys. The last ones depend on products that may depend on them.
+const TYPED: [str; 17] = ["", "0", "1", "2", "-1.5", "3", "ab", "'5", "TRUE", "FALSE", "#N/A", "1E+200", "=0*-1", "=F2", "=H3", "=H20*1", "=CUBEVALUE(1)"]
+/// How often a column is of each kind.
+const KINDS: [u64; 10] = [0, 0, 0, 1, 1, 2, 3, 4, 5, 5]
+
+fn picked(mut chance: std.rand.Rng, from: [str]) -> str { from[chance.below(from.len())].clone() }
+
+/// A value for a column of some kind: small whole numbers, all sorts of numbers, texts, everything,
+/// large numbers, or little.
+fn random_value(mut chance: std.rand.Rng, mut book: bloodsheet.model.Workbook, kind: u64) -> bloodsheet.model.Value {
+    let numbers: [f64; 8] = [0.0, -0.0, 0.1, 0.2, -0.3, 7.0, 1e15, -33.3]
+    match kind {
+        0 => .Number { value: chance.below(3).to_f64() }
+        1 => .Number { value: numbers[chance.below(8)] }
+        2 => {
+            book.texts.push(picked(mut chance, WORDS))
+            .Text { id: book.texts.len().to_u32() - 1 }
+        }
+        3 => match chance.below(5) {
+            0 => .Empty
+            1 => .Bool { value: chance.below(2) == 0 }
+            _ => random_value(mut chance, mut book, chance.below(3))
+        }
+        4 => if chance.below(3) == 0 { .Number { value: 1e200 } } else { .Number { value: 1.0 } }
+        _ => if chance.below(9) == 0 { .Number { value: 2.0 } } else { .Empty }
+    }
+}
+
+fn add_formula(mut book: bloodsheet.model.Workbook, sheet: u64, row: u32, col: u32, formula: str) {
+    book.sheets[sheet].set_cell(row, bloodsheet.model.Cell { col, formula: .Some(book.formulas.len().to_u32()) })
+    book.formulas.push(formula.clone())
+}
+
+/// Two sheets with columns A to E of some kinds, keys in F, and a few cells worked out. Some
+/// columns are filled by an array formula further down.
+fn random_book(mut chance: std.rand.Rng, rows: u32) -> bloodsheet.model.Workbook {
+    let book = bloodsheet.model.Workbook { sheets: [bloodsheet.model.Sheet { name: "Data" }, bloodsheet.model.Sheet { name: "More" }] }
+    for sheet in 0..2u64 {
+        for col in 0..6u32 {
+            let kind = if col == 5 { 3 } else { KINDS[chance.below(KINDS.len())] }
+            let is_filled = kind == 5 && chance.below(2) == 0
+            for row in 0..rows {
+                if is_filled {
+                    if row == 40 {
+                        let start = bloodsheet.model.CellRef { row, col }
+                        add_formula(mut book, sheet, row, col, "=SEQUENCE(20)")
+                        let end = if chance.below(2) == 0 { start } else { bloodsheet.model.CellRef { row: 59, col } }
+                        book.sheets[sheet].arrays.insert((row, col), bloodsheet.model.CellRange { start, end })
+                    }
+                    continue
+                }
+                if chance.below(40) == 0 { add_formula(mut book, sheet, row, col, "=Data!F${1 + chance.below(rows.to_u64())}"); continue }
+                let value: bloodsheet.model.Value = if chance.below(3_000) == 0 { .Error { kind: .Div0 } } else { random_value(mut chance, mut book, kind) }
+                book.sheets[sheet].set_cell(row, bloodsheet.model.Cell { col, value })
+            }
+        }
+    }
+    book
+}
+
+/// Where the columns of a product are.
+@derive(Copy)
+struct Columns {
+    is_far: bool
+    first: u64
+    rows: u64
+}
+
+/// A SUMPRODUCT with a mark before each condition. Most have a range that has to equal a cell.
+fn random_product(mut chance: std.rand.Rng, columns: Columns) -> str {
+    let sheet = if columns.is_far { "More!" } else { "" }
+    let is_whole = chance.below(9) == 0
+    let parts: Vec<str> = []
+    for i in 0..(1 + chance.below(4)) {
+        let letter = picked(mut chance, ["A", "B", "C", "D", "E"])
+        let last = columns.first + columns.rows - 1 - chance.below(40) / 39
+        let column = if is_whole { "$sheet$letter:$letter" } else { "$sheet$letter${columns.first}:$letter$last" }
+        let key = picked(mut chance, ["F1", "F2", "F3", "F4", "F60", "0", "1", "2", "\"Ab\"", "\"\"", "FALSE", "TRUE"])
+        let kind = if i == 0 { chance.below(5) } else { chance.below(14) }
+        parts.push(match kind {
+            0 => "@($key=$column)"
+            1 | 2 | 3 => "@($column=$key)"
+            4 | 5 => "@($column${picked(mut chance, [">", "<", "<>", ">=", "<="])}$key)"
+            6 => "@($column=$sheet${"A"}${columns.first}:A$last)"
+            7 => key
+            8 => "-$column"
+            _ => column
+        })
+    }
+    for i in 1..parts.len() { if chance.below(2) == 0 { parts.swap(0, i) } }
+    let product = if chance.below(3) == 0 { "--" } else { "" }
+    for i in 0..parts.len() { product = if i == 0 { "$product${parts[i]}" } else { "$product${if chance.below(3) == 0 { "," } else { "*" }}${if chance.below(4) == 0 { "--" } else { "" }}${parts[i]}" } }
+    // What OFFSET refers to is only known once it is worked out.
+    "=SUMPRODUCT($product)${if chance.below(8) == 0 { "+0*OFFSET(F1,59,0)" } else { "" }}"
+}
+
+/// Products of which many are like the one before in all but one thing.
+fn random_products(mut chance: std.rand.Rng, rows: u64) -> Vec<str> {
+    let products: Vec<str> = []
+    while products.len() < RANDOM_PRODUCTS.to_u64() {
+        let columns = Columns { is_far: chance.below(4) == 0, first: 1, rows: rows - 2 }
+        let seed = chance.next()
+        for own in [Columns { rows: rows - 20, ..columns }, columns, columns, Columns { is_far: !columns.is_far, ..columns }, Columns { first: 3, ..columns }] {
+            let same = std.rand.seeded(seed)
+            products.push(random_product(mut same, own))
+        }
+        let last = products[products.len() - 3].clone()
+        for (from, to) in [("B", "C"), ("*-", "*"), (">F", "<F"), ("=F", "<>F"), ("F1", "F2")] { products.push(std.text.replace(last, from, to)) }
+    }
+    products
+}
+
+/// `source` with the products in it. The index doesn't know what to do with `+`, which changes
+/// nothing else, so with that as their mark they are worked out the long way.
+fn session_with(move source: bloodsheet.model.Workbook, products: Vec<str>, mark: str) -> bloodsheet.edit.Session fails { zip.Error } {
+    for row in 0..RANDOM_PRODUCTS { add_formula(mut source, 0, row, PRODUCT_COLUMN, std.text.replace(products[row.to_u64()], "@", mark)) }
+    bloodsheet.edit.Session.start(bloodsheet.calc.calculate(source, bloodsheet.calc.CalcOptions {}), small_file()?, bloodsheet.calc.CalcOptions {})
+}
+
+/// Takes a change back, makes it again, or types something.
+fn change(mut session: bloodsheet.edit.Session, way: u64, sheet: u32, entries: Vec<bloodsheet.edit.Entry>) fails { bloodsheet.edit.BadEdit } {
+    match way {
+        0 => { let _ = session.undo() }
+        1 => { let _ = session.redo() }
+        _ => session.enter(sheet, entries, .Respected)?
+    }
+}
+
+fn product_shown(session: bloodsheet.edit.Session, row: u32) -> str { if session.book.sheets[0].cell(row, PRODUCT_COLUMN) is .Some(cell) { "${cell.value}" } else { "nothing" } }
+
+test "random products come to the same by an index as by going over all cells" {
+    let chance = std.rand.seeded(2_027)
+    let numbers: u64 = 0
+    for book in 0..RANDOM_BOOKS {
+        let rows: u32 = if book % 3 == 0 { 300 } else { 90 + chance.below(40).to_u32() }
+        let source = random_book(mut chance, rows)
+        let products = random_products(mut chance, rows.to_u64())
+        let by_index = session_with(source.clone(), products, "")?
+        let by_cells = session_with(source, products, "+")?
+        for step in 0..=RANDOM_STEPS {
+            let way = chance.below(6)
+            let sheet = chance.below(2).to_u32()
+            let entries: Vec<bloodsheet.edit.Entry> = [entry(chance.below(rows.to_u64()).to_u32(), chance.below(6).to_u32(), picked(mut chance, TYPED)), entry(chance.below(4).to_u32(), 5, picked(mut chance, TYPED))]
+            if step > 0 {
+                change(mut by_index, way, sheet, entries)?
+                change(mut by_cells, way, sheet, entries)?
+            }
+            for row in 0..RANDOM_PRODUCTS {
+                let shown = product_shown(by_cells, row)
+                if shown.contains("Number") && !shown.contains(" 0.0 ") { numbers += 1 }
+                assert "${products[row.to_u64()]} ${product_shown(by_index, row)}" == "${products[row.to_u64()]} $shown"
+            }
+        }
+    }
+    // Most would prove nothing if they were all errors.
+    assert numbers > 1_000
 }
