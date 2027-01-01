@@ -319,6 +319,31 @@ test "a new name for a sheet can't make what uses it too long" {
     assert session.book.sheets[0].name == "Data"
 }
 
+/// Has the cell C9 show numbers through `code`.
+fn shown_as(code: str) -> bloodsheet.edit.Edit {
+    let at = bloodsheet.model.CellRef { row: 8, col: 2 }
+    .ChangeFormat { sheet: 0, range: bloodsheet.model.CellRange { start: at, end: at }, choice: .Own { code: code.clone() } }
+}
+
+test "texts become money as soon as an edit brings a number format with their sign" {
+    let session = small_session()?
+    session.enter(0, [entry(2, 0, "'€5"), entry(3, 0, "'£5"), entry(2, 1, "=A3*2"), entry(3, 1, "=A4*2")], .Respected)?
+    assert number_at(session.book, 2, 1) == -1.0
+    let is_refused = try { session.apply([shown_as("0 €"), .SetColumnWidth { sheet: 0, col: 0, width: .Some(999.0) }])?; false } catch { bloodsheet.edit.BadEdit { .. } => true }
+    assert is_refused
+    session.apply([shown_as("0 £")])?
+    assert number_at(session.book, 2, 1) == -1.0
+    assert number_at(session.book, 3, 1) == 10.0
+    session.apply([shown_as("0 €")])?
+    assert number_at(session.book, 2, 1) == 10.0
+    assert session.undo()
+    assert session.undo()
+    session.enter(0, [entry(0, 0, "6")], .Respected)?
+    // Formats stay in the workbook once it has them.
+    assert number_at(session.book, 2, 1) == 10.0
+    assert number_at(session.book, 3, 1) == 10.0
+}
+
 const LINK_RELATION: str = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"w1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"http://x.y/\" TargetMode=\"External\"/></Relationships>"
 
 /// The small file with links in its sheet, which has `w1` to lead to a web page, and with names.

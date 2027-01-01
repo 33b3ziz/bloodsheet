@@ -72,13 +72,19 @@ fn read_clock(text: str) -> Option<f64> {
     .Some((hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second) / bloodsheet.model.SECONDS_PER_DAY)
 }
 
-/// The signs of money the number formats of a workbook use.
+/// The signs of money the number formats of a workbook use. Workbooks may have a great many styles,
+/// and this is asked for with every change, so each built-in format is looked at just once.
 fn money_signs(book: bloodsheet.model.Workbook) -> Vec<str> {
     let signs: Vec<str> = []
-    for format in book.styles.formats { add_money_signs(mut signs, format.code) }
+    let is_done = std.Vec.filled(bloodsheet.model.FIRST_OWN_FORMAT.to_u64(), false)
+    for format in book.styles.formats {
+        add_money_signs(mut signs, format.code)
+        if format.id < bloodsheet.model.FIRST_OWN_FORMAT { is_done[format.id.to_u64()] = true }
+    }
     for style in book.styles.cells {
-        if style.format is .Some(id) && !book.styles.has_format(id) {
+        if style.format is .Some(id) && id < bloodsheet.model.FIRST_OWN_FORMAT && !is_done[id.to_u64()] {
             add_money_signs(mut signs, bloodsheet.format.builtin_code(id) ?? "")
+            is_done[id.to_u64()] = true
         }
     }
     signs
