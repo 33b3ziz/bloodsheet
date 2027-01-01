@@ -1,0 +1,210 @@
+/// What an export says about a workbook: its sheets with everything in their cells, for programs
+/// that can't read the file themselves.
+namespace bloodsheet.export
+
+pub struct SheetIdentity {
+    pub id: str
+    pub index: u32
+    pub name: str
+}
+
+/// A part of the file, and which elements lead to the one in question.
+pub struct SourcePart {
+    pub part: str
+    pub hash: str
+    pub path: Vec<u32>
+}
+
+/// Where something is.
+pub enum Anchor {
+    Sheet { sheet: SheetIdentity }
+    Cell { sheet: SheetIdentity, a1: str }
+    Range { sheet: SheetIdentity, a1: str }
+    Name { name: str, local_sheet: Option<SheetIdentity>, ordinal: u32 }
+    Part { source: SourcePart }
+}
+
+pub enum ExportedValue {
+    Empty
+    Number { value: f64 }
+    Text { text: str }
+    Bool { value: bool }
+    Error { kind: bloodsheet.model.ErrorKind }
+    /// Something JSON has no way to say.
+    Unavailable { reason: str }
+}
+
+/// How far the value of a formula can be trusted.
+@derive(Copy, Eq)
+pub enum FormulaResult {
+    Unverified
+    Missing
+    Uncertain
+    Cycle
+    Limited
+}
+
+pub struct ExportedCell {
+    pub at: bloodsheet.model.CellRef
+    pub value: ExportedValue
+    pub formula: Option<str>
+    /// What the cell shows.
+    pub text: str
+    pub format: str
+    pub result: Option<FormulaResult>
+    /// The merged range the cell is in.
+    pub merge: Option<bloodsheet.model.CellRange>
+}
+
+@derive(Copy)
+pub struct ExportedMerge {
+    pub range: bloodsheet.model.CellRange
+    /// Whether it goes past what was asked for.
+    pub is_clipped: bool
+}
+
+pub struct ExportedTable {
+    pub range: bloodsheet.model.CellRange
+    pub name: str
+    pub header_rows: u32
+    pub total_rows: u32
+    pub columns: Vec<str>
+    pub is_clipped: bool
+}
+
+pub struct ExportedLink {
+    pub link: bloodsheet.model.Hyperlink
+    pub is_clipped: bool
+}
+
+pub struct ExportedObject {
+    pub kind: bloodsheet.read.DrawnKind
+    pub anchor: Option<Anchor> = .None
+    pub name: Option<str> = .None
+    pub description: Option<str> = .None
+    pub title: Option<str> = .None
+    pub is_hidden: bool = false
+    pub part: Option<str> = .None
+    pub source: Option<SourcePart> = .None
+}
+
+pub struct ExportedSheet {
+    pub sheet: SheetIdentity
+    pub kind: bloodsheet.model.SheetKind
+    pub visibility: bloodsheet.model.Visibility
+    pub used: Option<bloodsheet.model.CellRange>
+    /// What was asked for, or else everything in use.
+    pub selected: Option<bloodsheet.model.CellRange>
+    pub hidden_rows: Vec<bloodsheet.layout.Run> = []
+    pub hidden_cols: Vec<bloodsheet.layout.Run> = []
+    pub merges: Vec<ExportedMerge> = []
+    pub tables: Vec<ExportedTable> = []
+    pub links: Vec<ExportedLink> = []
+    pub objects: Vec<ExportedObject> = []
+    pub cells: Vec<ExportedCell> = []
+    pub source: Option<SourcePart>
+    pub is_truncated: bool = false
+}
+
+pub struct ExportedName {
+    pub anchor: Anchor
+    pub name: str
+    pub formula: str
+    pub is_hidden: bool
+    pub local_sheet: Option<SheetIdentity>
+    /// Which of the workbook's names it is.
+    pub ordinal: u32
+}
+
+@derive(Copy, Eq)
+pub enum NoteCode {
+    HiddenContentExcluded
+    VisibilityUnknown
+    UnsupportedSheet
+    UnsupportedContent
+    ObjectPlaceholder
+    UnreadableObject
+    ProvenanceUnavailable
+    CommentsOmitted
+    RichTextOmitted
+    FormattingApproximate
+    FormulaCacheUnverified
+    FormulaResultMissing
+    CalculationFailure
+    ValueUnavailable
+    Truncated
+    MarkdownLossy
+}
+
+@derive(Copy, Eq)
+pub enum Severity {
+    Info
+    Warning
+    Error
+}
+
+/// Something the export leaves out or isn't sure about.
+pub struct Note {
+    pub code: NoteCode
+    pub severity: Severity
+    pub anchor: Option<Anchor>
+    pub message: str
+}
+
+/// Which hidden things are told about too.
+@derive(Copy, Eq)
+pub struct Included {
+    pub hidden_sheets: bool = false
+    pub hidden_rows: bool = false
+    pub hidden_cols: bool = false
+    pub names: bool = true
+    pub hidden_names: bool = false
+}
+
+pub struct Content {
+    /// Whether its places are those of a workbook that is being worked on.
+    pub is_session: bool
+    pub date_system: bloodsheet.model.DateSystem
+    pub included: Included
+    pub sheets: Vec<ExportedSheet> = []
+    pub names: Vec<ExportedName> = []
+    pub notes: Vec<Note> = []
+    pub is_truncated: bool = false
+}
+
+/// Words for the enums, as the export spells them.
+pub const NOTE_CODES: [(NoteCode, str); 16] = [
+    (.HiddenContentExcluded, "hidden-content-excluded"), (.VisibilityUnknown, "visibility-unknown"), (.UnsupportedSheet, "unsupported-sheet"), (.UnsupportedContent, "unsupported-content")
+    (.ObjectPlaceholder, "object-placeholder"), (.UnreadableObject, "unreadable-object"), (.ProvenanceUnavailable, "provenance-unavailable"), (.CommentsOmitted, "comments-omitted")
+    (.RichTextOmitted, "rich-text-omitted"), (.FormattingApproximate, "formatting-approximate"), (.FormulaCacheUnverified, "formula-cache-unverified"), (.FormulaResultMissing, "formula-result-missing")
+    (.CalculationFailure, "calculation-failure"), (.ValueUnavailable, "value-unavailable"), (.Truncated, "truncated"), (.MarkdownLossy, "markdown-lossy")
+]
+pub const SEVERITIES: [(Severity, str); 3] = [(.Info, "info"), (.Warning, "warning"), (.Error, "error")]
+pub const FORMULA_RESULTS: [(FormulaResult, str); 5] = [(.Unverified, "unverified"), (.Missing, "missing"), (.Uncertain, "uncertain"), (.Cycle, "cycle"), (.Limited, "limited")]
+pub const OBJECT_KINDS: [(bloodsheet.read.DrawnKind, str); 9] = [
+    (.Chart, "chart"), (.Picture, "picture"), (.Shape, "shape"), (.Group, "group"), (.Connector, "connector"), (.Diagram, "diagram"), (.Frame, "graphicFrame"), (.Ink, "contentPart"), (.Unknown, "unknown")
+]
+
+/// The word for one of the values an enum can have.
+pub fn word_for<T: std.Eq>(words: [(T, str)], value: T) -> str {
+    for (own, word) in words { if own == value { return word.clone() } }
+    ""
+}
+
+/// The value a word stands for.
+pub fn meaning_of<T: Copy>(words: [(T, str)], text: str) -> Option<T> {
+    for (own, word) in words { if word == text { return .Some(own) } }
+    .None
+}
+
+/// Rows or columns next to each other, like `2:5` or `B:E`.
+pub fn row_span(run: bloodsheet.layout.Run) -> str { "${run.first.to_u64() + 1}:${run.last.to_u64() + 1}" }
+
+pub fn col_span(run: bloodsheet.layout.Run) -> str { "${bloodsheet.model.column_letters(run.first)}:${bloodsheet.model.column_letters(run.last)}" }
+
+/// A range the way exports write it, without `$`.
+pub fn plain_range(range: bloodsheet.model.CellRange) -> str {
+    bloodsheet.model.CellRange {
+        start: bloodsheet.model.CellRef { row: range.start.row, col: range.start.col }, end: bloodsheet.model.CellRef { row: range.end.row, col: range.end.col }
+    }.a1()
+}

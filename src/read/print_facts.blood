@@ -1,0 +1,131 @@
+/// Reads from a file how it wants its rows printed.
+namespace bloodsheet.read
+
+const DRAWING_SPACES: [str; 2] = ["http://schemas.openxmlformats.org/drawingml/2006/main", "http://purl.oclc.org/ooxml/drawingml/main"]
+const USUAL_SCALE: u32 = 100
+
+/// The usual fonts whose rows are printed by rules of their own.
+const CALIBRI: str = "Calibri"
+const CALIBRI_POINTS: f64 = 11.0
+const ARIAL: str = "Arial"
+const ARIAL_POINTS: f64 = 10.0
+
+/// The usual font and the rows with a height somebody chose, if special rules apply to the
+/// sheet at `index`. None if the file isn't clear about it.
+pub fn Package.print_facts(p: Package, index: u64) -> Option<bloodsheet.layout.RowRules> {
+    try { p.found_print_facts(index)? } catch { BadWorkbook { reason: _ } => .None }
+}
+
+fn Package.found_print_facts(p: Package, index: u64) -> Option<bloodsheet.layout.RowRules> fails { BadWorkbook } {
+    let paths = p.sheet_paths()?
+    if index >= paths.len() { return .None }
+    let place = p.find(paths[index]) ?? return .None
+    let family = p.printed_family()? ?? return .None
+    let setup = printed_setup(p.bytes(place)?.view_of())? ?? return .None
+    if family != ARIAL && !setup.has_usual_scale { return .None }
+    .Some(bloodsheet.layout.RowRules { family, custom_rows: setup.custom_rows })
+}
+
+/// What a sheet says about printing it.
+struct PrintedSetup {
+    has_usual_scale: bool
+    custom_rows: std.Set<u32>
+}
+
+/// None if parts of the setup are there more than once, or only for some programs.
+fn printed_setup(part: [u8]) -> Option<PrintedSetup> fails { BadWorkbook } {
+    let setup = PrintedSetup { has_usual_scale: true, custom_rows: std.Set.new() }
+    let setups: u64 = 0
+    let fits: u64 = 0
+    let data_depth: u64 = 0
+    let last_row: Option<u32> = .None
+    let r = Reader.over(part)
+    loop {
+        let event = r.next()?
+        if event == .Done { break }
+        if event == .Close {
+            if data_depth > 0 && r.depth < data_depth { data_depth = 0 }
+            continue
+        }
+        if event != .Open { continue }
+        if r.depth == TOP && r.is("AlternateContent") { return .None }
+        if r.depth == TOP && r.is("sheetData") { data_depth = r.depth }
+        if r.depth == TOP && r.is("pageSetup") {
+            setups += 1
+            if r.attribute("scale")? is .Some(scale) && (whole_number(scale.trim()) ?? return .None) != USUAL_SCALE { setup.has_usual_scale = false }
+        }
+        if r.depth == TOP + 1 && r.is("pageSetUpPr") {
+            fits += 1
+            if r.raw("fitToPage") is .Some(_) && r.flag("fitToPage", false) { setup.has_usual_scale = false }
+        }
+        if data_depth > 0 && r.depth == data_depth + 1 && r.is("row") {
+            let row = if r.whole("r") is .Some(number) { number - 1 } else if last_row is .Some(last) { last + 1 } else { 0 }
+            last_row = .Some(row)
+            if r.number("ht") is .None { continue }
+            if r.flag("customHeight", false) { let _ = setup.custom_rows.insert(row) } else { let _ = setup.custom_rows.remove(row) }
+        }
+    }
+    if setups > 1 || fits > 1 { .None } else { .Some(setup) }
+}
+
+/// The depth of what is directly in a sheet.
+const TOP: u64 = 2
+
+/// The font of the style called Normal, if it is one with rules of its own.
+fn Package.printed_family(p: Package) -> Option<str> fails { BadWorkbook } {
+    let relations = p.relations(WORKBOOK_PART)?
+    let styles = Tree.of(p.related(relations, "styles", STYLES_PART)?.view_of())?
+    let normal = styles.usual_style() ?? return .None
+    let format = styles.listed(ROOT, "cellStyleXfs", "xf", styles.whole_at(normal, "xfId") ?? return .None) ?? return .None
+    let font = styles.listed(ROOT, "fonts", "font", styles.whole_at(format, "fontId") ?? return .None) ?? return .None
+    let points = std.num.parse_f64((styles.attribute(styles.child_of(font, NAMESPACES, "sz") ?? return .None, "val") ?? return .None).trim()) ?? return .None
+    let family = if points == CALIBRI_POINTS { CALIBRI } else if points == ARIAL_POINTS { ARIAL } else { return .None }
+    let group = match styles.font_group(font) {
+        "none" => {
+            let name = styles.attribute(styles.child_of(font, NAMESPACES, "name") ?? return .None, "val") ?? return .None
+            return if without_x_escapes(name) == family { .Some(family) } else { .None }
+        }
+        "major" => "majorFont"
+        "minor" => "minorFont"
+        _ => return .None
+    }
+    let theme = Tree.of(p.related(relations, "theme", THEME_PART)?.view_of())?
+    let at = ROOT
+    for name in ["themeElements", "fontScheme", group, "latin"] { at = theme.child_of(at, DRAWING_SPACES, name) ?? return .None }
+    if theme.attribute(at, "typeface") == .Some(family.clone()) { .Some(family) } else { .None }
+}
+
+fn Tree.usual_style(tree: Tree) -> Option<u64> {
+    let list = tree.child_of(ROOT, NAMESPACES, "cellStyles")?
+    for at in tree.children(list) { if tree.is_one_from(at, NAMESPACES) && tree.elements[at].name == "cellStyle" && tree.whole_at(at, "builtinId") == .Some(0) { return .Some(at) } }
+    .None
+}
+
+/// The theme's group of fonts that a font follows, or "none".
+fn Tree.font_group(tree: Tree, font: u64) -> str {
+    let .Some(scheme) = tree.child_of(font, NAMESPACES, "scheme") else { return "none" }
+    tree.attribute(scheme, "val") ?? ""
+}
+
+fn Tree.whole_at(tree: Tree, at: u64, name: str) -> Option<u32> { whole_number(tree.attribute(at, name)?.trim()) }
+
+fn Tree.is_one_from(tree: Tree, at: u64, spaces: [str]) -> bool {
+    for space in spaces { if tree.is_from(at, space) { return true } }
+    false
+}
+
+fn Tree.child_of(tree: Tree, at: u64, spaces: [str], name: str) -> Option<u64> {
+    for child in tree.children(at) { if tree.elements[child].name == name && tree.is_one_from(child, spaces) { return .Some(child) } }
+    .None
+}
+
+/// The item at `index` in a list that is a child of `at`.
+fn Tree.listed(tree: Tree, at: u64, list: str, item: str, index: u32) -> Option<u64> {
+    let place: u32 = 0
+    for own in tree.children(tree.child_of(at, NAMESPACES, list)?) {
+        if tree.elements[own].name != item || !tree.is_one_from(own, NAMESPACES) { continue }
+        if place == index { return .Some(own) }
+        place += 1
+    }
+    .None
+}

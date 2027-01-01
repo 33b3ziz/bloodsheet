@@ -1,0 +1,106 @@
+/// Makes the caches of a chart, which hold the values of the cells it refers to.
+namespace bloodsheet.chart
+
+/// What a cache is made for.
+@derive(Copy, Eq)
+enum CacheUse {
+    /// To draw the chart. Texts of numbers are as short as can be.
+    Drawing
+    /// To be saved. Texts of numbers are as the cells show them.
+    Saving
+}
+
+const MOST_SAVED: u64 = 65_536
+
+/// A cell a chart refers to.
+@derive(Copy)
+struct ReferredCell {
+    value: bloodsheet.model.Value
+    /// The id of its number format, unless that isn't asked for.
+    format: u32 = bloodsheet.model.GENERAL
+}
+
+struct CacheMaker {
+    use: CacheUse
+    /// How many more cells can be looked at.
+    room: u64
+    display: bloodsheet.format.Display = bloodsheet.format.Display {}
+}
+
+/// How one cache is to be made.
+@derive(Copy)
+struct CacheOrder {
+    /// Whether what is there is worth more than nothing at all, or than values with gaps.
+    keeps_known: bool
+    /// The id of the number format to note in place of the one that is there.
+    format: Option<u32> = .None
+}
+
+/// The cells in the one row or column a formula refers to.
+fn CacheMaker.cells(mut maker: CacheMaker, formula: str, book: bloodsheet.model.Workbook, sheet: u64) -> Option<Vec<ReferredCell>> {
+    let trimmed = formula.trim()
+    if trimmed == "" || trimmed == "#REF!" { return .Some([]) }
+    let place = referred(trimmed, book, sheet)?
+    let range = place.range
+    if (range.start.row != range.end.row && range.start.col != range.end.col) || range.area() > maker.room { return .None }
+    let own = book.sheets[place.sheet]
+    let cells: Vec<ReferredCell> = []
+    for row in range.start.row..=range.end.row {
+        for col in range.start.col..=range.end.col {
+            let value: bloodsheet.model.Value = if own.cell(row, col) is .Some(cell) { cell.value } else { .Empty }
+            cells.push(if maker.use == .Saving { ReferredCell { value, format: book.styles.format_id(own.effective_style(row, col)) } } else { ReferredCell { value } })
+        }
+    }
+    .Some(cells)
+}
+
+/// What stands in the cache for `cells`, or nothing if it has to stay the way it is.
+fn CacheMaker.content(mut maker: CacheMaker, cache: bloodsheet.read.ChartCache, cells: Vec<ReferredCell>, order: CacheOrder, book: bloodsheet.model.Workbook) -> Option<str> {
+    if cache.name == "multiLvlStrCache" || cache.has_more { return .None }
+    if order.keeps_known && cache.points > 0 && all_empty(cells) { return .None }
+    let points: Vec<Option<str>> = [maker.point(cell, cache.is_numeric, book) for cell in cells]
+    if order.keeps_known && has_gap(points) { return .None }
+    let prefix = cache.prefix
+    let code = cache.format_code.clone()
+    if cache.is_numeric && order.format is .Some(id) { code = .Some(bloodsheet.format.code_of(book.styles, id)) }
+    let out = if code is .Some(own) { "<${prefix}formatCode>${format_markup(own)}</${prefix}formatCode>" } else { "" }
+    out.push("<${prefix}ptCount val=\"${cells.len()}\"/>")
+    let has_formats = cache.is_numeric && cache.has_point_formats && maker.use == .Saving
+    for i in 0..points.len() {
+        let .Some(text) = points[i] else { continue }
+        let format = ""
+        if has_formats {
+            let own = bloodsheet.format.code_of(book.styles, cells[i].format)
+            if own != (code ?? "General") { format = " formatCode=\"${format_markup(own)}\"" }
+        }
+        out.push("<${prefix}pt idx=\"$i\"$format><${prefix}v>${bloodsheet.write.content_markup(text)}</${prefix}v></${prefix}pt>")
+    }
+    .Some(out)
+}
+
+fn format_markup(code: str) -> str { bloodsheet.write.content_markup(code).replace("\"", "&quot;").replace("'", "&apos;") }
+
+fn all_empty(cells: Vec<ReferredCell>) -> bool {
+    for cell in cells { if cell.value != .Empty { return false } }
+    true
+}
+
+/// Whether a point without a value comes before one with a value.
+fn has_gap(points: Vec<Option<str>>) -> bool {
+    let is_missing = false
+    for point in points { if point is .None { is_missing = true } else if is_missing { return true } }
+    false
+}
+
+fn CacheMaker.point(mut maker: CacheMaker, cell: ReferredCell, is_numeric: bool, book: bloodsheet.model.Workbook) -> Option<str> {
+    if is_numeric { return if cell.value is .Number { value } { .Some(number_text(value)) } else { .None } }
+    match cell.value {
+        .Empty => .None
+        .Text { id } => .Some(book.texts[id.to_u64()].clone())
+        .Number { value } => .Some(if maker.use == .Saving { maker.display.shown(book, cell.value, cell.format).text } else { number_text(value) })
+        .Bool { value } => .Some(if value { "TRUE" } else { "FALSE" })
+        .Error { kind } => .Some(kind.text())
+    }
+}
+
+fn number_text(number: f64) -> str { if number.is_finite() { bloodsheet.edit.plain_digits(number) } else { "0" } }

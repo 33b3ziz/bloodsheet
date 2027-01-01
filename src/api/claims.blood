@@ -1,0 +1,88 @@
+/// Which parts of cells and sheets a step of a batch writes, so that no two write the same.
+namespace bloodsheet.api
+
+/// Something of a sheet that isn't in its cells.
+@derive(Copy, Eq)
+enum LayoutPart {
+    Columns
+    Rows
+    Panes
+    Merges
+    Filter
+    Rules
+    Tables
+}
+
+struct Claims {
+    has_content: bool = false
+    has_format: bool = false
+    looks: Vec<bloodsheet.edit.Property> = []
+    has_all_looks: bool = false
+    /// The cells of a fill that stay as they are.
+    source: Option<bloodsheet.model.CellRange> = .None
+    layout: Option<LayoutPart> = .None
+}
+
+fn Operation.claims(operation: Operation) -> Claims fails { BadRequest } {
+    match operation {
+        .Enter { .. } | .SetValues { .. } | .SetFormulas { .. } | .Move { .. } | .Replace { .. } => Claims { has_content: true }
+        .ChangeFormat { .. } => Claims { has_format: true }
+        .ChangeLook { patch } => Claims { looks: patched_properties(patch)? }
+        .CopyLooks { .. } => Claims { has_format: true, has_all_looks: true }
+        .Fill { .. } => Claims { has_content: true, has_format: true, has_all_looks: true }
+        .SetWidths { .. } | .HideColumns { .. } => Claims { layout: .Some(.Columns) }
+        .SetHeights { .. } | .HideRows { .. } => Claims { layout: .Some(.Rows) }
+        .Freeze { .. } => Claims { layout: .Some(.Panes) }
+        .Merge { .. } | .Unmerge => Claims { layout: .Some(.Merges) }
+        .Filter { .. } => Claims { layout: .Some(.Filter) }
+        .AddTable { .. } => Claims { layout: .Some(.Tables) }
+        .AddRule { .. } | .RemoveRule { .. } => Claims { layout: .Some(.Rules) }
+        _ => Claims {}
+    }
+}
+
+fn LayoutPart.meets(part: LayoutPart, a: bloodsheet.model.CellRange, b: bloodsheet.model.CellRange) -> bool {
+    match part {
+        .Columns => a.start.col <= b.end.col && b.start.col <= a.end.col
+        .Rows => a.start.row <= b.end.row && b.start.row <= a.end.row
+        .Panes | .Filter | .Rules => true
+        .Merges | .Tables => a.overlaps(b)
+    }
+}
+
+/// The cells two ranges share.
+fn shared_cells(a: bloodsheet.model.CellRange, b: bloodsheet.model.CellRange) -> Option<bloodsheet.model.CellRange> {
+    let start = bloodsheet.model.CellRef { row: std.num.max(a.start.row, b.start.row), col: std.num.max(a.start.col, b.start.col) }
+    let end = bloodsheet.model.CellRef { row: std.num.min(a.end.row, b.end.row), col: std.num.min(a.end.col, b.end.col) }
+    if start.row <= end.row && start.col <= end.col { .Some(bloodsheet.model.CellRange { start, end }) } else { .None }
+}
+
+/// Whether one step for `at` and another for `other_at` write the same.
+fn Claims.conflicts(own: Claims, other: Claims, at: bloodsheet.model.CellRange, other_at: bloodsheet.model.CellRange) -> bool {
+    if own.layout is .Some(part) && other.layout == .Some(part) { return part.meets(at, other_at) }
+    let .Some(shared) = shared_cells(at, other_at) else { return false }
+    if own.spares(shared.end) || other.spares(shared.end) { return false }
+    let has_merge = own.layout == .Some(.Merges) || other.layout == .Some(.Merges)
+    if has_merge && (own.has_content || other.has_content || own.layout == .Some(.Tables) || other.layout == .Some(.Tables)) { return true }
+    if (own.has_content && other.has_content) || (own.has_format && other.has_format) { return true }
+    if (own.has_all_looks && other.looks.len() > 0) || (other.has_all_looks && own.looks.len() > 0) { return true }
+    for a in own.looks { for b in other.looks { if a == b { return true } } }
+    false
+}
+
+fn Claims.spares(own: Claims, at: bloodsheet.model.CellRef) -> bool { if own.source is .Some(source) { source.contains(at) } else { false } }
+
+/// The first cell of a range that can't be written into by itself, and why.
+fn write_lock(sheet: bloodsheet.model.Sheet, range: bloodsheet.model.CellRange) -> Option<(bloodsheet.model.CellRef, str)> {
+    for merged in sheet.merges {
+        let shared = shared_cells(merged, range) ?? continue
+        let first = shared.start
+        if first.row != merged.start.row || first.col != merged.start.col { return .Some((first, FOLLOWS_MERGED)) }
+        if shared.end.col > first.col { return .Some((bloodsheet.model.CellRef { row: first.row, col: first.col + 1 }, FOLLOWS_MERGED)) }
+        if shared.end.row > first.row { return .Some((bloodsheet.model.CellRef { row: first.row + 1, col: first.col }, FOLLOWS_MERGED)) }
+    }
+    for (_, filled) in sheet.arrays.entries_cloned() { if shared_cells(filled, range) is .Some(shared) { return .Some((shared.start, "is filled by an array formula")) } }
+    .None
+}
+
+const FOLLOWS_MERGED: str = "follows a merged cell"

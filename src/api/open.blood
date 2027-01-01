@@ -1,0 +1,81 @@
+/// Opens a workbook ready to be shown.
+namespace bloodsheet.api
+
+const NANOSECONDS_PER_SECOND: i64 = 1_000_000_000
+const NANOSECONDS_PER_DAY: f64 = 86_400e9
+const DAYS_FROM_1900_TO_1970: f64 = 25_569.0
+
+@derive(Copy, Eq)
+pub enum Recalculation {
+    /// Works out every formula anew.
+    All
+    /// Keeps what the file says its formulas came to, unless it leaves some of it out or asks
+    /// for them to be worked out.
+    Stale
+}
+
+@derive(Copy)
+pub struct OpenOptions {
+    pub recalculation: Recalculation = .All
+    pub calculation: bloodsheet.calc.CalcOptions = bloodsheet.calc.CalcOptions {}
+}
+
+/// Opens a workbook and tells what came of working it out.
+pub fn open_workbook(file: [u8], options: OpenOptions) -> bloodsheet.calc.Calculated fails { bloodsheet.read.BadWorkbook } { provide { bloodsheet.model.Patience.Alone } { open_awaited(file, options)? } }
+
+fn open_awaited(file: [u8], options: OpenOptions) -> bloodsheet.calc.Calculated needs { bloodsheet.model.Patience } fails { bloodsheet.read.BadWorkbook } {
+    let book = bloodsheet.read.read_workbook(file)?
+    bloodsheet.model.Patience.still_working()
+    if options.recalculation == .All || book.needs_calculation { bloodsheet.calc.calculate_awaited(book, options.calculation) } else { bloodsheet.calc.Calculated { book } }
+}
+
+/// Opens a workbook that others work on too. They know whoever works here as `client`.
+pub fn Document.open_shared(move file: Vec<u8>, client: u64, id: str, moment: Moment) -> Document needs { bloodsheet.model.Patience } fails { bloodsheet.read.BadWorkbook, BadRequest } {
+    let calculation = moment.calculation()
+    let book = bloodsheet.read.read_workbook(file.view_of())?
+    bloodsheet.model.Patience.still_working()
+    let replica = try { bloodsheet.edit.shared_from(book, client)? } catch { bloodsheet.live.BadShare { reason, kind } => { fail unshared(bloodsheet.live.BadShare { reason, kind }) } }
+    let session = bloodsheet.edit.Session.start(bloodsheet.calc.calculate_awaited(book, calculation), file, calculation)
+    session.share_with(replica)
+    Document.start(session, id.clone())
+}
+
+/// The time on this computer's clock, as days counted from 1900.
+pub fn local_now() -> f64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.wall()
+    let local = now.ns + std.sys.Clock.zone_offset(now)? * NANOSECONDS_PER_SECOND
+    local.to_f64() / NANOSECONDS_PER_DAY + DAYS_FROM_1900_TO_1970
+}
+
+/// When something is worked out, for a workbook without a context of its own.
+@derive(Copy)
+pub struct Moment {
+    /// In days counted from 1900.
+    pub now: f64
+    /// What to draw random numbers from.
+    pub chance: Option<u32> = .None
+}
+
+/// What to calculate with at a moment.
+fn Moment.calculation(m: Moment) -> bloodsheet.calc.CalcOptions { bloodsheet.calc.CalcOptions { now: .Some(m.now), seed: m.chance, waits: false } }
+
+/// How a workbook is opened for the calls of the API.
+pub struct Opening {
+    pub recalculation: Recalculation = .All
+    /// What to calculate with from now on, instead of the clock.
+    pub context: Option<bloodsheet.calc.CalcOptions> = .None
+    /// Tells the workbook from every other one.
+    pub id: str
+}
+
+pub fn Document.open(move file: Vec<u8>, opening: Opening, moment: Moment) -> Document needs { bloodsheet.model.Patience } fails { bloodsheet.read.BadWorkbook } {
+    let calculation = opening.context ?? moment.calculation()
+    let opened = open_awaited(file.view_of(), OpenOptions { recalculation: opening.recalculation, calculation })?
+    let was_calculated = opening.recalculation == .All || opened.book.needs_calculation
+    if !was_calculated { opened.report.kept = bloodsheet.calc.find_gaps(opened.book, calculation) }
+    let document = Document.start(bloodsheet.edit.Session.start(opened, file, calculation), opening.id.clone())
+    document.session.client = client_for(opening.id)
+    document.was_calculated = was_calculated
+    document.set_context(opening.context)
+    document
+}

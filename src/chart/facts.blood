@@ -1,0 +1,111 @@
+/// What a chart is about, for lists of charts.
+namespace bloodsheet.chart
+
+/// Why a chart can't be read or changed.
+pub struct BadChart {
+    pub reason: str
+}
+
+pub struct SeriesFacts {
+    pub name: Option<str>
+    pub name_formula: Option<str>
+    pub category_formula: Option<str>
+    pub value_formula: Option<str>
+}
+
+pub struct ChartFacts {
+    /// The kinds of plots in it.
+    pub kinds: str
+    pub title: Option<str> = .None
+    /// Whether it has a title that Excel comes up with.
+    pub has_own_title: bool = false
+    /// Whether pieces of the title look different from each other.
+    pub is_title_mixed: bool = false
+    pub series: Vec<SeriesFacts> = []
+}
+
+const TEXT_NAMES: str = "http://schemas.openxmlformats.org/drawingml/2006/main"
+
+/// The element `chart` in the root of a chart's part.
+fn chart_in(tree: bloodsheet.read.Tree) -> u64 fails { BadChart } {
+    if !tree.is(bloodsheet.read.ROOT, bloodsheet.read.CHART_NAMES, "chartSpace") { fail BadChart { reason: "unsupported edit: chart must use the classic DrawingML chart vocabulary" } }
+    chart_child(tree, bloodsheet.read.ROOT, "chart") ?? fail BadChart { reason: "unsupported edit: chart part has no chart element" }
+}
+
+fn chart_child(tree: bloodsheet.read.Tree, at: u64, name: str) -> Option<u64> { tree.child_from(at, bloodsheet.read.CHART_NAMES, name) }
+
+fn plots_in(tree: bloodsheet.read.Tree, chart: u64) -> Vec<u64> {
+    let .Some(area) = chart_child(tree, chart, "plotArea") else { return [] }
+    [at for at in tree.children(area) if tree.is_from(at, bloodsheet.read.CHART_NAMES) && tree.elements[at].name.ends_with("Chart")]
+}
+
+/// Every series with the plot it is in.
+fn series_in(tree: bloodsheet.read.Tree, chart: u64) -> Vec<(u64, u64)> {
+    let found: Vec<(u64, u64)> = []
+    for plot in plots_in(tree, chart) { for at in tree.children(plot) { if tree.is(at, bloodsheet.read.CHART_NAMES, "ser") { found.push((at, plot)) } } }
+    found
+}
+
+fn first_of(a: Option<u64>, b: Option<u64>) -> Option<u64> { if a is .Some(_) { a } else { b } }
+
+fn formula_in(tree: bloodsheet.read.Tree, at: Option<u64>) -> Option<str> { .Some(tree.text(tree.first_deep_from(at?, bloodsheet.read.CHART_NAMES, "f")?).trim()) }
+
+/// The text in the first cell that `at` refers to, or what the chart remembers of it.
+fn referred_text(tree: bloodsheet.read.Tree, at: u64, book: bloodsheet.model.Workbook, sheet: u64) -> Option<str> {
+    if formula_in(tree, .Some(at)) is .Some(formula) {
+        let maker = CacheMaker { use: .Drawing, room: 1 }
+        if maker.cells(formula, book, sheet) is .Some(cells) && cells.len() > 0 { return maker.point(cells[0], false, book) }
+    }
+    .Some(bloodsheet.read.without_x_escapes(tree.text(tree.first_deep_from(at, bloodsheet.read.CHART_NAMES, "v")?)))
+}
+
+/// Text put together from pieces that can each look different.
+struct RichText {
+    text: str = ""
+    pieces: u32 = 0
+}
+
+fn RichText.add(mut rich: RichText, tree: bloodsheet.read.Tree, at: u64) {
+    if tree.is(at, TEXT_NAMES, "r") || tree.is(at, TEXT_NAMES, "fld") { rich.pieces += 1 }
+    if tree.is(at, TEXT_NAMES, "t") { rich.text.push(tree.text(at)); return }
+    if tree.is(at, TEXT_NAMES, "br") { rich.text.push("\n"); return }
+    let is_later = false
+    for child in tree.children(at) {
+        if tree.is(child, TEXT_NAMES, "p") {
+            if is_later { rich.text.push("\n") }
+            is_later = true
+        }
+        rich.add(tree, child)
+    }
+}
+
+/// Reads what the chart in `text`, which is on `sheet`, is about.
+pub fn chart_facts(text: str, book: bloodsheet.model.Workbook, sheet: u64) -> ChartFacts fails { BadChart } {
+    let tree = tree_of(text) ?? fail BadChart { reason: "the chart's XML is broken" }
+    let chart = chart_in(tree)?
+    let facts = ChartFacts { kinds: std.text.join([tree.elements[at].name.clone() for at in plots_in(tree, chart)], ",") }
+    facts.read_title(tree, chart, book, sheet)
+    for (at, _) in series_in(tree, chart) {
+        let name = chart_child(tree, at, "tx")
+        facts.series.push(SeriesFacts {
+            name: if name is .Some(own) { referred_text(tree, own, book, sheet) } else { .None }, name_formula: formula_in(tree, name)
+            category_formula: formula_in(tree, first_of(chart_child(tree, at, "cat"), chart_child(tree, at, "xVal")))
+            value_formula: formula_in(tree, first_of(chart_child(tree, at, "val"), chart_child(tree, at, "yVal")))
+        })
+    }
+    facts
+}
+
+fn ChartFacts.read_title(mut facts: ChartFacts, tree: bloodsheet.read.Tree, chart: u64, book: bloodsheet.model.Workbook, sheet: u64) {
+    let .Some(title) = chart_child(tree, chart, "title") else { return }
+    facts.has_own_title = chart_child(tree, title, "tx") is .None
+    if facts.has_own_title { return }
+    let .Some(own) = tree.first_deep_from(title, bloodsheet.read.CHART_NAMES, "rich") else {
+        facts.title = .Some(referred_text(tree, title, book, sheet) ?? "")
+        return
+    }
+    let rich = RichText {}
+    rich.add(tree, own)
+    facts.title = .Some(rich.text)
+    facts.is_title_mixed = rich.pieces > 1
+}

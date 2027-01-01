@@ -31,9 +31,15 @@ struct OpenCell {
     kind: CellKind = .Number
     formula: Option<u32> = .None
     value: bloodsheet.model.Value = .Empty
+    has_type: bool = false
+    has_value: bool = false
+    has_inline: bool = false
+    /// Whether the file says what the cell holds, even if that is a blank text.
+    has_result: bool = false
 }
 
 struct SheetReader {
+    eyes: Eyes
     sheet: bloodsheet.model.Sheet
     /// The row read last, if any, and the column the next cell without an address goes to.
     row: Option<u32> = .None
@@ -41,17 +47,25 @@ struct SheetReader {
     /// How deep the sheet's data and the open row are. 0 is outside.
     data_depth: u64 = 0
     row_depth: u64 = 0
+    /// How deep the outermost content that comes with a fallback is.
+    wrap_depth: u64 = 0
     cell_count: u64 = 0
     hyperlink_count: u64 = 0
     shared: SharedFormulas = SharedFormulas {}
     has_seen_view: bool = false
+    facts: FactsReader = FactsReader {}
+    runs: RunReader = RunReader {}
     rule_count: u32 = 0
     group: Option<bloodsheet.model.ConditionalFormat> = .None
+    /// Cells with a type but no result that nevertheless hold something, by row and column.
+    unfilled: std.Map<(u32, u32), bool> = std.Map.new()
+    /// Formulas without a result.
+    uncached: Vec<(u32, u32)> = []
 }
 
 /// Reads a sheet into `book`, whose shared strings and styles are already there.
-fn read_worksheet(part: [u8], move name: str, relations: std.BTreeMap<str, Relation>, mut book: bloodsheet.model.Workbook) -> bloodsheet.model.Sheet fails { BadWorkbook } {
-    let s = SheetReader { sheet: bloodsheet.model.Sheet { name } }
+fn read_worksheet(part: [u8], move name: str, relations: std.BTreeMap<str, Relation>, eyes: Eyes, mut book: bloodsheet.model.Workbook) -> bloodsheet.model.Sheet fails { BadWorkbook } {
+    let s = SheetReader { eyes, sheet: bloodsheet.model.Sheet { name } }
     let shared_texts = book.texts.len()
     let r = Reader.over(part)
     loop {
@@ -59,7 +73,7 @@ fn read_worksheet(part: [u8], move name: str, relations: std.BTreeMap<str, Relat
             .Open => {
                 if r.is("c") { s.read_cell(mut r, mut book, shared_texts)? }
                 else if r.is("row") { s.start_row(r)? }
-                else { s.open(mut r, relations)? }
+                else if !s.facts.open(mut r)? { s.open(mut r, relations)? }
             }
             .Close => s.close(r)
             .Text => ()
@@ -68,6 +82,9 @@ fn read_worksheet(part: [u8], move name: str, relations: std.BTreeMap<str, Relat
     }
     s.shared.settle(mut s.sheet, mut book.formulas)?
     s.sheet.merges = without_overlaps(s.sheet.merges)
+    if s.has_unfilled_array() { book.needs_calculation = true }
+    s.sheet.facts = s.facts.done()
+    if s.uncached.len() > 0 { let _ = book.uncached.put(book.sheets.len().to_u32(), s.uncached) }
     s.sheet
 }
 
@@ -79,7 +96,7 @@ fn SheetReader.start_row(mut s: SheetReader, r: Reader) fails { BadWorkbook } {
     s.col = 0
     if r.flag("customFormat", false) { s.sheet.row_styles.insert(row, r.whole("s") ?? 0) }
     let height: Option<f64> = if r.number("ht") is .Some(own) { .Some(std.f64.min(own, TALLEST_ROW)) } else { .None }
-    if r.flag("hidden", false) {
+    if r.flag("hidden", false) && !s.eyes.has_old_sizes {
         s.sheet.row_heights.insert(row, 0.0)
         if height is .Some(own) && own > 0.0 { s.sheet.hidden_row_heights.insert(row, own) }
     } else if height is .Some(own) { s.sheet.row_heights.insert(row, own) }
@@ -98,6 +115,7 @@ fn SheetReader.next_row(s: SheetReader, r: Reader) -> u32 fails { BadWorkbook } 
 
 fn SheetReader.close(mut s: SheetReader, r: Reader) {
     let depth = r.depth + 1
+    if depth == s.wrap_depth { s.wrap_depth = 0 }
     if depth == s.data_depth {
         s.data_depth = 0
         s.row_depth = 0
@@ -107,6 +125,7 @@ fn SheetReader.close(mut s: SheetReader, r: Reader) {
 
 fn SheetReader.open(mut s: SheetReader, mut r: Reader, relations: std.BTreeMap<str, Relation>) fails { BadWorkbook } {
     if r.is("sheetData") { if s.data_depth == 0 { s.data_depth = r.depth } }
+    else if r.is("AlternateContent") { if s.wrap_depth == 0 { s.wrap_depth = r.depth } }
     else if r.is("mergeCell") { if r.raw("ref") is .Some(text) { s.sheet.merges.push(range_of(text)?) } }
     else if r.is("col") { s.read_column(r)? }
     else if r.is("pane") { if s.sheet.frozen is .None { s.sheet.frozen = frozen_pane(r) } }
@@ -114,7 +133,7 @@ fn SheetReader.open(mut s: SheetReader, mut r: Reader, relations: std.BTreeMap<s
     else if r.is("sheetFormatPr") { s.read_format(r) }
     else if r.is("sheetView") && !s.has_seen_view {
         s.has_seen_view = true
-        s.sheet.format.hides_gridlines = !r.flag("showGridLines", true)
+        s.sheet.format.hides_gridlines = is_off(r, "showGridLines")
     }
     else if r.depth == 2 && r.is("conditionalFormatting") { s.read_conditional_format(mut r)? }
     else if r.depth == 2 && r.is("autoFilter") { s.read_auto_filter(mut r)? }
@@ -150,7 +169,7 @@ fn within(size: Option<f64>, most: f64) -> Option<f64> {
 }
 
 fn SheetReader.read_column(mut s: SheetReader, r: Reader) fails { BadWorkbook } {
-    let is_hidden = r.flag("hidden", false)
+    let is_hidden = r.flag("hidden", false) && !s.eyes.has_old_sizes
     let width = r.number("width")
     let first = std.num.clamp(r.whole("min") ?? 1, 1, bloodsheet.model.MAX_COLS)
     let last = std.num.clamp(r.whole("max") ?? first, first, bloodsheet.model.MAX_COLS)
@@ -159,7 +178,7 @@ fn SheetReader.read_column(mut s: SheetReader, r: Reader) fails { BadWorkbook } 
         s.sheet.col_styles.push(bloodsheet.model.ColumnStyle { first: first - 1, last: last - 1, style })
     }
     if width is .None && !is_hidden { return }
-    let own = std.f64.clamp(width ?? 0.0, 0.0, WIDEST_COLUMN)
+    let own = if s.eyes.has_old_sizes { width ?? 0.0 } else { std.f64.clamp(width ?? 0.0, 0.0, WIDEST_COLUMN) }
     for col in first - 1..last {
         s.sheet.col_widths.insert(col, if is_hidden { 0.0 } else { own })
         if is_hidden && own > 0.0 { s.sheet.hidden_col_widths.insert(col, own) } else { let _ = s.sheet.hidden_col_widths.remove(col) }
@@ -201,7 +220,7 @@ fn SheetReader.read_hyperlink(mut s: SheetReader, r: Reader, relations: std.BTre
 fn SheetReader.read_cell(mut s: SheetReader, mut r: Reader, mut book: bloodsheet.model.Workbook, shared_texts: u64) fails { BadWorkbook } {
     s.cell_count += 1
     if s.cell_count > MOST_CELLS { fail BadWorkbook { reason: "The sheet has more than $MOST_CELLS cells" } }
-    let cell = OpenCell { row: s.row ?? 0, col: s.col, style: r.whole("s"), kind: cell_kind(r.raw("t")) }
+    let cell = OpenCell { row: s.row ?? 0, col: s.col, style: r.whole("s"), kind: cell_kind(r.raw("t")), has_type: r.raw("t") is .Some(_) }
     if r.raw("r") is .Some(text) {
         let .Some(at) = known_cell(text) else { fail BadWorkbook { reason: "A cell has a broken address" } }
         cell.row = at.row
@@ -225,7 +244,27 @@ fn SheetReader.read_cell(mut s: SheetReader, mut r: Reader, mut book: bloodsheet
             .Text | .Done => ()
         }
     }
+    if !cell.has_value && cell.kind != .InlineText { cell.value = value_of(cell.kind, "", mut book, shared_texts)? }
+    if cell.formula is .Some(_) && !cell.has_value && !cell.has_inline { s.uncached.push((cell.row, cell.col)) }
+    if !cell.has_result {
+        if cell.formula is .Some(_) { book.needs_calculation = true }
+        else if cell.has_type && cell.value != .Empty { let _ = s.unfilled.put((cell.row, cell.col), true) }
+    } else if cell.formula is .Some(_) && cell.value == .Empty { book.needs_calculation = true }
     s.keep(cell)
+}
+
+/// Whether the file leaves out some of what an array formula fills.
+fn SheetReader.has_unfilled_array(s: SheetReader) -> bool {
+    for (at, range) in s.sheet.arrays.entries_cloned() {
+        for row in range.start.row..=range.end.row {
+            for col in range.start.col..=range.end.col {
+                if (row, col) == at { continue }
+                let .Some(cell) = s.sheet.cell(row, col) else { return true }
+                if cell.value == .Empty || s.unfilled.contains((row, col)) { return true }
+            }
+        }
+    }
+    false
 }
 
 fn cell_kind(name: Option<[u8]>) -> CellKind {
@@ -241,12 +280,22 @@ fn cell_kind(name: Option<[u8]>) -> CellKind {
 fn SheetReader.read_cell_part(mut s: SheetReader, mut r: Reader, mut cell: OpenCell, mut book: bloodsheet.model.Workbook, shared_texts: u64, is_direct: bool) fails { BadWorkbook } {
     if r.is("v") {
         let text = r.inner_text()?
+        cell.has_value = true
+        if bloodsheet.formula.trimmed(text).len() > 0 { cell.has_result = true }
         if cell.kind != .InlineText { cell.value = value_of(cell.kind, text, mut book, shared_texts)? }
     } else if r.is("f") {
-        if cell.formula is .Some(_) && !is_direct { let _ = r.inner_text()? } else { s.read_formula(mut r, mut cell, mut book)? }
+        if cell.formula is .Some(_) && !is_direct { let _ = r.inner_text()? } else {
+            s.read_formula(mut r, mut cell, mut book)?
+            if s.wrap_depth > 0 { book.needs_calculation = true }
+        }
     } else if r.is("is") {
-        let text = read_text_item(mut r)?
-        if cell.kind == .InlineText { cell.value = pooled(text, mut book) }
+        cell.has_inline = true
+        let text = s.runs.read(mut r)?
+        if cell.kind == .InlineText {
+            if text != "" { cell.has_result = true }
+            cell.value = pooled(text, mut book)
+            s.runs.keep(mut book)
+        }
     }
 }
 
@@ -258,7 +307,7 @@ fn pooled(move text: str, mut book: bloodsheet.model.Workbook) -> bloodsheet.mod
 fn value_of(kind: CellKind, text: str, mut book: bloodsheet.model.Workbook, shared_texts: u64) -> bloodsheet.model.Value fails { BadWorkbook } {
     match kind {
         .SharedText => {
-            let .Some(id) = whole_number(trimmed(text)) else { return .Empty }
+            let .Some(id) = whole_number(bloodsheet.formula.trimmed(text)) else { return .Empty }
             if id.to_u64() < shared_texts { .Text { id } } else { .Empty }
         }
         .FormulaText => pooled(without_x_escapes(text), mut book)
@@ -266,7 +315,7 @@ fn value_of(kind: CellKind, text: str, mut book: bloodsheet.model.Workbook, shar
         .Error => if bloodsheet.model.ErrorKind.parse(text) is .Some(error) { .Error { kind: error } } else { pooled(text.clone(), mut book) }
         .InlineText => .Empty
         .Number | .Date => {
-            let digits = trimmed(text)
+            let digits = bloodsheet.formula.trimmed(text)
             if digits.len() == 0 { return .Empty }
             if any_number(digits) is .Some(value) { return .Number { value } }
             if kind == .Number { fail BadWorkbook { reason: "A cell has a broken number" } }
@@ -279,15 +328,15 @@ fn SheetReader.read_formula(mut s: SheetReader, mut r: Reader, mut cell: OpenCel
     let kind = r.attribute_or("t", "")?
     let reference = r.attribute("ref")?
     let group = r.raw("si")
-    let group_number: Option<u32> = if group is .Some(digits) { whole_number(trimmed(digits)) } else { .None }
+    let group_number: Option<u32> = if group is .Some(digits) { whole_number(bloodsheet.formula.trimmed(digits)) } else { .None }
     let text = r.inner_text()?
     if kind == "shared" {
         let .Some(number) = group_number else { fail BadWorkbook { reason: "A shared formula has no number" } }
         s.shared.note(cell.row, cell.col, number, reference, text)?
     } else { let _ = s.shared.members.remove((cell.row, cell.col)) }
     if kind == "array" && reference is .Some(filled) && known_range(filled) is .Some(range) {
-        if range.area() <= LARGEST_ARRAY && range.contains(bloodsheet.model.CellRef { row: cell.row, col: cell.col }) { s.sheet.arrays.insert((cell.row, cell.col), range) }
-    }
+        if range.area() <= LARGEST_ARRAY && range.contains(bloodsheet.model.CellRef { row: cell.row, col: cell.col }) { s.sheet.arrays.insert((cell.row, cell.col), range) } else { book.needs_calculation = true }
+    } else if kind == "array" { book.needs_calculation = true }
     cell.formula = .Some(book.formulas.len().to_u32())
     book.formulas.push(text)
 }
@@ -300,31 +349,6 @@ fn SheetReader.keep(mut s: SheetReader, open: OpenCell) {
         cell.style = .Some(0)
     }
     s.sheet.set_cell(open.row, cell)
-}
-
-/// The text of a shared or inline string up to its closing tag, without hints on how to
-/// pronounce it.
-fn read_text_item(mut r: Reader) -> str fails { BadWorkbook } {
-    let outside = r.depth - 1
-    let whole = ""
-    let hint_depth: u64 = 0
-    loop {
-        match r.next()? {
-            .Open => {
-                if hint_depth > 0 { continue }
-                if r.is("rPh") { hint_depth = r.depth } else if r.is("t") {
-                    let text = without_x_escapes(r.inner_text()?)
-                    if whole == "" { whole = text } else { whole.push(text) }
-                }
-            }
-            .Text => { if hint_depth == 0 { whole.push(r.text()?) } }
-            .Close => {
-                if r.depth == outside { return whole }
-                if r.depth < hint_depth { hint_depth = 0 }
-            }
-            .Done => return whole
-        }
-    }
 }
 
 fn SheetReader.read_conditional_format(mut s: SheetReader, mut r: Reader) fails { BadWorkbook } {

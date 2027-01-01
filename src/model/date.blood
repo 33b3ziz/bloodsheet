@@ -2,7 +2,7 @@
 /// 1900 has a 29 February that never happened (number 60), kept so old files still add up.
 namespace bloodsheet.model
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub enum DateSystem {
     From1900
     From1904
@@ -16,9 +16,9 @@ pub struct Day {
 }
 
 /// Days between 1 January 1970 and the day before each system's first.
-const BASE_1900: i64 = 25_568
+pub const BASE_1900: i64 = 25_568
 const BASE_1904: i64 = 24_107
-const PHANTOM_LEAP_DAY: i64 = 60
+pub const PHANTOM_LEAP_DAY: i64 = 60
 /// Past this no calendar makes sense any more.
 const LAST_SERIAL: i64 = 1_099_511_627_776
 const DAYS_PER_ERA: i64 = 146_097
@@ -69,9 +69,10 @@ pub fn DateSystem.day(system: DateSystem, serial: i64) -> Option<Day> {
     }
 }
 
-fn days_in(year: i64, month: i64) -> i64 {
-    let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
-    if month == 2 { return if is_leap { 29 } else { 28 } }
+pub fn is_leap(year: i64) -> bool { year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) }
+
+pub fn days_in(year: i64, month: i64) -> i64 {
+    if month == 2 { return if is_leap(year) { 29 } else { 28 } }
     if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
 }
 

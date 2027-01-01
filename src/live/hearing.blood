@@ -1,0 +1,240 @@
+/// Finds out what others changed, from what became different in the shared document.
+namespace bloodsheet.live
+
+pub struct ArrivedCell {
+    pub at: ReachedCell
+    /// What the cell holds now, if that is different.
+    pub content: Option<SharedContent> = .None
+    pub style: Option<u32> = .None
+}
+
+@derive(Copy)
+pub struct ArrivedSize {
+    pub at: ReachedSize
+    pub size: Option<f64>
+}
+
+/// What has to be done to the workbook.
+pub struct Arrived {
+    /// Where each sheet was before. New ones weren't anywhere.
+    pub from: Vec<Option<u64>>
+    pub cells: Vec<ArrivedCell> = []
+    pub sizes: Vec<ArrivedSize> = []
+    pub parts: Vec<ReachedParts> = []
+    pub has_names: bool = false
+}
+
+fn structure_changed() -> BadShare { BadShare { kind: .Structure, reason: STRUCTURE_CHANGED } }
+
+/// What a map within a sheet's map is about.
+@derive(Copy)
+enum Part {
+    Sheet
+    Contents
+    Styles
+    Sizes { axis: Axis }
+}
+
+@derive(Copy)
+struct PartPlace { sheet: u32, part: Part }
+
+/// Which map is which part of which sheet.
+fn Replica.part_places(r: Replica, from: Vec<Option<u64>>) -> std.Map<u32, PartPlace> fails { BadShare } {
+    let places: std.Map<u32, PartPlace> = std.Map.new()
+    for i in 0..r.keys.len() {
+        let sheet = i.to_u32()
+        let map = r.doc.nested(r.root(SHEETS), r.keys[i]) ?? fail bad_state("missing sheet ${r.keys[i]}")
+        for (name, part) in PART_NAMES {
+            let own = r.doc.nested(map, name) ?? fail bad_state("sheet is missing $name")
+            if from[i] is .Some(_) { let _ = places.put(own, PartPlace { sheet, part }) }
+        }
+        if from[i] is .Some(_) { let _ = places.put(map, PartPlace { sheet, part: .Sheet }) }
+    }
+    places
+}
+
+const PART_NAMES: [(str, Part); 4] = [(CONTENTS, .Contents), (STYLES, .Styles), (COL_WIDTHS, .Sizes { axis: .Cols }), (ROW_HEIGHTS, .Sizes { axis: .Rows })]
+
+/// Reads what `touched` says is different from `before`, which this was a copy of.
+pub fn Replica.hear(mut r: Replica, before: Replica, touched: Vec<bloodsheet.share.Touch>, mut styles: bloodsheet.model.Styles) -> Arrived fails { BadShare } {
+    let (sheets, looks, order) = (r.root(SHEETS), r.root(LOOKS), r.root(ORDER))
+    let replaced: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    let new_looks: Vec<str> = []
+    for touch in touched {
+        if touch.shared == sheets { replaced.insert(r.doc.key(touch.slot), true) }
+        if touch.shared == looks { new_looks.push(r.doc.key(touch.slot)) }
+    }
+    r.learn_looks(new_looks, mut styles)?
+    r.check_about(before)?
+    let arrived = Arrived { from: r.follow_order(before, replaced, touched.any({ touch => touch.shared == order }))? }
+    arrived.has_names = touched.any({ touch => touch.shared == r.root(NAMES) }) || arrived.from.len() != before.keys.len() || arrived.is_new_order()
+    let places = r.part_places(arrived.from)?
+    let parts: std.BTreeMap<u32, ReachedParts> = std.BTreeMap.new()
+    let cells: std.BTreeMap<(u32, u32, u32), ReachedCell> = std.BTreeMap.new()
+    let sizes: std.Set<(u32, u32)> = std.Set.new()
+    for touch in touched {
+        let place = places.get_cloned(touch.shared) ?? continue
+        let key = r.doc.key(touch.slot)
+        match place.part {
+            .Sheet => {
+                let own = parts.get_cloned(place.sheet) ?? ReachedParts { sheet: place.sheet }
+                r.note_part(before, mut own, key)?
+                parts.insert(place.sheet, own)
+            }
+            .Contents | .Styles => {
+                let (row, col) = cell_in(key)?
+                let own = cells.get_cloned((place.sheet, row, col)) ?? ReachedCell { sheet: place.sheet, row, col, has_content: false, has_style: false }
+                if place.part is .Contents { own.has_content = true } else { own.has_style = true }
+                cells.insert((place.sheet, row, col), own)
+            }
+            .Sizes { axis } => {
+                if sizes.contains((touch.shared, touch.slot)) { continue }
+                sizes.insert((touch.shared, touch.slot))
+                arrived.sizes.push(r.arrived_size(place.sheet, axis, touch.shared, key)?)
+            }
+        }
+    }
+    for own in parts.keys_cloned() { arrived.parts.push(parts.get_cloned(own) ?? continue) }
+    for i in 0..arrived.from.len() { if arrived.from[i] is .None { r.read_sheet(i.to_u32(), mut arrived, mut cells)? } }
+    r.learn_looks(r.unknown_looks(cells), mut styles)?
+    for own in cells.keys_cloned() { arrived.cells.push(r.arrived_cell(cells.get_cloned(own) ?? continue)?) }
+    arrived
+}
+
+/// Whether sheets are elsewhere than before.
+pub fn Arrived.is_new_order(arrived: Arrived) -> bool {
+    for i in 0..arrived.from.len() { if arrived.from[i] != .Some(i) { return true } }
+    false
+}
+
+/// Makes sure that this is still about the same file, laid out in the same way.
+fn Replica.check_about(r: Replica, before: Replica) fails { BadShare } {
+    let about = r.root(ABOUT)
+    for key in [FINGERPRINT, GENERATION, LAYOUT] { if !is_same_value(r.doc.get(about, key), before.doc.get(about, key)) { fail structure_changed() } }
+}
+
+fn is_same_value(a: bloodsheet.share.Held, b: bloodsheet.share.Held) -> bool {
+    match (a, b) {
+        (.Nothing, .Nothing) => true
+        (.Value(x), .Value(y)) => x == y
+        (.Nested(x), .Nested(y)) => x == y
+        _ => false
+    }
+}
+
+/// Learns which sheets there are now, and tells where they were.
+fn Replica.follow_order(mut r: Replica, before: Replica, replaced: std.BTreeMap<str, bool>, is_touched: bool) -> Vec<Option<u64>> fails { BadShare } {
+    for key in replaced.keys_cloned() { if !key.starts_with(NEW_SHEET) { fail structure_changed() } }
+    if is_touched {
+        r.keys.clear()
+        let known: std.Set<str> = std.Set.new()
+        for item in r.doc.items(r.root(ORDER)) {
+            let .Text(key) = item else { fail bad_state("sheet order contains a non-string key") }
+            if known.contains(key) { if key.starts_with(NEW_SHEET) { fail bad_state("duplicate sheet key $key") } else { fail structure_changed() } }
+            known.insert(key.clone())
+            r.keys.push(key.clone())
+        }
+    }
+    let places: std.Map<str, u64> = std.Map.new()
+    for i in 0..before.keys.len() { let _ = places.put(before.keys[i].clone(), i) }
+    let from: Vec<Option<u64>> = []
+    let last: Option<u64> = .None
+    for key in r.keys {
+        let own = places.get_cloned(key)
+        if own is .None && !key.starts_with(NEW_SHEET) { fail structure_changed() }
+        if own is .Some(place) {
+            if last is .Some(previous) && place <= previous { fail structure_changed() }
+            last = own
+        }
+        from.push(if replaced.contains(key) { .None } else { own })
+    }
+    // Sheets of the file can't go, nor can anything come between them.
+    for i in 0..before.keys.len() { if !before.keys[i].starts_with(NEW_SHEET) && (i >= r.keys.len() || r.keys[i] != before.keys[i]) { fail structure_changed() } }
+    from
+}
+
+/// Notes which part of a sheet `key` is about, and tells whether it is one that can change.
+fn note_known_part(mut own: ReachedParts, key: str, sheet: str) -> bool fails { BadShare } {
+    if key.starts_with(MERGE_KEY) { own.merges = true; return true }
+    if key.starts_with(LINK_KEY) { own.links = true; return true }
+    if key.starts_with(RULE_KEY) { own.rules = true; return true }
+    if key == FROZEN { own.pane = true; return true }
+    if key == FILTER { own.filter = true; return true }
+    if key == CHARTS { own.charts = true; return true }
+    for name in FIXED_PARTS { if name == key { return false } }
+    fail bad_state("sheet $sheet keys do not match the schema")
+}
+
+/// Notes which part of a sheet is different. Some never are.
+fn Replica.note_part(r: Replica, before: Replica, mut own: ReachedParts, key: str) fails { BadShare } {
+    let sheet = r.keys[own.sheet.to_u64()]
+    if note_known_part(mut own, key, sheet)? { return }
+    let (now, then) = (r.doc.get(r.map_of(sheet), key), before.doc.get(before.map_of(sheet), key))
+    // Someone may say that there are no rules where nothing was said about it.
+    if key == RULES && is_same_value(now, .Value(.Text("[]"))) && then is .Nothing { return }
+    if !is_same_value(now, then) { fail structure_changed() }
+}
+
+const FIXED_PARTS: [str; 10] = [NAME, MERGES, LINKS, RULES, ROW_STYLES, COL_STYLES, CONTENTS, STYLES, COL_WIDTHS, ROW_HEIGHTS]
+
+fn Replica.arrived_size(r: Replica, sheet: u32, axis: Axis, map: u32, key: str) -> ArrivedSize fails { BadShare } { ArrivedSize { at: ReachedSize { sheet, axis, at: size_place(key, axis)? }, size: r.size(map, key, axis)? } }
+
+fn Replica.arrived_cell(r: Replica, at: ReachedCell) -> ArrivedCell fails { BadShare } {
+    let own = ArrivedCell { at }
+    let key = cell_key(at.row, at.col)
+    if at.has_content { own.content = r.content(r.part(at.sheet, CONTENTS), key)? }
+    if at.has_style { own.style = r.style_at(r.part(at.sheet, STYLES), key)? }
+    own
+}
+
+/// Reads all of a sheet that wasn't there before.
+fn Replica.read_sheet(r: Replica, sheet: u32, mut arrived: Arrived, mut cells: std.BTreeMap<(u32, u32, u32), ReachedCell>) fails { BadShare } {
+    let map = r.sheet_map(sheet)
+    for key in r.doc.keys(map) { let scratch = ReachedParts { sheet }; r.note_part(r, mut scratch, key)? }
+    for key in r.doc.keys(r.part(sheet, CONTENTS)) {
+        let (row, col) = cell_in(key)?
+        cells.insert((sheet, row, col), ReachedCell { sheet, row, col, has_content: true, has_style: false })
+    }
+    for key in r.doc.keys(r.part(sheet, STYLES)) {
+        let (row, col) = cell_in(key)?
+        cells.insert((sheet, row, col), ReachedCell { sheet, row, col, has_content: cells.contains((sheet, row, col)), has_style: true })
+    }
+    for axis in [Axis.Rows, Axis.Cols] {
+        let own = r.part(sheet, axis.map_name())
+        for key in r.doc.keys(own) { arrived.sizes.push(r.arrived_size(sheet, axis, own, key)?) }
+    }
+    arrived.parts.push(ReachedParts { sheet, pane: true, merges: true, links: true, rules: true, filter: true, charts: true })
+}
+
+/// Looks that were there from the start, but that no cell had until now.
+fn Replica.unknown_looks(r: Replica, cells: std.BTreeMap<(u32, u32, u32), ReachedCell>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for at in cells.keys_cloned() {
+        let own = cells.get_cloned(at) ?? continue
+        if own.has_style && r.text_at(r.part(own.sheet, STYLES), cell_key(own.row, own.col)) is .Some(key) && !r.style_places.contains(key) { keys.push(key) }
+    }
+    keys
+}
+
+const LARGEST_LOOK: u64 = 65_536
+
+/// Gives the workbook the styles that others came up with.
+fn Replica.learn_looks(mut r: Replica, keys: Vec<str>, mut styles: bloodsheet.model.Styles) fails { BadShare } {
+    let sorted = keys.clone()
+    sorted.sort_by({ a, b => a.cmp(b) })
+    for key in sorted {
+        let json = match r.doc.get(r.root(LOOKS), key) {
+            .Nothing => continue
+            .Value(.Text(text)) => text
+            _ => fail bad_state("cell format $key is not a string")
+        }
+        if r.style_places.contains(key) { continue }
+        if json.len() > LARGEST_LOOK { fail bad_state("cell format $key exceeds its size limit") }
+        let source = try { bloodsheet.api.read_shared_look(json)? } catch { bloodsheet.api.BadRequest { reason, .. } => { fail bad_state("invalid cell format $key: $reason") } }
+        if source_json(source) != json || digest_text(json) != key { fail bad_state("cell format $key is not canonical") }
+        let place = bloodsheet.edit.shared_style(mut styles, source)
+        let _ = r.style_places.put(key.clone(), place)
+        r.note_styles(styles)
+        r.told_styles = 0
+    }
+}

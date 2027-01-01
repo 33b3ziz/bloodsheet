@@ -1,0 +1,200 @@
+/// The days on which bonds pay interest, and how the days between them are counted.
+namespace bloodsheet.calc
+
+/// How the days of a month and a year are counted.
+@derive(Copy, std.Eq)
+enum DayCount {
+    Months30
+    Actual
+    ActualOf360
+    ActualOf365
+    European30
+}
+
+const DAY_COUNTS: [DayCount; 5] = [
+    DayCount.Months30
+    DayCount.Actual
+    DayCount.ActualOf360
+    DayCount.ActualOf365
+    DayCount.European30
+]
+const LAST_DAY_COUNT: f64 = 4.0
+const LARGEST_DAY: f64 = 4_294_967_295.0
+
+/// A day given as an argument.
+fn Calc.trade_day(c: Calc, value: f64) -> i64 fails { Wrong } {
+    must_hold(value >= 0.0 && value <= LARGEST_DAY)?
+    let day = from_workbook(day_of(value.trunc()), c.book.date_system)
+    must_hold(day >= 1 && is_day(day))?
+    day
+}
+
+/// How many times a year interest is paid.
+fn payments_a_year(value: f64) -> i64 fails { Wrong } {
+    let count = value.trunc()
+    must_hold(count == 1.0 || count == 2.0 || count == 4.0)?
+    count.to_i64()
+}
+
+fn day_count_numbered(value: f64) -> DayCount fails { Wrong } {
+    must_hold(value >= 0.0 && value.trunc() <= LAST_DAY_COUNT)?
+    DAY_COUNTS[value.trunc().to_u64()]
+}
+
+fn DayCount.has_months_of_30(way: DayCount) -> bool { way == .Months30 || way == .European30 }
+
+fn DayCount.between(way: DayCount, start: i64, end: i64) -> f64 {
+    if way.has_months_of_30() { months_of_30(far_parts(start), far_parts(end), way == .European30).to_f64() } else { (end - start).to_f64() }
+}
+
+/// The part of a year between two days.
+fn DayCount.years(way: DayCount, start: i64, end: i64) -> f64 fails { Wrong } {
+    let basis: i64 = match way {
+        .Months30 => 0
+        .Actual => 1
+        .ActualOf360 => 2
+        .ActualOf365 => 3
+        .European30 => 4
+    }
+    year_fraction(start, end, basis)?
+}
+
+/// How long the period from one payment to the next counts for.
+fn DayCount.period(way: DayCount, start: i64, end: i64, payments: i64) -> f64 {
+    match way {
+        .Actual => (end - start).to_f64()
+        .ActualOf365 => YEAR_OF_365 / payments.to_f64()
+        _ => YEAR_OF_360 / payments.to_f64()
+    }
+}
+
+/// The calendar day of any number. Bonds can have paid interest before the first day a cell can show.
+fn far_parts(day: i64) -> bloodsheet.model.Day {
+    if day == bloodsheet.model.PHANTOM_LEAP_DAY { return bloodsheet.model.Day { year: FIRST_YEAR, month: 2, day: 29 } }
+    bloodsheet.model.Day.from_1970((if day > bloodsheet.model.PHANTOM_LEAP_DAY { day - 1 } else { day }) - bloodsheet.model.BASE_1900)
+}
+
+fn far_number(parts: bloodsheet.model.Day) -> i64 {
+    if parts.year == FIRST_YEAR && parts.month == 2 && parts.day == 29 { return bloodsheet.model.PHANTOM_LEAP_DAY }
+    let count = parts.since_1970() + bloodsheet.model.BASE_1900
+    if count >= bloodsheet.model.PHANTOM_LEAP_DAY { count + 1 } else { count }
+}
+
+fn months_later(day: i64, months: i64, is_month_end: bool) -> i64 {
+    let from = far_parts(day)
+    let total = from.year * MONTHS + from.month - 1 + months
+    let year = bloodsheet.model.floor_div(total, MONTHS)
+    let month = bloodsheet.model.floor_mod(total, MONTHS) + 1
+    let last = bloodsheet.model.days_in(year, month)
+    far_number(bloodsheet.model.Day { year, month, day: if is_month_end { last } else { std.num.min(from.day, last) } })
+}
+
+fn is_month_end(day: i64) -> bool {
+    let parts = far_parts(day)
+    parts.day == bloodsheet.model.days_in(parts.year, parts.month)
+}
+
+/// Days a whole number of periods from `anchor`, counted backwards from it.
+@derive(Copy)
+struct PaymentDays {
+    anchor: i64
+    payments: i64
+    is_month_end: bool
+}
+
+fn PaymentDays.day(days: PaymentDays, back: i64) -> i64 { months_later(days.anchor, -(MONTHS / days.payments) * back, days.is_month_end) }
+
+/// Which payment day is the last one not after `day`.
+fn PaymentDays.last_until(days: PaymentDays, day: i64) -> i64 {
+    let anchor = far_parts(days.anchor)
+    let own = far_parts(day)
+    let back = bloodsheet.model.floor_div((anchor.year - own.year) * MONTHS + anchor.month - own.month, MONTHS / days.payments)
+    while days.day(back) > day { back += 1 }
+    while days.day(back - 1) <= day { back -= 1 }
+    back
+}
+
+/// From one payment day to the next.
+@derive(Copy)
+struct Stretch {
+    start: i64
+    end: i64
+}
+
+fn PaymentDays.stretch(days: PaymentDays, back: i64) -> Stretch { Stretch { start: days.day(back), end: days.day(back - 1) } }
+
+/// The part of a period from `from` to `to`.
+fn PaymentDays.share(days: PaymentDays, period: Stretch, from: i64, to: i64, way: DayCount) -> f64 {
+    let start = std.num.max(from, period.start)
+    let end = std.num.min(to, period.end)
+    if start == period.start && end == period.end { return 1.0 }
+    if end <= start { return 0.0 }
+    way.between(start, end) / way.period(period.start, period.end, days.payments)
+}
+
+/// The period a bond is sold in.
+@derive(Copy)
+struct SalePeriod {
+    period: Stretch
+    /// The payments still to come.
+    remaining: i64
+}
+
+fn sale_period(sold: i64, end: i64, payments: i64) -> SalePeriod {
+    let days = PaymentDays { anchor: end, payments, is_month_end: is_month_end(end) }
+    let back = days.last_until(sold)
+    SalePeriod { period: days.stretch(back), remaining: back }
+}
+
+/// The days of the period a bond is sold in: before the sale, after it, and all.
+@derive(Copy)
+struct Coupon {
+    held: f64
+    left: f64
+    length: f64
+    remaining: f64
+}
+
+fn coupon_at(sold: i64, end: i64, payments: i64, way: DayCount) -> Coupon {
+    let sale = sale_period(sold, end, payments)
+    let held = way.between(sale.period.start, sold)
+    let length = way.period(sale.period.start, sale.period.end, payments)
+    let left = if way.has_months_of_30() { length - held } else { (sale.period.end - sold).to_f64() }
+    Coupon { held, left, length, remaining: sale.remaining.to_f64() }
+}
+
+/// What the COUP functions are asked about.
+@derive(Copy)
+struct CouponDays {
+    sold: i64
+    end: i64
+    payments: i64
+    way: DayCount
+}
+
+fn Calc.coupon_days(mut c: Calc, args: Args) -> CouponDays fails { Wrong } {
+    check_count(args, 3, 4)?
+    let (sold, end, payments) = c.three_numbers(args)?
+    let basis = c.number_or(args, 3, 0.0)?
+    let asked = CouponDays { sold: c.trade_day(sold)?, end: c.trade_day(end)?, payments: payments_a_year(payments)?, way: day_count_numbered(basis)? }
+    must_hold(asked.sold < asked.end)?
+    asked
+}
+
+fn Calc.coupon(mut c: Calc, args: Args) -> Coupon fails { Wrong } {
+    let asked = c.coupon_days(args)?
+    coupon_at(asked.sold, asked.end, asked.payments, asked.way)
+}
+
+fn Calc.coupon_period(mut c: Calc, args: Args) -> SalePeriod fails { Wrong } {
+    let asked = c.coupon_days(args)?
+    sale_period(asked.sold, asked.end, asked.payments)
+}
+
+/// COUPNCD and COUPPCD.
+fn Calc.payment_day(mut c: Calc, args: Args, is_next: bool) -> bloodsheet.model.Value fails { Wrong } {
+    let period = c.coupon_period(args)?.period
+    let day = if is_next { period.end } else { period.start }
+    must_hold(day >= 1 && is_day(day))?
+    c.day_value(day)
+}

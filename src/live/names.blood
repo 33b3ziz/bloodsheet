@@ -1,0 +1,44 @@
+/// How a shared workbook is laid out: the names of its lists, maps and keys.
+namespace bloodsheet.live
+
+const ABOUT: str = "xlsx"
+const LOOKS: str = "xlsx:cell-formats"
+const NAMES: str = "xlsx:defined-names"
+const ORDER: str = "xlsx:sheet-order"
+const SHEETS: str = "xlsx:sheets"
+
+const FINGERPRINT: str = "baseFingerprint"
+const LAYOUT: str = "schemaVersion"
+const GENERATION: str = "structureGeneration"
+
+const CHARTS: str = "charts"
+const CONTENTS: str = "contents"
+const COL_WIDTHS: str = "colWidths"
+const COL_STYLES: str = "colStyles"
+const ROW_STYLES: str = "rowStyles"
+const FROZEN: str = "freezePane"
+const LINKS: str = "hyperlinks"
+const RULES: str = "conditionalFormats"
+const FILTER: str = "autoFilter"
+const MERGES: str = "merges"
+const NAME: str = "name"
+const ROW_HEIGHTS: str = "rowHeights"
+const STYLES: str = "styles"
+
+/// The layout everyone starts with, before it is raised to the one that is used.
+const FIRST_LAYOUT: f64 = 6.0
+const FIRST_LAYOUT_NUMBER: u32 = 6
+/// The oldest layout that can still be read, and those that brought frozen panes, links and charts.
+const OLDEST_LAYOUT: u32 = 3
+const PANES_LAYOUT: u32 = 4
+const LINKS_LAYOUT: u32 = 5
+const CHARTS_LAYOUT: u32 = 6
+const USUAL_LAYOUT: f64 = 7.0
+/// The layout of workbooks with codes of their own for built-in number formats.
+const FORMATS_LAYOUT: f64 = 8.0
+
+fn layout_of(styles: bloodsheet.model.Styles) -> f64 { if redefines_formats(styles) { FORMATS_LAYOUT } else { USUAL_LAYOUT } }
+
+fn sheet_key(index: u64) -> str { "sheet:$index" }
+
+fn cell_key(row: u32, col: u32) -> str { "$row:$col" }

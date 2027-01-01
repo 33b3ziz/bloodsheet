@@ -1,0 +1,442 @@
+/// Finding the cells an argument stands for.
+namespace bloodsheet.calc
+
+@derive(Copy)
+enum Place {
+    /// Not a reference.
+    Nowhere
+    Broken { kind: bloodsheet.model.ErrorKind }
+    Here { area: Area }
+}
+
+/// The cells `place` refers to, whatever way it says so.
+fn Calc.place_of(mut c: Calc, place: u32) -> Place {
+    if is_given(place) { return .Nowhere }
+    match c.node(place) {
+        .Range { sheet, range, .. } => {
+            let .Some(id) = c.sheet_of(sheet) else { return .Nowhere }
+            .Here { area: area_of(id, range) }
+        }
+        .Span { start, end } => placed(try { .Here { area: c.span_area(start, end)? } } catch { Wrong { kind } => .Broken { kind } })
+        .Table { name, part } => placed(try { .Here { area: c.table_area(name, part)? } } catch { Wrong { kind } => .Broken { kind } })
+        .Name { sheet, name } => c.name_place(sheet, name)
+        .Call { function, args, .. } => c.call_place(function, args)
+        _ => .Nowhere
+    }
+}
+
+fn placed(place: Place) -> Place { place }
+
+fn Calc.call_place(mut c: Calc, function: Func, args: Args) -> Place {
+    match function {
+        .Offset => placed(try { .Here { area: c.offset_area(args)? } } catch { Wrong { kind } => .Broken { kind } })
+        .Indirect => placed(try { .Here { area: c.indirect_area(args)? } } catch { Wrong { kind } => .Broken { kind } })
+        .Index => {
+            if args.count < 2 || args.count > 3 { return .Nowhere }
+            let source = c.place_of(c.arg(args, 0))
+            let .Here { area } = source else { return source }
+            placed(try { .Here { area: c.index_within(area, args)? } } catch { Wrong { kind } => .Broken { kind } })
+        }
+        .Trimrange | .TroAll | .TroLeading | .TroTrailing => {
+            if args.count == 0 { return .Nowhere }
+            let source = c.place_of(c.arg(args, 0))
+            let .Here { area } = source else { return source }
+            placed(try { .Here { area: c.trimmed_area(function, args, area)? } } catch { Wrong { kind } => .Broken { kind } })
+        }
+        _ => .Nowhere
+    }
+}
+
+/// The cells `place` refers to, if it does.
+fn Calc.area_at(mut c: Calc, place: u32) -> Option<Area> { if c.place_of(place) is .Here { area } { .Some(area) } else { .None } }
+
+/// The cells argument `i` refers to, which it has to.
+fn Calc.area(mut c: Calc, args: Args, i: u32) -> Area fails { Wrong } { c.needed_area(c.arg(args, i))? }
+
+fn Calc.needed_area(mut c: Calc, place: u32) -> Area fails { Wrong } {
+    if c.area_at(place) is .Some(area) { return area }
+    let _ = right(c.evaluate(place))?
+    fail Wrong { kind: .Value }
+}
+
+/// The sheet a reference names, or the formula's own.
+fn Calc.sheet_of(c: Calc, sheet: Option<u32>) -> Option<u32> {
+    let .Some(word) = sheet else { return .Some(c.sheet) }
+    c.sheet_named(c.script.words[word.to_u64()])
+}
+
+fn Calc.sheet_named(c: Calc, name: view str) -> Option<u32> { c.sheets.lookup_str(name.lower()) }
+
+/// The area between two references.
+fn Calc.span_area(mut c: Calc, start: u32, end: u32) -> Area fails { Wrong } {
+    let a = c.span_end(start)?
+    let b = c.span_end(end)?
+    if a.sheet != b.sheet { fail Wrong { kind: .Ref } }
+    let row = std.num.min(a.row, b.row)
+    let col = std.num.min(a.col, b.col)
+    Area {
+        sheet: a.sheet
+        row
+        col
+        rows: (std.num.max(a.last_row(), b.last_row()) - row).to_u64() + 1
+        cols: (std.num.max(a.last_col(), b.last_col()) - col).to_u64() + 1
+    }
+}
+
+fn Calc.span_end(mut c: Calc, place: u32) -> Area fails { Wrong } {
+    if !is_given(place) && c.node(place) is .Error { kind } { fail Wrong { kind } }
+    match c.place_of(place) {
+        .Here { area } => area
+        .Broken { kind } => fail Wrong { kind }
+        .Nowhere => fail Wrong { kind: .Ref }
+    }
+}
+
+/// The ranges of `(A1,B2:C3)`, or none if `place` isn't one of those.
+fn Calc.union_areas(mut c: Calc, place: u32) -> Option<Vec<Area>> fails { Wrong } {
+    if is_given(place) { return .None }
+    let .Call { function, args, .. } = c.node(place) else { return .None }
+    if function != .Union { return .None }
+    let areas: Vec<Area> = []
+    for i in 0..args.count {
+        let member = c.arg(args, i)
+        if c.union_areas(member)? is .Some(inner) { for area in inner { areas.push(area) } } else { areas.push(c.needed_area(member)?) }
+    }
+    for area in areas { if area.sheet != areas[0].sheet { fail Wrong { kind: .Value } } }
+    .Some(areas)
+}
+
+/// The areas an argument covers, if it refers to any.
+fn Calc.all_areas(mut c: Calc, place: u32) -> Option<Vec<Area>> fails { Wrong } {
+    if c.union_areas(place)? is .Some(areas) { return .Some(areas) }
+    if c.area_at(place) is .Some(area) { .Some([area]) } else { .None }
+}
+
+fn Calc.table_named(c: Calc, name: view str) -> Option<u64> {
+    let wanted = std.text.ascii_lower_str(name.to_owned())
+    for i in 0..c.book.tables.len() { if std.text.ascii_lower_str(c.book.tables[i].name) == wanted { return .Some(i) } }
+    .None
+}
+
+fn Calc.table_area(c: Calc, name: u32, part: u32) -> Area fails { Wrong } {
+    let place = c.table_named(c.script.words[name.to_u64()]) ?? fail Wrong { kind: .Ref }
+    let table = c.book.tables[place]
+    let spec = c.script.parts[part.to_u64()]
+    let top = bloodsheet.model.MAX_ROWS
+    let bottom: u32 = 0
+    if spec.bands.len() == 0 {
+        let (first, last) = band_rows(table, .Data, c.at)?
+        top = first
+        bottom = last
+    }
+    for band in spec.bands {
+        let (first, last) = band_rows(table, band, c.at)?
+        top = std.num.min(top, first)
+        bottom = std.num.max(bottom, last)
+    }
+    if top > bottom { fail Wrong { kind: .Ref } }
+    let first: u32 = 0
+    let last = table.range.end.col - table.range.start.col
+    if spec.first_column is .Some(column) {
+        first = column_place(table, column) ?? fail Wrong { kind: .Ref }
+        last = first
+    }
+    if spec.last_column is .Some(column) { last = column_place(table, column) ?? fail Wrong { kind: .Ref } }
+    let left = std.num.min(first, last)
+    let right_end = std.num.max(first, last)
+    Area {
+        sheet: table.sheet
+        row: top
+        col: table.range.start.col + left
+        rows: (bottom - top).to_u64() + 1
+        cols: (right_end - left).to_u64() + 1
+    }
+}
+
+/// The first and last row of a part of a table.
+fn band_rows(table: bloodsheet.model.Table, band: Band, at: Option<bloodsheet.model.CellRef>) -> (u32, u32) fails { Wrong } {
+    let top = table.range.start.row
+    let bottom = table.range.end.row
+    match band {
+        .All => (top, bottom)
+        .Headers => {
+            if table.header_rows == 0 { fail Wrong { kind: .Ref } }
+            (top, std.num.min(top + table.header_rows - 1, bottom))
+        }
+        .Totals => {
+            if table.total_rows == 0 || table.total_rows - 1 > bottom { fail Wrong { kind: .Ref } }
+            (bottom + 1 - table.total_rows, bottom)
+        }
+        .Data => data_rows(table) ?? fail Wrong { kind: .Ref }
+        .ThisRow => {
+            let .Some(here) = at else { fail Wrong { kind: .Value } }
+            let (first, last) = data_rows(table) ?? fail Wrong { kind: .Value }
+            if here.row < first || here.row > last { fail Wrong { kind: .Value } }
+            (here.row, here.row)
+        }
+    }
+}
+
+fn data_rows(table: bloodsheet.model.Table) -> Option<(u32, u32)> {
+    let first = table.range.start.row + table.header_rows
+    if table.total_rows > table.range.end.row || first + table.total_rows > table.range.end.row { return .None }
+    .Some((first, table.range.end.row - table.total_rows))
+}
+
+fn column_place(table: bloodsheet.model.Table, name: str) -> Option<u32> {
+    let wanted = name.lower()
+    for i in 0..table.columns.len() {
+        if table.columns[i].lower() == wanted {
+            let place = i.to_u32()
+            return if table.range.start.col + place <= table.range.end.col { .Some(place) } else { .None }
+        }
+    }
+    .None
+}
+
+/// The binding of LET or LAMBDA called `name`, the latest first.
+fn Calc.binding(c: Calc, sheet: Option<u32>, name: u32) -> Option<u64> {
+    if sheet is .Some(_) || c.bindings.len() == 0 { return .None }
+    let wanted = std.text.ascii_lower_str(c.script.words[name.to_u64()])
+    for i in 0..c.bindings.len() {
+        let at = c.bindings.len() - 1 - i
+        if std.text.ascii_lower_str(c.bindings[at].name) == wanted { return .Some(at) }
+    }
+    .None
+}
+
+/// A defined name about to be worked out.
+@derive(Copy)
+struct Definition {
+    name: u64
+    sheet: u32
+    root: u32
+}
+
+const EVERYWHERE: str = "*"
+
+fn name_key(sheet: str, name: str) -> str { "$sheet!${name.lower()}" }
+
+/// Where the defined name `name` is in the workbook's list, as seen from `sheet`.
+fn Calc.named(c: Calc, sheet: u32, name: u32) -> Option<u64> {
+    let word = c.script.words[name.to_u64()]
+    if c.names.lookup_str(name_key("$sheet", word)) is .Some(place) { return .Some(place) }
+    c.names.lookup_str(name_key(EVERYWHERE, word))
+}
+
+/// What a name stands for as seen from `sheet`.
+fn Calc.definition(mut c: Calc, sheet: Option<u32>, name: u32) -> Definition fails { Wrong } {
+    let from = c.sheet_of(sheet) ?? fail Wrong { kind: .Ref }
+    let place = c.named(from, name) ?? fail Wrong { kind: .Name }
+    if c.open_names.contains((place, from)) { fail Wrong { kind: .Name } }
+    if c.open_names.len() >= DEEPEST_NAME { fail Wrong { kind: .Num } }
+    c.must_spend(1)?
+    let formula = c.book.names[place].formula.clone()
+    let own = std.text.strip_prefix(formula, "=") ?? formula.clone()
+    let .Some(root) = c.script.read(own) else {
+        if mentions_other_book(own) { c.uses_other_book = true } else if own.contains("[") { c.unsupported += 1 }
+        fail Wrong { kind: .Name }
+    }
+    Definition { name: place, sheet: c.book.names[place].sheet ?? from, root }
+}
+
+/// Whether there is something like `[1]` in a formula.
+fn mentions_other_book(formula: str) -> bool {
+    for i in 0..formula.len() {
+        if formula.byte(i) != '[' { continue }
+        let at = i + 1
+        while at < formula.len() && std.text.is_ascii_digit(formula.byte(at)) { at += 1 }
+        if at > i + 1 && at < formula.len() && formula.byte(at) == ']' { return true }
+    }
+    false
+}
+
+/// Moves to the sheet a definition belongs to. Gives back the sheet to return to.
+fn Calc.enter(mut c: Calc, definition: Definition) -> u32 {
+    let before = c.sheet
+    c.open_names.push((definition.name, before))
+    c.sheet = definition.sheet
+    before
+}
+
+fn Calc.leave(mut c: Calc, before: u32) {
+    c.open_names.truncate(c.open_names.len() - 1)
+    c.sheet = before
+}
+
+fn Calc.name_place(mut c: Calc, sheet: Option<u32>, name: u32) -> Place {
+    if c.binding(sheet, name) is .Some(at) { return if c.bindings[at].area is .Some(area) { .Here { area } } else { .Nowhere } }
+    try {
+        let definition = c.definition(sheet, name)?
+        let before = c.enter(definition)
+        let found = c.place_of(definition.root)
+        c.leave(before)
+        found
+    } catch { Wrong { .. } => .Nowhere }
+}
+
+/// The value of a name, worked out once for each formula.
+fn Calc.name_value(mut c: Calc, sheet: Option<u32>, name: u32) -> bloodsheet.model.Value fails { Wrong } {
+    let crosses = c.block_depth == 0
+    let from = c.sheet_of(sheet) ?? fail Wrong { kind: .Ref }
+    let place = c.named(from, name) ?? fail Wrong { kind: .Name }
+    for i in 0..c.name_values.len() {
+        let known = c.name_values[i]
+        if known.name != place || known.sheet != from || known.crosses != crosses { continue }
+        let value = known.value
+        let names = known.missing.clone()
+        c.unsupported += known.unsupported
+        for missing in names { add_name(mut c.missing, missing.clone()) }
+        return value
+    }
+    let definition = c.definition(sheet, name)?
+    let unsupported = c.unsupported
+    let missing = c.missing.len()
+    let before = c.enter(definition)
+    let value = c.evaluate(definition.root)
+    c.leave(before)
+    let found: Vec<str> = []
+    for i in missing..c.missing.len() { found.push(c.missing[i].clone()) }
+    c.name_values.push(NameValue { name: place, sheet: from, crosses, value, unsupported: if c.unsupported > unsupported { 1 } else { 0 }, missing: found })
+    value
+}
+
+/// A whole number, where the first cell of a block will do.
+fn Calc.whole_lifted(mut c: Calc, args: Args, i: u32) -> i64 fails { Wrong } {
+    let kind = try { return whole_of(c.number(args, i)?) } catch { Wrong { kind } => kind }
+    let place = c.arg(args, i)
+    if c.area_at(place) is .Some(_) { fail Wrong { kind } }
+    let first = c.answer(place).first()
+    try { whole_of(c.number_of(first)?) } catch { Wrong { .. } => fail Wrong { kind } }
+}
+
+/// The row or column of a block INDEX asks for. 0 asks for all.
+fn Calc.axis_place(mut c: Calc, args: Args, i: u32) -> u64 fails { Wrong } {
+    if c.is_omitted(args, i) { return 0 }
+    let place = c.whole_lifted(args, i)?
+    if place < 0 { fail Wrong { kind: .Value } }
+    place.to_u64()
+}
+
+fn Calc.index_within(mut c: Calc, area: Area, args: Args) -> Area fails { Wrong } {
+    let row = c.axis_place(args, 1)?
+    let col: u64 = 0
+    if args.count == 3 { col = c.axis_place(args, 2)? } else if area.rows == 1 && area.cols > 1 {
+        col = row
+        row = 0
+    }
+    if row > area.rows || col > area.cols { fail Wrong { kind: .Ref } }
+    let found = area
+    if row > 0 {
+        found.row += (row - 1).to_u32()
+        found.rows = 1
+    }
+    if col > 0 {
+        found.col += (col - 1).to_u32()
+        found.cols = 1
+    }
+    found
+}
+
+fn Calc.offset_area(mut c: Calc, args: Args) -> Area fails { Wrong } {
+    check_count(args, 3, 5)?
+    let anchor = c.area(args, 0)?
+    let down = c.whole_lifted(args, 1)?
+    let across = c.whole_lifted(args, 2)?
+    let height = if c.has(args, 3) { c.whole_lifted(args, 3)? } else { anchor.rows.to_i64() }
+    let width = if c.has(args, 4) { c.whole_lifted(args, 4)? } else { anchor.cols.to_i64() }
+    let (row, rows) = shifted(anchor.row, down, height, bloodsheet.model.MAX_ROWS)?
+    let (col, cols) = shifted(anchor.col, across, width, bloodsheet.model.MAX_COLS)?
+    Area { sheet: anchor.sheet, row, col, rows, cols }
+}
+
+/// More than any sheet has rows, so that sums can't overflow.
+const FAR_AWAY: i64 = 1_000_000_000_000
+
+/// The first place and the size of a run moved by `delta`. A size below 0 reaches backwards.
+fn shifted(origin: u32, delta: i64, size: i64, limit: u32) -> (u32, u64) fails { Wrong } {
+    if size == 0 || delta.abs() > FAR_AWAY || size.abs() > FAR_AWAY { fail Wrong { kind: .Ref } }
+    let from = origin.to_i64() + delta
+    let start = if size > 0 { from } else { from + size + 1 }
+    let end = if size > 0 { from + size - 1 } else { from }
+    if start < 0 || end >= limit.to_i64() { fail Wrong { kind: .Ref } }
+    (start.to_u32(), (end - start + 1).to_u64())
+}
+
+/// Reads an address out of a text.
+fn Calc.indirect_area(mut c: Calc, args: Args) -> Area fails { Wrong } {
+    check_count(args, 1, 2)?
+    let is_a1 = if args.count == 2 { c.truth(args, 1)? } else { true }
+    let .Text { id } = right(c.value(args, 0))? else { fail Wrong { kind: .Ref } }
+    let text = c.words(id).to_owned()
+    if !is_a1 { return c.numbered_area(text)? }
+    let .Some(root) = c.script.read(text) else {
+        if text.contains("[") { c.unsupported += 1 }
+        fail Wrong { kind: .Ref }
+    }
+    if !(c.node(root) is .Range { .. }) { fail Wrong { kind: .Ref } }
+    c.area_at(root) ?? fail Wrong { kind: .Ref }
+}
+
+/// `R1C1` or `Sheet!R[-1]C:R5C2`.
+fn Calc.numbered_area(mut c: Calc, text: str) -> Area fails { Wrong } {
+    let mark = std.text.rfind(text, "!") ?? text.len()
+    if mark == text.len() { return numbered_range(c.sheet, text, c.at) ?? fail Wrong { kind: .Ref } }
+    let root = c.script.read("${text[0..mark]}!A1") ?? fail Wrong { kind: .Ref }
+    let area = c.area_at(root) ?? fail Wrong { kind: .Ref }
+    numbered_range(area.sheet, text[mark + 1..].clone(), c.at) ?? fail Wrong { kind: .Ref }
+}
+
+fn numbered_range(sheet: u32, text: str, at: Option<bloodsheet.model.CellRef>) -> Option<Area> {
+    let split = text.find(":") ?? text.len()
+    let (first_row, first_col) = numbered_end(text[0..split].clone(), at)?
+    let (last_row, last_col) = if split < text.len() { numbered_end(text[split + 1..].clone(), at)? } else { (first_row, first_col) }
+    if first_row is .Some(_) && last_row is .None || first_row is .None && last_row is .Some(_) { return .None }
+    if first_col is .Some(_) && last_col is .None || first_col is .None && last_col is .Some(_) { return .None }
+    let start = bloodsheet.model.CellRef { row: first_row ?? 0, col: first_col ?? 0 }
+    let end = bloodsheet.model.CellRef { row: last_row ?? bloodsheet.model.MAX_ROWS - 1, col: last_col ?? bloodsheet.model.MAX_COLS - 1 }
+    .Some(area_of(sheet, bloodsheet.model.CellRange.between(start, end)))
+}
+
+/// The row and the column of one end, each only if it is named.
+fn numbered_end(text: str, at: Option<bloodsheet.model.CellRef>) -> Option<(Option<u32>, Option<u32>)> {
+    let place: u64 = 0
+    let row: Option<u32> = .None
+    let col: Option<u32> = .None
+    let here_row: Option<u32> = if at is .Some(here) { .Some(here.row) } else { .None }
+    let here_col: Option<u32> = if at is .Some(here) { .Some(here.col) } else { .None }
+    if place < text.len() && std.text.ascii_upper(text.byte(place)) == 'R' {
+        let (found, end) = numbered_axis(text, place + 1, here_row, bloodsheet.model.MAX_ROWS)?
+        row = .Some(found)
+        place = end
+    }
+    if place < text.len() && std.text.ascii_upper(text.byte(place)) == 'C' {
+        let (found, end) = numbered_axis(text, place + 1, here_col, bloodsheet.model.MAX_COLS)?
+        col = .Some(found)
+        place = end
+    }
+    if place != text.len() || (row is .None && col is .None) { return .None }
+    .Some((row, col))
+}
+
+/// `5`, `[-2]` or nothing, which means the formula's own. Also gives where it ends.
+fn numbered_axis(text: str, start: u64, here: Option<u32>, limit: u32) -> Option<(u32, u64)> {
+    let at = start
+    let place: i64 = 0
+    if at < text.len() && text.byte(at) == '[' {
+        while at < text.len() && text.byte(at) != ']' { at += 1 }
+        if at == text.len() { return .None }
+        let (digits, _) = split_sign(text[start + 1..at].clone())
+        if !is_all_digits(digits) { return .None }
+        place = here?.to_i64() + signed_whole(text[start + 1..at].clone())
+        at += 1
+    } else {
+        while at < text.len() && std.text.is_ascii_digit(text.byte(at)) { at += 1 }
+        place = if at == start { here?.to_i64() } else { signed_whole(text[start..at].clone()) - 1 }
+    }
+    if place < 0 || place >= limit.to_i64() { return .None }
+    .Some((place.to_u32(), at))
+}
+
+/// The cells OFFSET or INDIRECT lead to.
+fn Calc.placed_area(mut c: Calc, function: Func, args: Args) -> Area fails { Wrong } { if function == .Offset { c.offset_area(args)? } else { c.indirect_area(args)? } }

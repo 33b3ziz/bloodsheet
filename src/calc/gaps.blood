@@ -1,0 +1,19 @@
+/// Which formulas can't be worked out here, for a workbook whose results are taken from its file.
+namespace bloodsheet.calc
+
+/// The formulas that calculating `book` would leave as they are because of functions there is no
+/// code for. Nothing is worked out unless some formula seems to have one.
+pub fn find_gaps(book: bloodsheet.model.Workbook, options: CalcOptions) -> Vec<KeptCell> {
+    let script = Script {}
+    let has_gap = false
+    for formula in book.formulas { if !has_gap && calls_unknown(script, formula) { has_gap = true } }
+    for name in book.names { if !has_gap && calls_unknown(script, name.formula) { has_gap = true } }
+    if !has_gap { return [] }
+    let trial = calculate(book.clone(), options)
+    [KeptCell { place: own.place, functions: own.functions.clone() } for own in trial.report.kept if own.functions.len() > 0]
+}
+
+fn calls_unknown(script: Script, formula: str) -> bool {
+    for name in bloodsheet.formula.called_functions(formula) { if script.function(name) == .Unknown { return true } }
+    false
+}

@@ -1,0 +1,154 @@
+/// What a formula refers to, as far as that can be told without working it out.
+namespace bloodsheet.calc
+
+struct Reached {
+    areas: Vec<Area> = []
+    /// Whether that isn't all, or the value can change by itself.
+    is_loose: bool = false
+    /// Whether random numbers are drawn.
+    is_random: bool = false
+    names: Vec<(u64, u32)> = []
+}
+
+fn Reached.add(mut r: Reached, area: Area) {
+    for known in r.areas {
+        if known.sheet == area.sheet && known.row == area.row && known.col == area.col && known.rows == area.rows && known.cols == area.cols { return }
+    }
+    r.areas.push(area)
+}
+
+fn Calc.references(mut c: Calc, formula: u32) -> Reached {
+    let cell = c.cells[formula.to_u64()]
+    let .Some(root) = cell.root else { return Reached {} }
+    let sheet = cell.sheet
+    let at = bloodsheet.model.CellRef { row: cell.row, col: cell.col }
+    c.restart(sheet, at)
+    let reached = Reached {}
+    c.reach(mut reached, root)
+    reached
+}
+
+fn Calc.reach(mut c: Calc, mut reached: Reached, place: u32) {
+    match c.node(place) {
+        .Range { sheet, range, .. } => { if c.sheet_of(sheet) is .Some(id) { reached.add(area_of(id, range)) } }
+        .Table { .. } => { if c.area_at(place) is .Some(area) { reached.add(area) } }
+        .Name { sheet, name } => c.reach_name(mut reached, sheet, name)
+        .Negative { of } | .Positive { of } | .Percent { of } => c.reach(mut reached, of)
+        .Pair { left, right, .. } => {
+            c.reach(mut reached, left)
+            c.reach(mut reached, right)
+        }
+        .Span { start, end } => {
+            c.reach(mut reached, start)
+            c.reach(mut reached, end)
+            // The ends alone miss the cells between them.
+            if c.widest_place(place) is .Some(widest) { reached.add(widest.1) } else { reached.is_loose = true }
+        }
+        .Constant { items, .. } => { for i in 0..items.count { c.reach(mut reached, c.arg(items, i)) } }
+        .Call { function, args, .. } => {
+            for i in 0..args.count { if !c.is_only_place(function, i, c.arg(args, i)) { c.reach(mut reached, c.arg(args, i)) } }
+            let is_fixed_offset = function == .Offset && c.is_fixed_place(place)
+            if is_fixed_offset && c.area_at(place) is .Some(area) { reached.add(area) }
+            if (function == .Offset && !is_fixed_offset) || function.is_ever_new() { reached.is_loose = true }
+            if function == .Rand || function == .Randbetween || function == .Randarray { reached.is_random = true }
+        }
+        .Number { .. } | .Text { .. } | .Bool { .. } | .Error { .. } | .Omitted => {}
+    }
+}
+
+/// The area a reference can't lead out of, and the sheet it names. None if only working it out
+/// tells.
+fn Calc.widest_place(mut c: Calc, place: u32) -> Option<(Option<u32>, Area)> {
+    match c.node(place) {
+        .Range { sheet, range, .. } => .Some((sheet, area_of(c.sheet_of(sheet)?, range)))
+        .Span { start, end } => {
+            let (sheet, first) = c.widest_place(start)?
+            let (other, second) = c.widest_place(end)?
+            if sheet != other { return .None }
+            let row = std.num.min(first.row, second.row)
+            let col = std.num.min(first.col, second.col)
+            let rows = (std.num.max(first.last_row(), second.last_row()) - row).to_u64() + 1
+            let cols = (std.num.max(first.last_col(), second.last_col()) - col).to_u64() + 1
+            .Some((sheet, Area { sheet: first.sheet, row, col, rows, cols }))
+        }
+        .Call { function, args, .. } => {
+            if function == .Index && args.count > 0 { return c.widest_place(c.arg(args, 0)) }
+            if function != .Offset || !c.is_fixed_place(place) { return .None }
+            let (sheet, _) = c.widest_place(c.arg(args, 0))?
+            .Some((sheet, c.area_at(place)?))
+        }
+        _ => .None
+    }
+}
+
+fn Calc.reach_name(mut c: Calc, mut reached: Reached, sheet: Option<u32>, name: u32) {
+    let .Some(from) = c.sheet_of(sheet) else { return }
+    let .Some(place) = c.named(from, name) else { return }
+    if reached.names.contains((place, from)) { return }
+    reached.names.push((place, from))
+    let formula = c.book.names[place].formula.clone()
+    let .Some(root) = c.script.read(std.text.strip_prefix(formula, "=") ?? formula) else { return }
+    let before = c.sheet
+    c.sheet = c.book.names[place].sheet ?? from
+    c.reach(mut reached, root)
+    c.sheet = before
+}
+
+/// Whether a function can give something else each time without its arguments changing.
+fn Func.is_ever_new(function: Func) -> bool {
+    match function {
+        .Today | .Now | .Rand | .Randbetween | .Randarray | .Indirect => true
+        _ => false
+    }
+}
+
+/// Whether argument `i` is only asked where it is, not what is there.
+fn Calc.is_only_place(c: Calc, function: Func, i: u32, place: u32) -> bool {
+    let is_asked_where = match function {
+        .Row | .Column | .Rows | .Columns | .Areas => true
+        .Offset => i == 0
+        _ => false
+    }
+    is_asked_where && match c.node(place) {
+        .Range { .. } | .Table { .. } | .Name { .. } => true
+        _ => false
+    }
+}
+
+/// Whether a reference can be found without reading any cell.
+fn Calc.is_fixed_place(c: Calc, place: u32) -> bool {
+    match c.node(place) {
+        .Range { .. } => true
+        .Span { start, end } => c.is_fixed_place(start) && c.is_fixed_place(end)
+        .Call { function, args, .. } => {
+            if function != .Offset || args.count < 3 || !(c.node(c.arg(args, 0)) is .Range { .. }) { return false }
+            for i in 1..args.count { if !c.is_plain_number(c.arg(args, i)) { return false } }
+            true
+        }
+        _ => false
+    }
+}
+
+fn Calc.is_plain_number(c: Calc, place: u32) -> bool {
+    match c.node(place) {
+        .Number { .. } => true
+        .Negative { of } | .Positive { of } => c.is_plain_number(of)
+        _ => false
+    }
+}
+
+/// Adds the functions under `place` that nobody can work out here.
+fn Calc.add_unknown(c: Calc, mut missing: Vec<str>, place: u32) {
+    match c.node(place) {
+        .Negative { of } | .Positive { of } | .Percent { of } => c.add_unknown(mut missing, of)
+        .Pair { left, right, .. } => {
+            c.add_unknown(mut missing, left)
+            c.add_unknown(mut missing, right)
+        }
+        .Call { name, function, args } => {
+            if function == .Unknown { add_name(mut missing, missing_name(c.script.words[name.to_u64()])) }
+            for i in 0..args.count { c.add_unknown(mut missing, c.arg(args, i)) }
+        }
+        _ => {}
+    }
+}

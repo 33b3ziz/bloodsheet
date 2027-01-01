@@ -1,0 +1,106 @@
+/// What an export says about charts, pictures and everything else that lies over the cells.
+namespace bloodsheet.export
+
+/// What has been said about the objects of a sheet already.
+@derive(Copy)
+struct ObjectsSaid {
+    placeholders: bool = false
+    moved: bool = false
+}
+
+fn Walk.list_objects(mut walk: Walk, book: bloodsheet.model.Workbook, sheet: bloodsheet.model.Sheet, path: Option<str>, requested: Option<bloodsheet.model.CellRange>) fails { Stopped } {
+    let is_listed: Vec<bool> = std.Vec.filled(sheet.charts.len(), false)
+    let said = ObjectsSaid {}
+    if path is .Some(own) {
+        let trail = bloodsheet.write.trail_of(book.moves, sheet.origin)
+        for drawn in walk.file.drawn(own) {
+            walk.visit()?
+            match drawn {
+                .Unreadable { part } => walk.tell_unreadable(part)?
+                .Object { object } => {
+                    let chart = chart_of(sheet, object)
+                    if chart is .Some(at) { is_listed[at] = true }
+                    walk.list_drawn(sheet, object, chart, trail, requested, mut said)?
+                }
+            }
+        }
+    }
+    let identity = walk.identity()
+    for i in 0..sheet.charts.len() {
+        if is_listed[i] { continue }
+        walk.list_object(ExportedObject { kind: .Chart, anchor: grid_anchor(identity, sheet.charts[i].placement), part: .Some(sheet.charts[i].part.clone()) }, requested, mut said)?
+    }
+}
+
+/// Which of the sheet's charts an object of the file is.
+fn chart_of(sheet: bloodsheet.model.Sheet, object: bloodsheet.read.DrawnObject) -> Option<u64> {
+    let place = object.place?
+    for i in 0..sheet.charts.len() { if sheet.charts[i].place == place && sheet.charts[i].drawing == object.drawing { return .Some(i) } }
+    .None
+}
+
+/// The cells an object lies over, unless it isn't tied to any.
+fn grid_anchor(sheet: SheetIdentity, placement: bloodsheet.model.Placement) -> Option<Anchor> {
+    match placement {
+        .Between { from, to, .. } => {
+            let range = bloodsheet.model.CellRange.between(bloodsheet.model.CellRef { row: from.row, col: from.col }, bloodsheet.model.CellRef { row: to.row, col: to.col })
+            .Some(.Range { sheet: sheet.clone(), a1: plain_range(range) })
+        }
+        .At { from, .. } => .Some(.Cell { sheet: sheet.clone(), a1: bloodsheet.model.CellRef { row: from.row, col: from.col }.a1() })
+        .Absolute { .. } => .None
+    }
+}
+
+/// Whether the rows and columns under an object are still where the file has them.
+fn is_unmoved(trail: bloodsheet.write.Trail, placement: bloodsheet.model.Placement) -> bool {
+    let corners: Vec<bloodsheet.model.CornerCell> = match placement {
+        .Between { from, to, .. } => [from, to]
+        .At { from, .. } => [from]
+        .Absolute { .. } => []
+    }
+    for corner in corners { if trail.index(corner.row, true) != .Some(corner.row) || trail.index(corner.col, false) != .Some(corner.col) { return false } }
+    true
+}
+
+fn Walk.list_drawn(mut walk: Walk, sheet: bloodsheet.model.Sheet, object: bloodsheet.read.DrawnObject, chart: Option<u64>, trail: bloodsheet.write.Trail, requested: Option<bloodsheet.model.CellRange>, mut said: ObjectsSaid) fails { Stopped } {
+    let identity = walk.identity()
+    let source = walk.file.part(mut walk.known, object.drawing, [object.ordinal])
+    let anchor: Option<Anchor> = .None
+    let part = object.target.clone()
+    if chart is .Some(at) {
+        anchor = grid_anchor(identity, sheet.charts[at].placement)
+        part = .Some(sheet.charts[at].part.clone())
+    } else if object.placement is .Some(placement) && grid_anchor(identity, placement) is .Some(own) {
+        if is_unmoved(trail, placement) { anchor = .Some(own.clone()) } else if !said.moved {
+            said.moved = true
+            walk.inform(.ProvenanceUnavailable, "Rows or columns under some drawing objects of this sheet moved since it was read, and a save keeps those objects where they were, so they have no grid anchor.")?
+        }
+    }
+    if object.kind == .Chart && chart is .None {
+        let located: Option<Anchor> = if source is .Some(own) { .Some(.Part { source: own.clone() }) } else { walk.own_anchor() }
+        walk.note(Note { code: .UnreadableObject, severity: .Warning, anchor: located, message: "A chart in ${object.drawing} could not be read; it is exported as a placeholder only." })?
+    }
+    walk.list_object(ExportedObject { kind: object.kind, anchor, name: object.name.clone(), description: object.description.clone(), title: object.title.clone(), is_hidden: object.is_hidden, part, source }, requested, mut said)?
+}
+
+fn Walk.list_object(mut walk: Walk, move object: ExportedObject, requested: Option<bloodsheet.model.CellRange>, mut said: ObjectsSaid) fails { Stopped } {
+    if requested is .Some(range) && object.anchor is .Some(anchor) && place_in(anchor) is .Some(own) && !own.overlaps(range) { return }
+    if !said.placeholders {
+        said.placeholders = true
+        walk.inform(.ObjectPlaceholder, "Drawing objects on this sheet are exported as placeholders without chart data, image bytes or shape text.")?
+    }
+    let at = walk.place()
+    write_object(mut walk.scratch, walk.identity(), walk.content.sheets[at].objects.len(), object)
+    walk.charge_record()?
+    walk.content.sheets[at].objects.push(object)
+}
+
+/// The cells an anchor names.
+fn place_in(anchor: Anchor) -> Option<bloodsheet.model.CellRange> {
+    let a1 = match anchor {
+        .Cell { a1: own, .. } => own.clone()
+        .Range { a1: own, .. } => own.clone()
+        _ => return .None
+    }
+    try { .Some(bloodsheet.model.CellRange.parse(a1)?) } catch { bloodsheet.model.BadAddress => .None }
+}

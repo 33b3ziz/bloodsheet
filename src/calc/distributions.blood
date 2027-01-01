@@ -1,0 +1,498 @@
+/// Distributions without steps, and the tests built on them.
+namespace bloodsheet.calc
+
+/// `x` as an answer, having counted the steps it took.
+fn Calc.settled(mut c: Calc, effort: Effort, x: f64) -> bloodsheet.model.Value fails { Wrong } {
+    c.must_step(effort.steps)?
+    num(x)
+}
+
+/// Fails with #NUM! unless `is_right`.
+fn must_hold(is_right: bool) fails { Wrong } { if !is_right { fail Wrong { kind: .Num } } }
+
+/// Whether `p` could be a share of a whole.
+fn is_part(p: f64) -> bool { p >= 0.0 && p <= 1.0 }
+
+/// Whether `p` is a share with something on either side.
+fn is_inner_part(p: f64) -> bool { p > 0.0 && p < 1.0 }
+
+fn Calc.three_numbers(mut c: Calc, args: Args) -> (f64, f64, f64) fails { Wrong } {
+    let a = c.number(args, 0)?
+    let b = c.number(args, 1)?
+    (a, b, c.number(args, 2)?)
+}
+
+fn Calc.gamma_of(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let z = c.only_number(args)?
+    must_hold(z > 0.0 || z != z.trunc())?
+    num(gamma(z))
+}
+
+fn Calc.gamma_log(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let z = c.only_number(args)?
+    must_hold(z > 0.0)?
+    num(shown_log_gamma(z))
+}
+
+/// How high the gamma distribution is at `x`, which may be its very start.
+fn gamma_density(x: f64, shape: f64, scale: f64) -> f64 {
+    if x > 0.0 { return gamma_height(shape, x / scale) / scale }
+    if shape < 1.0 { std.f64.INFINITY } else if shape == 1.0 { 1.0 / scale } else { 0.0 }
+}
+
+fn Calc.gamma_distribution(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 4, 4)?
+    let (x, shape, scale) = c.three_numbers(args)?
+    let is_share = c.truth(args, 3)?
+    must_hold(x >= 0.0 && shape > 0.0 && scale > 0.0)?
+    let effort = Effort {}
+    let y = if is_share { gamma_sides(mut effort, shape, x / scale).below } else { gamma_density(x, shape, scale) }
+    c.settled(effort, y)?
+}
+
+fn Calc.gamma_inverse(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 3)?
+    let (p, shape, scale) = c.three_numbers(args)?
+    must_hold(is_part(p) && p != 1.0 && shape > 0.0 && scale > 0.0)?
+    let effort = Effort {}
+    let place = gamma_place(mut effort, shape, sides_from_below(p))
+    c.settled(effort, scale * place)?
+}
+
+/// Where a beta distribution starts and ends.
+@derive(Copy)
+struct Bounds {
+    low: f64
+    high: f64
+}
+
+fn Calc.bounds(mut c: Calc, args: Args, first: u32) -> Bounds fails { Wrong } {
+    let low = c.number_or(args, first, 0.0)?
+    Bounds { low, high: c.number_or(args, first + 1, 1.0)? }
+}
+
+/// How far `x` is from the start and from the end, as shares of the whole.
+fn Bounds.sides(bounds: Bounds, x: f64) -> Sides {
+    let span = bounds.high - bounds.low
+    if span.is_finite() { return Sides { below: (x - bounds.low) / span, above: (bounds.high - x) / span } }
+    let half = 0.5 * bounds.high - 0.5 * bounds.low
+    Sides { below: (0.5 * x - 0.5 * bounds.low) / half, above: (0.5 * bounds.high - 0.5 * x) / half }
+}
+
+fn beta_density(at: Sides, a: f64, b: f64, span: f64) -> f64 {
+    if at.below == 0.0 { return beta_end(a, b, span) }
+    if at.below == 1.0 { return beta_end(b, a, span) }
+    beta_front(a, b, at.below, at.above, 1.0) / (at.below * at.above * span)
+}
+
+fn beta_end(own: f64, other: f64, span: f64) -> f64 { if own < 1.0 { std.f64.INFINITY } else if own == 1.0 { other / span } else { 0.0 } }
+
+/// BETA.DIST, or BETADIST where the share is all there is to ask for.
+fn Calc.beta_distribution(mut c: Calc, args: Args, is_old: bool) -> bloodsheet.model.Value fails { Wrong } {
+    let first: u32 = if is_old { 3 } else { 4 }
+    check_count(args, first, first + 2)?
+    let (x, a, b) = c.three_numbers(args)?
+    let is_share = is_old || c.truth(args, 3)?
+    let bounds = c.bounds(args, first)?
+    must_hold(a > 0.0 && b > 0.0 && bounds.high > bounds.low && x >= bounds.low && x <= bounds.high)?
+    let effort = Effort {}
+    let at = bounds.sides(x)
+    let y = if is_share { beta_sides(mut effort, a, b, at.below, at.above).below } else { beta_density(at, a, b, bounds.high - bounds.low) }
+    c.settled(effort, y)?
+}
+
+fn Calc.beta_inverse(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 5)?
+    let (p, a, b) = c.three_numbers(args)?
+    let bounds = c.bounds(args, 3)?
+    must_hold(is_part(p) && a > 0.0 && b > 0.0 && bounds.high > bounds.low)?
+    let effort = Effort {}
+    let place = beta_place(mut effort, a, b, sides_from_below(p))
+    let span = bounds.high - bounds.low
+    let x = if span.is_finite() { bounds.low + span * place } else { 2.0 * (0.5 * bounds.low + (0.5 * bounds.high - 0.5 * bounds.low) * place) }
+    c.settled(effort, x)?
+}
+
+fn Calc.error_function(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 2)?
+    let effort = Effort {}
+    let first = c.number(args, 0)?
+    if args.count == 1 {
+        let whole = error_share(mut effort, first)
+        return c.settled(effort, whole)?
+    }
+    let end = c.number(args, 1)?
+    let part = error_share(mut effort, end) - error_share(mut effort, first)
+    c.settled(effort, part)?
+}
+
+/// What `curve` makes of the only argument.
+fn Calc.on_curve(mut c: Calc, args: Args, curve: (mut Effort, f64) -> f64) -> bloodsheet.model.Value fails { Wrong } {
+    let effort = Effort {}
+    let y = curve(mut effort, c.only_number(args)?)
+    c.settled(effort, y)?
+}
+
+// The normal distribution
+
+fn Calc.normal_distribution(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 4, 4)?
+    let (x, mean, deviation) = c.three_numbers(args)?
+    let is_share = c.truth(args, 3)?
+    must_hold(deviation > 0.0)?
+    let z = (x - mean) / deviation
+    num(if is_share { 0.5 * cody_rest(-z * HALF_ROOT) } else { bloodsheet.maths.exp(-0.5 * z * z) / (deviation * (2.0 * PI).sqrt()) })
+}
+
+fn Calc.standard_normal(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let z = c.number(args, 0)?
+    let effort = Effort {}
+    let y = if c.truth(args, 1)? { normal_share(mut effort, z) } else { normal_height(z) }
+    c.settled(effort, y)?
+}
+
+fn Calc.standard_normal_inverse(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let p = c.only_number(args)?
+    must_hold(is_inner_part(p))?
+    let effort = Effort {}
+    let z = normal_place(mut effort, p)
+    c.settled(effort, z)?
+}
+
+/// NORM.INV, and LOGNORM.INV where the logarithm of the answer is what is spread normally.
+fn Calc.normal_inverse(mut c: Calc, args: Args, is_log: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 3)?
+    let (p, mean, deviation) = c.three_numbers(args)?
+    must_hold(is_inner_part(p) && deviation > 0.0)?
+    let effort = Effort {}
+    let x = mean + deviation * normal_place(mut effort, p)
+    c.settled(effort, if is_log { bloodsheet.maths.exp(x) } else { x })?
+}
+
+fn Calc.log_normal(mut c: Calc, args: Args, is_old: bool) -> bloodsheet.model.Value fails { Wrong } {
+    let count: u32 = if is_old { 3 } else { 4 }
+    check_count(args, count, count)?
+    let (x, mean, deviation) = c.three_numbers(args)?
+    let is_share = is_old || c.truth(args, 3)?
+    must_hold(x > 0.0 && deviation > 0.0)?
+    let z = (bloodsheet.maths.ln(x) - mean) / deviation
+    let effort = Effort {}
+    let y = if is_share { normal_share(mut effort, z) } else { bloodsheet.maths.exp(-0.5 * z * z) / (x * deviation * (2.0 * PI).sqrt()) }
+    c.settled(effort, y)?
+}
+
+// Distributions with degrees of freedom
+
+const MOST_FREEDOM: f64 = 1e10
+
+fn is_freedom(freedom: f64) -> bool { freedom >= 1.0 && freedom <= MOST_FREEDOM }
+
+/// A number and the degrees of freedom after it.
+fn Calc.with_freedom(mut c: Calc, args: Args) -> (f64, f64) fails { Wrong } {
+    let x = c.number(args, 0)?
+    (x, c.number(args, 1)?.trunc())
+}
+
+fn Calc.chi_squared(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 3)?
+    let (x, freedom) = c.with_freedom(args)?
+    let is_share = c.truth(args, 2)?
+    must_hold(x >= 0.0 && is_freedom(freedom))?
+    let effort = Effort {}
+    let y = if is_share { gamma_sides(mut effort, 0.5 * freedom, 0.5 * x).below } else { gamma_density(x, 0.5 * freedom, 2.0) }
+    c.settled(effort, y)?
+}
+
+fn Calc.chi_squared_tail(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let (x, freedom) = c.with_freedom(args)?
+    must_hold(x >= 0.0 && is_freedom(freedom))?
+    let effort = Effort {}
+    let y = gamma_sides(mut effort, 0.5 * freedom, 0.5 * x).above
+    c.settled(effort, y)?
+}
+
+/// The shares on the sides of the place asked for, given one of them. The one that is given
+/// can't be the whole on the side without an end.
+fn asked_sides(p: f64, is_tail: bool) -> Sides fails { Wrong } {
+    must_hold(is_part(p) && p != (if is_tail { 0.0 } else { 1.0 }))?
+    if is_tail { sides_from_above(p) } else { sides_from_below(p) }
+}
+
+fn Calc.chi_squared_inverse(mut c: Calc, args: Args, is_tail: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let (p, freedom) = c.with_freedom(args)?
+    must_hold(is_freedom(freedom))?
+    let effort = Effort {}
+    let place = gamma_place(mut effort, 0.5 * freedom, asked_sides(p, is_tail)?)
+    c.settled(effort, 2.0 * place)?
+}
+
+fn can_be_squared(x: f64) -> bool { (x * x).is_finite() }
+
+fn Calc.student(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 3)?
+    let (x, freedom) = c.with_freedom(args)?
+    let is_share = c.truth(args, 2)?
+    must_hold(freedom >= 1.0 && can_be_squared(x))?
+    let effort = Effort {}
+    let y = if is_share { student_sides(mut effort, x, freedom).below } else { student_height(x, freedom) }
+    c.settled(effort, y)?
+}
+
+/// T.DIST.RT and T.DIST.2T.
+fn Calc.student_tails(mut c: Calc, args: Args, is_both: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let (x, freedom) = c.with_freedom(args)?
+    must_hold((x >= 0.0 || !is_both) && freedom >= 1.0 && can_be_squared(x))?
+    let effort = Effort {}
+    let y = if is_both { 2.0 * student_tail(mut effort, x, freedom) } else { student_sides(mut effort, x, freedom).above }
+    c.settled(effort, y)?
+}
+
+/// TDIST, which is told how many tails to count.
+fn Calc.old_student(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 3)?
+    let (x, freedom) = c.with_freedom(args)?
+    let tails = c.whole(args, 2)?
+    must_hold(x >= 0.0 && freedom >= 1.0 && (tails == 1 || tails == 2) && can_be_squared(x))?
+    let effort = Effort {}
+    let tail = student_tail(mut effort, x, freedom)
+    c.settled(effort, tails.to_f64() * tail)?
+}
+
+fn Calc.student_inverse(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let (p, freedom) = c.with_freedom(args)?
+    must_hold(is_inner_part(p) && freedom >= 1.0)?
+    let effort = Effort {}
+    let place = if p < 0.5 { -student_place(mut effort, p, freedom) } else { student_place(mut effort, 1.0 - p, freedom) }
+    c.settled(effort, place)?
+}
+
+fn Calc.student_inverse_both(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let (p, freedom) = c.with_freedom(args)?
+    must_hold(p > 0.0 && p <= 1.0 && freedom >= 1.0)?
+    let effort = Effort {}
+    let place = student_place(mut effort, 0.5 * p, freedom)
+    c.settled(effort, place)?
+}
+
+/// A number and the two degrees of freedom of Fisher's distribution.
+fn Calc.with_freedoms(mut c: Calc, args: Args) -> (f64, f64, f64) fails { Wrong } {
+    let (x, above) = c.with_freedom(args)?
+    (x, above, c.number(args, 2)?.trunc())
+}
+
+fn Calc.fisher(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 4, 4)?
+    let (x, above, below) = c.with_freedoms(args)?
+    let is_share = c.truth(args, 3)?
+    must_hold(x >= 0.0 && is_freedom(above) && is_freedom(below))?
+    let effort = Effort {}
+    let y = if is_share { fisher_sides(mut effort, x, above, below).below } else { fisher_height(x, above, below) }
+    c.settled(effort, y)?
+}
+
+fn Calc.fisher_tail(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 3)?
+    let (x, above, below) = c.with_freedoms(args)?
+    must_hold(x >= 0.0 && is_freedom(above) && is_freedom(below))?
+    let effort = Effort {}
+    let y = fisher_sides(mut effort, x, above, below).above
+    c.settled(effort, y)?
+}
+
+fn Calc.fisher_inverse(mut c: Calc, args: Args, is_tail: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 3)?
+    let (p, above, below) = c.with_freedoms(args)?
+    must_hold(is_freedom(above) && is_freedom(below))?
+    let effort = Effort {}
+    let place = fisher_place(mut effort, asked_sides(p, is_tail)?, above, below)
+    c.settled(effort, place)?
+}
+
+/// CONFIDENCE.NORM and CONFIDENCE.T.
+fn Calc.confidence(mut c: Calc, args: Args, is_normal: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 3)?
+    let (chance, deviation, raw_size) = c.three_numbers(args)?
+    let size = whole_of(raw_size).to_f64()
+    must_hold(is_inner_part(chance) && deviation > 0.0 && size >= 1.0)?
+    if !is_normal && size == 1.0 { fail Wrong { kind: .Div0 } }
+    let effort = Effort {}
+    let reach = if is_normal { -low_normal_place(mut effort, 0.5 * chance) } else { student_place(mut effort, 0.5 * chance, size - 1.0) }
+    c.settled(effort, reach * deviation / size.sqrt())?
+}
+
+// Curves with a formula of their own
+
+fn Calc.exponential(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 3)?
+    let (x, rate) = (c.number(args, 0)?, c.number(args, 1)?)
+    let is_share = c.truth(args, 2)?
+    must_hold(x >= 0.0 && rate > 0.0)?
+    num(if is_share { -bloodsheet.maths.expm1(-rate * x) } else { rate * bloodsheet.maths.exp(-rate * x) })
+}
+
+fn Calc.weibull(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 4, 4)?
+    let (x, shape, scale) = c.three_numbers(args)?
+    let is_share = c.truth(args, 3)?
+    must_hold(x >= 0.0 && shape > 0.0 && scale > 0.0)?
+    let scaled = bloodsheet.maths.pow(x / scale, shape)
+    num(if is_share { -bloodsheet.maths.expm1(-scaled) } else { shape / scale * bloodsheet.maths.pow(x / scale, shape - 1.0) * bloodsheet.maths.exp(-scaled) })
+}
+
+// Tests
+
+/// The numbers of an argument at their places.
+struct Grid {
+    cells: Vec<bloodsheet.model.Value>
+    rows: u64
+    cols: u64
+}
+
+fn Grid.numbers(grid: Grid) -> Vec<f64> {
+    let numbers: Vec<f64> = []
+    for value in grid.cells { if value is .Number { value: x } { numbers.push(x) } }
+    numbers
+}
+
+fn Calc.grid(mut c: Calc, place: u32, area: Option<Area>, cut: Option<Area>) -> Grid fails { Wrong } {
+    let values = c.placed_values(place, cut)?
+    if area is .Some(own) { return Grid { cells: values, rows: own.rows, cols: own.cols } }
+    let (rows, cols) = c.answer(place).size()
+    Grid { cells: values, rows, cols }
+}
+
+fn Calc.grids(mut c: Calc, args: Args) -> (Grid, Grid) fails { Wrong } {
+    let areas = [c.area_at(c.arg(args, 0)), c.area_at(c.arg(args, 1))]
+    let cut = c.cut_together([areas[0], areas[1]])
+    let first = c.grid(c.arg(args, 0), areas[0], cut[0])?
+    (first, c.grid(c.arg(args, 1), areas[1], cut[1])?)
+}
+
+fn chi_freedom(rows: u64, cols: u64) -> u64 { if rows == 1 || cols == 1 { rows * cols - 1 } else { (rows - 1) * (cols - 1) } }
+
+fn Calc.chi_squared_test(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let (actual, expected) = c.grids(args)?
+    if actual.rows != expected.rows || actual.cols != expected.cols || actual.cells.len() != expected.cells.len() { fail Wrong { kind: .NotAvailable } }
+    let pairs = matched(actual.cells, expected.cells)
+    for i in 0..pairs.xs.len() { must_hold(pairs.ys[i] >= 0.0 && pairs.xs[i] >= 0.0)? }
+    if pairs.xs.contains(0.0) { fail Wrong { kind: .Div0 } }
+    let freedom = chi_freedom(actual.rows, actual.cols)
+    if pairs.xs.len() == 0 || freedom == 0 { fail Wrong { kind: .NotAvailable } }
+    let sum: f64 = -0.0
+    for i in 0..pairs.xs.len() {
+        let off = pairs.ys[i] - pairs.xs[i]
+        sum += off * off / pairs.xs[i]
+    }
+    let effort = Effort {}
+    let y = gamma_sides(mut effort, 0.5 * freedom.to_f64(), 0.5 * sum).above
+    c.settled(effort, y)?
+}
+
+const LARGEST_SCALE: f64 = 1000.0
+
+/// A power of two near the largest number, to divide by so that squares stay in range.
+fn common_scale(first: Grid, second: Grid) -> f64 {
+    let most: f64 = 0.0
+    for x in first.numbers() { most = std.f64.max(most, x.abs()) }
+    for x in second.numbers() { most = std.f64.max(most, x.abs()) }
+    if most <= 0.0 || !most.is_finite() { return 1.0 }
+    bloodsheet.maths.scale(1.0, std.f64.clamp(bloodsheet.maths.log2(most).floor(), -LARGEST_SCALE, LARGEST_SCALE).to_i64())
+}
+
+/// How many numbers there are, their mean and their variance.
+@derive(Copy)
+struct Sample {
+    count: f64
+    mean: f64
+    variance: f64
+}
+
+fn sample_of(numbers: Vec<f64>, scale: f64) -> Sample fails { Wrong } {
+    if numbers.len() < 2 { fail Wrong { kind: .Div0 } }
+    let scaled: Vec<f64> = []
+    for x in numbers { scaled.push(x / scale) }
+    Sample { count: scaled.len().to_f64(), mean: mean_of(scaled), variance: variance_of(scaled, .Sample)? }
+}
+
+/// A place on Student's distribution and its degrees of freedom.
+@derive(Copy)
+struct StudentPlace {
+    t: f64
+    freedom: f64
+}
+
+const PAIRED: i64 = 1
+const SAME_SPREAD: i64 = 2
+const OTHER_SPREAD: i64 = 3
+
+fn Calc.student_test(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 4, 4)?
+    let tails = c.whole(args, 2)?
+    let kind = c.whole(args, 3)?
+    must_hold((tails == 1 || tails == 2) && kind >= PAIRED && kind <= OTHER_SPREAD)?
+    let (first, second) = c.grids(args)?
+    let scale = common_scale(first, second)
+    let place = if kind == PAIRED { paired_place(first, second, scale)? } else { apart_place(sample_of(first.numbers(), scale)?, sample_of(second.numbers(), scale)?, kind == SAME_SPREAD)? }
+    let effort = Effort {}
+    let tail = student_tail(mut effort, place.t.abs(), place.freedom)
+    c.settled(effort, tails.to_f64() * tail)?
+}
+
+fn paired_place(first: Grid, second: Grid, scale: f64) -> StudentPlace fails { Wrong } {
+    if first.rows * first.cols != second.rows * second.cols || first.cells.len() != second.cells.len() { fail Wrong { kind: .NotAvailable } }
+    let pairs = matched(first.cells, second.cells)
+    let differences: Vec<f64> = []
+    for i in 0..pairs.xs.len() { differences.push(pairs.ys[i] / scale - pairs.xs[i] / scale) }
+    let sample = sample_of(differences, 1.0)?
+    if sample.variance <= 0.0 { fail Wrong { kind: .Div0 } }
+    StudentPlace { t: sample.mean / (sample.variance / sample.count).sqrt(), freedom: sample.count - 1.0 }
+}
+
+fn apart_place(first: Sample, second: Sample, is_same_spread: bool) -> StudentPlace fails { Wrong } {
+    if is_same_spread {
+        let freedom = first.count + second.count - 2.0
+        let pooled = ((first.count - 1.0) * first.variance + (second.count - 1.0) * second.variance) / freedom
+        let error = (pooled * (1.0 / first.count + 1.0 / second.count)).sqrt()
+        if error <= 0.0 { fail Wrong { kind: .Div0 } }
+        return StudentPlace { t: (first.mean - second.mean) / error, freedom }
+    }
+    let a = first.variance / first.count
+    let b = second.variance / second.count
+    let error = (a + b).sqrt()
+    if error <= 0.0 { fail Wrong { kind: .Div0 } }
+    StudentPlace { t: (first.mean - second.mean) / error, freedom: (a + b) * (a + b) / (a * a / (first.count - 1.0) + b * b / (second.count - 1.0)) }
+}
+
+fn Calc.fisher_test(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let (first, second) = c.grids(args)?
+    let scale = common_scale(first, second)
+    let a = sample_of(first.numbers(), scale)?
+    let b = sample_of(second.numbers(), scale)?
+    if a.variance <= 0.0 || b.variance <= 0.0 { fail Wrong { kind: .Div0 } }
+    let effort = Effort {}
+    let sides = fisher_sides(mut effort, a.variance / b.variance, a.count - 1.0, b.count - 1.0)
+    c.settled(effort, 2.0 * std.f64.min(sides.below, sides.above))?
+}
+
+/// Z.TEST.
+fn Calc.normal_test(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 3)?
+    let numbers = c.numbers_in(args, 0)?
+    let x = c.number(args, 1)?
+    let given: Option<f64> = if c.has(args, 2) { .Some(c.number(args, 2)?) } else { .None }
+    if numbers.len() == 0 { fail Wrong { kind: .NotAvailable } }
+    if given is .Some(own) { must_hold(own > 0.0)? }
+    let deviation = given ?? variance_of(numbers, .Sample)?.sqrt()
+    if deviation == 0.0 { fail Wrong { kind: .Div0 } }
+    let effort = Effort {}
+    let y = normal_share(mut effort, -((mean_of(numbers) - x) / (deviation / numbers.len().to_f64().sqrt())))
+    c.settled(effort, y)?
+}

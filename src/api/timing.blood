@@ -1,0 +1,73 @@
+/// Calls that also tell how long each part of them took.
+namespace bloodsheet.api
+
+/// Something that tells the time in milliseconds from some moment on.
+pub service Stopwatch {
+    fn milliseconds() -> f64
+}
+
+/// The same as `Document.call`, with the calls that are timed, and signs of life from the longest one.
+pub fn Document.timed_call(mut d: Document, call: Call, moment: Moment) -> str needs { Stopwatch, bloodsheet.model.Patience } fails { BadRequest } {
+    if call.name == "recalculateJson" {
+        d.ready(moment)
+        return d.recalculate()
+    }
+    if call.name != "displayListProfiledJson" && call.name != "editCellProfiledJson" && call.name != "applyOpsProfiledJson" { return d.call(call, moment)? }
+    d.ready(moment)
+    try { if call.name == "displayListProfiledJson" { d.timed_drawing(call)? } else { d.timed_edits(call)? } } catch { BadRequest { reason, is_malformed } => { fail explained(call.name, reason, is_malformed) } }
+}
+
+/// Drawing writes its answer as it goes, so nothing is left to encode afterwards.
+fn Document.timed_drawing(mut d: Document, call: Call) -> str needs { Stopwatch } fails { BadRequest } {
+    let start = Stopwatch.milliseconds()
+    let drawing = d.display_list(d.session.book.active_sheet, call.json(1)?)?
+    let json = JsonWriter {}
+    json.open('{')
+    json.key("displayList"); json.raw(drawing)
+    json.key("profile")
+    json.open('{')
+    json.key("buildMs"); json.number(Stopwatch.milliseconds() - start)
+    json.key("encodeMs"); json.number(0.0)
+    json.close('}')
+    json.close('}')
+    json.text_of()
+}
+
+fn Document.timed_edits(mut d: Document, call: Call) -> str needs { Stopwatch } fails { BadRequest } {
+    let start = Stopwatch.milliseconds()
+    let args = call.json(1)?
+    let before = d.session.changes
+    let work: ReadWork = if call.name == "editCellProfiledJson" { read_typed_work(args)? } else { .Changes { edits: read_edits(args.get_view("ops") ?? fail bad("missing field `ops`"))? } }
+    let checked = Stopwatch.milliseconds()
+    let edited: Vec<bloodsheet.calc.CellPlace> = []
+    try { match work {
+        .Typing { sheet, locale, entry, protection } => {
+            d.session.enter_in(locale, sheet, [entry.clone()], protection)?
+            edited.push(bloodsheet.calc.CellPlace { sheet, row: entry.at.row, col: entry.at.col })
+        }
+        .Changes { edits } => d.session.apply(edits)?
+    } } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_edit(reason) } }
+    let made = Stopwatch.milliseconds()
+    let json = JsonWriter {}
+    json.open('{')
+    d.outcome_facts(before, edited, mut json)
+    json.key("profile")
+    json.open('{')
+    json.key("validateMs"); json.number(checked - start)
+    // Cells and what depends on them are written in one go.
+    json.key("applyMs"); json.number(0.0)
+    json.key("recalcMs"); json.number(made - checked)
+    json.key("resultMs"); json.number(Stopwatch.milliseconds() - made)
+    json.close('}')
+    json.close('}')
+    json.text_of()
+}
+
+enum ReadWork {
+    Typing { sheet: u32, locale: bloodsheet.format.Locale, entry: bloodsheet.edit.Entry, protection: bloodsheet.edit.Protection }
+    Changes { edits: Vec<bloodsheet.edit.Edit> }
+}
+
+fn read_typed_work(args: std.json.Value) -> ReadWork fails { BadRequest } {
+    .Typing { sheet: whole_field(args, "sheet")?, locale: read_locale(args)?, entry: bloodsheet.edit.Entry { at: place_field(args)?, text: text_field(args, "input")? }, protection: protection_field(args)? }
+}

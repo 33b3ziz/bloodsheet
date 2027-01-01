@@ -1,0 +1,215 @@
+/// Draws a chart. It counts what it draws, since a broken file could ask for far too much.
+namespace bloodsheet.draw
+
+/// How much all charts in a window may take together, and one alone.
+pub const MOST_STROKES: u64 = 65_536
+const MOST_CHART_STROKES: u64 = 100_000
+const PIXELS_TO_POINTS: f64 = 0.75
+
+/// Why a chart couldn't be drawn.
+@derive(Copy, Eq)
+pub enum PenFailure {
+    /// There was too much in the window.
+    TooMuch
+    /// Something had no place or no size.
+    NoPlace
+}
+
+pub struct Pen {
+    canvas: Canvas
+    clip: Rect
+    left: u64
+    left_in_chart: u64 = MOST_CHART_STROKES
+    failure: Option<PenFailure> = .None
+}
+
+/// One step of an outline.
+@derive(Copy)
+pub enum Step {
+    Move { x: f64, y: f64 }
+    Line { x: f64, y: f64 }
+    Curve { by_x: f64, by_y: f64, x: f64, y: f64 }
+    LongCurve { from_x: f64, from_y: f64, to_x: f64, to_y: f64, x: f64, y: f64 }
+    Close
+}
+
+@derive(Copy)
+pub struct PenLine {
+    pub ink: bloodsheet.chart.Ink
+    pub width: f64
+}
+
+pub fn Pen.strokes_left(pen: Pen) -> u64 { pen.left_in_chart }
+
+/// Whether nothing more is drawn. Asking for more than there may be in a window is a failure.
+pub fn Pen.is_done(mut pen: Pen) -> bool {
+    if pen.left_in_chart == 0 || pen.failure is .Some(_) { return true }
+    if pen.left == 0 { pen.failure = .Some(.TooMuch) }
+    pen.left == 0
+}
+
+/// Counts something about to be drawn. False when it isn't to be drawn.
+fn Pen.takes(mut pen: Pen) -> bool {
+    if pen.is_done() { return false }
+    pen.left -= 1
+    pen.left_in_chart -= 1
+    true
+}
+
+fn Pen.fail_place(mut pen: Pen) { pen.failure = .Some(.NoPlace) }
+
+fn are_finite(values: [f32]) -> bool {
+    for value in values { if !value.is_finite() { return false } }
+    true
+}
+
+fn is_size(value: f32) -> bool { value.is_finite() && value > 0.0 }
+
+pub fn Pen.rect(mut pen: Pen, x: f64, y: f64, w: f64, h: f64, ink: bloodsheet.chart.Ink) {
+    if w <= 0.0 || h <= 0.0 || !pen.takes() { return }
+    let rect = Rect { x: x.to_f32(), y: y.to_f32(), w: w.to_f32(), h: h.to_f32() }
+    if !are_finite([rect.x, rect.y]) || !is_size(rect.w) || !is_size(rect.h) { return pen.fail_place() }
+    pen.canvas.start("fillRect")
+    pen.canvas.sides(rect)
+    pen.canvas.word("color", ink.text())
+    pen.canvas.rect("clip", pen.clip)
+    pen.canvas.end()
+}
+
+pub fn Pen.line(mut pen: Pen, from: (f64, f64), to: (f64, f64), line: PenLine) {
+    if !pen.takes() { return }
+    let ends: [f32; 4] = [from.0.to_f32(), from.1.to_f32(), to.0.to_f32(), to.1.to_f32()]
+    if !are_finite(ends) || !is_size(line.width.to_f32()) { return pen.fail_place() }
+    pen.canvas.start("line")
+    pen.canvas.length("x1", ends[0])
+    pen.canvas.length("y1", ends[1])
+    pen.canvas.length("x2", ends[2])
+    pen.canvas.length("y2", ends[3])
+    pen.canvas.length("width", line.width.to_f32())
+    pen.canvas.word("color", line.ink.text())
+    pen.canvas.rect("clip", pen.clip)
+    pen.canvas.end()
+}
+
+pub fn Pen.outline(mut pen: Pen, steps: Vec<Step>, fill: bloodsheet.chart.Ink, line: Option<PenLine>) {
+    if steps.len() == 0 || !pen.takes() { return }
+    for step in steps { if !step.is_placed() { return pen.fail_place() } }
+    if line is .Some(own) && !is_size(own.width.to_f32()) { return pen.fail_place() }
+    pen.canvas.start("path")
+    pen.canvas.json.key("commands")
+    pen.canvas.json.open('[')
+    for step in steps { pen.canvas.step(step) }
+    pen.canvas.json.close(']')
+    pen.canvas.word("fill", fill.text())
+    if line is .Some(own) {
+        pen.canvas.json.key("stroke")
+        pen.canvas.json.open('{')
+        pen.canvas.word("color", own.ink.text())
+        pen.canvas.length("width", own.width.to_f32())
+        pen.canvas.json.close('}')
+    }
+    pen.canvas.rect("clip", pen.clip)
+    pen.canvas.end()
+}
+
+fn Step.is_placed(step: Step) -> bool {
+    match step {
+        .Move { x, y } | .Line { x, y } => are_finite([x.to_f32(), y.to_f32()])
+        .Curve { by_x, by_y, x, y } => are_finite([by_x.to_f32(), by_y.to_f32(), x.to_f32(), y.to_f32()])
+        .LongCurve { from_x, from_y, to_x, to_y, x, y } => are_finite([from_x.to_f32(), from_y.to_f32(), to_x.to_f32(), to_y.to_f32(), x.to_f32(), y.to_f32()])
+        .Close => true
+    }
+}
+
+fn Canvas.step(mut c: Canvas, step: Step) {
+    c.json.open('{')
+    match step {
+        .Move { x, y } => { c.word("type", "move"); c.place("x", x); c.place("y", y) }
+        .Line { x, y } => { c.word("type", "line"); c.place("x", x); c.place("y", y) }
+        .Curve { by_x, by_y, x, y } => { c.word("type", "quad"); c.place("cpx", by_x); c.place("cpy", by_y); c.place("x", x); c.place("y", y) }
+        .LongCurve { from_x, from_y, to_x, to_y, x, y } => {
+            c.word("type", "cubic")
+            c.place("cp1x", from_x); c.place("cp1y", from_y)
+            c.place("cp2x", to_x); c.place("cp2y", to_y)
+            c.place("x", x); c.place("y", y)
+        }
+        .Close => c.word("type", "close")
+    }
+    c.json.close('}')
+}
+
+/// A place in an outline, scaled.
+fn Canvas.place(mut c: Canvas, name: str, value: f64) {
+    c.json.key(name)
+    c.json.number(value * c.factor.to_f64())
+}
+
+/// Writes text at `x` and on the line `y`. It is `width` wide at most.
+pub fn Pen.text(mut pen: Pen, text: str, x: f64, y: f64, width: f64, look: bloodsheet.chart.Lettering, side: bloodsheet.chart.TextSide) {
+    if text == "" || width <= 0.0 || !pen.takes() { return }
+    let at = (x.to_f32(), y.to_f32())
+    let room = width.to_f32()
+    let size = look.size.to_f32()
+    let points = (look.size * PIXELS_TO_POINTS).to_f32()
+    if !are_finite([at.0, at.1]) || !is_size(room) || !is_size(size) || !is_size(points) { return pen.fail_place() }
+    let .Some(clip) = pen.text_clip(at, room, size, side == .End) else { return }
+    if !are_finite([clip.x, clip.y, clip.w, clip.h]) { return pen.fail_place() }
+    pen.canvas.start("text")
+    pen.canvas.length("x", match side { .End => at.0 + room, .Center => at.0 + room / 2.0, .Start => at.0 })
+    pen.canvas.length("y", at.1)
+    pen.canvas.word("text", bloodsheet.chart.first_letters(text, bloodsheet.chart.MOST_LETTERS))
+    pen.canvas.length("fontSize", points)
+    pen.canvas.word("color", look.ink.text())
+    pen.canvas.rect("clip", clip)
+    pen.canvas.word("align", match side { .End => "right", .Center => "center", .Start => "left" })
+    pen.canvas.mark_if("bold", look.is_bold)
+    pen.canvas.word("fontFamily", look.family)
+    pen.canvas.mark_if("chart", true)
+    pen.canvas.end()
+}
+
+const LINE_PER_SIZE: f32 = 1.25
+
+/// The part of the chart that a text may cover. One that ends at a place may begin anywhere.
+fn Pen.text_clip(pen: Pen, at: (f32, f32), width: f32, size: f32, is_end: bool) -> Option<Rect> {
+    let start = if is_end { pen.clip.x.to_f64() } else { at.0.to_f64() }
+    let length = if is_end { (at.0 + width).to_f64() - pen.clip.x.to_f64() } else { width.to_f64() }
+    let bounds = Place { x: start, y: (at.1 - size).to_f64(), w: length, h: (size * LINE_PER_SIZE).to_f64() }
+    let shared = bounds.shared(Place { x: pen.clip.x.to_f64(), y: pen.clip.y.to_f64(), w: pen.clip.w.to_f64(), h: pen.clip.h.to_f64() })?
+    .Some(shared.rect())
+}
+
+/// Where something is, more exactly than what is drawn.
+@derive(Copy)
+pub struct Place {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+fn Place.rect(place: Place) -> Rect { Rect { x: place.x.to_f32(), y: place.y.to_f32(), w: place.w.to_f32(), h: place.h.to_f32() } }
+
+/// The part two places share.
+fn Place.shared(a: Place, b: Place) -> Option<Place> {
+    let x = std.f64.max(a.x, b.x)
+    let y = std.f64.max(a.y, b.y)
+    let right = std.f64.min(a.x + a.w, b.x + b.w)
+    let bottom = std.f64.min(a.y + a.h, b.y + b.h)
+    if right > x && bottom > y { .Some(Place { x, y, w: right - x, h: bottom - y }) } else { .None }
+}
+
+/// A step of an outline that is 1 wide and 1 high, in the room for it.
+pub fn Step.stretched(step: Step, room: bloodsheet.chart.Share) -> Step {
+    match step {
+        .Move { x, y } => .Move { x: room.x + x * room.w, y: room.y + y * room.h }
+        .Line { x, y } => .Line { x: room.x + x * room.w, y: room.y + y * room.h }
+        .Curve { by_x, by_y, x, y } => .Curve { by_x: room.x + by_x * room.w, by_y: room.y + by_y * room.h, x: room.x + x * room.w, y: room.y + y * room.h }
+        .LongCurve { from_x, from_y, to_x, to_y, x, y } => .LongCurve {
+            from_x: room.x + from_x * room.w, from_y: room.y + from_y * room.h
+            to_x: room.x + to_x * room.w, to_y: room.y + to_y * room.h
+            x: room.x + x * room.w, y: room.y + y * room.h
+        }
+        .Close => .Close
+    }
+}

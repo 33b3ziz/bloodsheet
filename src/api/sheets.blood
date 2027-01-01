@@ -1,0 +1,275 @@
+/// Calls about whole sheets: their size, their rows and columns, and where cells are.
+namespace bloodsheet.api
+
+/// How many rows and columns a blank sheet shows.
+const BLANK_ROWS: u32 = 50
+const BLANK_COLS: u32 = 26
+
+/// How far a sheet can be scrolled, and how far it is when it is opened.
+@derive(Copy)
+struct Content {
+    width: f32
+    height: f32
+    scroll_x: f32 = 0.0
+    scroll_y: f32 = 0.0
+}
+
+fn content_of(sheet: bloodsheet.model.Sheet, laid: LaidOut) -> Content {
+    let grid = laid.grid
+    let used = laid.used
+    let rows = std.num.min(if used is .Some(range) { range.end.row + 2 } else { BLANK_ROWS }, bloodsheet.model.MAX_ROWS)
+    let cols = std.num.min(if used is .Some(range) { range.end.col + 2 } else { BLANK_COLS }, bloodsheet.model.MAX_COLS)
+    let own = Content { width: 0.0, height: 0.0 }
+    if sheet.frozen is .Some(pane) {
+        rows = std.num.min(std.num.max(rows, std.num.max(pane.rows + 1, pane.top_left.row + 2)), bloodsheet.model.MAX_ROWS)
+        cols = std.num.min(std.num.max(cols, std.num.max(pane.cols + 1, pane.top_left.col + 2)), bloodsheet.model.MAX_COLS)
+        own.scroll_x = scrolled(grid.cols, pane.top_left.col, pane.cols)
+        own.scroll_y = scrolled(grid.rows, pane.top_left.row, pane.rows)
+    } else if sheet.facts.scrolled_to is .Some(cell) {
+        if grid.cols.last_shown() is .Some(last) && cell.col <= last {
+            own.scroll_x = grid.cols.start(cell.col)
+            cols = std.num.max(cols, std.num.min(grid.cols.at(own.scroll_x), last) + 1)
+        }
+        if grid.rows.last_shown() is .Some(last) && cell.row <= last {
+            own.scroll_y = grid.rows.start(cell.row)
+            rows = std.num.max(rows, std.num.min(grid.rows.at(own.scroll_y), last) + 1)
+        }
+    }
+    own.width = grid.cols.start(cols)
+    own.height = grid.rows.start(rows)
+    own
+}
+
+/// How far to scroll for a row or column to come right after the frozen ones.
+fn scrolled(sizes: bloodsheet.layout.Sizes, index: u32, frozen: u32) -> f32 { std.f32.max(sizes.start(index) - sizes.start(frozen), 0.0) }
+
+fn Document.sheet_info(mut d: Document, sheet: u32) -> str fails { BadRequest } {
+    let _ = d.sheet_at(sheet)?
+    let content = d.content(sheet)
+    let json = JsonWriter {}
+    json.sheet_info(d.session.book, sheet, content)
+    json.text_of()
+}
+
+fn Document.content(mut d: Document, sheet: u32) -> Content { content_of(d.session.book.sheets[sheet.to_u64()], d.laid_out[d.lay_out(sheet)]) }
+
+fn JsonWriter.sheet_info(mut json: JsonWriter, book: bloodsheet.model.Workbook, sheet: u32, content: Content) {
+    let own = book.sheets[sheet.to_u64()]
+    json.open('{')
+    json.key("sheetIds")
+    json.texts([book.sheet_key(i.to_u32()) for i in 0..book.sheets.len()])
+    json.key("sheetNames")
+    json.texts([each.name.clone() for each in book.sheets])
+    json.key("activeSheet"); json.whole(sheet)
+    json.key("contentWidth"); json.small(content.width)
+    json.key("contentHeight"); json.small(content.height)
+    json.key("frozenRows"); json.whole(if own.frozen is .Some(pane) { pane.rows } else { 0 })
+    json.key("frozenCols"); json.whole(if own.frozen is .Some(pane) { pane.cols } else { 0 })
+    json.key("initialScrollX"); json.small(content.scroll_x)
+    json.key("initialScrollY"); json.small(content.scroll_y)
+    json.key("autoFilter"); json.text_or_nothing(if own.auto_filter is .Some(filter) { .Some(filter.range.a1()) } else { .None })
+    json.close('}')
+}
+
+fn Document.cell_rect(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
+    let (sheet, at) = d.cell_args(args)?
+    let grid = d.laid_out[d.lay_out(sheet)].grid
+    let x = grid.cols.start(at.col)
+    let y = grid.rows.start(at.row)
+    let json = JsonWriter {}
+    json.open('{')
+    json.key("x"); json.small(x)
+    json.key("y"); json.small(y)
+    json.key("w"); json.small(grid.cols.start(at.col + 1) - x)
+    json.key("h"); json.small(grid.rows.start(at.row + 1) - y)
+    json.close('}')
+    json.text_of()
+}
+
+/// Reads a cell to look at.
+fn Document.cell_args(d: Document, args: std.json.Value) -> (u32, bloodsheet.model.CellRef) fails { BadRequest } {
+    let sheet = whole_field(args, "sheet")?
+    let at = place_field(args)?
+    check_place(at)?
+    let _ = d.sheet_at(sheet)?
+    (sheet, at)
+}
+
+fn Document.cell_position(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
+    let (sheet, at) = d.cell_args(args)?
+    let grid = d.laid_out[d.lay_out(sheet)].grid
+    let (rows, cols): (u32, u32) = if d.session.book.sheets[sheet.to_u64()].frozen is .Some(pane) { (pane.rows, pane.cols) } else { (0, 0) }
+    let json = JsonWriter {}
+    json.open('{')
+    json.key("x"); json.small(scrolled(grid.cols, at.col, cols))
+    json.key("y"); json.small(scrolled(grid.rows, at.row, rows))
+    json.close('}')
+    json.text_of()
+}
+
+/// Texts longer than this name no rows or columns.
+const LONGEST_SPAN: u64 = 32
+const MOST_LAID_OUT: u64 = 100_000
+
+/// Rows `2:7` or columns `B:D`, or a single one, to before the second number.
+fn span_of(json: std.json.Value, key: str) -> Option<(u32, u32)> fails { BadRequest } {
+    let .Some(text) = text_if(json, key)? else { return .Some((0, 0)) }
+    if text.len() > LONGEST_SPAN { return .None }
+    let is_column = key == "columns"
+    let mark = text.find(":") ?? text.len()
+    let first = index_in(text[0..mark].clone(), is_column)?
+    let last = if mark == text.len() { first } else { index_in(text[mark + 1..].clone(), is_column)? }
+    .Some((std.num.min(first, last), std.num.max(first, last) + 1))
+}
+
+priv fn index_in(text: str, is_column: bool) -> Option<u32> {
+    for i in 0..text.len() { if std.text.is_ascii_digit(text.byte(i)) == is_column { return .None } }
+    let address = if is_column { "${text}1" } else { "A$text" }
+    try {
+        let at = bloodsheet.model.CellRef.parse(address)?
+        .Some(if is_column { at.col } else { at.row })
+    } catch { bloodsheet.model.BadAddress => .None }
+}
+
+fn some_size(size: Option<f64>) -> Option<f64> {
+    let own = size?
+    if own.is_finite() && own > 0.0 { .Some(own) } else { .None }
+}
+
+/// The sizes of rows and columns in the file's own units, hidden ones with the size they had.
+fn Document.sheet_layout(d: Document, sheet: u32, request: std.json.Value) -> str fails { BadRequest } {
+    expect_object(request, ["columns", "rows"])?
+    let refused = "{\"ok\":false,\"columns\":[],\"rows\":[]}"
+    if sheet.to_u64() >= d.session.book.sheets.len() { return refused }
+    let .Some((first_col, end_col)) = span_of(request, "columns")? else { return refused }
+    let .Some((first_row, end_row)) = span_of(request, "rows")? else { return refused }
+    if (end_col - first_col).to_u64() + (end_row - first_row).to_u64() > MOST_LAID_OUT { return refused }
+    let own = d.session.book.sheets[sheet.to_u64()]
+    let usual_width = bloodsheet.layout.usual_width(own, d.session.book.styles)
+    let usual_height = bloodsheet.layout.usual_height(own)
+    let json = JsonWriter {}
+    json.open('{')
+    json.key("ok"); json.flag(true)
+    json.key("columns")
+    json.open('[')
+    for col in first_col..end_col {
+        let is_hidden = own.hides_col(col)
+        let kept: Option<f64> = if is_hidden { some_size(own.hidden_col_widths.get_cloned(col)) } else { .None }
+        json.open('{')
+        json.key("index"); json.whole(col)
+        json.key("width"); json.number(kept ?? some_size(own.col_widths.get_cloned(col)) ?? usual_width)
+        json.key("hidden"); json.flag(is_hidden)
+        json.close('}')
+    }
+    json.close(']')
+    json.key("rows")
+    json.open('[')
+    for row in first_row..end_row {
+        let is_hidden = own.hides_row(row)
+        json.open('{')
+        json.key("index"); json.whole(row)
+        json.key("height"); json.number(some_size(if is_hidden { own.hidden_row_heights.get_cloned(row) } else { own.row_heights.get_cloned(row) }) ?? usual_height)
+        json.key("hidden"); json.flag(is_hidden)
+        json.close('}')
+    }
+    json.close(']')
+    json.close('}')
+    json.text_of()
+}
+
+fn JsonWriter.range(mut json: JsonWriter, range: bloodsheet.model.CellRange) {
+    json.open('{')
+    json.key("start"); json.anchored(range.start)
+    json.key("end"); json.anchored(range.end)
+    json.close('}')
+}
+
+/// A cell with its dollar signs, if it has any.
+fn JsonWriter.anchored(mut json: JsonWriter, at: bloodsheet.model.CellRef) {
+    json.open('{')
+    json.key("row"); json.whole(at.row)
+    json.key("col"); json.whole(at.col)
+    if at.is_row_fixed { json.key("abs_row"); json.flag(true) }
+    if at.is_col_fixed { json.key("abs_col"); json.flag(true) }
+    json.close('}')
+}
+
+fn ranges_json(ranges: Vec<bloodsheet.model.CellRange>) -> str {
+    let json = JsonWriter {}
+    json.open('{')
+    json.key("ranges")
+    json.open('[')
+    for range in ranges { json.range(range) }
+    json.close(']')
+    json.close('}')
+    json.text_of()
+}
+
+fn Document.merged_ranges(d: Document, args: std.json.Value) -> str fails { BadRequest } {
+    let range = typed_range(args)?
+    let own = d.session.book.sheets[d.sheet_at(whole_field(args, "sheet")?)?]
+    ranges_json([merge for merge in own.merges if merge.overlaps(range)])
+}
+
+/// No window shows more cells than this.
+pub const MOST_SHOWN_CELLS: u64 = 250_000
+
+fn read_viewport(json: std.json.Value) -> bloodsheet.layout.Viewport fails { BadRequest } {
+    let viewport = bloodsheet.layout.Viewport { x: small_field(json, "x")?, y: small_field(json, "y")?, width: small_field(json, "width")?, height: small_field(json, "height")? }
+    if !viewport.is_fine() { fail BadRequest { reason: "viewport must have finite positive dimensions" } }
+    viewport
+}
+
+fn small_field(json: std.json.Value, key: str) -> f32 fails { BadRequest } { (number_if(json, key)? ?? fail bad("missing field `$key`")).to_f32() }
+
+fn Document.visible_merged_ranges(mut d: Document, sheet: u32, request: std.json.Value) -> str fails { BadRequest } {
+    let place = d.sheet_at(sheet)?
+    let viewport = read_viewport(request)?
+    let at = d.lay_out(sheet)
+    let own = d.session.book.sheets[place]
+    let window = bloodsheet.layout.screen_window(own, d.laid_out[at].grid, viewport, MOST_SHOWN_CELLS)
+    ranges_json([merge for merge in own.merges if window.rows.shows(merge.start.row, merge.end.row) && window.cols.shows(merge.start.col, merge.end.col)])
+}
+
+fn Document.selection_data(d: Document, args: std.json.Value) -> str fails { BadRequest } {
+    let at = place_field(args)?
+    check_place(at)?
+    let own = d.session.book.sheets[d.sheet_at(whole_field(args, "sheet")?)?]
+    let edge: Option<bloodsheet.model.CellRef> = .None
+    let around: Option<bloodsheet.model.CellRange> = .None
+    let used: Option<bloodsheet.model.CellRange> = .None
+    let direction = text_if(args, "direction")? ?? ""
+    match direction {
+        "" => { around = bloodsheet.layout.data_around(own, at) }
+        "merge" => ()
+        "usedRange" => {
+            used = own.used_range()
+            if used is .Some(range) { edge = .Some(range.end) }
+        }
+        "rowEnd" => { edge = bloodsheet.layout.row_end(own, at) }
+        "up" => { edge = bloodsheet.layout.data_edge(own, at, .Up) }
+        "down" => { edge = bloodsheet.layout.data_edge(own, at, .Down) }
+        "left" => { edge = bloodsheet.layout.data_edge(own, at, .Left) }
+        "right" => { edge = bloodsheet.layout.data_edge(own, at, .Right) }
+        _ => fail bad("an unknown direction $direction")
+    }
+    if edge is .Some(cell) { edge = .Some(bloodsheet.layout.merge_corner(own, cell)) }
+    let json = JsonWriter {}
+    json.open('{')
+    json.key("merge"); json.box(bloodsheet.layout.merge_at(own, edge ?? at))
+    json.key("edge"); if edge is .Some(cell) { json.anchored(cell) } else { json.nothing() }
+    json.key("region"); json.box(around)
+    json.key("usedRange"); json.box(used)
+    json.close('}')
+    json.text_of()
+}
+
+fn JsonWriter.box(mut json: JsonWriter, range: Option<bloodsheet.model.CellRange>) {
+    let .Some(own) = range else { json.nothing(); return }
+    json.open('{')
+    json.key("top"); json.whole(own.start.row)
+    json.key("left"); json.whole(own.start.col)
+    json.key("bottom"); json.whole(own.end.row)
+    json.key("right"); json.whole(own.end.col)
+    json.close('}')
+}

@@ -1,0 +1,167 @@
+/// How people of a country write numbers and dates.
+namespace bloodsheet.format
+
+pub const USUAL_DECIMAL: str = "."
+const USUAL_GROUP: str = ","
+
+pub struct Locale {
+    /// What parts whole numbers from fractions.
+    pub decimal: str = USUAL_DECIMAL
+    /// What parts thousands.
+    pub group: str = USUAL_GROUP
+    pub dates: Option<DateWords> = .None
+}
+
+@derive(Eq)
+pub struct DateWords {
+    pub language: str
+    /// Format codes for dates and times.
+    pub short_date: str
+    pub long_date: str
+    pub time: str
+    /// From January on.
+    pub months: Option<Vec<str>> = .None
+    /// The names of months next to a day, where they differ.
+    pub months_by_day: Option<Vec<str>> = .None
+    pub short_months: Option<Vec<str>> = .None
+    /// From Sunday on.
+    pub weekdays: Option<Vec<str>> = .None
+    pub short_weekdays: Option<Vec<str>> = .None
+}
+
+pub fn Locale.is_usual(l: Locale) -> bool { l.has_usual_marks() && l.dates is .None }
+
+pub fn Locale.has_usual_marks(l: Locale) -> bool { l.decimal == USUAL_DECIMAL && l.group == USUAL_GROUP }
+
+pub fn Locale.is_same(a: Locale, b: Locale) -> bool { a.decimal == b.decimal && a.group == b.group && a.dates == b.dates }
+
+/// Puts the locale's mark in the place of the point.
+pub fn Locale.with_decimal(l: Locale, text: str) -> str {
+    let at = if l.decimal == USUAL_DECIMAL { return text.clone() } else { text.find(USUAL_DECIMAL) ?? return text.clone() }
+    "${text[0..at]}${l.decimal}${text[at + 1..]}"
+}
+
+fn first_section(code: str) -> Section { Format.parse(code).sections[0].clone() }
+
+/// In which order short dates have `d`, `m` and `y`.
+pub fn DateWords.order(d: DateWords) -> str {
+    let order = ""
+    for piece in first_section(d.short_date).pieces { match piece {
+        .Year(_) => order.push("y")
+        .Month(_) => order.push("m")
+        .Day(_) => order.push("d")
+        _ => ()
+    } }
+    order
+}
+
+/// What parts the first two numbers of a short date.
+pub fn DateWords.separator(d: DateWords) -> str {
+    let separator = ""
+    let is_past_first = false
+    for piece in first_section(d.short_date).pieces { match piece {
+        .Year(_) | .Month(_) | .Day(_) => {
+            if is_past_first { break }
+            is_past_first = true
+        }
+        .Literal(text) => { if is_past_first { separator.push(text) } }
+        .Slash => { if is_past_first { separator.push("/") } }
+        .Dot => { if is_past_first { separator.push(".") } }
+        .Comma => { if is_past_first { separator.push(",") } }
+        _ => ()
+    } }
+    separator
+}
+
+/// The code for a section that asks for whatever the computer uses for long dates or for times.
+fn DateWords.system_code(d: DateWords, section: Section) -> Option<str> {
+    match section.locale? {
+        "f800" | "x-sysdate" => .Some(d.long_date.clone())
+        "f400" | "x-systime" => .Some(d.time.clone())
+        _ => .None
+    }
+}
+
+/// The code of a built-in format that every country has its own way for.
+fn DateWords.code_of_builtin(d: DateWords, id: u32) -> Option<str> {
+    match id {
+        SHORT_DATE => .Some(d.short_date.clone())
+        SHORT_DATE_AND_TIME => .Some("${d.short_date} ${if d.time.starts_with("hh") { "hh" } else { "h" }}:mm")
+        _ => .None
+    }
+}
+
+const SHORT_DATE: u32 = 14
+const SHORT_DATE_AND_TIME: u32 = 22
+
+/// Whether a value shows as a date or a time in a format.
+pub fn Locale.shows_date(l: Locale, code: str, value: f64) -> bool {
+    if code.trim().is_empty() { return false }
+    let format = Format.parse(code)
+    let (which, _) = format.choose(value)
+    if format.sections[which].is_date() { return true }
+    if l.dates is .Some(dates) { dates.system_code(format.sections[which]) is .Some(_) } else { false }
+}
+
+/// Whether a section shows the locale's names: not if that is meant for people of another language.
+fn Locale.has_names_for(l: Locale, section: Section) -> bool {
+    let .Some(dates) = l.dates else { return false }
+    let .Some(tag) = section.locale else { return true }
+    let language = language_of(tag)
+    language != "en" && std.text.eq_ignore_ascii_case(language, language_of(dates.language))
+}
+
+/// By the last ten bits of a language number.
+const LANGUAGES: [str; 101] = [
+    "", "ar", "bg", "ca", "zh", "cs", "da", "de", "el", "en", "es", "fi", "fr", "he", "hu", "is"
+    "it", "ja", "ko", "nl", "", "pl", "pt", "rm", "ro", "ru", "", "sk", "sq", "sv", "th", "tr"
+    "ur", "id", "uk", "be", "sl", "et", "lv", "lt", "tg", "fa", "vi", "hy", "az", "eu", "", "mk"
+    "", "", "", "", "", "", "af", "ka", "fo", "hi", "mt", "", "ga", "", "ms", "kk", "ky", "sw", ""
+    "uz", "tt", "bn", "pa", "gu", "or", "ta", "te", "kn", "ml", "as", "mr", "", "mn", "", "cy"
+    "km", "lo", "my", "gl", "kok", "", "", "", "si", "", "", "am", "", "", "ne", "fy", "ps", "fil"
+]
+const LANGUAGE_BITS: u64 = 0x3ff
+const NUMBER_BITS: u64 = 0xffff
+const LONGEST_LANGUAGE: u64 = 3
+
+/// The language a tag stands for, which is either `de-DE` or a number such as `407`.
+fn language_of(tag: str) -> str {
+    let .Some(number) = language_number(tag) else {
+        let language = tag[0..tag.find("-") ?? tag.len()].clone()
+        return if language == "no" { "nb" } else { language }
+    }
+    let id = number & NUMBER_BITS
+    match id & LANGUAGE_BITS {
+        0x14 => if id == 0x0814 || id == 0x7814 { "nn" } else { "nb" }
+        0x1a => match id {
+            0x001a | 0x041a | 0x101a => "hr"
+            0x141a | 0x201a | 0x781a => "bs"
+            _ => "sr"
+        }
+        0x6e => "lb"
+        0x81 => "mi"
+        0x87 => "rw"
+        own => if own < LANGUAGES.len() { LANGUAGES[own].clone() } else { "" }
+    }
+}
+
+/// Short tags of nothing but letters are languages, even if they could be numbers.
+fn language_number(tag: str) -> Option<u64> {
+    let has_only_letters = true
+    for i in 0..tag.len() {
+        if !std.text.is_ascii_hexdigit(tag.byte(i)) { return .None }
+        if !std.text.is_ascii_alpha(tag.byte(i)) { has_only_letters = false }
+    }
+    if has_only_letters && tag.len() <= LONGEST_LANGUAGE { return .None }
+    .Some(std.num.parse_u64_radix(tag, 16) ?? 0)
+}
+
+const FIRST_NEAR_DAY: u64 = 0xf000
+
+/// Language numbers from F000 up ask for the name a month has next to a day.
+fn Locale.month_use(l: Locale, section: Section) -> MonthUse {
+    let .Some(dates) = l.dates else { return .Alone }
+    let .Some(tag) = section.locale else { return .Alone }
+    let number = std.num.parse_u64_radix(tag, 16) ?? return .Alone
+    if dates.months_by_day is .Some(_) && number >= FIRST_NEAR_DAY && number <= NUMBER_BITS { .ByDay } else { .Alone }
+}

@@ -1,7 +1,7 @@
 /// Colors as a workbook names them, and the red, green and blue they come out as.
 namespace bloodsheet.model
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub enum Color {
     /// Red, green and blue in one number, red highest.
     Rgb { value: u32 }

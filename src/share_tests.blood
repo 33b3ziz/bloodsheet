@@ -1,0 +1,86 @@
+/// Documents that several people change at once.
+namespace bloodsheet
+
+fn shared_notes(client: u64) -> bloodsheet.share.Doc {
+    let doc = bloodsheet.share.Doc.start(client)
+    let notes = doc.root_or_new("notes", .Map)
+    let order = doc.root_or_new("order", .List)
+    doc.track([notes, order])
+    doc
+}
+
+fn note(mut doc: bloodsheet.share.Doc, key: str, text: str) {
+    doc.begin()
+    doc.set(doc.root("notes") ?? 0, key, .Text(text.clone()))
+    let _ = doc.commit(.Tracked)
+}
+
+fn line_up(mut doc: bloodsheet.share.Doc, index: u32, name: str) {
+    doc.begin()
+    doc.insert(doc.root("order") ?? 0, index, [.Text(name.clone())])
+    let _ = doc.commit(.Tracked)
+}
+
+/// Gives `to` everything that `from` knows and it doesn't.
+fn send(from: bloodsheet.share.Doc, mut to: bloodsheet.share.Doc) fails { bloodsheet.share.BadUpdate } {
+    let update = bloodsheet.share.Update {}
+    update.read(from.write_since(to.known()).view_of(), .Anyone)?
+    to.begin()
+    let _ = to.apply(update)?
+    let _ = to.commit(.Untracked)
+}
+
+fn noted(doc: bloodsheet.share.Doc, key: str) -> str { if doc.get(doc.root("notes") ?? 0, key) is .Value(.Text(text)) { text } else { "" } }
+
+fn lined_up(doc: bloodsheet.share.Doc) -> str {
+    let names: Vec<str> = []
+    for item in doc.items(doc.root("order") ?? 0) { if item is .Text(name) { names.push(name.clone()) } }
+    std.text.join(names, " ")
+}
+
+test "everyone ends up with the same, whatever arrives first" {
+    let ann = shared_notes(1)
+    let ben = shared_notes(2)
+    line_up(mut ann, 0, "first")
+    send(ann, mut ben)?
+    note(mut ann, "color", "red")
+    note(mut ben, "color", "blue")
+    line_up(mut ann, 1, "ann's")
+    line_up(mut ben, 1, "ben's")
+    let old_ann = ann.clone()
+    send(ben, mut ann)?
+    send(old_ann, mut ben)?
+    assert noted(ann, "color") == noted(ben, "color")
+    assert lined_up(ann) == lined_up(ben)
+    assert lined_up(ann).starts_with("first ")
+    assert ann.write() == ben.write()
+}
+
+test "undo takes back one's own changes and leaves those of others" {
+    let ann = shared_notes(1)
+    let ben = shared_notes(2)
+    note(mut ann, "color", "red")
+    note(mut ann, "size", "small")
+    send(ann, mut ben)?
+    note(mut ben, "shape", "round")
+    send(ben, mut ann)?
+    assert ann.step(.Back) is .Some(_)
+    assert noted(ann, "size") == "" && noted(ann, "color") == "red" && noted(ann, "shape") == "round"
+    assert ann.step(.Forward) is .Some(_)
+    assert noted(ann, "size") == "small"
+    assert ann.step(.Forward) is .None
+}
+
+test "damaged updates are refused" {
+    let ann = shared_notes(1)
+    note(mut ann, "color", "red")
+    let update = ann.write()
+    for length in 0..update.len() {
+        let reading = bloodsheet.share.Update {}
+        let is_refused = try {
+            reading.read(update.view_range(0, length), .Anyone)?
+            false
+        } catch { bloodsheet.share.BadUpdate { .. } => true }
+        assert is_refused
+    }
+}

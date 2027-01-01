@@ -1,0 +1,68 @@
+/// Copies of an open workbook.
+namespace bloodsheet
+
+const PLACE: u64 = 7
+
+/// A chart workbook with a change, one that was taken back, and a suggestion.
+fn busy_document() -> bloodsheet.api.Document fails { zip.Error, bloodsheet.api.BadRequest, bloodsheet.read.BadWorkbook, std.json.Bad } {
+    let document = chart_document()?
+    let _ = proposal_answer(mut document, "editCellJson", "{'sheet':0,'row':1,'col':1,'input':'41'}")?
+    let _ = proposal_answer(mut document, "applyOpsJson", "{'ops':[{'type':'insertRows','sheet':0,'at':2,'count':1}]}")?
+    let _ = proposal_answer(mut document, "editCellJson", "{'sheet':0,'row':5,'col':5,'input':'=B2+1'}")?
+    let _ = answer(mut document, "[\"undoJson\"]")?
+    let _ = proposal_answer(mut document, "proposeJson", SUGGEST_SEVEN)?
+    document
+}
+
+fn everything_about(mut document: bloodsheet.api.Document) -> Vec<str> fails { bloodsheet.api.BadRequest, std.json.Bad } {
+    [
+        document.version()
+        answer(mut document, "[\"historyStateJson\"]")?
+        answer(mut document, "[\"listProposalsJson\"]")?
+        answer(mut document, "[\"sheetInfoJson\"]")?
+        proposal_answer(mut document, "displayListJson", "{'x':0,'y':0,'width':900,'height':600}")?
+        answer(mut document, "[\"saveBytes\"]")?
+    ]
+}
+
+fn refusal_of(bytes: [u8], place: u64) -> str {
+    try {
+        let _ = bloodsheet.api.Document.restore(bytes, place)?
+        ""
+    } catch { bloodsheet.api.BadRequest { reason } => reason }
+}
+
+test "a copy goes on where the workbook was, with what can be taken back" {
+    let document = busy_document()?
+    let restored = bloodsheet.api.Document.restore(document.checkpoint(PLACE, .Kept).view_of(), PLACE)?
+    assert everything_about(mut restored)? == everything_about(mut document)?
+    for call in ["redoJson", "undoJson", "undoJson", "undoJson"] {
+        assert answer(mut restored, "[\"$call\"]")? == answer(mut document, "[\"$call\"]")?
+        assert everything_about(mut restored)? == everything_about(mut document)?
+    }
+}
+
+test "a copy without its history has nothing to take back" {
+    let document = busy_document()?
+    let restored = bloodsheet.api.Document.restore(document.checkpoint(PLACE, .Dropped).view_of(), PLACE)?
+    assert answer(mut restored, "[\"historyStateJson\"]")?.contains("\"canUndo\":false")
+    assert answer(mut restored, "[\"saveBytes\"]")? == answer(mut document, "[\"saveBytes\"]")?
+}
+
+test "damaged copies, foreign ones and those of another moment are refused" {
+    let bytes = chart_document()?.checkpoint(PLACE, .Kept)
+    assert refusal_of(bytes.view_of(), PLACE + 1) == "Recovery checkpoint sequence mismatch"
+    assert refusal_of(bytes[0..20], PLACE) == "Unsupported workbook recovery codec"
+    bytes[bytes.len() - 1] = bytes[bytes.len() - 1] ^ 1
+    assert refusal_of(bytes.view_of(), PLACE) == "Corrupt workbook recovery checkpoint"
+    bytes[8] = 0
+    assert refusal_of(bytes.view_of(), PLACE) == "Unsupported workbook recovery codec"
+}
+
+test "another copy of the same file can take over what a workbook came to" {
+    let document = chart_document()?
+    let hydration = answer(mut document, "[\"peerHydrationJson\"]")?
+    let peer = bloodsheet.api.Document.open_as_peer(document.session.source.clone(), hydration)?
+    assert everything_about(mut peer)? == everything_about(mut document)?
+    assert answer(mut peer, "[\"peerHydrationJson\"]")? == hydration
+}

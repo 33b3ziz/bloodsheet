@@ -1,0 +1,100 @@
+/// Writes the list of sheets and the names a workbook defines.
+namespace bloodsheet.write
+
+const WORKBOOK_ORDER: [str; 18] = [
+    "fileVersion", "fileSharing", "workbookPr", "workbookProtection", "bookViews", "sheets", "functionGroups"
+    "externalReferences", "definedNames", "calcPr", "oleSize", "customWorkbookViews", "pivotCaches", "smartTagPr"
+    "smartTagTypes", "webPublishing", "fileRecoveryPr", "extLst"
+]
+
+fn same_name(a: bloodsheet.model.DefinedName, b: bloodsheet.model.DefinedName) -> bool {
+    a.name == b.name && a.formula == b.formula && a.sheet == b.sheet && a.is_hidden == b.is_hidden
+}
+
+fn have_same_names(a: Vec<bloodsheet.model.DefinedName>, b: Vec<bloodsheet.model.DefinedName>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !same_name(a[i], b[i]) { return false } }
+    true
+}
+
+/// The names, each with whatever else the file says about it.
+fn names_replacement(outline: Outline, before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook) -> Option<Replacement> fails { bloodsheet.read.BadWorkbook } {
+    if have_same_names(before.names, after.names) { return .None }
+    if after.names.len() == 0 { return .Some(gone("definedNames")) }
+    let sources: Vec<Vec<u8>> = []
+    if outline.child("definedNames") is .Some(at) {
+        let list = Outline.of(outline.source(at).to_vec())?
+        for i in 0..list.children.len() { sources.push(list.source(i).to_vec()) }
+    }
+    let shadowed = bloodsheet.formula.ShadowedFunctions.of(after.names)
+    let m = Markup { prefix: outline.prefix.clone() }
+    m.open("definedNames")
+    m.inside()
+    for own in after.names {
+        let known: Option<u64> = .None
+        for i in 0..before.names.len() { if i < sources.len() && same_name(before.names[i], own) { known = .Some(i) } }
+        if known is .Some(at) { m.raw(sources[at].view_of()); continue }
+        m.open("definedName")
+        m.attribute("name", with_x_escapes(own.name))
+        m.whole_if("localSheetId", own.sheet)
+        m.flag_if("hidden", own.is_hidden)
+        m.inside()
+        m.text(bloodsheet.formula.stored_formula(own.formula, shadowed, own.sheet))
+        m.close("definedName")
+    }
+    m.close("definedNames")
+    .Some(Replacement { name: "definedNames", content: m.finish() })
+}
+
+/// The first sheet is number 1 in a file, and no number is ever used twice.
+fn largest_sheet_id(list: Outline) -> u32 fails { bloodsheet.read.BadWorkbook } {
+    let largest: u32 = 0
+    let r = bloodsheet.read.Reader.over(list.part.view_of())
+    loop {
+        let event = r.next()?
+        if event == .Done { return largest }
+        if event == .Open { largest = std.num.max(largest, r.whole("sheetId") ?? 0) }
+    }
+}
+
+/// The list of sheets. `ids` has the relation of every sheet that isn't in the file yet.
+fn sheets_replacement(outline: Outline, before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook, ids: Vec<Option<str>>) -> Option<Replacement> fails { bloodsheet.read.BadWorkbook } {
+    if has_same_sheets(before, after) { return .None }
+    let .Some(at) = outline.child("sheets") else { return .None }
+    let list = Outline.of(outline.source(at).to_vec())?
+    let next = largest_sheet_id(list)? + 1
+    let m = Markup { prefix: outline.prefix.clone() }
+    m.open("sheets")
+    m.inside()
+    for i in 0..after.sheets.len() {
+        let name = with_x_escapes(after.sheets[i].name)
+        if after.sheets[i].origin is .Some(origin) {
+            m.raw(patched_element(list.source(origin.to_u64()), [Patch { name: "name", value: .Some(name) }]).view_of())
+            continue
+        }
+        m.open("sheet")
+        m.attribute("name", name)
+        m.attribute("sheetId", "$next")
+        m.attribute("xmlns:r", RELATION_NAMES)
+        m.attribute_if("r:id", if ids[i] is .Some(id) { .Some(id.clone()) } else { .None })
+        m.end()
+        next += 1
+    }
+    m.close("sheets")
+    .Some(Replacement { name: "sheets", content: m.finish() })
+}
+
+fn has_same_sheets(before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook) -> bool {
+    if !has_same_order(before, after) { return false }
+    for i in 0..after.sheets.len() { if after.sheets[i].name != before.sheets[i].name { return false } }
+    true
+}
+
+fn workbook_part(move part: Vec<u8>, before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook, ids: Vec<Option<str>>, plan: Option<ViewPlan>) -> Option<Vec<u8>> fails { bloodsheet.read.BadWorkbook } {
+    let outline = Outline.of(part)?
+    let changes: Vec<Replacement> = []
+    if sheets_replacement(outline, before, after, ids)? is .Some(own) { changes.push(own) }
+    if names_replacement(outline, before, after)? is .Some(own) { changes.push(own) }
+    if plan is .Some(own) { changes.push(Replacement { name: "bookViews", content: own.book_views.clone() }) }
+    if changes.len() == 0 { .None } else { .Some(outline.with(changes, WORKBOOK_ORDER)) }
+}

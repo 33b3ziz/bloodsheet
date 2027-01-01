@@ -1,0 +1,315 @@
+/// Lines and curves through points: LINEST, LOGEST, TREND and GROWTH, and FREQUENCY.
+namespace bloodsheet.calc
+
+/// The numbers a line goes through, with one column of `xs` for each variable.
+struct Points {
+    ys: Vec<f64>
+    xs: Vec<Vec<f64>>
+    /// Whether the points go down a column.
+    is_down: bool
+    rows: u64
+    cols: u64
+}
+
+/// What fits the points best, and how well.
+struct Fit {
+    slopes: Vec<f64>
+    intercept: f64
+    slope_errors: Vec<f64>
+    intercept_error: f64
+    freedom: f64
+    /// The squares of what there was to explain, and of what the line misses.
+    whole: f64
+    unexplained: f64
+}
+
+fn Calc.known_ys(mut c: Calc, block: Block, is_curve: bool) -> Vec<f64> fails { Wrong } {
+    let ys: Vec<f64> = std.Vec.with_capacity(block.cells.len())
+    for value in block.cells {
+        let y = c.ungrouped_number(value)?
+        if is_curve { must_hold(y > 0.0)? }
+        ys.push(if is_curve { bloodsheet.maths.ln(y) } else { y })
+    }
+    ys
+}
+
+/// The columns of a block, or its rows unless the points go down.
+fn Calc.variables(mut c: Calc, block: Block, is_down: bool) -> Vec<Vec<f64>> fails { Wrong } {
+    let (count, length) = if is_down { (block.cols, block.rows) } else { (block.rows, block.cols) }
+    let columns: Vec<Vec<f64>> = []
+    for v in 0..count {
+        let column: Vec<f64> = std.Vec.with_capacity(length)
+        for at in 0..length { column.push(c.ungrouped_number(if is_down { block.at(at, v) } else { block.at(v, at) })?) }
+        columns.push(column)
+    }
+    columns
+}
+
+/// Argument `i` as a block, unless it is left out or empty.
+fn Calc.optional_block(mut c: Calc, args: Args, i: u32) -> Option<Block> fails { Wrong } {
+    if !c.has(args, i) { return .None }
+    let answer = c.answer(c.arg(args, i))
+    if answer is .One { value } && right(value)? is .Empty { return .None }
+    .Some(block_of(answer)?)
+}
+
+fn Calc.points(mut c: Calc, args: Args, is_curve: bool) -> Points fails { Wrong } {
+    check_count(args, 1, 4)?
+    let block = c.block(args, 0)?
+    let ys = c.known_ys(block, is_curve)?
+    let is_down = block.cols == 1 && block.rows > 1
+    let xs: Vec<Vec<f64>> = if c.optional_block(args, 1)? is .Some(known) {
+        if (if is_down { known.rows } else { known.cols }) != ys.len() { fail Wrong { kind: .Ref } }
+        c.variables(known, is_down)?
+    } else { [counted_up(ys.len())] }
+    Points { ys, xs, is_down, rows: block.rows, cols: block.cols }
+}
+
+/// 1, 2, 3 and so on.
+fn counted_up(count: u64) -> Vec<f64> {
+    let numbers: Vec<f64> = std.Vec.with_capacity(count)
+    for i in 0..count { numbers.push((i + 1).to_f64()) }
+    numbers
+}
+
+const TOO_SHORT: f64 = 1e-300
+const TOO_FLAT: f64 = 1e-12
+
+/// Least squares, step by step: a matrix turned into a triangle by reflections, along with the
+/// right side.
+struct Reduction {
+    matrix: Matrix
+    side: Vec<f64>
+}
+
+/// The sum of products of `a` and column `col` of the matrix, from row `first` on.
+fn Matrix.along(m: Matrix, col: u64, a: Vec<f64>, first: u64) -> f64 {
+    let sum: f64 = -0.0
+    for row in first..m.rows { sum += a[row] * m.at(row, col) }
+    sum
+}
+
+/// Reflects column `k` so that only its top part from the diagonal up is left.
+fn Reduction.reflect(mut r: Reduction, k: u64) fails { Wrong } {
+    let rows = r.matrix.rows
+    let mirror: Vec<f64> = std.Vec.filled(rows, 0.0)
+    for row in k..rows { mirror[row] = r.matrix.at(row, k) }
+    let norm = r.matrix.along(k, mirror, k).sqrt()
+    must_hold(!(norm < TOO_SHORT))?
+    let alpha = if mirror[k] > 0.0 { -norm } else { norm }
+    mirror[k] -= alpha
+    let size: f64 = -0.0
+    for row in k..rows { size += mirror[row] * mirror[row] }
+    if size < TOO_SHORT {
+        r.matrix.cells[k * r.matrix.cols + k] = alpha
+        return
+    }
+    for col in k..r.matrix.cols {
+        let factor = 2.0 * r.matrix.along(col, mirror, k) / size
+        for row in k..rows { r.matrix.cells[row * r.matrix.cols + col] -= factor * mirror[row] }
+    }
+    let dot: f64 = -0.0
+    for row in k..rows { dot += mirror[row] * r.side[row] }
+    let factor = 2.0 * dot / size
+    for row in k..rows { r.side[row] -= factor * mirror[row] }
+}
+
+/// Solves the triangle from the bottom up.
+fn Reduction.solution(r: Reduction) -> Vec<f64> fails { Wrong } {
+    let terms = r.matrix.cols
+    let found: Vec<f64> = std.Vec.filled(terms, 0.0)
+    for back in 0..terms {
+        let i = terms - 1 - back
+        must_hold(!(r.matrix.at(i, i).abs() < TOO_FLAT))?
+        let sum: f64 = -0.0
+        for j in (i + 1)..terms { sum += r.matrix.at(i, j) * found[j] }
+        found[i] = (r.side[i] - sum) / r.matrix.at(i, i)
+    }
+    found
+}
+
+/// How much each term varies for each unit of variance of the points.
+fn Reduction.variances(r: Reduction) -> Vec<f64> {
+    let terms = r.matrix.cols
+    let inverse = identity_matrix(terms)
+    let variances: Vec<f64> = std.Vec.filled(terms, 0.0)
+    for back in 0..terms {
+        let i = terms - 1 - back
+        inverse.cells[i * terms + i] = 1.0 / r.matrix.at(i, i)
+        for j in (i + 1)..terms {
+            let sum: f64 = -0.0
+            for k in (i + 1)..=j { sum += r.matrix.at(i, k) * inverse.at(k, j) }
+            inverse.cells[i * terms + j] = -sum / r.matrix.at(i, i)
+        }
+        let squares: f64 = -0.0
+        for k in i..terms { squares += inverse.at(i, k) * inverse.at(i, k) }
+        variances[i] = squares
+    }
+    variances
+}
+
+/// One row for each point, with 1 in the last column if the line may start anywhere.
+fn Points.matrix(points: Points, has_intercept: bool) -> Matrix {
+    let vars = points.xs.len()
+    let cols = if has_intercept { vars + 1 } else { vars }
+    let m = Matrix { rows: points.ys.len(), cols, cells: std.Vec.filled(points.ys.len() * cols, 1.0) }
+    for row in 0..m.rows { for v in 0..vars { m.cells[row * cols + v] = points.xs[v][row] } }
+    m
+}
+
+fn Points.fit(points: Points, has_intercept: bool) -> Fit fails { Wrong } {
+    let matrix = points.matrix(has_intercept)
+    let vars = points.xs.len()
+    must_hold(vars > 0 && matrix.rows > matrix.cols)?
+    let r = Reduction { matrix, side: points.ys.clone() }
+    for k in 0..r.matrix.cols { r.reflect(k)? }
+    let found = r.solution()?
+    let (unexplained, whole) = points.misses(found, has_intercept)
+    let freedom = (points.ys.len() - found.len()).to_f64()
+    let errors: Vec<f64> = []
+    for variance in r.variances() { errors.push((unexplained / freedom * variance).sqrt()) }
+    let fit = Fit {
+        slopes: found
+        intercept: if has_intercept { found[vars] } else { 0.0 }
+        slope_errors: errors
+        intercept_error: if has_intercept { errors[vars] } else { 0.0 }
+        freedom
+        whole
+        unexplained
+    }
+    fit.slopes.truncate(vars)
+    fit.slope_errors.truncate(vars)
+    fit
+}
+
+/// The squares of what the line misses, and of what there was to explain.
+fn Points.misses(points: Points, found: Vec<f64>, has_intercept: bool) -> (f64, f64) {
+    let center = if has_intercept { mean_of(points.ys) } else { 0.0 }
+    let missed: f64 = 0.0
+    let whole: f64 = 0.0
+    for at in 0..points.ys.len() {
+        let line: f64 = -0.0
+        for v in 0..points.xs.len() { line += found[v] * points.xs[v][at] }
+        if has_intercept { line += found[points.xs.len()] }
+        let off = points.ys[at] - line
+        missed += off * off
+        let distance = points.ys[at] - center
+        whole += distance * distance
+    }
+    (missed, whole)
+}
+
+fn Calc.best_fit(mut c: Calc, points: Points, has_intercept: bool) -> Fit fails { Wrong } {
+    let terms = if has_intercept { points.xs.len() + 1 } else { points.xs.len() }
+    c.must_step(points.ys.len() * terms * terms)?
+    points.fit(has_intercept)?
+}
+
+const FIT_ROWS: u64 = 5
+
+/// The slopes from the last variable to the first, and then `last`.
+fn backwards(numbers: Vec<f64>, last: f64) -> Vec<f64> {
+    let row = numbers.clone()
+    row.reverse()
+    row.push(last)
+    row
+}
+
+/// LINEST and LOGEST.
+fn Calc.fit_answer(mut c: Calc, args: Args, is_curve: bool) -> Answer fails { Wrong } {
+    let points = c.points(args, is_curve)?
+    let has_intercept = !c.has(args, 2) || c.truth(args, 2)?
+    let has_details = c.has(args, 3) && c.truth(args, 3)?
+    let cols = points.xs.len() + 1
+    let rows: u64 = if has_details { FIT_ROWS } else { 1 }
+    c.must_spend(checked_size(rows, cols)?)?
+    let fit = c.best_fit(points, has_intercept)?
+    let cells: Vec<bloodsheet.model.Value> = []
+    for x in backwards(fit.slopes, fit.intercept) { cells.push(num(if is_curve { bloodsheet.maths.exp(x) } else { x })) }
+    if has_details { fit.add_details(mut cells, cols, has_intercept) }
+    block_answer(rows, cols, cells)
+}
+
+/// The four rows below the slopes.
+fn Fit.add_details(fit: Fit, mut cells: Vec<bloodsheet.model.Value>, cols: u64, has_intercept: bool) {
+    for x in backwards(fit.slope_errors, fit.intercept_error) { cells.push(num(x)) }
+    if !has_intercept { cells[cells.len() - 1] = wrong(.NotAvailable) }
+    let explained = fit.whole - fit.unexplained
+    let variance = fit.unexplained / fit.freedom
+    let share = if fit.whole == 0.0 { 1.0 } else { 1.0 - fit.unexplained / fit.whole }
+    let ratio = if fit.unexplained == 0.0 { std.f64.INFINITY } else { explained / (cols - 1).to_f64() / variance }
+    let pairs: [(f64, f64); 3] = [
+        (share, variance.sqrt())
+        (ratio, fit.freedom)
+        (explained, fit.unexplained)
+    ]
+    for (left, second) in pairs {
+        cells.push(num(left))
+        cells.push(num(second))
+        for _ in 2..cols { cells.push(wrong(.NotAvailable)) }
+    }
+}
+
+/// Where the line is for the values `xs` of its variables.
+fn Fit.at(fit: Fit, xs: Vec<f64>, is_curve: bool) -> f64 {
+    let sum: f64 = -0.0
+    for v in 0..xs.len() { sum += xs[v] * fit.slopes[v] }
+    let line = fit.intercept + sum
+    if is_curve { bloodsheet.maths.exp(line) } else { line }
+}
+
+/// Where the line is for each row of variables in `columns`.
+fn Fit.along(fit: Fit, columns: Vec<Vec<f64>>, is_curve: bool) -> Vec<f64> {
+    let numbers: Vec<f64> = []
+    for at in 0..columns[0].len() {
+        let xs: Vec<f64> = []
+        for column in columns { xs.push(column[at]) }
+        numbers.push(fit.at(xs, is_curve))
+    }
+    numbers
+}
+
+/// TREND and GROWTH.
+fn Calc.projection(mut c: Calc, args: Args, is_curve: bool) -> Answer fails { Wrong } {
+    let points = c.points(args, is_curve)?
+    let has_intercept = c.optional_truth(args, 3, true)?
+    let fit = c.best_fit(points, has_intercept)?
+    let asked = c.optional_block(args, 2)? ?? {
+        c.must_spend(checked_size(points.rows, points.cols)?)?
+        return number_answer(points.rows, points.cols, fit.along(points.xs, is_curve))
+    }
+    if points.xs.len() == 1 {
+        c.must_spend(checked_size(asked.rows, asked.cols)?)?
+        let numbers: Vec<f64> = []
+        for value in asked.cells { numbers.push(fit.at([c.ungrouped_number(value)?], is_curve)) }
+        return number_answer(asked.rows, asked.cols, numbers)
+    }
+    let (vars, count) = if points.is_down { (asked.cols, asked.rows) } else { (asked.rows, asked.cols) }
+    if vars != points.xs.len() { fail Wrong { kind: .Ref } }
+    c.must_spend(count)?
+    let numbers = fit.along(c.variables(asked, points.is_down)?, is_curve)
+    if points.is_down { number_answer(count, 1, numbers) } else { number_answer(1, count, numbers) }
+}
+
+fn block_numbers(block: Block) -> Vec<f64> fails { Wrong } {
+    let numbers: Vec<f64> = []
+    for value in block.cells { add_found(mut numbers, value)? }
+    numbers
+}
+
+/// How many numbers fall between each two of the given limits.
+fn Calc.frequency(mut c: Calc, args: Args) -> Answer fails { Wrong } {
+    check_count(args, 2, 2)?
+    let data = block_numbers(c.block(args, 0)?)?
+    let limits = block_numbers(c.block(args, 1)?)?
+    c.must_spend(limits.len() + 1)?
+    let order = upto(limits.len())
+    std.slice.sort_by(mut order, { a, b => compare_numbers(limits[a], limits[b]) })
+    let ranked: Vec<f64> = []
+    for at in order { ranked.push(limits[at]) }
+    let counts: Vec<f64> = std.Vec.filled(limits.len() + 1, 0.0)
+    for x in data { counts[count_below(ranked, x)] += 1.0 }
+    let numbers = counts.clone()
+    for i in 0..order.len() { numbers[order[i]] = counts[i] }
+    number_answer(numbers.len(), 1, numbers)
+}

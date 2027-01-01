@@ -1,0 +1,15 @@
+/// The font preflight as a small WebAssembly module of its own, for pages that want to fetch fonts
+/// before the engine is there.
+Package {
+    name: "bloodsheet_preflight"
+    version: "0.1.0"
+    src: "src"
+    entry: "bloodsheet_preflight"
+    ffi: .Some { value: Ffi {
+        symbols: ["bloodsheet_*"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    } }
+    deps: [
+        Dep { name: "bloodsheet", source: .Path { path: ".." } }
+    ]
+}

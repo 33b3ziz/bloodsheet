@@ -1,0 +1,221 @@
+/// Finds texts in what cells hold, and works out what they become with something else in place
+/// of them.
+namespace bloodsheet.api
+
+/// What a replacement came to.
+struct ReplaceStats {
+    matched: u32 = 0
+    replaced: u32 = 0
+    formulas: u32 = 0
+    locked: u32 = 0
+    /// Cells whose value isn't a text that could be changed, such as dates.
+    values: u32 = 0
+    value_cells: Vec<str> = []
+    refused: u32 = 0
+    refused_cells: Vec<(str, str)> = []
+}
+
+fn ReplaceStats.refuse(mut stats: ReplaceStats, at: bloodsheet.model.CellRef, move reason: str) {
+    stats.refused += 1
+    if stats.refused_cells.len() < MOST_CELLS_TOLD { stats.refused_cells.push((at.a1(), reason)) }
+}
+
+fn JsonWriter.replace_stats(mut json: JsonWriter, stats: ReplaceStats) {
+    json.open('{')
+    json.key("matched"); json.whole(stats.matched)
+    json.key("replaced"); json.whole(stats.replaced)
+    json.key("skippedFormulas"); json.whole(stats.formulas)
+    json.key("skippedLocked"); json.whole(stats.locked)
+    json.key("skippedValues"); json.whole(stats.values)
+    json.key("skippedCells"); json.texts(stats.value_cells)
+    json.key("refused"); json.whole(stats.refused)
+    json.key("refusedCells")
+    json.open('[')
+    for (cell, reason) in stats.refused_cells {
+        json.open('{')
+        json.key("cell"); json.text(cell)
+        json.key("reason"); json.text(reason)
+        json.close('}')
+    }
+    json.close(']')
+    json.close('}')
+}
+
+/// A text in small letters, which may be longer or shorter than it was.
+struct Folded {
+    text: str = ""
+    /// Where each letter starts in the folded text, and where it was.
+    starts: Vec<(u64, u64)> = []
+}
+
+fn folded(text: str) -> Folded {
+    let own = Folded {}
+    let at: u64 = 0
+    for letter in std.text.chars(text) {
+        let end = at + 1
+        while end < text.len() && !text.is_char_boundary(end) { end += 1 }
+        own.starts.push((own.text.len(), at))
+        own.text.push(text[at..end].lower())
+        at = end
+    }
+    own.starts.push((own.text.len(), text.len()))
+    own
+}
+
+/// Where the letter was that starts at `place` now, if one does.
+fn Folded.origin(own: Folded, place: u64) -> Option<u64> {
+    let low: u64 = 0
+    let high = own.starts.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if own.starts[middle].0 < place { low = middle + 1 } else { high = middle }
+    }
+    if low < own.starts.len() && own.starts[low].0 == place { .Some(own.starts[low].1) } else { .None }
+}
+
+/// Where `query` is in `text`.
+fn Replacement.matches(own: Replacement, text: str) -> Vec<(u64, u64)> {
+    let found: Vec<(u64, u64)> = []
+    if own.query == "" { return found }
+    let from: u64 = 0
+    if own.is_exact {
+        loop {
+            let at = std.text.find_from(text, own.query, from) ?? break
+            from = at + own.query.len()
+            found.push((at, from))
+        }
+        return found
+    }
+    let hay = folded(text)
+    let needle = folded(own.query).text
+    loop {
+        let start = std.text.find_from(hay.text, needle, from) ?? break
+        let end = start + needle.len()
+        if hay.origin(start) is .Some(first) && hay.origin(end) is .Some(last) {
+            found.push((first, last))
+            from = end
+        } else {
+            from = start + 1
+            while from < hay.text.len() && !hay.text.is_char_boundary(from) { from += 1 }
+        }
+    }
+    found
+}
+
+fn Replacement.is_in(own: Replacement, text: str) -> bool {
+    if !own.is_whole { return own.matches(text).len() > 0 }
+    if own.is_exact { text == own.query } else { folded(text).text == folded(own.query).text }
+}
+
+/// What `text` becomes, if the query is in it.
+fn Replacement.applied(own: Replacement, text: str) -> Option<str> {
+    if own.is_whole { return if own.is_in(text) { .Some(own.text.clone()) } else { .None } }
+    let found = own.matches(text)
+    if found.len() == 0 { return .None }
+    let new = ""
+    let last: u64 = 0
+    for (start, end) in found {
+        new.push(text[last..start])
+        new.push(own.text)
+        last = end
+    }
+    new.push(text[last..])
+    .Some(new)
+}
+
+/// What a cell's text is in the formula bar: the apostrophe that keeps it a text, and the rest.
+fn split_input(book: bloodsheet.model.Workbook, shadowed: bloodsheet.formula.ShadowedFunctions, sheet: u32, at: bloodsheet.model.CellRef, cell: bloodsheet.model.Cell) -> (str, str) {
+    let shown = bloodsheet.edit.shown_input(book, shadowed, sheet, at).text
+    if cell.formula is .None && cell.value is .Text { .. } && shown.starts_with("'") { ("'", shown[1..].clone()) } else { ("", shown) }
+}
+
+/// Whether a cell is shown in a way that depends on the language, so that replacing a part of
+/// that makes no sense.
+fn is_shown_locally(book: bloodsheet.model.Workbook, cell: bloodsheet.model.Cell) -> bool {
+    if cell.formula is .Some(_) { return false }
+    match cell.value {
+        .Bool { .. } | .Error { .. } => true
+        .Number { value } => {
+            let format = bloodsheet.format.Format.parse(bloodsheet.format.code_of(book.styles, book.styles.format_id(cell.style)))
+            let (section, _) = format.choose(value)
+            section < format.sections.len() && format.sections[section].is_date()
+        }
+        _ => false
+    }
+}
+
+/// Whether letters of a cell's text look different from each other, or may do so.
+fn holds_rich_text(book: bloodsheet.model.Workbook, cell: bloodsheet.model.Cell) -> bool {
+    if cell.formula is .Some(_) { return false }
+    if cell.value is .Text { id } { book.rich_texts.contains(id) || book.odd_texts.contains(id) } else { false }
+}
+
+/// Works out what the cells of a step become.
+fn Document.plan_replace(mut d: Document, mut planner: Planner, own: Replacement, found: Found, target: Target) -> (Vec<(bloodsheet.model.CellRef, bloodsheet.edit.NewCell)>, ReplaceStats) fails { Refusal } {
+    let written: Vec<(bloodsheet.model.CellRef, bloodsheet.edit.NewCell)> = []
+    let stats = ReplaceStats {}
+    let place = found.sheet.to_u64()
+    if own.is_everywhere && (d.session.book.sheets[place].facts.kind != .Worksheet || d.session.book.sheets[place].facts.is_hidden()) { return (written, stats) }
+    for (at, cell) in cells_within(d.session.book.sheets[place], found.range) {
+        planner.visits += 1
+        if planner.visits > MOST_BATCH_CELLS { fail refused_step(target, "limit-exceeded", "a replace scans at most $MOST_BATCH_CELLS stored cells") }
+        if cell.formula is .Some(_) && !own.looks_in_formulas {
+            if own.is_in(d.display.text(d.session.book, cell)) { stats.matched += 1; stats.formulas += 1 }
+            continue
+        }
+        let (mark, entered) = split_input(d.session.book, planner.shadowed, found.sheet, at, cell)
+        if is_shown_locally(d.session.book, cell) {
+            if own.is_in(d.display.text(d.session.book, cell)) || own.is_in(entered) {
+                stats.matched += 1
+                stats.values += 1
+                if stats.value_cells.len() < MOST_CELLS_TOLD { stats.value_cells.push(at.a1()) }
+            }
+            continue
+        }
+        let new = own.applied(entered) ?? continue
+        stats.matched += 1
+        if new == entered { continue }
+        if (planner.protection == .Respected && d.session.is_closed(found.sheet, at)) || write_lock(d.session.book.sheets[place], bloodsheet.model.CellRange { start: at, end: at }) is .Some(_) {
+            stats.locked += 1
+            continue
+        }
+        let where_it_is = "${d.session.book.sheets[place].name}!${at.a1()}"
+        if holds_rich_text(d.session.book, cell) { stats.refuse(at, "$where_it_is holds rich text that a replace would flatten"); continue }
+        let input = "$mark$new"
+        planner.note_text(utf16_length(input), target)?
+        let is_header = d.session.is_header(found.sheet, at)
+        if !is_header && d.session.is_broken_formula(found.sheet, at, input) { stats.refuse(at, "$where_it_is: the new formula $input does not parse"); continue }
+        let typed = try { d.session.typed_cell(found.sheet, bloodsheet.edit.Entry { at, text: input }, bloodsheet.format.Locale {})? } catch { bloodsheet.edit.BadEdit { reason } => {
+            if is_header { fail refused_step(target, "invalid-step", reason) }
+            stats.refuse(at, "$where_it_is: $reason")
+            continue
+        } }
+        if d.session.is_new(found.sheet, at, typed) { written.push((at, typed)) }
+    }
+    stats.replaced = written.len().to_u32()
+    (written, stats)
+}
+
+/// The cells of a sheet that hold something or have a style, within a range.
+fn cells_within(sheet: bloodsheet.model.Sheet, range: bloodsheet.model.CellRange) -> Vec<(bloodsheet.model.CellRef, bloodsheet.model.Cell)> {
+    let cells: Vec<(bloodsheet.model.CellRef, bloodsheet.model.Cell)> = []
+    for i in sheet.first_row_from(range.start.row)..sheet.rows.len() {
+        let row = sheet.rows[i]
+        if row.row > range.end.row { break }
+        for k in row.first_cell_from(range.start.col)..row.cells.len() {
+            if row.cells[k].col > range.end.col { break }
+            cells.push((bloodsheet.model.CellRef { row: row.row, col: row.cells[k].col }, row.cells[k]))
+        }
+    }
+    cells
+}
+
+/// How long a text is in the two-byte units JavaScript counts.
+fn utf16_length(text: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte & 0xc0 != 0x80 { count += if byte >= 0xf0 { 2 } else { 1 } }
+    }
+    count
+}

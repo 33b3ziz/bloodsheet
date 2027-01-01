@@ -1,0 +1,229 @@
+/// A whole XML part at once, for parts that refer back and forth or that only a little of is
+/// changed. Elements stand in the order they open.
+namespace bloodsheet.read
+
+pub struct XmlAttribute {
+    /// With its prefix, as it is written.
+    pub name: str
+    pub value: str
+}
+
+pub struct Element {
+    /// Without its prefix.
+    pub name: str
+    /// What stands before its name, with the colon.
+    pub prefix: str
+    /// Which of the tree's namespaces it is from.
+    pub space: Option<u32>
+    pub attributes: Vec<XmlAttribute>
+    /// The first element behind this one and everything in it.
+    pub past: u64
+    first_text: u64
+    past_texts: u64
+    /// Where the element starts in the source, and where what is in it does.
+    pub start: u64
+    pub inside: u64
+    /// Where what is in it ends. The same as `inside` for `<a/>`.
+    pub inside_end: u64
+    pub end: u64
+    pub is_empty_tag: bool
+}
+
+pub struct Tree {
+    pub elements: Vec<Element> = []
+    texts: Vec<str> = []
+    spaces: Vec<str> = []
+    pub source: str = ""
+}
+
+/// A prefix and the namespace it stands for here.
+struct Binding {
+    prefix: str
+    space: Option<u32>
+}
+
+const MOST_ELEMENTS: u64 = 1_000_000
+
+/// Reads a whole part.
+pub fn Tree.of(part: [u8]) -> Tree fails { BadWorkbook } {
+    let decoded = decoded_part(part)?
+    let r = Reader.over(decoded)
+    let tree = Tree {}
+    let open: Vec<u64> = []
+    let bindings: Vec<Binding> = []
+    let bound: Vec<u64> = []
+    loop {
+        match r.next()? {
+            .Open => {
+                if tree.elements.len() == MOST_ELEMENTS { fail BadWorkbook { reason: "The XML has too many elements" } }
+                bound.push(bindings.len())
+                open.push(tree.elements.len())
+                tree.add(r, mut bindings)?
+            }
+            .Close => {
+                let at = open.pop() ?? fail BadWorkbook { reason: "A tag is closed that was never opened" }
+                bindings.truncate(bound.pop() ?? 0)
+                let past = tree.elements.len()
+                let texts = tree.texts.len()
+                let (start, end) = r.span()
+                tree.elements[at].past = past
+                tree.elements[at].past_texts = texts
+                tree.elements[at].end = end
+                tree.elements[at].inside_end = if tree.elements[at].is_empty_tag { end } else { start }
+            }
+            .Text => { if open.len() > 0 { tree.texts.push(r.text()?) } }
+            .Done => break
+        }
+    }
+    if tree.elements.len() == 0 { fail BadWorkbook { reason: "The XML has no root" } }
+    tree.source = std.text.from_utf8_lossy(decoded)
+    tree
+}
+
+fn Tree.add(mut tree: Tree, r: Reader, mut bindings: Vec<Binding>) fails { BadWorkbook } {
+    let attributes = r.attributes()?
+    for own in attributes {
+        if own.name != "xmlns" && !own.name.starts_with("xmlns:") { continue }
+        let prefix = if own.name == "xmlns" { "" } else { own.name["xmlns:".len()..].clone() }
+        bindings.push(Binding { prefix, space: tree.space_of(own.value) })
+    }
+    let prefix = r.prefix()
+    let bare = if prefix.len() > 0 { prefix[0..prefix.len() - 1].clone() } else { "" }
+    let (start, end) = r.span()
+    let texts = tree.texts.len()
+    tree.elements.push(Element {
+        name: std.text.from_utf8_lossy(r.name()), prefix, space: bound_space(bindings, bare), attributes
+        past: 0, first_text: texts, past_texts: texts, start, inside: end, inside_end: end, end, is_empty_tag: r.is_empty_tag
+    })
+}
+
+fn bound_space(bindings: Vec<Binding>, prefix: str) -> Option<u32> {
+    for i in 0..bindings.len() {
+        let own = bindings[bindings.len() - 1 - i]
+        if own.prefix == prefix { return own.space }
+    }
+    .None
+}
+
+fn Tree.space_of(mut tree: Tree, name: str) -> Option<u32> {
+    if name == "" { return .None }
+    for i in 0..tree.spaces.len() { if tree.spaces[i] == name { return .Some(i.to_u32()) } }
+    tree.spaces.push(name.clone())
+    .Some(tree.spaces.len().to_u32() - 1)
+}
+
+const BYTE_ORDER_MARK: [u8; 3] = [0xEF, 0xBB, 0xBF]
+
+/// The part without a mark for its encoding.
+pub fn decoded_part(part: [u8]) -> [u8] fails { BadWorkbook } {
+    if part.len() >= 2 && (part[0] == 0 || part[1] == 0 || part[0] >= 0xFE) { fail BadWorkbook { reason: "The XML isn't UTF-8" } }
+    if part.len() >= 3 && part[0] == BYTE_ORDER_MARK[0] && part[1] == BYTE_ORDER_MARK[1] && part[2] == BYTE_ORDER_MARK[2] { part[3..] } else { part }
+}
+
+/// The root element.
+pub const ROOT: u64 = 0
+
+/// The first element in `at`, or `at`'s own end if there is none.
+pub fn Tree.first_in(tree: Tree, at: u64) -> u64 { if at + 1 < tree.elements[at].past { at + 1 } else { tree.elements[at].past } }
+
+/// Every element directly in `at`.
+pub fn Tree.children(tree: Tree, at: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let past = tree.elements[at].past
+    let child = at + 1
+    while child < past {
+        found.push(child)
+        child = tree.elements[child].past
+    }
+    found
+}
+
+/// The first element called `name` directly in `at`.
+pub fn Tree.child(tree: Tree, at: u64, name: str) -> Option<u64> {
+    let past = tree.elements[at].past
+    let child = at + 1
+    while child < past {
+        if tree.elements[child].name == name { return .Some(child) }
+        child = tree.elements[child].past
+    }
+    .None
+}
+
+/// The same as `child`, inside something that may not be there.
+pub fn Tree.child_if(tree: Tree, at: Option<u64>, name: str) -> Option<u64> { if at is .Some(own) { tree.child(own, name) } else { .None } }
+
+pub fn Tree.children_named(tree: Tree, at: u64, name: str) -> Vec<u64> { [child for child in tree.children(at) if tree.elements[child].name == name] }
+
+/// The first element called `name`: `at` itself or one anywhere in it.
+pub fn Tree.first_deep(tree: Tree, at: u64, name: str) -> Option<u64> {
+    for i in at..tree.elements[at].past { if tree.elements[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The same, from one namespace only.
+pub fn Tree.first_deep_from(tree: Tree, at: u64, space: str, name: str) -> Option<u64> {
+    for i in at..tree.elements[at].past { if tree.is(i, space, name) { return .Some(i) } }
+    .None
+}
+
+/// The first element directly in `at` that has this name in this namespace.
+pub fn Tree.child_from(tree: Tree, at: u64, space: str, name: str) -> Option<u64> {
+    for child in tree.children(at) { if tree.is(child, space, name) { return .Some(child) } }
+    .None
+}
+
+/// An element as it is written.
+pub fn Tree.markup(tree: Tree, at: u64) -> str { tree.source[tree.elements[at].start..tree.elements[at].end].clone() }
+
+/// An element as it is written, with something else in it.
+pub fn Tree.markup_with(tree: Tree, at: u64, content: str) -> str {
+    let element = tree.elements[at]
+    let tag = tree.source[element.start..element.inside].clone()
+    if !element.is_empty_tag { return "$tag$content${tree.source[element.inside_end..element.end]}" }
+    "${std.text.strip_suffix(tag, "/>") ?? tag}>$content</${element.prefix}${element.name}>"
+}
+
+pub fn Tree.is_from(tree: Tree, at: u64, space: str) -> bool { if tree.elements[at].space is .Some(own) { tree.spaces[own.to_u64()] == space } else { false } }
+
+/// Whether an element has this name in this namespace.
+pub fn Tree.is(tree: Tree, at: u64, space: str, name: str) -> bool { tree.elements[at].name == name && tree.is_from(at, space) }
+
+/// An attribute written without a prefix.
+pub fn Tree.attribute(tree: Tree, at: u64, name: str) -> Option<str> {
+    for own in tree.elements[at].attributes { if own.name == name { return .Some(own.value.clone()) } }
+    .None
+}
+
+/// An attribute, whatever its prefix.
+pub fn Tree.any_attribute(tree: Tree, at: u64, name: str) -> Option<str> {
+    for own in tree.elements[at].attributes { if own.name == name || own.name.ends_with(":$name") { return .Some(own.value.clone()) } }
+    .None
+}
+
+/// All the text in an element.
+pub fn Tree.text(tree: Tree, at: u64) -> str {
+    let element = tree.elements[at]
+    let whole = ""
+    for i in element.first_text..element.past_texts { whole.push(tree.texts[i]) }
+    whole
+}
+
+/// New content for a stretch of the source.
+pub struct Splice {
+    pub start: u64
+    pub end: u64
+    pub content: str
+}
+
+/// The source with `splices` in it, which come in order.
+pub fn Tree.spliced(tree: Tree, splices: Vec<Splice>) -> str {
+    let out = ""
+    let from: u64 = 0
+    for own in splices {
+        out.push(tree.source[from..own.start])
+        out.push(own.content)
+        from = own.end
+    }
+    out.push(tree.source[from..])
+    out
+}

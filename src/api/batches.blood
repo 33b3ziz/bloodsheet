@@ -1,0 +1,260 @@
+/// Calls that change a workbook in batches of steps, which are all made or none. They tell for
+/// each step what it changed, or which one can't be made and why.
+namespace bloodsheet.api
+
+const MOST_STEPS: u64 = 128
+
+/// A step that was made.
+struct Receipt {
+    target: Target
+    stats: Option<ReplaceStats>
+    cells: Vec<bloodsheet.calc.CellPlace> = []
+    is_changed: bool = false
+}
+
+/// What came of a batch.
+struct BatchOutcome {
+    receipts: Vec<Receipt>
+    /// The cells whose contents steps wrote.
+    written: Vec<bloodsheet.calc.CellPlace> = []
+    sheets: std.BTreeMap<u32, bool> = std.BTreeMap.new()
+}
+
+fn BatchOutcome.is_changed(outcome: BatchOutcome) -> bool {
+    for receipt in outcome.receipts { if receipt.is_changed { return true } }
+    false
+}
+
+/// A batch that is made but not kept yet.
+struct Staged {
+    batch: bloodsheet.edit.Batch
+    outcome: BatchOutcome
+    /// Whether any formula may be concerned.
+    is_far: bool
+}
+
+fn Document.validate_edits(mut d: Document, request: std.json.Value) -> str fails { BadRequest } {
+    let own = read_batch(request, true)?
+    d.check_protection(own.protection)?
+    // Not even a workbook with a context of its own has a clock here.
+    d.session.calculation.now = own.now
+    try {
+        d.check_batch(own)?
+        let outcome = if own.steps.len() == 1 && own.steps[0].operation.is_structural() { d.try_structure(own)? } else {
+            let staged = d.stage(own)?
+            d.session.drop_batch(staged.batch)
+            staged.outcome
+        }
+        d.preview(outcome)
+    } catch { Refusal { code, reason, target, step, rival } => d.refused(Refusal { code, reason, target, step, rival }) }
+}
+
+fn Document.apply_batch(mut d: Document, request: std.json.Value) -> str fails { BadRequest } {
+    let own = read_batch(request, d.context is .None)?
+    d.check_protection(own.protection)?
+    // Batches don't look at the clock, so that the same ones always make the same workbook.
+    let fixed: Option<f64> = if d.context is .Some(context) { context.now } else { .None }
+    d.session.calculation.now = if own.now is .Some(_) { own.now } else { fixed }
+    try {
+        d.check_batch(own)?
+        let base = d.version()
+        let outcome = if own.steps.len() == 1 && own.steps[0].operation.is_structural() { d.make_structure(own)? } else { d.make_batch(own)? }
+        d.receipt(own, outcome, base)
+    } catch { Refusal { code, reason, target, step, rival } => d.refused(Refusal { code, reason, target, step, rival }) }
+}
+
+/// How a refusal ends that is about merged cells of a shared workbook.
+const TOO_MANY_MERGES: str = "too many sheet merge edits"
+
+fn is_name_step(step: BatchStep) -> bool { step.operation is .SetName { .. } | .RemoveName { .. } }
+
+/// Whether taking the step back is the only way to undo it.
+fn needs_history(step: BatchStep) -> bool { step.operation.is_structural() || is_name_step(step) || step.operation is .AddRule { .. } | .RemoveRule { .. } | .AddTable { .. } }
+
+fn refused_at(index: u64, move reason: str) -> Refusal { Refusal { code: "invalid-step", reason, step: .Some(index.to_u32()) } }
+
+/// Whether these steps can be in one batch, for the workbook as it is.
+fn Document.check_batch(d: Document, request: BatchRequest) fails { Refusal } {
+    let count = request.steps.len()
+    let first_kept: Option<u64> = .None
+    let first_lone: Option<u64> = .None
+    for i in 0..count {
+        let step = request.steps[i]
+        if step.operation is .Move { .. } {
+            if count != 1 { fail refused_at(i, "moveRange must be the only step in its request") }
+            if !request.is_recorded { fail refused_at(i, "moveRange edits must be recorded in history") }
+        }
+        if first_kept is .None && needs_history(step) { first_kept = .Some(i) }
+        if first_lone is .None && (step.operation.is_structural() || is_name_step(step)) { first_lone = .Some(i) }
+    }
+    if count != 1 && first_lone is .Some(i) { fail refused_at(i, "a ${if request.steps[i].operation.is_structural() { "structure" } else { "defined-name" }} edit must be the only step in its request") }
+    if count > MOST_STEPS && (first_kept is .Some(_) || request.expected == d.version()) { fail refuse("limit-exceeded", "a batch has at most $MOST_STEPS steps") }
+    if !request.is_recorded && first_kept is .Some(i) {
+        let what = if request.steps[i].operation.is_structural() { "structure" } else if request.steps[i].operation is .AddTable { .. } { "addTable" } else { "conditional-format and defined-name" }
+        fail refused_at(i, "$what edits must be recorded in history")
+    }
+    if request.expected != d.version() { fail refuse("stale-version", "the workbook changed since the expected version") }
+}
+
+/// Makes all steps, without working formulas out yet.
+fn Document.stage(mut d: Document, request: BatchRequest) -> Staged fails { Refusal } {
+    let planner = Planner { protection: request.protection, shadowed: d.shadowed() }
+    for i in 0..request.steps.len() {
+        let index = i.to_u32()
+        let planned = try { d.plan_step(mut planner, request.steps[i], index)? } catch { Refusal { code, reason, target, rival, .. } => { fail Refusal { code, reason, target, step: .Some(index), rival } } }
+        planner.steps.push(planned)
+    }
+    let batch = d.session.start_batch()
+    let changes: Vec<bloodsheet.edit.PartChanges> = [bloodsheet.edit.PartChanges {} for _ in planner.steps]
+    for turn in TURNS {
+        for i in 0..planner.steps.len() {
+            if planner.steps[i].turn != turn { continue }
+            changes[i] = try { d.make_step(mut batch, planner.steps[i])? } catch { Refusal { code, reason, target, .. } => {
+                d.session.drop_batch(batch)
+                fail Refusal { code, reason, target, step: .Some(i.to_u32()) }
+            } }
+        }
+    }
+    let is_far = false
+    for i in 0..changes.len() { if changes[i].cells.len() > 0 && planner.steps[i].claims.has_all_looks { is_far = true } }
+    Staged { batch, outcome: outcome_of(planner.steps, changes), is_far }
+}
+
+fn Document.make_step(mut d: Document, mut batch: bloodsheet.edit.Batch, planned: Planned) -> bloodsheet.edit.PartChanges fails { Refusal } {
+    let work = planned.work.clone()
+    try {
+        if planned.patch is .Some(patch) && planned.found is .Some(found) { work = .Make { edits: [.ChangeLook { sheet: found.sheet, range: found.range, patch: read_looks(patch)? }] } }
+        d.session.do_part(mut batch, work)?
+    } catch {
+        BadRequest { reason } => { fail refused_step(planned.target, "invalid-step", reason) }
+        bloodsheet.edit.BadEdit { reason } => { fail refused_step(planned.target, "invalid-step", reason) }
+    }
+}
+
+fn outcome_of(steps: Vec<Planned>, move changes: Vec<bloodsheet.edit.PartChanges>) -> BatchOutcome {
+    let outcome = BatchOutcome { receipts: [] }
+    for i in 0..steps.len() {
+        let own = changes[i]
+        let step = steps[i]
+        let is_changed = own.has_layout || own.cells.len() > 0
+        let is_moving = step.claims.has_content && own.has_layout
+        if is_changed && step.found is .Some(found) && !is_moving { outcome.sheets.insert(found.sheet, true) }
+        if step.claims.has_content { for place in own.cells {
+            outcome.written.push(place)
+            outcome.sheets.insert(place.sheet, true)
+        } }
+        outcome.receipts.push(Receipt { target: step.target.clone(), stats: step.stats.clone(), cells: own.cells.clone(), is_changed })
+    }
+    outcome
+}
+
+fn Document.make_batch(mut d: Document, request: BatchRequest) -> BatchOutcome fails { Refusal } {
+    let staged = d.stage(request)?
+    let outcome = staged.outcome
+    if !outcome.is_changed() {
+        d.session.drop_batch(staged.batch)
+        return outcome
+    }
+    for sheet in d.session.sheets_with_other_formulas(staged.batch) { outcome.sheets.insert(sheet, true) }
+    try { d.session.keep_batch(staged.batch, if request.is_recorded { .Undoable } else { .Lasting }, outcome.written, staged.is_far)? } catch { bloodsheet.edit.BadEdit { reason } => { fail refuse(if reason.ends_with(TOO_MANY_MERGES) { "limit-exceeded" } else { "unsupported" }, reason) } }
+    outcome
+}
+
+fn Document.structure_failure(d: Document, step: StructureStep, reason: str) -> Refusal {
+    let is_locked = try { d.session.check_allowed(step.edit)?; false } catch { bloodsheet.edit.BadEdit { .. } => true }
+    // Names that no sheet can have were refused before, so what is left is that one has it already.
+    let is_about_name = step.edit is .AddSheet { .. } | .RenameSheet { .. }
+    refused_step(step.target, if is_locked { "locked-target" } else if is_about_name { "invalid-step" } else { "unsupported" }, reason.clone())
+}
+
+fn Document.make_structure(mut d: Document, request: BatchRequest) -> BatchOutcome fails { Refusal } {
+    let step = try { d.plan_structure(request.steps[0], request.protection)? } catch { Refusal { code, reason, target, .. } => { fail Refusal { code, reason, target, step: .Some(0) } } }
+    let before = d.session.changes
+    try { d.session.apply_under([step.edit.clone()], request.protection)? } catch { bloodsheet.edit.BadEdit { reason } => { fail Refusal { step: .Some(0), ..d.structure_failure(step, reason) } } }
+    let outcome = BatchOutcome { receipts: [Receipt { target: step.target.clone(), stats: .None, is_changed: d.session.changes != before }] }
+    if !outcome.is_changed() { return outcome }
+    if step.sheet is .Some(sheet) { outcome.sheets.insert(sheet, true) }
+    if step.edit is .RenameSheet { .. } { for sheet in d.session.followed_sheets() { outcome.sheets.insert(sheet, true) } }
+    outcome
+}
+
+/// Makes a change and takes it back, to know what would come of it.
+fn Document.try_structure(mut d: Document, request: BatchRequest) -> BatchOutcome fails { Refusal } {
+    let step = try { d.plan_structure(request.steps[0], request.protection)? } catch { Refusal { code, reason, target, .. } => { fail Refusal { code, reason, target, step: .Some(0) } } }
+    if request.protection == .Respected { try { d.session.check_allowed(step.edit)? } catch { bloodsheet.edit.BadEdit { reason } => { fail Refusal { step: .Some(0), ..d.structure_failure(step, reason) } } } }
+    let batch = d.session.start_batch()
+    let has_effect = try { d.session.changes_structure(mut batch, step.edit)? } catch { bloodsheet.edit.BadEdit { reason } => {
+        d.session.drop_batch(batch)
+        fail Refusal { step: .Some(0), ..d.structure_failure(step, reason) }
+    } }
+    d.session.drop_batch(batch)
+    BatchOutcome { receipts: [Receipt { target: step.target.clone(), stats: .None, is_changed: has_effect }] }
+}
+
+fn Document.preview(d: Document, outcome: BatchOutcome) -> str {
+    let json = JsonWriter {}
+    json.open('{')
+    json.key("ok"); json.flag(true)
+    json.key("baseVersion"); json.text(d.version())
+    json.key("wouldApply"); json.flag(outcome.is_changed())
+    json.key("previews")
+    json.open('[')
+    for i in 0..outcome.receipts.len() {
+        let own = outcome.receipts[i]
+        json.open('{')
+        json.key("stepIndex"); json.whole(i.to_u32())
+        json.key("target"); json.target(own.target)
+        json.key("wouldChange"); json.flag(own.is_changed)
+        json.key("changedCellCount"); json.whole(own.cells.len().to_u32())
+        if own.stats is .Some(stats) { json.key("replace"); json.replace_stats(stats) }
+        json.close('}')
+    }
+    json.close(']')
+    json.close('}')
+    json.text_of()
+}
+
+/// Tells what a batch did that was made when the workbook had the version `base`.
+fn Document.receipt(mut d: Document, request: BatchRequest, move outcome: BatchOutcome, base: str) -> str {
+    let is_changed = outcome.is_changed()
+    let report = if is_changed { d.session.report.clone() } else { bloodsheet.calc.Report {} }
+    if is_changed { d.note_changes() }
+    for place in report.changed { outcome.sheets.insert(place.sheet, true) }
+    let json = JsonWriter {}
+    json.open('{')
+    json.key("ok"); json.flag(true)
+    json.key("baseVersion"); json.text(base)
+    json.key("version"); json.text(d.version())
+    json.key("applied"); json.flag(is_changed)
+    json.key("source"); json.text(if request.is_from_agent { "agent" } else { "host" })
+    json.key("receipts")
+    json.open('[')
+    for i in 0..outcome.receipts.len() {
+        let own = outcome.receipts[i]
+        json.open('{')
+        json.key("stepIndex"); json.whole(i.to_u32())
+        json.key("changed"); json.flag(own.is_changed)
+        json.key("target"); json.target(own.target)
+        json.key("changedCells"); json.all_places(d.session.book, own.cells)
+        if own.stats is .Some(stats) { json.key("replace"); json.replace_stats(stats) }
+        json.close('}')
+    }
+    json.close(']')
+    json.key("changedSheets"); json.texts([d.session.book.sheet_key(sheet) for sheet in outcome.sheets.keys_cloned()])
+    json.key("calculation"); json.batch_calculation(d.session.book, report, outcome.written)
+    json.close('}')
+    json.text_of()
+}
+
+/// The formulas that came to something else, apart from the cells that steps wrote.
+fn JsonWriter.batch_calculation(mut json: JsonWriter, book: bloodsheet.model.Workbook, report: bloodsheet.calc.Report, written: Vec<bloodsheet.calc.CellPlace>) {
+    let known: std.BTreeMap<(u32, u32, u32), bool> = std.BTreeMap.new()
+    for place in written { known.insert((place.sheet, place.row, place.col), true) }
+    let changed: Vec<bloodsheet.calc.CellPlace> = [place for place in report.changed if !known.contains((place.sheet, place.row, place.col))]
+    json.open('{')
+    json.key("changed"); json.places(book, changed)
+    json.key("cycleCells"); json.places(book, report.circles)
+    json.key("limitedCells"); json.places(book, report.limited)
+    json.key("truncated"); json.flag(changed.len() > MOST_CELLS_TOLD || report.circles.len() > MOST_CELLS_TOLD || report.limited.len() > MOST_CELLS_TOLD)
+    json.close('}')
+}

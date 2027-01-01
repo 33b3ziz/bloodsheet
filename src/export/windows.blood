@@ -1,0 +1,109 @@
+/// Which cells of each sheet Markdown shows.
+namespace bloodsheet.export
+
+@derive(Copy)
+pub struct MarkdownLimits {
+    pub rows: u64
+    pub cols: u64
+    pub cells: u64
+    pub bytes: u64
+    /// Whether comments tell which part of the export each piece of the text is.
+    pub has_markers: bool
+}
+
+/// The first `row_count` of some rows and the first `width` of some columns.
+struct Window {
+    rows: Vec<bloodsheet.layout.Run> = []
+    row_count: u64 = 0
+    cols: Vec<bloodsheet.layout.Run> = []
+    width: u64 = 0
+    is_clipped: bool = false
+    is_omitted: bool = false
+}
+
+struct FirstOnes {
+    runs: Vec<bloodsheet.layout.Run>
+    count: u64
+    has_more: bool
+}
+
+fn first_ones(runs: Vec<bloodsheet.layout.Run>, most: u64) -> FirstOnes {
+    let kept = FirstOnes { runs: [], count: 0, has_more: false }
+    for run in runs {
+        kept.count += (run.last - run.first + 1).to_u64()
+        kept.runs.push(run)
+        if kept.count > most {
+            kept.count = most
+            kept.has_more = true
+            break
+        }
+    }
+    kept
+}
+
+fn Window.of(range: bloodsheet.model.CellRange, hidden_rows: Vec<bloodsheet.layout.Run>, hidden_cols: Vec<bloodsheet.layout.Run>, included: Included, limits: MarkdownLimits) -> Window {
+    let cols = first_ones(bloodsheet.layout.shown_between(if included.hidden_cols { [] } else { hidden_cols.clone() }, range.start.col, range.end.col + 1), limits.cols)
+    if cols.count == 0 { return Window {} }
+    let rows = first_ones(bloodsheet.layout.shown_between(if included.hidden_rows { [] } else { hidden_rows.clone() }, range.start.row, range.end.row + 1), limits.rows)
+    Window { rows: rows.runs, row_count: rows.count, cols: cols.runs, width: cols.count, is_clipped: cols.has_more || rows.has_more }
+}
+
+/// The window for a sheet of an export that is there already.
+fn Window.over(own: ExportedSheet, included: Included, limits: MarkdownLimits) -> Window {
+    let .Some(range) = own.selected else { return Window {} }
+    if own.kind != .Worksheet { return Window {} }
+    Window.of(range, own.hidden_rows, own.hidden_cols, included, limits)
+}
+
+fn taken(runs: Vec<bloodsheet.layout.Run>, count: u64) -> Vec<u32> {
+    let all: Vec<u32> = []
+    for run in runs {
+        for index in run.first..=run.last {
+            if all.len() == count { return all }
+            all.push(index)
+        }
+    }
+    all
+}
+
+fn Window.row_list(window: Window) -> Vec<u32> { taken(window.rows, window.row_count) }
+
+fn Window.col_list(window: Window) -> Vec<u32> { taken(window.cols, window.width) }
+
+/// Leaves out the rows a cut export doesn't reach.
+fn Window.end_with(mut window: Window, own: ExportedSheet) {
+    if !own.is_truncated { return }
+    let cols = window.col_list()
+    let end: u32 = 0
+    if own.cells.len() > 0 {
+        let at = own.cells[own.cells.len() - 1].at
+        end = at.row + (if cols.len() > 0 && cols[cols.len() - 1] <= at.col { 1 } else { 0 })
+    }
+    let covered: u64 = 0
+    for run in window.rows { if run.first < end { covered += (std.num.min(run.last + 1, end) - run.first).to_u64() } }
+    if covered < window.row_count {
+        window.is_clipped = true
+        window.row_count = covered
+    }
+}
+
+/// Shares the cells that can be shown among the sheets. Those that need the fewest get theirs
+/// first, so that the others get what is left of the shares.
+fn share_cells(mut windows: Vec<Window>, limits: MarkdownLimits) {
+    let left = limits.cells
+    let order: Vec<u64> = [i for i in 0..windows.len() if windows[i].row_count > 0]
+    let sizes: Vec<u64> = [window.row_count * window.width for window in windows]
+    std.slice.sort_by(mut order, { a, b => if sizes[a] != sizes[b] { sizes[a].cmp(sizes[b]) } else { a.cmp(b) } })
+    for rank in 0..order.len() {
+        let at = order[rank]
+        let width = windows[at].width
+        let share = left / (order.len() - rank)
+        let rows = std.num.min(std.num.max(share, width), left) / width
+        if rows < windows[at].row_count {
+            windows[at].is_clipped = true
+            windows[at].row_count = rows
+        }
+        windows[at].is_omitted = rows == 0
+        left -= windows[at].row_count * width
+    }
+}

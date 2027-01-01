@@ -1,0 +1,186 @@
+/// What investments return: IRR and its kin, and the turning of one kind of rate into another.
+namespace bloodsheet.calc
+
+const RETURN_STEPS: u64 = 100
+const RETURN_TOLERANCE: f64 = 1e-12
+const DAYS_OF_YEAR: f64 = 365.0
+
+/// The rate at which what `measure` gives is nothing; it gives a value and its slope.
+fn return_of(guess: f64, measure: (f64) -> (f64, f64)) -> f64 fails { Wrong } {
+    let rate = guess
+    for _ in 0..RETURN_STEPS {
+        let (value, slope) = measure(rate)
+        must_hold(value.is_finite() && slope.is_finite() && slope != 0.0)?
+        let next = rate - value / slope
+        if next <= -1.0 { next = (rate - 1.0) / 2.0 }
+        if (next - rate).abs() <= RETURN_TOLERANCE * std.num.max(next.abs(), 1.0) { return next }
+        rate = next
+    }
+    fail Wrong { kind: .Num }
+}
+
+/// Without money going both ways there is no return.
+fn must_go_both_ways(flows: [f64]) fails { Wrong } {
+    let has_income = false
+    let has_cost = false
+    for flow in flows {
+        if flow > 0.0 { has_income = true }
+        if flow < 0.0 { has_cost = true }
+    }
+    must_hold(has_income && has_cost)?
+}
+
+/// What yearly flows are worth now, and how that changes with the rate.
+fn worth_of(flows: [f64], rate: f64) -> (f64, f64) {
+    let value = 0.0
+    let slope = 0.0
+    let discount = 1.0
+    for i in 0..flows.len() {
+        value += flows[i] * discount
+        discount /= 1.0 + rate
+        slope -= i.to_f64() * flows[i] * discount
+    }
+    (value, slope)
+}
+
+/// IRR.
+fn Calc.rate_of_return(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 2)?
+    let flows = c.numbers_in(args, 0)?
+    let guess = c.number_or(args, 1, USUAL_GUESS)?
+    must_go_both_ways(flows)?
+    num(return_of(guess, { rate => worth_of(flows, rate) })?)
+}
+
+/// MIRR.
+fn Calc.modified_return(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 3)?
+    let flows = c.numbers_in(args, 0)?
+    let cost_rate = c.number(args, 1)?
+    let income_rate = c.number(args, 2)?
+    if cost_rate == -1.0 || income_rate == -1.0 { fail Wrong { kind: .Div0 } }
+    let last = flows.len().to_f64() - 1.0
+    let income = 0.0
+    let costs = 0.0
+    for i in 0..flows.len() {
+        let flow = flows[i]
+        if flow > 0.0 { income += flow * bloodsheet.maths.pow(1.0 + income_rate, last - i.to_f64()) }
+        else if flow < 0.0 { costs += flow / bloodsheet.maths.pow(1.0 + cost_rate, i.to_f64()) }
+    }
+    if income == 0.0 || costs == 0.0 { fail Wrong { kind: .Div0 } }
+    num(bloodsheet.maths.pow(-income / costs, 1.0 / last) - 1.0)
+}
+
+/// Money that moves on certain days, counted in years from the first.
+struct DatedFlows {
+    flows: Vec<f64>
+    years: Vec<f64>
+}
+
+/// The numbers at a place, with 0 for empty cells, and how many cells it has.
+fn Calc.numbers_by_place(mut c: Calc, place: u32) -> (u64, Vec<f64>) fails { Wrong } {
+    let area = c.area_at(place)
+    let (values, is_block) = c.argument_values(place)?
+    let numbers: Vec<f64> = std.Vec.with_capacity(values.len())
+    for value in values {
+        numbers.push(match value {
+            .Number { value: x } => x
+            .Empty => 0.0
+            .Error { kind } => fail Wrong { kind }
+            _ => if is_block { fail Wrong { kind: .Value } } else { c.plain_number(value)? }
+        })
+    }
+    (if area is .Some(own) { own.count() } else { numbers.len() }, numbers)
+}
+
+fn Calc.dated_flows(mut c: Calc, flows_place: u32, days_place: u32) -> DatedFlows fails { Wrong } {
+    let (flow_count, flows) = c.numbers_by_place(flows_place)?
+    let (day_count, days) = c.numbers_by_place(days_place)?
+    must_hold(flow_count == day_count)?
+    while flows.len() < days.len() { flows.push(0.0) }
+    while days.len() < flows.len() { days.push(0.0) }
+    let first = if days.len() > 0 { days[0].trunc() } else { 0.0 }
+    let years: Vec<f64> = std.Vec.with_capacity(days.len())
+    for day in days {
+        if !(day >= 0.0 && day < LAST_DAY.to_f64() + 1.0) { fail Wrong { kind: .Value } }
+        must_hold(day.trunc() >= first)?
+        years.push((day.trunc() - first) / DAYS_OF_YEAR)
+    }
+    DatedFlows { flows, years }
+}
+
+/// XNPV.
+fn Calc.dated_worth(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 3)?
+    let rate = c.number(args, 0)?
+    let dated = c.dated_flows(c.arg(args, 1), c.arg(args, 2))?
+    let total = 0.0
+    for i in 0..dated.flows.len() { total += dated.flows[i] / bloodsheet.maths.pow(1.0 + rate, dated.years[i]) }
+    num(total)
+}
+
+fn DatedFlows.worth(dated: DatedFlows, rate: f64) -> (f64, f64) {
+    let value = 0.0
+    let slope = 0.0
+    for i in 0..dated.flows.len() {
+        let own = dated.flows[i] / bloodsheet.maths.pow(1.0 + rate, dated.years[i])
+        value += own
+        slope -= dated.years[i] * own / (1.0 + rate)
+    }
+    (value, slope)
+}
+
+/// XIRR.
+fn Calc.dated_return(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 3)?
+    let dated = c.dated_flows(c.arg(args, 0), c.arg(args, 1))?
+    let guess = c.number_or(args, 2, USUAL_GUESS)?
+    must_go_both_ways(dated.flows)?
+    num(return_of(guess, { rate => dated.worth(rate) })?)
+}
+
+/// EFFECT and NOMINAL.
+fn Calc.yearly_rate(mut c: Calc, args: Args, is_effective: bool) -> bloodsheet.model.Value fails { Wrong } {
+    let (rate, count) = c.two_numbers(args)?
+    let periods = count.trunc()
+    must_hold(rate > 0.0 && periods >= 1.0)?
+    num(if is_effective { bloodsheet.maths.pow(1.0 + rate / periods, periods) - 1.0 } else { periods * (bloodsheet.maths.pow(1.0 + rate, 1.0 / periods) - 1.0) })
+}
+
+/// PDURATION.
+fn Calc.periods_to_reach(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 3)?
+    let (rate, start, end) = c.three_numbers(args)?
+    must_hold(rate > 0.0 && start > 0.0 && end > 0.0)?
+    num((bloodsheet.maths.ln(end) - bloodsheet.maths.ln(start)) / bloodsheet.maths.ln(1.0 + rate))
+}
+
+/// RRI.
+fn Calc.rate_to_reach(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 3)?
+    let (periods, start, end) = c.three_numbers(args)?
+    must_hold(periods > 0.0 && start > 0.0 && end >= 0.0)?
+    num(bloodsheet.maths.pow(end / start, 1.0 / periods) - 1.0)
+}
+
+/// FVSCHEDULE.
+fn Calc.grown_by_rates(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let value = c.number(args, 0)?
+    for rate in c.numbers_by_place(c.arg(args, 1))?.1 { value = value * (1.0 + rate) }
+    num(value)
+}
+
+/// DOLLARDE and DOLLARFR.
+fn Calc.fraction_price(mut c: Calc, args: Args, is_to_decimal: bool) -> bloodsheet.model.Value fails { Wrong } {
+    let (price, given) = c.two_numbers(args)?
+    must_hold(given >= 0.0)?
+    let fraction = given.trunc()
+    if fraction == 0.0 { fail Wrong { kind: .Div0 } }
+    let scale = 1.0
+    while scale < fraction { scale *= 10.0 }
+    let whole = price.abs().floor()
+    let part = price.abs() - whole
+    let value = whole + if is_to_decimal { part * scale / fraction } else { part * fraction / scale }
+    num(if price < 0.0 { -value } else { value })
+}

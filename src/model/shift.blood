@@ -1,0 +1,82 @@
+/// Rows or columns put in or taken out of a sheet, and where that leaves everything else.
+namespace bloodsheet.model
+
+@derive(Copy, Eq, bind.Pack)
+pub struct Shift {
+    pub is_row: bool
+    pub is_insert: bool
+    pub at: u32
+    pub count: u32
+}
+
+/// A change that references to a sheet have to follow. Sheets are named as they were called then.
+@derive(Eq, bind.Pack)
+pub enum Move {
+    Shifted { sheet: str, origin: Option<u32>, shift: Shift }
+    Renamed { from: str, to: str }
+    Removed { sheet: str, tables: Vec<str> }
+    /// `is_local` is for formulas inside the table, which can leave its name out.
+    CellsMoved { sheet: str, source: CellRange, row: u32, col: u32 }
+    ColumnRenamed { table: str, from: str, to: str, is_local: bool }
+}
+
+/// A change of structure, and which sheets there were when it was made.
+@derive(Eq, bind.Pack)
+pub struct MoveRecord {
+    pub change: Move
+    pub sheets: Vec<str>
+    /// Which sheet of the file each of them is.
+    pub origins: Vec<Option<u32>>
+}
+
+fn Shift.limit(shift: Shift) -> u32 { if shift.is_row { MAX_ROWS } else { MAX_COLS } }
+
+/// Where row or column `index` goes. None if it is taken out, or leaves the sheet.
+pub fn Shift.index(shift: Shift, index: u32) -> Option<u32> {
+    if index < shift.at { return .Some(index) }
+    if shift.is_insert { return if index.to_u64() + shift.count.to_u64() < shift.limit().to_u64() { .Some(index + shift.count) } else { .None } }
+    if index - shift.at < shift.count { .None } else { .Some(index - shift.count) }
+}
+
+/// Where row or column `index` was before. None if it is new.
+pub fn Shift.index_before(shift: Shift, index: u32) -> Option<u32> {
+    if index < shift.at { return .Some(index) }
+    if !shift.is_insert { return .Some(index + shift.count) }
+    if index - shift.at < shift.count { .None } else { .Some(index - shift.count) }
+}
+
+pub fn Shift.cell(shift: Shift, cell: CellRef) -> Option<CellRef> {
+    if shift.is_row { .Some(CellRef { row: shift.index(cell.row)?, ..cell }) } else { .Some(CellRef { col: shift.index(cell.col)?, ..cell }) }
+}
+
+/// What is left of the rows or columns from `first` to `last`.
+pub fn Shift.interval(shift: Shift, first: u32, last: u32) -> Option<(u32, u32)> {
+    if shift.is_insert { return .Some((shift.index(first)?, shift.index(last)?)) }
+    let end = shift.at.to_u64() + shift.count.to_u64()
+    if first >= shift.at && last.to_u64() < end { return .None }
+    let start = shift.index(first) ?? shift.at
+    let stop = shift.index(last) ?? shift.at - 1
+    .Some((start, stop))
+}
+
+/// What is left of a range. New rows and columns inside it belong to it.
+pub fn Shift.range(shift: Shift, range: CellRange) -> Option<CellRange> {
+    let own = range
+    if shift.is_row {
+        let (first, last) = shift.interval(range.start.row, range.end.row)?
+        own.start.row = first
+        own.end.row = last
+    } else {
+        let (first, last) = shift.interval(range.start.col, range.end.col)?
+        own.start.col = first
+        own.end.col = last
+    }
+    .Some(own)
+}
+
+/// Sizes by row or column, each with where it goes.
+pub fn Shift.sizes(shift: Shift, sizes: std.BTreeMap<u32, f64>) -> std.BTreeMap<u32, f64> {
+    let moved: std.BTreeMap<u32, f64> = std.BTreeMap.new()
+    for (index, size) in sizes.entries_cloned() { if shift.index(index) is .Some(place) { moved.insert(place, size) } }
+    moved
+}

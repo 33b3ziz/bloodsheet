@@ -1,0 +1,75 @@
+/// Everything about a session that isn't in its file, as bytes.
+namespace bloodsheet.edit
+
+/// Whether changes can still be taken back in a copy of a session.
+@derive(Copy, Eq)
+pub enum History {
+    Kept
+    Dropped
+}
+
+/// Writes what has become of the file since it was opened.
+pub fn Session.pack_state(s: Session, history: History, mut out: buf<u8>) {
+    bind.Pack.pack(s.book, mut out)
+    bind.Pack.pack(s.report, mut out)
+    bind.Pack.pack(s.engine.has_run(), mut out)
+    bind.Pack.pack(s.changes, mut out)
+    bind.Pack.pack(s.is_touched, mut out)
+    bind.Pack.pack(s.first_sheet, mut out)
+    bind.Pack.pack(s.proposals, mut out)
+    bind.Pack.pack(s.proposals_made, mut out)
+    let undo_steps: Vec<Vec<Restore>> = []
+    let redo_steps: Vec<Vec<Restore>> = []
+    if history == .Kept {
+        undo_steps = s.undo_steps.clone()
+        redo_steps = s.redo_steps.clone()
+    }
+    bind.Pack.pack(undo_steps, mut out)
+    bind.Pack.pack(redo_steps, mut out)
+    bind.Pack.pack(s.client, mut out)
+    let shared: Vec<u8> = if s.is_shared() && s.replica is .Some(r) { r.everything() } else { [] }
+    bind.pack_u8_vec(shared, mut out)
+    bind.Pack.pack(s.waiting, mut out)
+}
+
+/// Goes on with `source` from where `pack_state` was called.
+pub fn Session.unpack_state(move source: Vec<u8>, calculation: bloodsheet.calc.CalcOptions, bytes: [u8], mut r: bind.Reader) -> Session fails { std.Malformed } {
+    let book: bloodsheet.model.Workbook = bind.Pack.unpack(bytes, mut r)?
+    let report: bloodsheet.calc.Report = bind.Pack.unpack(bytes, mut r)?
+    let has_run: bool = bind.Pack.unpack(bytes, mut r)?
+    let session = Session { book, source, calculation, report, engine: engine_for(book, has_run, calculation) }
+    session.changes = bind.Pack.unpack(bytes, mut r)?
+    session.is_touched = bind.Pack.unpack(bytes, mut r)?
+    session.first_sheet = bind.Pack.unpack(bytes, mut r)?
+    session.proposals = bind.Pack.unpack(bytes, mut r)?
+    session.proposals_made = bind.Pack.unpack(bytes, mut r)?
+    session.undo_steps = bind.Pack.unpack(bytes, mut r)?
+    session.redo_steps = bind.Pack.unpack(bytes, mut r)?
+    session.client = bind.Pack.unpack(bytes, mut r)?
+    session.shared = bind.unpack_u8_vec(bytes, mut r)?
+    session.waiting = bind.Pack.unpack(bytes, mut r)?
+    session
+}
+
+/// Works on with others in a workbook that `unpack_state` gave.
+pub fn Session.share_again(mut s: Session) fails { bloodsheet.live.BadShare } {
+    let book = try { bloodsheet.read.read_workbook(s.source.view_of())? } catch { bloodsheet.read.BadWorkbook { reason } => { fail bloodsheet.live.BadShare { reason } } }
+    let r = shared_from(book, s.client)?
+    let before = r.clone()
+    let received = r.receive(std.mem.replace(mut s.shared, []).view_of())?
+    // The workbook has all of that already. Only the document has to learn it.
+    let _ = r.hear(before, received.touched, mut s.book.styles)?
+    s.share_with(r)
+}
+
+/// An engine that knows as much about `book` as the one that worked it out. The results in `book`
+/// stay, because random ones would come out differently now.
+fn engine_for(book: bloodsheet.model.Workbook, has_run: bool, calculation: bloodsheet.calc.CalcOptions) -> bloodsheet.calc.Engine {
+    let engine = bloodsheet.calc.Engine {}
+    if has_run {
+        let copy_of_book = book.clone()
+        let _ = engine.calculate(mut copy_of_book, calculation)
+    }
+    engine.note_money(book)
+    engine
+}

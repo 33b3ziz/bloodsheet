@@ -1,0 +1,646 @@
+/// The functions behind the distributions: gamma, beta, and how much of a curve is on one side.
+namespace bloodsheet.calc
+
+/// How many steps a calculation took, so that it can be counted like reading cells.
+@derive(Copy)
+struct Effort {
+    steps: u64 = 0
+}
+
+const NEARLY_DONE: f64 = 1e-15
+const NEARLY_ZERO: f64 = 1e-300
+const MOST_TERMS: u64 = 1_000
+const MOST_BETA_TERMS: u64 = 20_000
+const MOST_GUESSES: u64 = 500
+const LOG_ROOT_TAU: f64 = 0.918_938_533_204_672_8
+const LOG_SERIES_LIMIT: f64 = 1e-17
+const HALF_ROOT: f64 = 0.707_106_781_186_547_524_400_844_362_104_849_039
+const TWO_OVER_ROOT_PI: f64 = 1.128_379_167_095_512_573_896_158_903_121_545_172
+
+const LANCZOS: [f64; 9] = [
+    0.999_999_999_999_809_9
+    676.520_368_121_885_1
+    -1_259.139_216_722_402_8
+    771.323_428_777_653_1
+    -176.615_029_162_140_6
+    12.507_343_278_686_905
+    -0.138_571_095_265_720_12
+    9.984_369_578_019_572e-6
+    1.505_632_735_149_311_6e-7
+]
+const LANCZOS_SHIFT: f64 = 7.5
+/// From this size on, a few terms of Stirling's series are exact enough.
+const STIRLING_START: f64 = 10.0
+
+/// The coefficients of Temme's series, each row by powers of the distance from the middle.
+const TEMME: [[f64; 14]; 5] = [
+    [
+        -0.3333333333333333
+        0.08333333333333333
+        -0.014814814814814815
+        0.0011574074074074073
+        0.0003527336860670194
+        -0.0001787551440329218
+        3.919263178522438e-05
+        -2.185448510679992e-06
+        -1.85406221071516e-06
+        8.296711340953087e-07
+        -1.7665952736826078e-07
+        6.707853543401498e-09
+        1.0261809784240309e-08
+        -4.382036018453353e-09
+    ]
+    [
+        -0.001851851851851852
+        -0.003472222222222222
+        0.0026455026455026454
+        -0.0009902263374485596
+        0.00020576131687242798
+        -4.018775720164609e-07
+        -1.8098550334489977e-05
+        7.64916091608111e-06
+        -1.6120900894563446e-06
+        4.647127802807434e-09
+        1.378633446915721e-07
+        -5.752545603517705e-08
+        1.1951628599778148e-08
+        -1.7543241719747647e-11
+    ]
+    [
+        0.004133597883597883
+        -0.0026813271604938273
+        0.0007716049382716049
+        2.0093878600823047e-06
+        -0.0001073665322636516
+        5.2923448829120125e-05
+        -1.2760635188618728e-05
+        3.423578734096138e-08
+        1.3721957309062934e-06
+        -6.298992138380055e-07
+        1.4280614206064242e-07
+        -2.0477098421990866e-10
+        -1.409252991086752e-08
+        6.228974084922022e-09
+    ]
+    [
+        0.0006494341563786008
+        0.00022947209362139917
+        -0.0004691894943952557
+        0.00026772063206283885
+        -7.561801671883977e-05
+        -2.396505113867297e-07
+        1.1082654115347302e-05
+        -5.6749528269915965e-06
+        1.4230900732435883e-06
+        -2.7861080291528143e-11
+        -1.6958404091930278e-07
+        8.099464905388083e-08
+        -1.9111168485973655e-08
+        2.3928620439808118e-12
+    ]
+    [
+        -0.0008618882909167117
+        0.0007840392217200666
+        -0.0002990724803031902
+        -1.4638452578843418e-06
+        6.641498215465122e-05
+        -3.968365047179435e-05
+        1.1375726970678419e-05
+        2.507497226237533e-10
+        -1.6954149536558305e-06
+        8.907507532205309e-07
+        -2.292934834000805e-07
+        2.956794137544049e-11
+        2.8865829742708783e-08
+        -1.4189739437803219e-08
+    ]
+]
+const TEMME_START: f64 = 1000.0
+const TEMME_REACH: f64 = 0.3
+
+/// What Stirling's formula for the logarithm of gamma leaves out.
+fn stirling_rest(z: f64) -> f64 {
+    let z2 = 1.0 / (z * z)
+    (1.0 / 12.0 + z2 * (-1.0 / 360.0 + z2 * (1.0 / 1260.0 + z2 * (-1.0 / 1680.0 + z2 * (1.0 / 1188.0 + z2 * (-691.0 / 360_360.0 + z2 / 156.0)))))) / z
+}
+
+fn log_gamma_by_lanczos(z: f64) -> f64 {
+    let below = z - 1.0
+    let sum = LANCZOS[0]
+    for i in 1..LANCZOS.len() { sum += LANCZOS[i] / (below + i.to_f64()) }
+    let t = below + LANCZOS_SHIFT
+    LOG_ROOT_TAU + (below + 0.5) * bloodsheet.maths.ln(t) - t + bloodsheet.maths.ln(sum)
+}
+
+/// The logarithm of the gamma function.
+fn log_gamma(z: f64) -> f64 {
+    if z < 0.5 { return log_gamma(z + 1.0) - bloodsheet.maths.ln(z) }
+    if z >= STIRLING_START { return (z - 0.5) * bloodsheet.maths.ln(z) - z + LOG_ROOT_TAU + stirling_rest(z) }
+    log_gamma_by_lanczos(z)
+}
+
+/// `log_gamma(z + d) - log_gamma(z)`, exact also where both are large.
+fn log_gamma_step(z: f64, d: f64) -> f64 {
+    if z < STIRLING_START || z + d < STIRLING_START { return log_gamma(z + d) - log_gamma(z) }
+    d * bloodsheet.maths.ln(z + d) + (z - 0.5) * bloodsheet.maths.log1p(d / z) - d + stirling_rest(z + d) - stirling_rest(z)
+}
+
+/// The factorial of `n`, kept in two parts so that nothing is lost on the way.
+fn factorial(n: u64) -> f64 {
+    let high: f64 = 1.0
+    let low: f64 = 0.0
+    for i in 2..=n {
+        let factor = i.to_f64()
+        let product = high * factor
+        low = low * factor + std.f64.fma(high, factor, -product)
+        high = product + low
+        low -= high - product
+    }
+    high
+}
+
+/// `n` where gamma of `z` is the factorial of `n`.
+fn factorial_of_gamma(z: f64) -> Option<u64> { if z >= 1.0 && z == z.trunc() && z <= LARGEST_FACTORIAL + 1.0 { .Some(z.to_u64() - 1) } else { .None } }
+
+fn shown_log_gamma(z: f64) -> f64 { if factorial_of_gamma(z) is .Some(n) { bloodsheet.maths.ln(factorial(n)) } else { log_gamma(z) } }
+
+fn gamma(z: f64) -> f64 {
+    if factorial_of_gamma(z) is .Some(n) { return factorial(n) }
+    if z >= 0.5 { return bloodsheet.maths.exp(log_gamma(z)) }
+    if z == z.trunc() { return std.f64.NAN }
+    PI / (bloodsheet.maths.sin(PI * z) * gamma(1.0 - z))
+}
+
+fn log_beta(a: f64, b: f64) -> f64 {
+    let small = std.f64.min(a, b)
+    log_gamma(small) - log_gamma_step(std.f64.max(a, b), small)
+}
+
+/// `ln(1 + u) - u`, exact also for a small `u`.
+fn log_less_itself(u: f64) -> f64 {
+    if u.abs() > 0.5 { return bloodsheet.maths.log1p(u) - u }
+    let r = u / (2.0 + u)
+    let r2 = r * r
+    let power = r * r2
+    let sum: f64 = 0.0
+    let k: f64 = 3.0
+    for _ in 0..MOST_TERMS {
+        let term = power / k
+        sum += term
+        if term.abs() <= LOG_SERIES_LIMIT * sum.abs() { break }
+        power *= r2
+        k += 2.0
+    }
+    2.0 * sum - u * r
+}
+
+fn log_deviation(a: f64, x: f64) -> f64 {
+    let u = (x - a) / a
+    if u.abs() <= 0.5 { a * log_less_itself(u) } else { a * bloodsheet.maths.ln(x / a) - (x - a) }
+}
+
+/// `x^a e^-x / gamma(a)`.
+fn gamma_front(a: f64, x: f64) -> f64 {
+    if a < STIRLING_START { return bloodsheet.maths.exp(a * bloodsheet.maths.ln(x) - x - log_gamma(a)) }
+    bloodsheet.maths.exp(log_deviation(a, x) - stirling_rest(a)) * (a / (2.0 * PI)).sqrt()
+}
+
+fn gamma_by_series(mut effort: Effort, a: f64, x: f64) -> f64 {
+    let sum = 1.0 / a
+    let term = sum
+    for i in 1..MOST_TERMS {
+        effort.steps += 1
+        term *= x / (a + i.to_f64())
+        sum += term
+        if term.abs() < sum.abs() * NEARLY_DONE { return sum * gamma_front(a, x) }
+    }
+    std.f64.NAN
+}
+
+fn away_from_zero(x: f64) -> f64 { if x.abs() < NEARLY_ZERO { NEARLY_ZERO } else { x } }
+
+fn gamma_by_fraction(mut effort: Effort, a: f64, x: f64) -> f64 {
+    let first = x + 1.0 - a
+    let c = 1.0 / NEARLY_ZERO
+    let d = 1.0 / away_from_zero(first)
+    let h = d
+    for i in 1..MOST_TERMS {
+        effort.steps += 1
+        let k = i.to_f64()
+        let an = -k * (k - a)
+        let b = first + 2.0 * k
+        d = 1.0 / away_from_zero(an * d + b)
+        c = away_from_zero(b + an / c)
+        let change = d * c
+        h *= change
+        if (change - 1.0).abs() < NEARLY_DONE { return gamma_front(a, x) * h }
+    }
+    std.f64.NAN
+}
+
+/// Coefficients by rising powers of `x`.
+fn polynomial(coefficients: [f64], x: f64) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..coefficients.len() { sum = sum * x + coefficients[coefficients.len() - 1 - i] }
+    sum
+}
+
+/// Coefficients by falling powers of `x`.
+fn falling_polynomial(coefficients: [f64], x: f64) -> f64 {
+    let sum = coefficients[0]
+    for i in 1..coefficients.len() { sum = sum * x + coefficients[i] }
+    sum
+}
+
+/// How much of a curve is below and above some place.
+@derive(Copy)
+struct Sides {
+    below: f64
+    above: f64
+}
+
+fn Sides.swapped(sides: Sides) -> Sides { Sides { below: sides.above, above: sides.below } }
+
+fn sides_from_below(below: f64) -> Sides { Sides { below, above: 1.0 - below } }
+
+fn sides_from_above(above: f64) -> Sides { Sides { below: 1.0 - above, above } }
+
+fn gamma_by_temme(mut effort: Effort, a: f64, x: f64) -> Sides {
+    let u = (x - a) / a
+    let eta = std.f64.copysign((-2.0 * log_less_itself(u)).sqrt(), u)
+    let y = eta * (0.5 * a).sqrt()
+    let series: f64 = 0.0
+    for i in 0..TEMME.len() { series = series * (1.0 / a) + polynomial(TEMME[TEMME.len() - 1 - i], eta) }
+    let rest = bloodsheet.maths.exp(-0.5 * a * eta * eta) / (2.0 * PI * a).sqrt() * series
+    if eta > 0.0 { sides_from_above(0.5 * error_rest(mut effort, y) + rest) } else { sides_from_below(0.5 * error_rest(mut effort, -y) - rest) }
+}
+
+/// The shares of the gamma distribution with shape `a` on either side of `x`.
+fn gamma_sides(mut effort: Effort, a: f64, x: f64) -> Sides {
+    if x <= 0.0 { return Sides { below: 0.0, above: 1.0 } }
+    if x == std.f64.INFINITY { return Sides { below: 1.0, above: 0.0 } }
+    if a >= TEMME_START && (x - a).abs() <= TEMME_REACH * a { return gamma_by_temme(mut effort, a, x) }
+    if x < a + 1.0 { sides_from_below(gamma_by_series(mut effort, a, x)) } else { sides_from_above(gamma_by_fraction(mut effort, a, x)) }
+}
+
+fn gamma_height(a: f64, z: f64) -> f64 {
+    if a < STIRLING_START { bloodsheet.maths.exp((a - 1.0) * bloodsheet.maths.ln(z) - z - log_gamma(a)) } else { gamma_front(a, z) / z }
+}
+
+const SMALL_ERROR: f64 = 1e-8
+
+/// ERF.
+fn error_share(mut effort: Effort, x: f64) -> f64 {
+    if x == 0.0 { return 0.0 }
+    if x.abs() < SMALL_ERROR { return x * TWO_OVER_ROOT_PI }
+    let size = gamma_sides(mut effort, 0.5, x * x).below
+    if x < 0.0 { -size } else { size }
+}
+
+/// ERFC.
+fn error_rest(mut effort: Effort, x: f64) -> f64 {
+    if x < 0.0 { 2.0 - error_rest(mut effort, -x) } else { gamma_sides(mut effort, 0.5, x * x).above }
+}
+
+fn normal_height(z: f64) -> f64 { bloodsheet.maths.exp(-0.5 * z * z) / (2.0 * PI).sqrt() }
+
+fn normal_share(mut effort: Effort, z: f64) -> f64 { 0.5 * error_rest(mut effort, -z * HALF_ROOT) }
+
+/// The first guess for where the normal distribution reaches a share.
+const NORMAL_TOP: [f64; 6] = [
+    -3.969_683_028_665_376e1
+    2.209_460_984_245_205e2
+    -2.759_285_984_469_534e2
+    1.383_577_518_672_69e2
+    -3.066_479_806_614_716e1
+    2.506_628_277_459_239e0
+]
+const NORMAL_BOTTOM: [f64; 6] = [
+    -5.447_609_879_822_406e1
+    1.615_858_368_580_409e2
+    -1.556_989_798_598_866e2
+    6.680_131_188_771_972e1
+    -1.328_068_155_288_572e1
+    1.0
+]
+const NORMAL_TAIL_TOP: [f64; 6] = [
+    -7.784_894_002_430_293e-3
+    -3.223_964_580_411_365e-1
+    -2.400_758_277_161_838e0
+    -2.549_732_539_343_734e0
+    4.374_664_141_464_968e0
+    2.938_163_982_698_783e0
+]
+const NORMAL_TAIL_BOTTOM: [f64; 5] = [
+    7.784_695_709_041_462e-3
+    3.224_671_290_700_398e-1
+    2.445_134_137_142_996e0
+    3.754_408_661_907_416e0
+    1.0
+]
+const NORMAL_TAIL: f64 = 0.02425
+const NORMAL_ROUNDS: u64 = 3
+
+/// Where the lower half of the normal distribution reaches the share `p`.
+fn low_normal_place(mut effort: Effort, p: f64) -> f64 {
+    let z: f64 = if p < NORMAL_TAIL {
+        let q = (-2.0 * bloodsheet.maths.ln(p)).sqrt()
+        falling_polynomial(NORMAL_TAIL_TOP, q) / falling_polynomial(NORMAL_TAIL_BOTTOM, q)
+    } else {
+        let q = p - 0.5
+        let r = q * q
+        falling_polynomial(NORMAL_TOP, r) * q / falling_polynomial(NORMAL_BOTTOM, r)
+    }
+    for _ in 0..NORMAL_ROUNDS {
+        let height = normal_height(z)
+        if height <= 0.0 { break }
+        z -= (normal_share(mut effort, z) - p) / height
+    }
+    z
+}
+
+fn normal_place(mut effort: Effort, p: f64) -> f64 { if p > 0.5 { -low_normal_place(mut effort, 1.0 - p) } else { low_normal_place(mut effort, p) } }
+
+// The normal distribution once more, the way NORM.DIST works it out (W. J. Cody, 1969).
+
+const CODY_A: [f64; 5] = [
+    3.161_123_743_870_565_6e0
+    1.138_641_541_510_501_6e2
+    3.774_852_376_853_02e2
+    3.209_377_589_138_469_5e3
+    1.857_777_061_846_031_5e-1
+]
+const CODY_B: [f64; 4] = [
+    2.360_129_095_234_412e1
+    2.440_246_379_344_441_7e2
+    1.282_616_526_077_372_3e3
+    2.844_236_833_439_171e3
+]
+const CODY_C: [f64; 9] = [
+    5.641_884_969_886_701e-1
+    8.883_149_794_388_376e0
+    6.611_919_063_714_163e1
+    2.986_351_381_974_001e2
+    8.819_522_212_417_69e2
+    1.712_047_612_634_070_6e3
+    2.051_078_377_826_071_5e3
+    1.230_339_354_797_997_3e3
+    2.153_115_354_744_038_5e-8
+]
+const CODY_D: [f64; 8] = [
+    1.574_492_611_070_983_5e1
+    1.176_939_508_913_125e2
+    5.371_811_018_620_099e2
+    1.621_389_574_566_690_2e3
+    3.290_799_235_733_459_6e3
+    4.362_619_090_143_247e3
+    3.439_367_674_143_721_5e3
+    1.230_339_354_803_749_4e3
+]
+const CODY_P: [f64; 6] = [
+    3.053_266_349_612_323_4e-1
+    3.603_448_999_498_044_4e-1
+    1.257_817_261_112_292_5e-1
+    1.608_378_514_874_228e-2
+    6.587_491_615_298_378e-4
+    1.631_538_713_730_209_8e-2
+]
+const CODY_Q: [f64; 5] = [
+    2.568_520_192_289_822
+    1.872_952_849_923_460_5e0
+    5.279_051_029_514_284e-1
+    6.051_834_131_244_132e-2
+    2.335_204_976_268_691_8e-3
+]
+const CODY_MIDDLE: f64 = 0.468_75
+const CODY_TAIL: f64 = 4.0
+const CODY_END: f64 = 26.543
+const ONE_OVER_ROOT_PI: f64 = 5.641_895_835_477_563e-1
+const CODY_GRID: f64 = 16.0
+
+/// `factor` times a quotient of polynomials.
+fn cody_quotient(factor: f64, tops: [f64], bottoms: [f64], x: f64) -> f64 {
+    let last = bottoms.len() - 1
+    let top = tops[last + 1] * x
+    let bottom = x
+    for i in 0..last {
+        top = (top + tops[i]) * x
+        bottom = (bottom + bottoms[i]) * x
+    }
+    factor * (top + tops[last]) / (bottom + bottoms[last])
+}
+
+/// `e^(-y²)` without losing digits of a large `y²`.
+fn cody_exp(y: f64) -> f64 {
+    let grid = (y * CODY_GRID).trunc() / CODY_GRID
+    bloodsheet.maths.exp(-grid * grid) * bloodsheet.maths.exp(-((y - grid) * (y + grid)))
+}
+
+fn cody_rest(x: f64) -> f64 {
+    let y = x.abs()
+    if y <= CODY_MIDDLE { return 1.0 - cody_quotient(x, CODY_A, CODY_B, y * y) }
+    let rest: f64 = if y <= CODY_TAIL { cody_quotient(cody_exp(y), CODY_C, CODY_D, y) } else if y >= CODY_END { 0.0 } else {
+        let z = 1.0 / (y * y)
+        cody_exp(y) * (ONE_OVER_ROOT_PI - cody_quotient(z, CODY_P, CODY_Q, z)) / y
+    }
+    if x < 0.0 { 2.0 - rest } else { rest }
+}
+
+// Beta
+
+fn beta_by_fraction(mut effort: Effort, a: f64, b: f64, x: f64) -> f64 {
+    let both = a + b
+    let c: f64 = 1.0
+    let d = 1.0 / away_from_zero(1.0 - both * x / (a + 1.0))
+    let h = d
+    for i in 1..MOST_BETA_TERMS {
+        effort.steps += 1
+        let m = i.to_f64()
+        let m2 = 2.0 * m
+        let even = m * (b - m) * x / ((a - 1.0 + m2) * (a + m2))
+        d = 1.0 / away_from_zero(1.0 + even * d)
+        c = away_from_zero(1.0 + even / c)
+        h *= d * c
+        let odd = -(a + m) * (both + m) * x / ((a + m2) * (a + 1.0 + m2))
+        d = 1.0 / away_from_zero(1.0 + odd * d)
+        c = away_from_zero(1.0 + odd / c)
+        let change = d * c
+        h *= change
+        if (change - 1.0).abs() < NEARLY_DONE { return h }
+    }
+    std.f64.NAN
+}
+
+/// The logarithm of `x`, given that `rest` is `1 - x`.
+fn log_of_share(x: f64, rest: f64) -> f64 { if x > 0.5 { bloodsheet.maths.log1p(-rest) } else { bloodsheet.maths.ln(x) } }
+
+fn beta_side(a: f64, x: f64, log_x: f64, both: f64) -> f64 {
+    let u = (x * both - a) / a
+    if u.abs() <= 0.5 { a * log_less_itself(u) } else { a * (log_x + bloodsheet.maths.ln(both / a)) - a * u }
+}
+
+/// `x^a y^b / beta(a, b) / d`, where `y` is `1 - x`.
+fn beta_front(a: f64, b: f64, x: f64, y: f64, d: f64) -> f64 {
+    let log_x = log_of_share(x, y)
+    let log_y = log_of_share(y, x)
+    if a < STIRLING_START || b < STIRLING_START { return bloodsheet.maths.exp(a * log_x + b * log_y - log_beta(a, b) - bloodsheet.maths.ln(d)) }
+    let both = a + b
+    let exponent = beta_side(a, x, log_x, both) + beta_side(b, y, log_y, both) - stirling_rest(a) - stirling_rest(b) + stirling_rest(both)
+    bloodsheet.maths.exp(exponent) * (a * b / (2.0 * PI * both)).sqrt() / d
+}
+
+/// The shares of the beta distribution on either side of `x`, where `y` is `1 - x`.
+fn beta_sides(mut effort: Effort, a: f64, b: f64, x: f64, y: f64) -> Sides {
+    if x <= 0.0 { return Sides { below: 0.0, above: 1.0 } }
+    if y <= 0.0 { return Sides { below: 1.0, above: 0.0 } }
+    if x < (a + 1.0) / (a + b + 2.0) { return sides_from_below(beta_front(a, b, x, y, a) * beta_by_fraction(mut effort, a, b, x)) }
+    sides_from_above(beta_front(a, b, x, y, b) * beta_by_fraction(mut effort, b, a, y))
+}
+
+// Curves to look for places on
+
+/// A distribution, with what it takes to say how much of it is below a place.
+@derive(Copy)
+enum Curve {
+    Gamma { shape: f64 }
+    Beta { a: f64, b: f64 }
+    /// Student's, from 0 up only.
+    Student { freedom: f64 }
+    Fisher { above: f64, below: f64 }
+}
+
+fn Curve.sides(curve: Curve, mut effort: Effort, x: f64) -> Sides {
+    match curve {
+        .Gamma { shape } => gamma_sides(mut effort, shape, x)
+        .Beta { a, b } => beta_sides(mut effort, a, b, x, 1.0 - x)
+        .Student { freedom } => Sides { below: 0.0, above: student_tail(mut effort, x, freedom) }
+        .Fisher { above, below } => fisher_sides(mut effort, x, above, below)
+    }
+}
+
+fn Curve.height(curve: Curve, x: f64) -> f64 {
+    match curve {
+        .Gamma { shape } => gamma_height(shape, x)
+        .Beta { a, b } => beta_front(a, b, x, 1.0 - x, 1.0) / (x * (1.0 - x))
+        .Student { freedom } => student_height(x, freedom)
+        .Fisher { above, below } => fisher_height(x, above, below)
+    }
+}
+
+/// How far the share at `x` is above the wanted one. The smaller side is compared, as it is the
+/// more exact one.
+fn Curve.excess(curve: Curve, mut effort: Effort, x: f64, wanted: Sides) -> f64 {
+    effort.steps += 1
+    let sides = curve.sides(mut effort, x)
+    if wanted.below <= wanted.above { sides.below - wanted.below } else { wanted.above - sides.above }
+}
+
+const LARGE_STEP: f64 = 1e-3
+
+fn between(low: f64, high: f64) -> f64 {
+    if low <= 0.0 { return if high > NEARLY_ZERO { high * LARGE_STEP } else { 0.5 * high } }
+    if high > 4.0 * low { low.sqrt() * high.sqrt() } else { low + 0.5 * (high - low) }
+}
+
+/// Where between `least` and `most` the curve has the wanted shares on its sides.
+fn Curve.solve(curve: Curve, mut effort: Effort, wanted: Sides, least: f64, most: f64) -> f64 {
+    let low = least
+    let high = most
+    let x = between(low, high)
+    for _ in 0..MOST_GUESSES {
+        let excess = curve.excess(mut effort, x, wanted)
+        if excess.is_nan() { return std.f64.NAN }
+        if excess == 0.0 { return x }
+        if excess < 0.0 { low = x } else { high = x }
+        let slope = curve.height(x)
+        let guess = x - excess / slope
+        let next = if slope > 0.0 && slope.is_finite() && guess > low && guess < high { guess } else { between(low, high) }
+        if (next - x).abs() <= NEARLY_DONE * next.abs() { return next }
+        x = next
+    }
+    x
+}
+
+/// Somewhere past the wanted place, going up from `start`.
+fn Curve.past(curve: Curve, mut effort: Effort, wanted: Sides, start: f64, factor: f64) -> Option<f64> {
+    let high = start
+    loop {
+        if curve.excess(mut effort, high, wanted) >= 0.0 { return .Some(high) }
+        if high >= std.f64.MAX { return .None }
+        high = std.f64.min(high * factor, std.f64.MAX)
+    }
+}
+
+const GAMMA_STEP: f64 = 4.0
+const TAIL_STEP: f64 = 16.0
+
+/// The place on a curve without an end where it has the wanted shares on its sides.
+fn Curve.place(curve: Curve, mut effort: Effort, wanted: Sides) -> f64 {
+    let (start, factor): (f64, f64) = if curve is .Gamma { shape } { (std.f64.max(shape, 1.0), GAMMA_STEP) } else { (1.0, TAIL_STEP) }
+    if curve.past(mut effort, wanted, start, factor) is .Some(high) { curve.solve(mut effort, wanted, 0.0, high) } else { std.f64.INFINITY }
+}
+
+fn gamma_place(mut effort: Effort, shape: f64, wanted: Sides) -> f64 {
+    if wanted.below <= 0.0 { return 0.0 }
+    Curve.Gamma { shape }.place(mut effort, wanted)
+}
+
+fn beta_place(mut effort: Effort, a: f64, b: f64, wanted: Sides) -> f64 {
+    if wanted.below <= 0.0 { return 0.0 }
+    if wanted.above <= 0.0 { return 1.0 }
+    Curve.Beta { a, b }.solve(mut effort, wanted, 0.0, 1.0)
+}
+
+/// `1 / (1 + r)` and the rest.
+fn split_ratio(r: f64) -> Sides { if r.is_infinite() { Sides { below: 0.0, above: 1.0 } } else { Sides { below: 1.0 / (1.0 + r), above: r / (1.0 + r) } } }
+
+const FAR_OUT: f64 = 1e16
+
+/// The share of Student's distribution above a `t` of 0 or more.
+fn student_tail(mut effort: Effort, t: f64, freedom: f64) -> f64 {
+    if t == 0.0 { return 0.5 }
+    let q = t / freedom.sqrt()
+    let half = 0.5 * freedom
+    if q > FAR_OUT { return bloodsheet.maths.exp(-freedom * bloodsheet.maths.ln(q) - bloodsheet.maths.ln(half) - log_beta(half, 0.5)) * 0.5 }
+    let parts = split_ratio(q * q)
+    0.5 * beta_sides(mut effort, half, 0.5, parts.below, parts.above).below
+}
+
+fn student_sides(mut effort: Effort, t: f64, freedom: f64) -> Sides {
+    let sides = sides_from_above(student_tail(mut effort, t.abs(), freedom))
+    if t < 0.0 { sides.swapped() } else { sides }
+}
+
+fn student_height(t: f64, freedom: f64) -> f64 {
+    let q = t / freedom.sqrt()
+    bloodsheet.maths.exp(log_gamma_step(0.5 * freedom, 0.5) - 0.5 * bloodsheet.maths.ln(freedom * PI) - 0.5 * (freedom + 1.0) * bloodsheet.maths.log1p(q * q))
+}
+
+/// Where the share `above` of Student's distribution is still ahead.
+fn student_place(mut effort: Effort, above: f64, freedom: f64) -> f64 {
+    if above >= 0.5 { return 0.0 }
+    Curve.Student { freedom }.place(mut effort, Sides { below: 1.0, above })
+}
+
+fn fisher_parts(x: f64, above: f64, below: f64) -> Sides { split_ratio(below / above / x) }
+
+fn fisher_height(x: f64, above: f64, below: f64) -> f64 {
+    if x < 0.0 { return 0.0 }
+    if x == 0.0 { return if above < 2.0 { std.f64.INFINITY } else if above == 2.0 { 1.0 } else { 0.0 } }
+    let parts = fisher_parts(x, above, below)
+    beta_front(0.5 * above, 0.5 * below, parts.below, parts.above, 1.0) / x
+}
+
+/// The shares of Fisher's distribution on either side of `x`.
+fn fisher_sides(mut effort: Effort, x: f64, above: f64, below: f64) -> Sides {
+    if x <= 0.0 { return Sides { below: 0.0, above: 1.0 } }
+    if x == 1.0 && above == below { return Sides { below: 0.5, above: 0.5 } }
+    let parts = fisher_parts(x, above, below)
+    beta_sides(mut effort, 0.5 * above, 0.5 * below, parts.below, parts.above)
+}
+
+fn fisher_place(mut effort: Effort, wanted: Sides, above: f64, below: f64) -> f64 {
+    if wanted.below <= 0.0 { return 0.0 }
+    if wanted.below == wanted.above && above == below { return 1.0 }
+    Curve.Fisher { above, below }.place(mut effort, wanted)
+}

@@ -1,0 +1,176 @@
+/// Japanese letters of either width, and amounts written out in Thai.
+namespace bloodsheet.calc
+
+const HALF_KATAKANA: u32 = 0xff61
+/// The full letters for the half ones, which are in a row.
+const KATAKANA: [u32; 63] = [
+    0x3002, 0x300C, 0x300D, 0x3001, 0x30FB, 0x30F2, 0x30A1, 0x30A3, 0x30A5, 0x30A7
+    0x30A9, 0x30E3, 0x30E5, 0x30E7, 0x30C3, 0x30FC, 0x30A2, 0x30A4, 0x30A6, 0x30A8
+    0x30AA, 0x30AB, 0x30AD, 0x30AF, 0x30B1, 0x30B3, 0x30B5, 0x30B7, 0x30B9, 0x30BB
+    0x30BD, 0x30BF, 0x30C1, 0x30C4, 0x30C6, 0x30C8, 0x30CA, 0x30CB, 0x30CC, 0x30CD
+    0x30CE, 0x30CF, 0x30D2, 0x30D5, 0x30D8, 0x30DB, 0x30DE, 0x30DF, 0x30E0, 0x30E1
+    0x30E2, 0x30E4, 0x30E6, 0x30E8, 0x30E9, 0x30EA, 0x30EB, 0x30EC, 0x30ED, 0x30EF
+    0x30F3, 0x309B, 0x309C
+]
+const WIDE_SIGNS: u32 = 0xffe0
+/// The usual signs for the wide ones.
+const NARROW_SIGNS: [u32; 7] = [
+    0xA2, 0xA3, 0xAC, 0xAF, 0xA6, 0xA5, 0x20A9
+]
+/// Letters that can take the mark for a voiced sound.
+const VOICED: [u32; 20] = [
+    0x30AB, 0x30AD, 0x30AF, 0x30B1, 0x30B3, 0x30B5, 0x30B7, 0x30B9, 0x30BB, 0x30BD
+    0x30BF, 0x30C1, 0x30C4, 0x30C6, 0x30C8, 0x30CF, 0x30D2, 0x30D5, 0x30D8, 0x30DB
+]
+/// Letters that can also take the other mark.
+const HALF_VOICED: [u32; 5] = [0x30cf, 0x30d2, 0x30d5, 0x30d8, 0x30db]
+const VOICED_MARK: u32 = 0xff9e
+const HALF_VOICED_MARK: u32 = 0xff9f
+/// `ウ`, whose voiced letter doesn't follow it like the others do.
+const LETTER_U: u32 = 0x30a6
+const LETTER_VU: u32 = 0x30f4
+const WIDE_SPACE: u32 = 0x3000
+const FIRST_WIDE: u32 = 0xff01
+const LAST_WIDE: u32 = 0xff5e
+/// How far the wide letters are from the usual ones.
+const WIDTH_STEP: u32 = 0xfee0
+
+fn place_among(letters: [u32], letter: u32) -> Option<u32> {
+    for i in 0..letters.len() { if letters[i] == letter { return .Some(i.to_u32()) } }
+    .None
+}
+
+fn half_katakana(letter: u32) -> Option<u32> { .Some(HALF_KATAKANA + place_among(KATAKANA, letter)?) }
+
+fn narrow_letter(letter: u32) -> Option<u32> {
+    if letter >= FIRST_WIDE && letter <= LAST_WIDE { return .Some(letter - WIDTH_STEP) }
+    if letter == WIDE_SPACE { return .Some(' ') }
+    if letter >= WIDE_SIGNS && letter < WIDE_SIGNS + NARROW_SIGNS.len().to_u32() { return .Some(NARROW_SIGNS[(letter - WIDE_SIGNS).to_u64()]) }
+    half_katakana(letter)
+}
+
+/// A letter without its mark, and the mark.
+fn without_mark(letter: u32) -> Option<(u32, u32)> {
+    if letter == LETTER_VU { return .Some((LETTER_U, VOICED_MARK)) }
+    if letter < 2 { return .None }
+    if place_among(VOICED, letter - 1) is .Some(_) { return .Some((letter - 1, VOICED_MARK)) }
+    if place_among(HALF_VOICED, letter - 2) is .Some(_) { return .Some((letter - 2, HALF_VOICED_MARK)) }
+    .None
+}
+
+/// ASC.
+fn half_width(text: str) -> str {
+    let out = ""
+    for letter in std.text.chars(text) {
+        if narrow_letter(letter) is .Some(narrow) { std.text.push_char(mut out, std.text.Char(narrow)) } else if without_mark(letter) is .Some((base, mark)) && half_katakana(base) is .Some(half) {
+            std.text.push_char(mut out, std.text.Char(half))
+            std.text.push_char(mut out, std.text.Char(mark))
+        } else { std.text.push_char(mut out, letter) }
+    }
+    out
+}
+
+fn wide_letter(letter: u32) -> u32 {
+    if letter > ' ' && letter <= '~' { return letter + WIDTH_STEP }
+    if letter == ' ' { return WIDE_SPACE }
+    if letter >= HALF_KATAKANA && letter <= HALF_VOICED_MARK { return KATAKANA[(letter - HALF_KATAKANA).to_u64()] }
+    if place_among(NARROW_SIGNS, letter) is .Some(i) { WIDE_SIGNS + i } else { letter }
+}
+
+/// The one letter for a wide letter with a mark after it.
+fn with_mark(wide: u32, mark: u32) -> Option<u32> {
+    if mark == VOICED_MARK && wide == LETTER_U { return .Some(LETTER_VU) }
+    if mark == VOICED_MARK && place_among(VOICED, wide) is .Some(_) { return .Some(wide + 1) }
+    if mark == HALF_VOICED_MARK && place_among(HALF_VOICED, wide) is .Some(_) { return .Some(wide + 2) }
+    .None
+}
+
+/// DBCS.
+fn full_width(text: str) -> str {
+    let letters: Vec<u32> = []
+    for letter in std.text.chars(text) {
+        let code: u32 = letter
+        letters.push(code)
+    }
+    let out = ""
+    let at: u64 = 0
+    while at < letters.len() {
+        let wide = wide_letter(letters[at])
+        if letters[at] >= HALF_KATAKANA && at + 1 < letters.len() && with_mark(wide, letters[at + 1]) is .Some(joined) {
+            std.text.push_char(mut out, std.text.Char(joined))
+            at += 1
+        } else { std.text.push_char(mut out, std.text.Char(wide)) }
+        at += 1
+    }
+    out
+}
+
+const THAI_DIGITS: [str; 10] = [
+    "ศูนย์"
+    "หนึ่ง"
+    "สอง"
+    "สาม"
+    "สี่"
+    "ห้า"
+    "หก"
+    "เจ็ด"
+    "แปด"
+    "เก้า"
+]
+/// The words for a hundred thousand down to a hundred.
+const THAI_PLACES: [(u64, str); 4] = [
+    (100_000, "แสน")
+    (10_000, "หมื่น")
+    (1_000, "พัน")
+    (100, "ร้อย")
+]
+const THAI_TEN: str = "สิบ"
+const THAI_TWENTY: str = "ยี่สิบ"
+const THAI_LAST_ONE: str = "เอ็ด"
+const THAI_MILLION: str = "ล้าน"
+const THAI_MINUS: str = "ลบ"
+const THAI_BAHT: str = "บาท"
+const THAI_SATANG: str = "สตางค์"
+const THAI_WHOLE: str = "ถ้วน"
+const THAI_GROUP: u64 = 6
+
+/// A number below a million in words. Zero is left out.
+fn thai_words(number: u64) -> str {
+    let out = ""
+    let rest = number
+    for (place, word) in THAI_PLACES {
+        if rest / place > 0 { out.push("${THAI_DIGITS[rest / place]}$word") }
+        rest %= place
+    }
+    let tens = rest / 10
+    let ones = rest % 10
+    if tens == 1 { out.push(THAI_TEN) } else if tens == 2 { out.push(THAI_TWENTY) } else if tens > 0 { out.push("${THAI_DIGITS[tens]}$THAI_TEN") }
+    if ones == 1 && number > 1 { out.push(THAI_LAST_ONE) } else if ones > 0 { out.push(THAI_DIGITS[ones]) }
+    out
+}
+
+/// Digits in groups of six, with the word for a million between them.
+fn thai_whole(digits: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    let end = if digits.len() % THAI_GROUP == 0 { THAI_GROUP } else { digits.len() % THAI_GROUP }
+    while start < digits.len() {
+        if start > 0 { out.push(THAI_MILLION) }
+        out.push(thai_words(std.text.parse_u64(digits[start..end].clone()) ?? 0))
+        start = end
+        end += THAI_GROUP
+    }
+    out
+}
+
+fn Calc.baht(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let x = c.only_number(args)?
+    let (whole, part) = cut(fixed_text(x.abs(), 2, false), ".") ?? fail Wrong { kind: .Value }
+    let satang = std.text.parse_u64(part) ?? 0
+    let has_baht = whole != "0"
+    if !has_baht && satang == 0 { return c.text_value("${THAI_DIGITS[0]}$THAI_BAHT$THAI_WHOLE") }
+    let out = if x < 0.0 { THAI_MINUS.clone() } else { "" }
+    if has_baht { out.push("${thai_whole(whole)}$THAI_BAHT") }
+    out.push(if satang == 0 { THAI_WHOLE.clone() } else { "${thai_words(satang)}$THAI_SATANG" })
+    c.text_value(out)
+}

@@ -1,0 +1,228 @@
+/// Adds the styles that edits made to a workbook's style part. Styles are only ever added, so
+/// those in the file keep their numbers.
+namespace bloodsheet.write
+
+const STYLE_ORDER: [str; 11] = ["numFmts", "fonts", "fills", "borders", "cellStyleXfs", "cellXfs", "cellStyles", "dxfs", "tableStyles", "colors", "extLst"]
+
+fn Markup.color(mut m: Markup, name: str, color: Option<bloodsheet.model.Color>) {
+    let .Some(own) = color else { return }
+    m.open(name)
+    match own {
+        .Rgb { value } => m.attribute("rgb", "FF${std.text.ascii_upper_str(bloodsheet.model.color_text(value))[1..]}")
+        .Indexed { index } => m.attribute("indexed", "$index")
+        .Theme { slot, tint } => {
+            m.attribute("theme", "$slot")
+            if tint != 0.0 { m.attribute("tint", number_text(tint)) }
+        }
+        .Automatic => m.attribute("auto", "1")
+    }
+    m.end()
+}
+
+/// `<name/>`
+fn Markup.mark_if(mut m: Markup, name: str, is_there: bool) {
+    if !is_there { return }
+    m.open(name)
+    m.end()
+}
+
+fn Markup.valued(mut m: Markup, name: str, value: str) {
+    m.open(name)
+    m.attribute("val", value)
+    m.end()
+}
+
+fn Markup.font(mut m: Markup, font: bloodsheet.model.Font) {
+    m.open("font")
+    m.inside()
+    m.mark_if("b", font.is_bold)
+    m.mark_if("i", font.is_italic)
+    m.mark_if("strike", font.is_struck)
+    if font.underline == .Single { m.mark_if("u", true) } else if font.underline != .None { m.valued("u", font.underline.name()) }
+    if font.points is .Some(points) { m.valued("sz", number_text(points)) }
+    m.color("color", font.color)
+    if font.name is .Some(name) { m.valued("name", with_x_escapes(name)) }
+    m.close("font")
+}
+
+fn Markup.fill(mut m: Markup, fill: bloodsheet.model.Fill) {
+    m.open("fill")
+    m.inside()
+    m.open("patternFill")
+    match fill {
+        .None => { m.attribute("patternType", "none"); m.end() }
+        .Solid { color } => {
+            m.attribute("patternType", "solid")
+            m.inside()
+            m.color("fgColor", .Some(color))
+            m.close("patternFill")
+        }
+        .Patterned { pattern, front, back } => {
+            m.attribute("patternType", pattern.name())
+            m.inside()
+            m.color("fgColor", front)
+            m.color("bgColor", back)
+            m.close("patternFill")
+        }
+    }
+    m.close("fill")
+}
+
+fn Markup.edge(mut m: Markup, name: str, line: Option<bloodsheet.model.Line>) {
+    m.open(name)
+    let .Some(own) = line else { m.end(); return }
+    m.attribute("style", own.style.name())
+    m.inside()
+    m.color("color", own.color)
+    m.close(name)
+}
+
+fn Markup.border(mut m: Markup, border: bloodsheet.model.Border) {
+    m.open("border")
+    m.inside()
+    m.edge("left", border.left)
+    m.edge("right", border.right)
+    m.edge("top", border.top)
+    m.edge("bottom", border.bottom)
+    m.edge("diagonal", .None)
+    m.close("border")
+}
+
+fn Markup.cell_style(mut m: Markup, style: bloodsheet.model.CellStyle) {
+    m.open("xf")
+    m.attribute("numFmtId", "${style.format ?? 0}")
+    m.attribute("fontId", "${style.font ?? 0}")
+    m.attribute("fillId", "${style.fill ?? 0}")
+    m.attribute("borderId", "${style.border ?? 0}")
+    m.whole_if("xfId", style.parent)
+    m.flag_if("quotePrefix", style.has_quote_prefix)
+    m.flag_if("pivotButton", style.has_pivot_button)
+    m.flag_if("applyNumberFormat", style.format is .Some(_))
+    m.flag_if("applyFont", style.font is .Some(_))
+    m.flag_if("applyFill", style.fill is .Some(_))
+    m.flag_if("applyBorder", style.border is .Some(_))
+    m.flag_if("applyAlignment", style.alignment is .Some(_))
+    m.flag_if("applyProtection", style.protection is .Some(_))
+    if style.alignment is .None && style.protection is .None { m.end(); return }
+    m.inside()
+    if style.alignment is .Some(alignment) { m.alignment(alignment) }
+    if style.protection is .Some(protection) {
+        m.open("protection")
+        m.attribute("locked", if protection.is_locked { "1" } else { "0" })
+        m.attribute("hidden", if protection.is_hidden { "1" } else { "0" })
+        m.end()
+    }
+    m.close("xf")
+}
+
+fn Markup.alignment(mut m: Markup, alignment: bloodsheet.model.Alignment) {
+    m.open("alignment")
+    if alignment.across is .Some(across) { m.attribute("horizontal", across.name()) }
+    if alignment.down is .Some(down) { m.attribute("vertical", down.name()) }
+    m.whole_if("textRotation", alignment.rotation)
+    m.flag_if("wrapText", alignment.is_wrapped)
+    m.flag_if("shrinkToFit", alignment.is_shrunk)
+    m.whole_if("indent", alignment.indent)
+    if alignment.relative_indent is .Some(by) { m.attribute("relativeIndent", "$by") }
+    if alignment.justifies_last_line is .Some(is_on) { m.attribute("justifyLastLine", if is_on { "1" } else { "0" }) }
+    m.whole_if("readingOrder", alignment.reading_order)
+    m.end()
+}
+
+/// `<b/>`, or `<b val="0"/>` to switch something off.
+fn Markup.switch_if(mut m: Markup, name: str, value: Option<bool>) {
+    let .Some(is_on) = value else { return }
+    if is_on { m.mark_if(name, true) } else { m.valued(name, "0") }
+}
+
+fn Markup.style_change(mut m: Markup, change: bloodsheet.model.StyleChange) {
+    m.open("dxf")
+    m.inside()
+    if change.is_bold is .Some(_) || change.is_italic is .Some(_) || change.text_color is .Some(_) {
+        m.open("font")
+        m.inside()
+        m.switch_if("b", change.is_bold)
+        m.switch_if("i", change.is_italic)
+        if change.text_color is .Some(value) { m.color("color", .Some(.Rgb { value })) }
+        m.close("font")
+    }
+    if change.fill is .Some(value) {
+        m.open("fill")
+        m.inside()
+        m.open("patternFill")
+        m.inside()
+        m.color("bgColor", .Some(.Rgb { value }))
+        m.close("patternFill")
+        m.close("fill")
+    }
+    m.close("dxf")
+}
+
+fn Markup.number_format(mut m: Markup, format: bloodsheet.model.NumberFormat) {
+    m.open("numFmt")
+    m.attribute("numFmtId", "${format.id}")
+    m.attribute("formatCode", with_x_escapes(format.code))
+    m.end()
+}
+
+/// A list of styles with `items` added at its end.
+fn longer_list(outline: Outline, name: str, items: Vec<u8>, count: u64) -> Replacement {
+    let at = outline.child(name)
+    let m = Markup { prefix: outline.prefix.clone() }
+    let .Some(place) = at else {
+        m.open(name)
+        m.attribute("count", "$count")
+        m.inside()
+        m.raw(items.view_of())
+        m.close(name)
+        return Replacement { name: name.clone(), content: m.finish() }
+    }
+    let child = outline.children[place]
+    let tag = patched_tag(outline.part[child.start..child.inner], [Patch { name: "count", value: .Some("$count") }])
+    if child.close == child.inner && child.end == child.inner { m.raw(tag[0..tag.len() - 2]); m.inside() } else { m.raw(tag.view_of()); m.raw(outline.part[child.inner..child.close]) }
+    m.raw(items.view_of())
+    m.close(name)
+    Replacement { name: name.clone(), content: m.finish() }
+}
+
+/// The style part with the styles added that `after` has more than `before`. Nothing if there
+/// are none.
+fn style_part(move part: Vec<u8>, before: bloodsheet.model.Styles, after: bloodsheet.model.Styles) -> Option<Vec<u8>> fails { bloodsheet.read.BadWorkbook } {
+    let is_new = part.len() == 0
+    let outline = Outline.of(if is_new { std.bytes.of_str(EMPTY_STYLES) } else { part })?
+    let changes: Vec<Replacement> = []
+    if after.formats.len() > before.formats.len() {
+        let m = Markup { prefix: outline.prefix.clone() }
+        for i in before.formats.len()..after.formats.len() { m.number_format(after.formats[i]) }
+        changes.push(longer_list(outline, "numFmts", m.finish(), after.formats.len()))
+    }
+    if after.fonts.len() > before.fonts.len() {
+        let m = Markup { prefix: outline.prefix.clone() }
+        for i in before.fonts.len()..after.fonts.len() { m.font(after.fonts[i]) }
+        changes.push(longer_list(outline, "fonts", m.finish(), after.fonts.len()))
+    }
+    if after.fills.len() > before.fills.len() {
+        let m = Markup { prefix: outline.prefix.clone() }
+        for i in before.fills.len()..after.fills.len() { m.fill(after.fills[i]) }
+        changes.push(longer_list(outline, "fills", m.finish(), after.fills.len()))
+    }
+    if after.borders.len() > before.borders.len() {
+        let m = Markup { prefix: outline.prefix.clone() }
+        for i in before.borders.len()..after.borders.len() { m.border(after.borders[i]) }
+        changes.push(longer_list(outline, "borders", m.finish(), after.borders.len()))
+    }
+    if after.cells.len() > before.cells.len() {
+        let m = Markup { prefix: outline.prefix.clone() }
+        for i in before.cells.len()..after.cells.len() { m.cell_style(after.cells[i]) }
+        changes.push(longer_list(outline, "cellXfs", m.finish(), after.cells.len()))
+    }
+    if after.changes.len() > before.changes.len() {
+        let m = Markup { prefix: outline.prefix.clone() }
+        for i in before.changes.len()..after.changes.len() { m.style_change(after.changes[i]) }
+        changes.push(longer_list(outline, "dxfs", m.finish(), after.changes.len()))
+    }
+    if changes.len() == 0 { .None } else { .Some(outline.with(changes, STYLE_ORDER)) }
+}
+
+const MAIN_NAMES: str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+const EMPTY_STYLES: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"/>"

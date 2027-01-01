@@ -35,6 +35,7 @@ enum Side {
 }
 
 struct StyleReader {
+    eyes: Eyes = Eyes {}
     styles: bloodsheet.model.Styles = bloodsheet.model.Styles {}
     scopes: Vec<Scope> = []
     section: Section = .Elsewhere
@@ -60,11 +61,15 @@ struct Change {
     is_italic: Option<bool> = .None
     text_color: Option<bloodsheet.model.Color> = .None
     fill: Option<bloodsheet.model.Color> = .None
+    /// The other color of the pattern.
+    backdrop: Option<bloodsheet.model.Color> = .None
 }
 
 /// Both parts can be missing, and are then empty.
-pub fn read_styles(styles: [u8], theme: [u8]) -> bloodsheet.model.Styles fails { BadWorkbook } {
-    let s = StyleReader {}
+pub fn read_styles(styles: [u8], theme: [u8]) -> bloodsheet.model.Styles fails { BadWorkbook } { read_styles_with(styles, theme, Eyes {})? }
+
+fn read_styles_with(styles: [u8], theme: [u8], eyes: Eyes) -> bloodsheet.model.Styles fails { BadWorkbook } {
+    let s = StyleReader { eyes }
     s.styles.palette.theme = read_theme(theme)?
     if styles.len() == 0 { return s.styles }
     let r = Reader.over(styles)
@@ -124,7 +129,10 @@ fn StyleReader.open(mut s: StyleReader, r: Reader, depth: u64) fails { BadWorkbo
         .Fills => { if depth == 3 { if r.is("fill") { s.fill = .Some(.None) } } else { s.fill_part(r)? } }
         .Borders => { if depth == 3 { if r.is("border") { s.border = .Some(bloodsheet.model.Border {}) } } else { s.border_part(r)? } }
         .Cells => { if depth == 3 { if r.is("xf") { s.start_cell(r) } } else { s.cell_part(r)? } }
-        .Changes => { if depth == 3 { if r.is("dxf") { s.change = .Some(Change {}) } } else { s.change_part(r)? } }
+        .Changes => {
+            if depth == 3 { if r.is("dxf") { s.change = .Some(Change {}) } } else { s.change_part(r)? }
+            if s.eyes.has_all_formats && r.is("numFmt") { s.add_format(r)? }
+        }
         .Colors => s.indexed_color(r, depth)?
     }
 }
@@ -149,7 +157,7 @@ fn StyleReader.font_part(mut s: StyleReader, r: Reader) fails { BadWorkbook } {
     if r.is("b") { font.is_bold = r.flag("val", true) }
     else if r.is("i") { font.is_italic = r.flag("val", true) }
     else if r.is("strike") { font.is_struck = r.flag("val", true) }
-    else if r.is("u") { font.underline = underline(r)? }
+    else if r.is("u") { font.underline = if s.eyes.has_plain_underlines { if r.flag("val", true) { .Single } else { .None } } else { underline(r)? } }
     else if r.is("sz") { if r.number("val") is .Some(points) { font.points = .Some(points) } }
     else if r.is("name") { if r.attribute("val")? is .Some(name) { font.name = .Some(without_x_escapes(name)) } }
     else if r.is("color") { font.color = r.color()? }
@@ -198,14 +206,14 @@ fn side_of(r: Reader) -> Option<Side> {
 }
 
 /// The number an attribute names, unless the flag beside it is switched off.
-fn applied(r: Reader, name: str, flag: str) -> Option<u32> { if r.flag(flag, true) { r.whole(name) } else { .None } }
+fn Eyes.applied(eyes: Eyes, r: Reader, name: str, flag: str) -> Option<u32> { if r.flag(flag, !eyes.needs_flags) { r.whole(name) } else { .None } }
 
 fn StyleReader.start_cell(mut s: StyleReader, r: Reader) {
-    let format = applied(r, "numFmtId", "applyNumberFormat")
+    let format = s.eyes.applied(r, "numFmtId", "applyNumberFormat")
     s.cell = .Some(bloodsheet.model.CellStyle {
-        font: applied(r, "fontId", "applyFont")
-        fill: applied(r, "fillId", "applyFill")
-        border: applied(r, "borderId", "applyBorder")
+        font: s.eyes.applied(r, "fontId", "applyFont")
+        fill: s.eyes.applied(r, "fillId", "applyFill")
+        border: s.eyes.applied(r, "borderId", "applyBorder")
         format: if (format ?? 0) > LARGEST_FORMAT_ID { .None } else { format }
         parent: r.whole("xfId")
         has_quote_prefix: r.flag("quotePrefix", false)
@@ -256,7 +264,10 @@ fn StyleReader.change_part(mut s: StyleReader, r: Reader) fails { BadWorkbook } 
     else if change.is_in_font && r.is("color") { change.text_color = r.color()? }
     else if change.is_in_fill && r.is("patternFill") { change.is_solid = r.attribute_or("patternType", "solid")? == "solid" }
     else if change.is_in_fill && change.is_solid && r.is("fgColor") { change.fill = r.color()? }
-    else if change.is_in_fill && change.is_solid && r.is("bgColor") && change.fill is .None { change.fill = r.color()? }
+    else if change.is_in_fill && change.is_solid && r.is("bgColor") {
+        change.backdrop = r.color()?
+        if change.fill is .None { change.fill = change.backdrop }
+    }
     s.change = .Some(change)
 }
 
@@ -314,6 +325,9 @@ fn StyleReader.settle_changes(mut s: StyleReader) {
             is_bold: change.is_bold
             is_italic: change.is_italic
         })
+        let fill = s.styles.palette.resolve(change.fill ?? .Automatic)
+        let backdrop = s.styles.palette.resolve(change.backdrop ?? .Automatic)
+        if fill is .Some(_) && backdrop is .Some(_) && fill != backdrop { let _ = s.styles.patterned_changes.put(s.styles.changes.len().to_u32() - 1, true) }
     }
 }
 

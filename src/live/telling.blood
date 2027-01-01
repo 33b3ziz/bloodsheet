@@ -1,0 +1,150 @@
+/// Tells the shared document what was changed here.
+namespace bloodsheet.live
+
+/// Whether people can take a change back.
+@derive(Copy, Eq)
+pub enum Recording {
+    Undoable
+    Lasting
+}
+
+/// Makes sure that everything in `reach` can be told, before any of it is.
+pub fn Replica.check_edit(r: Replica, book: bloodsheet.model.Workbook, reach: Reach) fails { BadShare } {
+    if r.sharing == .Alone { return }
+    for own in reach.parts {
+        let place = own.sheet.to_u64()
+        if place >= r.keys.len() { continue }
+        if own.links { r.check_links(r.keys[place], book.sheets[place].hyperlinks)? }
+        if own.merges { r.check_merges(r.keys[place], book.sheets[place].merges)? }
+    }
+}
+
+/// Writes a change into the document. The change is in `book` already, which gets to know what the
+/// rules it added are called.
+pub fn Replica.write_edit(mut r: Replica, book: bloodsheet.model.Workbook, reach: Reach, recording: Recording) fails { BadShare } {
+    let known = r.doc.known()
+    let clock = r.clock()
+    r.doc.begin()
+    // Whatever happens, what was begun has to be finished.
+    let problem: Option<BadShare> = try { r.write_all(book, reach, clock)?; .None } catch { BadShare { reason, kind } => .Some(BadShare { reason, kind }) }
+    let _ = r.doc.commit(if recording == .Undoable && r.sharing == .Together { .Tracked } else { .Untracked })
+    if problem is .Some(own) { fail own }
+    r.tell(known, .Here)
+}
+
+/// How much this copy has changed so far.
+fn Replica.clock(r: Replica) -> u32 {
+    for own in r.doc.known() { if own.client == r.doc.client { return own.clock } }
+    0
+}
+
+fn Replica.write_all(mut r: Replica, book: bloodsheet.model.Workbook, reach: Reach, clock: u32) fails { BadShare } {
+    r.write_looks(book.styles)
+    let first_new = r.keys.len()
+    for i in 0..reach.added {
+        let key = "$NEW_SHEET${r.doc.client}:$clock:${r.sheets_made}"
+        r.sheets_made += 1
+        r.doc.insert(r.root(ORDER), (first_new + i).to_u32(), [.Text(key.clone())])
+        r.keys.push(key)
+    }
+    if reach.has_names { r.write_names(book.names)? }
+    for i in first_new..r.keys.len() { r.write_sheet(r.keys[i], book.sheets[i], book) }
+    r.write_rest(book, reach, clock, first_new)?
+}
+
+/// Writes all but new sheets, which are those from `first_new` on.
+fn Replica.write_rest(mut r: Replica, book: bloodsheet.model.Workbook, reach: Reach, clock: u32, first_new: u64) fails { BadShare } {
+    let places = r.by_key()
+    r.write_cells(book, [own for own in reach.cells if own.sheet.to_u64() < first_new], places)?
+    for axis in [Axis.Cols, Axis.Rows] { r.write_sizes(book, reach.sizes, places, axis, first_new) }
+    let ids = RuleIds { client: r.doc.client, clock: clock.to_u64() }
+    let parts = in_order(reach.parts, places)
+    for own in parts { if own.pane { r.doc.set_new(r.map_of(r.keys[own.sheet.to_u64()]), FROZEN, shared_pane(book.sheets[own.sheet.to_u64()].frozen)) } }
+    for own in parts { if own.merges { r.write_merges(r.keys[own.sheet.to_u64()], book.sheets[own.sheet.to_u64()].merges)? } }
+    for own in parts { if own.links { r.write_links(r.keys[own.sheet.to_u64()], book.sheets[own.sheet.to_u64()].hyperlinks)? } }
+    for own in parts { if own.rules || (own.filter && r.sharing == .Alone) { r.write_rules(r.keys[own.sheet.to_u64()], book.sheets[own.sheet.to_u64()], book.styles, mut ids)? } }
+    for own in parts { if own.filter || (own.rules && r.sharing == .Alone) { r.write_filter(r.keys[own.sheet.to_u64()], book.sheets[own.sheet.to_u64()].auto_filter)? } }
+    for own in parts { if own.charts { r.write_charts(r.keys[own.sheet.to_u64()], book.sheets[own.sheet.to_u64()].charts)? } }
+}
+
+/// The parts of sheets in the order the sheets are told about.
+fn in_order(parts: Vec<ReachedParts>, places: Vec<u32>) -> Vec<ReachedParts> {
+    let ordered: Vec<ReachedParts> = []
+    for place in places { for own in parts { if own.sheet == place { ordered.push(own) } } }
+    ordered
+}
+
+/// Puts the styles that came in since the last time into the document.
+fn Replica.write_looks(mut r: Replica, styles: bloodsheet.model.Styles) {
+    r.note_styles(styles)
+    for style in r.told_styles..styles.cells.len() { r.doc.set_new(r.root(LOOKS), r.style_keys[style], .Text(style_json(styles, style.to_u32()))) }
+    r.told_styles = styles.cells.len()
+}
+
+/// Puts a whole new sheet into the document.
+fn Replica.write_sheet(mut r: Replica, key: str, sheet: bloodsheet.model.Sheet, book: bloodsheet.model.Workbook) {
+    let map = r.doc.set_nested(r.root(SHEETS), key, .Map)
+    let bare = bloodsheet.model.Sheet {
+        name: sheet.name.clone(), hyperlinks: sheet.hyperlinks.clone(), merges: sheet.merges.clone(), frozen: sheet.frozen, charts: sheet.charts.clone()
+        row_styles: sheet.row_styles.clone(), col_styles: sheet.col_styles.clone()
+    }
+    if r.sharing == .Alone {
+        bare.auto_filter = sheet.auto_filter.clone()
+        bare.conditional_formats = sheet.conditional_formats.clone()
+    }
+    let maps = add_frame(mut r.doc, map, bare, book.styles)
+    let cells = keyed_cells(sheet)
+    for (at, size) in sheet.col_widths.entries_cloned() { r.doc.set_new(maps.col_widths, "$at", .Number(size)) }
+    for at in cells {
+        let cell = sheet.rows[at.row].cells[at.cell]
+        if shared_content(cell, book) is .Some(content) { r.doc.set_new(maps.contents, cell_key(sheet.rows[at.row].row, cell.col), content) }
+    }
+    for (at, size) in sheet.row_heights.entries_cloned() { r.doc.set_new(maps.row_heights, "$at", .Number(size)) }
+    for at in cells {
+        let cell = sheet.rows[at.row].cells[at.cell]
+        if cell.style is .Some(style) { r.doc.set_new(maps.styles, cell_key(sheet.rows[at.row].row, cell.col), .Text(r.style_keys[style.to_u64()].clone())) }
+    }
+}
+
+fn Replica.write_cells(mut r: Replica, book: bloodsheet.model.Workbook, cells: Vec<ReachedCell>, places: Vec<u32>) fails { BadShare } {
+    if cells.len() == 0 { return }
+    let rank: Vec<u32> = Vec.filled(places.len(), 0)
+    for i in 0..places.len() { rank[places[i].to_u64()] = i.to_u32() }
+    let sorted = cells.clone()
+    sorted.sort_by({ a, b => rank[a.sheet.to_u64()].cmp(rank[b.sheet.to_u64()]).then(a.row.cmp(b.row)).then(a.col.cmp(b.col)) })
+    let maps: std.Map<u32, (u32, u32)> = std.Map.new()
+    for own in sorted { if !maps.contains(own.sheet) { let _ = maps.put(own.sheet, (r.part(own.sheet, CONTENTS), r.part(own.sheet, STYLES))) } }
+    for own in sorted { if own.has_content {
+        let (map, _) = maps.get_cloned(own.sheet) ?? continue
+        r.write_content(map, cell_key(own.row, own.col), book.sheets[own.sheet.to_u64()].cell(own.row, own.col), book)?
+    } }
+    for own in sorted { if own.has_style {
+        let (_, map) = maps.get_cloned(own.sheet) ?? continue
+        let key = cell_key(own.row, own.col)
+        let style: Option<u32> = if book.sheets[own.sheet.to_u64()].cell(own.row, own.col) is .Some(cell) { cell.style } else { .None }
+        if style is .Some(id) { r.doc.set_new(map, key, .Text(r.style_keys[id.to_u64()].clone())) } else { r.doc.unset(map, key) }
+    } }
+}
+
+/// What a formula comes to is no news as long as the formula stays.
+fn Replica.write_content(mut r: Replica, map: u32, key: str, cell: Option<bloodsheet.model.Cell>, book: bloodsheet.model.Workbook) fails { BadShare } {
+    let new: Option<bloodsheet.share.Any> = if cell is .Some(own) { shared_content(own, book) } else { .None }
+    let .Some(content) = new else { r.doc.unset(map, key); return }
+    if cell is .Some(own) && own.formula is .Some(formula) && r.content(map, key)? is .Some(known) && known.formula == .Some(book.formulas[formula.to_u64()].clone()) { return }
+    r.doc.set_new(map, key, content)
+}
+
+fn Replica.write_sizes(mut r: Replica, book: bloodsheet.model.Workbook, sizes: Vec<ReachedSize>, places: Vec<u32>, axis: Axis, first_new: u64) {
+    for place in places {
+        if place.to_u64() >= first_new { continue }
+        let own = [size.at for size in sizes if size.sheet == place && size.axis == axis]
+        if own.len() == 0 { continue }
+        own.sort_by({ a, b => a.cmp(b) })
+        let map = r.part(place, axis.map_name())
+        let sheet = book.sheets[place.to_u64()]
+        for at in own {
+            let size = if axis == .Rows { sheet.row_heights.get_cloned(at) } else { sheet.col_widths.get_cloned(at) }
+            if size is .Some(number) { r.doc.set_new(map, "$at", .Number(number)) } else { r.doc.unset(map, "$at") }
+        }
+    }
+}

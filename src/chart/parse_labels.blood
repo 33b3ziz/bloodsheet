@@ -1,0 +1,245 @@
+/// Reads the labels of points and how text looks, and settles which of several rules count.
+namespace bloodsheet.chart
+
+const MOST_POINT_LABELS: u64 = 4096
+/// Letters are at most this far apart, in 100ths of a point.
+const MOST_SPACING: f64 = 400_000.0
+
+fn ChartReader.label_set(mut r: ChartReader, at: Option<u64>) -> Option<LabelSet> {
+    let labels = at?
+    let points: Vec<PointRules> = []
+    for point in r.taken(r.tree.children_named(labels, "dLbl")) {
+        let index: Option<u64> = .None
+        if r.tree.child(point, "idx") is .Some(own) { index = .Some(index_of(r.value_of(own)) ?? continue) }
+        let text = r.tree.child(point, "tx")
+        points.push(PointRules { index, text: r.rich_text(text), pieces: r.label_pieces(text), rules: r.label_rules(point) })
+    }
+    points.truncate(std.num.min(points.len(), MOST_POINT_LABELS))
+    .Some(LabelSet { rules: r.label_rules(labels), points })
+}
+
+fn ChartReader.label_rules(r: ChartReader, at: u64) -> LabelRules {
+    let format = r.tree.child(at, "numFmt")
+    LabelRules {
+        is_deleted: r.switch_setting(at, "delete")
+        shows_value: r.switch_setting(at, "showVal")
+        shows_category: r.switch_setting(at, "showCatName")
+        shows_series: r.switch_setting(at, "showSerName")
+        shows_percent: r.switch_setting(at, "showPercent")
+        shows_key: r.switch_setting(at, "showLegendKey")
+        shows_bubble_size: r.switch_setting(at, "showBubbleSize")
+        separator: if r.tree.child(at, "separator") is .Some(own) { unless_empty(r.tree.text(own)) } else { .None }
+        place: if r.setting(at, "dLblPos") is .Some(name) { .Some(label_place(name)) } else { .None }
+        format: r.format_of(at)
+        is_source_linked: format is .Some(_) && r.is_source_linked(at)
+        text: r.look_in(r.tree.child(at, "txPr"))
+    }
+}
+
+fn label_place(name: str) -> LabelPlace {
+    match name {
+        "bestFit" => .BestFit
+        "ctr" => .Center
+        "inEnd" => .InsideEnd
+        "inBase" => .InsideBase
+        "outEnd" => .OutsideEnd
+        "t" => .Above
+        "b" => .Below
+        "l" => .Left
+        _ => .Other
+    }
+}
+
+/// The pieces of a label, if any of them is to be filled in.
+fn ChartReader.label_pieces(r: ChartReader, at: Option<u64>) -> Option<Vec<LabelPiece>> {
+    let rich = r.tree.first_deep(at?, "rich")?
+    let pieces: Vec<LabelPiece> = []
+    let has_fields = false
+    for paragraph in r.tree.children_named(rich, "p") {
+        if pieces.len() > 0 { pieces.push(.Text { text: "\n" }) }
+        for node in r.tree.children(paragraph) {
+            match r.tree.elements[node].name {
+                "fld" => {
+                    has_fields = true
+                    pieces.push(.Field { name: r.tree.attribute(node, "type") ?? "" })
+                }
+                "r" => pieces.push(.Text { text: r.tree.text(node) })
+                _ => ()
+            }
+        }
+    }
+    if has_fields { .Some(pieces) } else { .None }
+}
+
+/// How text looks in something that has properties for it.
+fn ChartReader.look_in(r: ChartReader, at: Option<u64>) -> TextLook {
+    let .Some(own) = at else { return TextLook {} }
+    let usual = r.tree.first_deep(own, "defRPr")
+    let .Some(run) = (if usual is .None { r.tree.first_deep(own, "rPr") } else { usual }) else { return TextLook {} }
+    r.run_look(run)
+}
+
+fn ChartReader.title_look(r: ChartReader, at: Option<u64>) -> TextLook {
+    let .Some(title) = at else { return TextLook {} }
+    let base = r.look_in(r.tree.child(title, "txPr"))
+    let .Some(rich) = r.tree.first_deep(title, "rich") else { return base }
+    if base == (TextLook {}) { base = r.look_in(.Some(rich)) }
+    if r.tree.first_deep(rich, "rPr") is .Some(run) { r.run_look(run).over(base) } else { base }
+}
+
+fn ChartReader.run_look(r: ChartReader, run: u64) -> TextLook {
+    let points = chart_number(r.tree.attribute(run, "sz") ?? "")
+    let spacing = chart_number(r.tree.attribute(run, "spc") ?? "")
+    TextLook {
+        font: if r.tree.first_deep(run, "latin") is .Some(latin) { unless_empty((r.tree.attribute(latin, "typeface") ?? "").trim()) } else { .None }
+        points: if points is .Some(own) && own > 0.0 { .Some(own / 100.0) } else { .None }
+        is_bold: switch_of(r.tree.attribute(run, "b") ?? "")
+        is_italic: switch_of(r.tree.attribute(run, "i") ?? "")
+        ink: r.ink_if(r.tree.first_deep(run, "solidFill"))
+        spacing: if spacing is .Some(own) && own.abs() <= MOST_SPACING { .Some(own / 100.0) } else { .None }
+    }
+}
+
+/// The rules for a label from the closest place to the farthest.
+struct RuleStack {
+    levels: Vec<LabelRules> = []
+}
+
+fn RuleStack.first<T>(stack: RuleStack, read: (LabelRules) -> Option<T>) -> Option<T> {
+    for level in stack.levels { if read(level) is .Some(own) { return .Some(own) } }
+    .None
+}
+
+fn RuleStack.shows(stack: RuleStack, read: (LabelRules) -> Option<bool>) -> bool { stack.first(read) ?? false }
+
+/// What a label looks like, or nothing if there is none. `cached` is how the cells show the value.
+fn RuleStack.look(stack: RuleStack, cached: Option<str>) -> Option<LabelLook> {
+    if stack.levels.len() == 0 || stack.shows({ level => level.is_deleted }) { return .None }
+    let text = TextLook {}
+    for i in 0..stack.levels.len() { text = stack.levels[stack.levels.len() - 1 - i].text.over(text) }
+    .Some(LabelLook {
+        shows_value: stack.shows({ level => level.shows_value })
+        shows_category: stack.shows({ level => level.shows_category })
+        shows_series: stack.shows({ level => level.shows_series })
+        shows_percent: stack.shows({ level => level.shows_percent })
+        shows_key: stack.shows({ level => level.shows_key })
+        shows_bubble_size: stack.shows({ level => level.shows_bubble_size })
+        separator: stack.first({ level => level.separator.clone() })
+        place: stack.first({ level => level.place }) ?? .BestFit
+        format: stack.format(cached)
+        text
+    })
+}
+
+/// The closest place that says anything about the format counts, even if it only says that the
+/// cells know it.
+fn RuleStack.format(stack: RuleStack, cached: Option<str>) -> Option<str> {
+    for level in stack.levels {
+        if level.format is .None && !level.is_source_linked { continue }
+        return if level.is_source_linked && cached is .Some(_) { .None } else { level.format.clone() }
+    }
+    .None
+}
+
+/// Settles the labels of the series and its points, given its own rules and those of its group.
+fn Series.take_labels(mut s: Series, own: Option<LabelSet>, group: Option<LabelSet>) {
+    let usual = RuleStack {}
+    if own is .Some(set) { usual.levels.push(set.rules.clone()) }
+    if group is .Some(set) { usual.levels.push(set.rules.clone()) }
+    s.look = usual.look(s.value_format)
+    for i in 0..s.points.len() { if s.points[i].index is .None { s.wildcard = .Some(i); break } }
+    let in_group = places_of(group)
+    let is_done: std.Map<u64, bool> = std.Map.new()
+    if own is .Some(set) {
+        for i in 0..set.points.len() {
+            let .Some(index) = set.points[i].index else { continue }
+            let _ = is_done.put(index, true)
+            s.take_point_label(index, own, .Some(i), group, in_group.get_cloned(index))
+        }
+    }
+    if group is .Some(set) {
+        for i in 0..set.points.len() {
+            let .Some(index) = set.points[i].index else { continue }
+            if is_done.contains(index) { continue }
+            let _ = is_done.put(index, true)
+            s.take_point_label(index, own, .None, group, .Some(i))
+        }
+    }
+    s.sort_points()
+}
+
+/// Where the label of each point is. The first one for a point counts.
+fn places_of(labels: Option<LabelSet>) -> std.Map<u64, u64> {
+    let places: std.Map<u64, u64> = std.Map.new()
+    let .Some(set) = labels else { return places }
+    for i in 0..set.points.len() { if set.points[i].index is .Some(index) && !places.contains(index) { let _ = places.put(index, i) } }
+    places
+}
+
+/// Settles the label of one point from its own rules at `own_at` and `group_at`.
+fn Series.take_point_label(mut s: Series, index: u64, own: Option<LabelSet>, own_at: Option<u64>, group: Option<LabelSet>, group_at: Option<u64>) {
+    let stack = RuleStack {}
+    let text: Option<str> = .None
+    let pieces: Option<Vec<LabelPiece>> = .None
+    if own is .Some(set) {
+        if own_at is .Some(at) {
+            stack.levels.push(set.points[at].rules.clone())
+            text = set.points[at].text.clone()
+            pieces = set.points[at].pieces.clone()
+        }
+        stack.levels.push(set.rules.clone())
+    }
+    if group is .Some(set) {
+        if group_at is .Some(at) {
+            stack.levels.push(set.points[at].rules.clone())
+            if text is .None { text = set.points[at].text.clone() }
+            if pieces is .None { pieces = set.points[at].pieces.clone() }
+        }
+        stack.levels.push(set.rules.clone())
+    }
+    let look = stack.look(s.value_format)
+    if look is .None {
+        text = .None
+        pieces = .None
+    }
+    // Points behind the one that stands for all never count.
+    let end = if s.wildcard is .Some(at) { at + 1 } else { s.points.len() }
+    for i in 0..end {
+        if s.points[i].index != .Some(index) { continue }
+        s.points[i].label = text
+        s.points[i].pieces = pieces
+        s.points[i].look = .Some(look ?? LabelLook {})
+        return
+    }
+    let point = Point { index: .Some(index), label: text, pieces, look: .Some(look ?? LabelLook {}) }
+    if s.wildcard is .Some(at) {
+        point.ink = s.points[at].ink
+        // The last point moves behind the new one: inserting could fail, this can't.
+        s.points.push(point)
+        let last = s.points.len() - 1
+        for i in at..last { std.slice.swap(mut s.points, i, last) }
+    } else { s.points.push(point) }
+}
+
+/// Prepares finding points by their index.
+fn Series.sort_points(mut s: Series) {
+    s.wildcard = .None
+    s.places = []
+    for i in 0..s.points.len() {
+        if s.points[i].index is .Some(index) { s.places.push((index, i)) } else if s.wildcard is .None { s.wildcard = .Some(i) }
+    }
+    std.slice.sort_by(mut s.places, { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } })
+}
+
+/// The point that says something about the value at `index`.
+fn Series.point_at(s: Series, index: u64) -> Option<u64> {
+    let low: u64 = 0
+    let high = s.places.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if s.places[middle].0 < index { low = middle + 1 } else { high = middle }
+    }
+    let exact: Option<u64> = if low < s.places.len() && s.places[low].0 == index { .Some(s.places[low].1) } else { .None }
+    let .Some(all) = s.wildcard else { return exact }
+    .Some(std.num.min(exact ?? all, all))
+}

@@ -1,0 +1,225 @@
+/// Exports as JSON.
+namespace bloodsheet.export
+
+const SCHEMA_VERSION: u32 = 1
+
+fn write_identity(mut json: bloodsheet.api.JsonWriter, sheet: SheetIdentity) {
+    json.open('{')
+    json.key("sheetId"); json.text(sheet.id)
+    json.key("index"); json.whole(sheet.index)
+    json.key("name"); json.text(sheet.name)
+    json.close('}')
+}
+
+fn write_identity_if(mut json: bloodsheet.api.JsonWriter, sheet: Option<SheetIdentity>) { if sheet is .Some(own) { write_identity(mut json, own) } else { json.nothing() } }
+
+/// A cell or range of a sheet.
+fn write_place(mut json: bloodsheet.api.JsonWriter, kind: str, sheet: SheetIdentity, a1: str) {
+    json.open('{')
+    json.key("kind"); json.text(kind)
+    json.key("sheet"); write_identity(mut json, sheet)
+    json.key("a1"); json.text(a1)
+    json.close('}')
+}
+
+fn write_source_fields(mut json: bloodsheet.api.JsonWriter, source: SourcePart) {
+    json.key("part"); json.text(source.part)
+    json.key("partSha256"); json.text(source.hash)
+    json.key("path")
+    json.open('[')
+    for step in source.path { json.whole(step) }
+    json.close(']')
+}
+
+fn write_source(mut json: bloodsheet.api.JsonWriter, source: Option<SourcePart>) {
+    let .Some(own) = source else { json.nothing(); return }
+    json.open('{')
+    write_source_fields(mut json, own)
+    json.close('}')
+}
+
+pub fn write_anchor(mut json: bloodsheet.api.JsonWriter, anchor: Anchor) {
+    match anchor {
+        .Cell { sheet, a1 } => write_place(mut json, "cell", sheet, a1)
+        .Range { sheet, a1 } => write_place(mut json, "range", sheet, a1)
+        .Sheet { sheet } => {
+            json.open('{')
+            json.key("kind"); json.text("sheet")
+            json.key("sheet"); write_identity(mut json, sheet)
+            json.close('}')
+        }
+        .Name { name, local_sheet, ordinal } => {
+            json.open('{')
+            json.key("kind"); json.text("definedName")
+            json.key("name"); json.text(name)
+            json.key("localSheet"); write_identity_if(mut json, local_sheet)
+            json.key("ordinal"); json.whole(ordinal)
+            json.close('}')
+        }
+        .Part { source } => {
+            json.open('{')
+            json.key("kind"); json.text("sourcePart")
+            write_source_fields(mut json, source)
+            json.close('}')
+        }
+    }
+}
+
+pub fn write_anchor_if(mut json: bloodsheet.api.JsonWriter, anchor: Option<Anchor>) { if anchor is .Some(own) { write_anchor(mut json, own) } else { json.nothing() } }
+
+fn write_range_if(mut json: bloodsheet.api.JsonWriter, range: Option<bloodsheet.model.CellRange>) { if range is .Some(own) { json.text(plain_range(own)) } else { json.nothing() } }
+
+fn write_value(mut json: bloodsheet.api.JsonWriter, value: ExportedValue) {
+    json.open('{')
+    json.key("kind")
+    match value {
+        .Empty => json.text("empty")
+        .Number { value: number } => { json.text("number"); json.key("value"); json.number(number) }
+        .Text { text } => { json.text("text"); json.key("value"); json.text(text) }
+        .Bool { value: is_true } => { json.text("bool"); json.key("value"); json.flag(is_true) }
+        .Error { kind } => { json.text("error"); json.key("value"); json.text(kind.text()) }
+        .Unavailable { reason } => { json.text("unavailable"); json.key("reason"); json.text(reason) }
+    }
+    json.close('}')
+}
+
+fn write_cell(mut json: bloodsheet.api.JsonWriter, sheet: SheetIdentity, cell: ExportedCell) {
+    let a1 = cell.at.a1()
+    json.open('{')
+    json.key("id"); json.text("s${sheet.index}!$a1")
+    json.key("anchor"); write_place(mut json, "cell", sheet, a1)
+    json.key("value"); write_value(mut json, cell.value)
+    json.key("formula"); json.text_or_nothing(cell.formula)
+    json.key("displayText"); json.text(cell.text)
+    json.key("numberFormat"); json.text(cell.format)
+    json.key("formulaResult"); if cell.result is .Some(own) { json.text(word_for(FORMULA_RESULTS, own)) } else { json.nothing() }
+    json.key("merge")
+    if cell.merge is .Some(range) {
+        json.open('{')
+        json.key("range"); json.text(plain_range(range))
+        json.key("origin"); json.flag(range.start.row == cell.at.row && range.start.col == cell.at.col)
+        json.close('}')
+    } else { json.nothing() }
+    json.close('}')
+}
+
+/// What everything with a range of its own starts with.
+fn write_start(mut json: bloodsheet.api.JsonWriter, sheet: SheetIdentity, letter: str, index: u64, range: bloodsheet.model.CellRange) {
+    json.key("id"); json.text("s${sheet.index}:$letter$index")
+    json.key("anchor"); write_place(mut json, "range", sheet, plain_range(range))
+}
+
+fn write_merge(mut json: bloodsheet.api.JsonWriter, sheet: SheetIdentity, index: u64, merge: ExportedMerge) {
+    json.open('{')
+    write_start(mut json, sheet, "m", index, merge.range)
+    json.key("clipped"); json.flag(merge.is_clipped)
+    json.close('}')
+}
+
+fn write_table(mut json: bloodsheet.api.JsonWriter, sheet: SheetIdentity, index: u64, table: ExportedTable) {
+    json.open('{')
+    write_start(mut json, sheet, "t", index, table.range)
+    json.key("name"); json.text(table.name)
+    json.key("headerRows"); json.whole(table.header_rows)
+    json.key("totalsRows"); json.whole(table.total_rows)
+    json.key("columns"); json.texts(table.columns)
+    json.key("clipped"); json.flag(table.is_clipped)
+    json.close('}')
+}
+
+fn write_link(mut json: bloodsheet.api.JsonWriter, sheet: SheetIdentity, index: u64, link: ExportedLink) {
+    json.open('{')
+    write_start(mut json, sheet, "h", index, link.link.range)
+    json.key("externalTarget"); json.text_or_nothing(link.link.target)
+    json.key("location"); json.text_or_nothing(link.link.location)
+    json.key("tooltip"); json.text_or_nothing(link.link.tooltip)
+    json.key("display"); json.text_or_nothing(link.link.display)
+    json.key("clipped"); json.flag(link.is_clipped)
+    json.close('}')
+}
+
+fn write_object(mut json: bloodsheet.api.JsonWriter, sheet: SheetIdentity, index: u64, object: ExportedObject) {
+    json.open('{')
+    json.key("id"); json.text("s${sheet.index}:o$index")
+    json.key("kind"); json.text(word_for(OBJECT_KINDS, object.kind))
+    json.key("anchor"); write_anchor_if(mut json, object.anchor)
+    json.key("name"); json.text_or_nothing(object.name)
+    json.key("altText"); json.text_or_nothing(object.description)
+    json.key("title"); json.text_or_nothing(object.title)
+    json.key("hidden"); json.flag(object.is_hidden)
+    json.key("part"); json.text_or_nothing(object.part)
+    json.key("source"); write_source(mut json, object.source)
+    json.close('}')
+}
+
+fn write_name(mut json: bloodsheet.api.JsonWriter, name: ExportedName) {
+    json.open('{')
+    json.key("id"); json.text("n${name.ordinal}")
+    json.key("anchor"); write_anchor(mut json, name.anchor)
+    json.key("name"); json.text(name.name)
+    json.key("formula"); json.text(name.formula)
+    json.key("hidden"); json.flag(name.is_hidden)
+    json.key("localSheet"); write_identity_if(mut json, name.local_sheet)
+    json.close('}')
+}
+
+fn write_note(mut json: bloodsheet.api.JsonWriter, note: Note) {
+    json.open('{')
+    json.key("code"); json.text(word_for(NOTE_CODES, note.code))
+    json.key("severity"); json.text(word_for(SEVERITIES, note.severity))
+    json.key("anchor"); write_anchor_if(mut json, note.anchor)
+    json.key("message"); json.text(note.message)
+    json.close('}')
+}
+
+fn write_notes(mut json: bloodsheet.api.JsonWriter, notes: Vec<Note>) {
+    json.key("diagnostics")
+    json.open('[')
+    for note in notes { write_note(mut json, note) }
+    json.close(']')
+}
+
+fn write_sheet(mut json: bloodsheet.api.JsonWriter, own: ExportedSheet) {
+    json.open('{')
+    json.key("id"); json.text("s${own.sheet.index}")
+    json.key("anchor"); write_anchor(mut json, .Sheet { sheet: own.sheet.clone() })
+    json.key("kind"); json.text(own.kind.name())
+    json.key("visibility"); json.text(own.visibility.name())
+    json.key("usedRange"); write_range_if(mut json, own.used)
+    json.key("selectedRange"); write_range_if(mut json, own.selected)
+    json.key("hiddenRows"); json.texts([row_span(run) for run in own.hidden_rows])
+    json.key("hiddenColumns"); json.texts([col_span(run) for run in own.hidden_cols])
+    json.key("merges"); json.open('['); for i in 0..own.merges.len() { write_merge(mut json, own.sheet, i, own.merges[i]) }; json.close(']')
+    json.key("tables"); json.open('['); for i in 0..own.tables.len() { write_table(mut json, own.sheet, i, own.tables[i]) }; json.close(']')
+    json.key("hyperlinks"); json.open('['); for i in 0..own.links.len() { write_link(mut json, own.sheet, i, own.links[i]) }; json.close(']')
+    json.key("objects"); json.open('['); for i in 0..own.objects.len() { write_object(mut json, own.sheet, i, own.objects[i]) }; json.close(']')
+    json.key("cells"); json.open('['); for cell in own.cells { write_cell(mut json, own.sheet, cell) }; json.close(']')
+    json.key("source"); write_source(mut json, own.source)
+    json.key("truncated"); json.flag(own.is_truncated)
+    json.close('}')
+}
+
+pub fn write_content(mut json: bloodsheet.api.JsonWriter, content: Content) {
+    json.open('{')
+    json.key("schemaVersion"); json.whole(SCHEMA_VERSION)
+    json.key("anchorScope"); json.text(if content.is_session { "session" } else { "snapshot" })
+    json.key("dateSystem"); json.text(if content.date_system == .From1900 { "1900" } else { "1904" })
+    json.key("calculation")
+    json.open('{')
+    json.key("policy"); json.text("asStored")
+    json.key("freshness"); json.text("unverified")
+    json.close('}')
+    json.key("included")
+    json.open('{')
+    json.key("hiddenSheets"); json.flag(content.included.hidden_sheets)
+    json.key("hiddenRows"); json.flag(content.included.hidden_rows)
+    json.key("hiddenColumns"); json.flag(content.included.hidden_cols)
+    json.key("definedNames"); json.flag(content.included.names)
+    json.key("hiddenNames"); json.flag(content.included.hidden_names)
+    json.close('}')
+    json.key("sheets"); json.open('['); for own in content.sheets { write_sheet(mut json, own) }; json.close(']')
+    json.key("definedNames"); json.open('['); for own in content.names { write_name(mut json, own) }; json.close(']')
+    write_notes(mut json, content.notes)
+    json.key("truncated"); json.flag(content.is_truncated)
+    json.close('}')
+}

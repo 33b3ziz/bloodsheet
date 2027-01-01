@@ -1,0 +1,372 @@
+/// The calls that programs read and search workbooks with. They refuse politely what they
+/// can't do, and tell which version of the document an answer is about.
+namespace bloodsheet.api
+
+/// Why a request is turned down, in a word for programs and a sentence for people.
+pub struct Refusal {
+    pub code: str
+    pub reason: str
+    pub target: Option<Target> = .None
+    /// Which step of a batch it is about.
+    pub step: Option<u32> = .None
+    /// An earlier step that it can't be made together with.
+    pub rival: Option<u32> = .None
+}
+
+/// Cells as a request names them.
+pub struct Target {
+    pub sheet_id: str
+    pub place: TargetPlace
+}
+
+pub enum TargetPlace {
+    A1 { text: str }
+    Corners { start: (u32, u32), end: (u32, u32) }
+}
+
+fn refuse(code: str, move reason: str) -> Refusal { Refusal { code: code.clone(), reason } }
+
+fn read_target(json: std.json.Value) -> Target fails { BadRequest } {
+    expect_object(json, ["sheetId", "range"])?
+    let sheet_id = text_field(json, "sheetId")?
+    let .Some(range) = json.get_view("range") else { fail bad("missing field `range`") }
+    let place: TargetPlace = match text_field(range, "kind")? {
+        "a1" => { expect_object(range, ["kind", "a1"])?; .A1 { text: text_field(range, "a1")? } }
+        "rowCol" => { expect_object(range, ["kind", "start", "end"])?; .Corners { start: corner_field(range, "start")?, end: corner_field(range, "end")? } }
+        kind => fail bad("an unknown kind of range $kind")
+    }
+    Target { sheet_id, place }
+}
+
+fn corner_field(json: std.json.Value, key: str) -> (u32, u32) fails { BadRequest } {
+    let .Some(own) = json.get_view(key) else { fail bad("missing field `$key`") }
+    expect_object(own, ["row", "col"])?
+    (whole_field(own, "row")?, whole_field(own, "col")?)
+}
+
+fn JsonWriter.target(mut json: JsonWriter, target: Target) {
+    json.open('{')
+    json.key("sheetId"); json.text(target.sheet_id)
+    json.key("range")
+    json.open('{')
+    match target.place {
+        .A1 { text } => {
+            json.key("kind"); json.text("a1")
+            json.key("a1"); json.text(text)
+        }
+        .Corners { start, end } => {
+            json.key("kind"); json.text("rowCol")
+            json.key("start"); json.position(start)
+            json.key("end"); json.position(end)
+        }
+    }
+    json.close('}')
+    json.close('}')
+}
+
+fn JsonWriter.position(mut json: JsonWriter, at: (u32, u32)) {
+    json.open('{')
+    json.key("row"); json.whole(at.0)
+    json.key("col"); json.whole(at.1)
+    json.close('}')
+}
+
+/// Where a target is, once it is found.
+@derive(Copy)
+struct Found {
+    sheet: u32
+    range: bloodsheet.model.CellRange
+}
+
+/// The sheet with an id, if there is one.
+fn Document.sheet_with_id(d: Document, id: str) -> Option<u32> {
+    for i in 0..d.session.book.sheets.len() { if d.session.book.sheet_key(i.to_u32()) == id { return .Some(i.to_u32()) } }
+    .None
+}
+
+fn no_such_sheet(id: str) -> Refusal { refuse("missing-target", "no sheet has the id ${bloodsheet.model.quoted(id)}") }
+
+fn Document.find(d: Document, target: Target) -> Found fails { Refusal } {
+    let .Some(sheet) = d.sheet_with_id(target.sheet_id) else { fail Refusal { target: .Some(target.clone()), ..no_such_sheet(target.sheet_id) } }
+    let range = try { range_at(target.place)? } catch { BadRequest { reason } => { fail Refusal { code: "invalid-step", reason, target: .Some(target.clone()) } } }
+    Found { sheet, range }
+}
+
+fn range_at(place: TargetPlace) -> bloodsheet.model.CellRange fails { BadRequest } {
+    let (start, end) = match place {
+        .A1 { text } => {
+            let mark = text.find(":") ?? text.len()
+            let first = plain_cell(text[0..mark].clone())
+            let last = if mark == text.len() { first } else { plain_cell(text[mark + 1..].clone()) }
+            let .Some(a) = first else { fail no_range(text) }
+            let .Some(b) = last else { fail no_range(text) }
+            (a, b)
+        }
+        .Corners { start: a, end: b } => {
+            for corner in [a, b] { if corner.0 >= bloodsheet.model.MAX_ROWS || corner.1 >= bloodsheet.model.MAX_COLS { fail BadRequest { reason: "row ${corner.0} column ${corner.1} is outside the sheet" } } }
+            (bloodsheet.model.CellRef { row: a.0, col: a.1 }, bloodsheet.model.CellRef { row: b.0, col: b.1 })
+        }
+    }
+    if start.row > end.row || start.col > end.col { fail BadRequest { reason: "a range must run from its top-left to its bottom-right corner" } }
+    bloodsheet.model.CellRange { start, end }
+}
+
+fn no_range(text: str) -> BadRequest { BadRequest { reason: "${bloodsheet.model.quoted(text)} is not a cell or rectangular range; sheet-qualified, union, whole-row, whole-column and named references are not accepted" } }
+
+fn plain_cell(text: str) -> Option<bloodsheet.model.CellRef> {
+    try {
+        let at = bloodsheet.model.CellRef.parse(std.text.ascii_upper_str(text))?
+        .Some(bloodsheet.model.CellRef { row: at.row, col: at.col })
+    } catch { bloodsheet.model.BadAddress => .None }
+}
+
+fn Document.refused(d: Document, refusal: Refusal) -> str {
+    let json = JsonWriter {}
+    json.open('{')
+    json.key("ok"); json.flag(false)
+    json.key("version"); json.text(d.version())
+    json.key("failure")
+    json.open('{')
+    json.key("code"); json.text(refusal.code)
+    json.key("message"); json.text(refusal.reason)
+    if refusal.target is .Some(target) { json.key("target"); json.target(target) }
+    if refusal.step is .Some(index) { json.key("stepIndex"); json.whole(index) }
+    if refusal.rival is .Some(index) { json.key("conflictingStepIndex"); json.whole(index) }
+    json.close('}')
+    json.close('}')
+    json.text_of()
+}
+
+fn JsonWriter.cell_target(mut json: JsonWriter, book: bloodsheet.model.Workbook, sheet: u32, at: bloodsheet.model.CellRef) {
+    json.key("sheetId"); json.text(book.sheet_key(sheet))
+    json.key("row"); json.whole(at.row)
+    json.key("col"); json.whole(at.col)
+    json.key("a1"); json.text(bloodsheet.model.CellRef { row: at.row, col: at.col }.a1())
+}
+
+const MOST_READ_CELLS: u64 = 100_000
+const MOST_READ_TEXT: u64 = 33_554_432
+
+fn Document.read_cells(mut d: Document, request: std.json.Value) -> str fails { BadRequest } {
+    expect_object(request, ["ranges", "include"])?
+    let targets: Vec<Target> = []
+    if request.get_view("ranges") is .Some(_) { for own in list_field(request, "ranges")? { targets.push(read_target(own)?) } }
+    let includes_input = false
+    if request.get_view("include") is .Some(_) {
+        for own in texts_field(request, "include")? {
+            if own != "input" { return d.refused(refuse("invalid-step", "include accepts only `input`")) }
+            includes_input = true
+        }
+    }
+    try { d.read_targets(targets, includes_input)? } catch { Refusal { code, reason, target } => d.refused(Refusal { code, reason, target }) }
+}
+
+priv fn Document.read_targets(mut d: Document, targets: Vec<Target>, includes_input: bool) -> str fails { Refusal } {
+    let found: Vec<Found> = []
+    let count: u64 = 0
+    for target in targets {
+        let own = d.find(target)?
+        count += own.range.area()
+        if count > MOST_READ_CELLS { fail Refusal { code: "limit-exceeded", reason: "a read returns at most $MOST_READ_CELLS cells", target: .Some(target.clone()) } }
+        found.push(own)
+    }
+    let shadowed = d.shadowed()
+    let json = JsonWriter {}
+    let text_size: u64 = 0
+    json.open('{')
+    json.key("ok"); json.flag(true)
+    json.key("version"); json.text(d.version())
+    json.key("ranges")
+    json.open('[')
+    for own in found {
+        json.open('{')
+        json.key("target"); json.target(Target { sheet_id: d.session.book.sheet_key(own.sheet), place: .A1 { text: own.range.a1() } })
+        json.key("cells")
+        json.open('[')
+        for row in own.range.start.row..=own.range.end.row {
+            json.open('[')
+            for col in own.range.start.col..=own.range.end.col {
+                text_size += d.read_cell(mut json, shadowed, own.sheet, bloodsheet.model.CellRef { row, col }, includes_input)
+                if text_size > MOST_READ_TEXT { fail refuse("limit-exceeded", "a read returns at most $MOST_READ_TEXT bytes of text") }
+            }
+            json.close(']')
+        }
+        json.close(']')
+        json.close('}')
+    }
+    json.close(']')
+    json.key("sheets"); json.sheet_entries(d.session.book)
+    json.key("calculation"); json.calculation(d.session.book, d.session.report)
+    json.close('}')
+    json.text_of()
+}
+
+/// Writes one cell and gives how much text that took.
+priv fn Document.read_cell(mut d: Document, mut json: JsonWriter, shadowed: bloodsheet.formula.ShadowedFunctions, sheet: u32, at: bloodsheet.model.CellRef, includes_input: bool) -> u64 {
+    let cell = d.session.book.sheets[sheet.to_u64()].cell(at.row, at.col) ?? bloodsheet.model.Cell { col: at.col }
+    let text = d.display.text(d.session.book, cell)
+    let formula: Option<str> = if cell.formula is .Some(id) { .Some(bloodsheet.formula.shown_formula(d.session.book.formulas[id.to_u64()], shadowed, .Some(sheet))) } else { .None }
+    let size = text.len() + (formula ?? "").len() + (if cell.value is .Text { id } { d.session.book.texts[id.to_u64()].len() } else { 0 })
+    json.open('{')
+    json.key("a1"); json.text(at.a1())
+    json.key("value"); json.value(d.session.book, cell.value)
+    json.key("formula"); json.text_or_nothing(formula)
+    json.key("displayText"); json.text(text)
+    if includes_input {
+        let shown = bloodsheet.edit.shown_input(d.session.book, shadowed, sheet, at).text
+        json.key("input"); json.text(shown)
+        size += shown.len()
+    }
+    json.close('}')
+    size
+}
+
+fn JsonWriter.sheet_entries(mut json: JsonWriter, book: bloodsheet.model.Workbook) {
+    json.open('[')
+    for i in 0..book.sheets.len() {
+        let sheet = book.sheets[i]
+        json.open('{')
+        json.key("sheetId"); json.text(book.sheet_key(i.to_u32()))
+        json.key("name"); json.text(sheet.name)
+        json.key("kind"); json.text(sheet.facts.kind.name())
+        json.key("visibility"); json.text(sheet.facts.visibility.name())
+        json.key("editable"); json.flag(sheet.facts.kind == .Worksheet && !sheet.facts.is_protected())
+        json.key("autoFilter"); json.text_or_nothing(if sheet.auto_filter is .Some(filter) { .Some(filter.range.a1()) } else { .None })
+        json.key("frozen")
+        json.open('{')
+        json.key("rows"); json.whole(if sheet.frozen is .Some(pane) { pane.rows } else { 0 })
+        json.key("columns"); json.whole(if sheet.frozen is .Some(pane) { pane.cols } else { 0 })
+        json.close('}')
+        json.key("headerFooter"); json.header_footer(sheet.facts.header_footer)
+        json.close('}')
+    }
+    json.close(']')
+}
+
+const MOST_CELLS_TOLD: u64 = 10_000
+
+/// The first of `places`, as far as anyone would read them.
+fn JsonWriter.places(mut json: JsonWriter, book: bloodsheet.model.Workbook, places: Vec<bloodsheet.calc.CellPlace>) { if places.len() > MOST_CELLS_TOLD { json.all_places(book, [places[i] for i in 0..MOST_CELLS_TOLD]) } else { json.all_places(book, places) } }
+
+fn JsonWriter.all_places(mut json: JsonWriter, book: bloodsheet.model.Workbook, places: Vec<bloodsheet.calc.CellPlace>) {
+    json.open('[')
+    for place in places {
+        json.open('{')
+        json.cell_target(book, place.sheet, bloodsheet.model.CellRef { row: place.row, col: place.col })
+        json.close('}')
+    }
+    json.close(']')
+}
+
+fn JsonWriter.calculation(mut json: JsonWriter, book: bloodsheet.model.Workbook, report: bloodsheet.calc.Report) {
+    json.open('{')
+    json.key("cycleCells"); json.places(book, report.circles)
+    json.key("limitedCells"); json.places(book, report.limited)
+    json.key("unevaluatedCells")
+    json.open('[')
+    for i in 0..std.num.min(report.kept.len(), MOST_CELLS_TOLD) {
+        let own = report.kept[i]
+        json.open('{')
+        json.cell_target(book, own.place.sheet, bloodsheet.model.CellRef { row: own.place.row, col: own.place.col })
+        json.key("functions"); json.texts(own.functions)
+        json.close('}')
+    }
+    json.close(']')
+    json.key("truncated"); json.flag(report.circles.len() > MOST_CELLS_TOLD || report.limited.len() > MOST_CELLS_TOLD || report.kept.len() > MOST_CELLS_TOLD)
+    json.close('}')
+}
+
+const USUAL_FIND_LIMIT: u32 = 100
+const MOST_FIND_LIMIT: u32 = 10_000
+
+struct FindRequest {
+    text: str
+    limit: u32
+    looks_in_formulas: bool
+    is_whole: bool
+    is_exact: bool
+}
+
+fn Document.find_text(mut d: Document, request: std.json.Value) -> str fails { BadRequest } {
+    expect_object(request, ["text", "sheetIds", "range", "lookIn", "entireCell", "matchCase", "limit"])?
+    check_word_if(request, "lookIn", ["values", "formulas"])?
+    let own = FindRequest {
+        text: text_field(request, "text")?, limit: whole_if(request, "limit")? ?? USUAL_FIND_LIMIT, looks_in_formulas: (text_if(request, "lookIn")? ?? "values") == "formulas"
+        is_whole: flag_if(request, "entireCell")? ?? false, is_exact: flag_if(request, "matchCase")? ?? false
+    }
+    let target: Option<Target> = if request.get_view("range") is .Some(json) && !json.is_null() { .Some(read_target(json)?) } else { .None }
+    let ids: Option<Vec<str>> = .None
+    if field_if(request, "sheetIds") is .Some(_) { ids = .Some(texts_field(request, "sheetIds")?) }
+    try {
+        if own.text == "" { fail refuse("invalid-step", "search text is empty") }
+        if own.limit == 0 { fail refuse("invalid-step", "limit must be positive") }
+        if own.limit > MOST_FIND_LIMIT { fail refuse("limit-exceeded", "a search returns at most $MOST_FIND_LIMIT matches") }
+        d.search(own, d.scopes(target, ids)?)?
+    } catch { Refusal { code, reason, target } => d.refused(Refusal { code, reason, target }) }
+}
+
+const WHOLE_SHEET: bloodsheet.model.CellRange = bloodsheet.model.CellRange {
+    start: bloodsheet.model.CellRef { row: 0, col: 0 }, end: bloodsheet.model.CellRef { row: 1_048_575, col: 16_383 }
+}
+
+/// Where to search. Without a wish that is every worksheet people can see.
+fn Document.scopes(d: Document, target: Option<Target>, ids: Option<Vec<str>>) -> Vec<Found> fails { Refusal } {
+    if target is .Some(own) { return [d.find(own)?] }
+    let scopes: Vec<Found> = []
+    let is_wanted = std.Vec.filled(d.session.book.sheets.len(), false)
+    if ids is .Some(named) { for id in named { is_wanted[(d.sheet_with_id(id) ?? fail no_such_sheet(id)).to_u64()] = true } } else {
+        for i in 0..is_wanted.len() { is_wanted[i] = d.session.book.sheets[i].facts.kind == .Worksheet && !d.session.book.sheets[i].facts.is_hidden() }
+    }
+    for i in 0..is_wanted.len() { if is_wanted[i] { scopes.push(Found { sheet: i.to_u32(), range: WHOLE_SHEET }) } }
+    scopes
+}
+
+fn Document.search(mut d: Document, request: FindRequest, scopes: Vec<Found>) -> str fails { Refusal } {
+    let wanted = if request.is_exact { request.text.clone() } else { request.text.lower() }
+    let shadowed = d.shadowed()
+    let json = JsonWriter {}
+    let count: u32 = 0
+    let text_size: u64 = 0
+    json.open('{')
+    json.key("ok"); json.flag(true)
+    json.key("version"); json.text(d.version())
+    json.key("matches")
+    json.open('[')
+    for scope in scopes {
+        let sheet = d.session.book.sheets[scope.sheet.to_u64()]
+        for i in sheet.first_row_from(scope.range.start.row)..sheet.rows.len() {
+            let row = sheet.rows[i]
+            if row.row > scope.range.end.row || count > request.limit { break }
+            for k in row.first_cell_from(scope.range.start.col)..row.cells.len() {
+                let cell = row.cells[k]
+                if cell.col > scope.range.end.col { break }
+                let at = bloodsheet.model.CellRef { row: row.row, col: cell.col }
+                let shown = d.display.text(d.session.book, cell)
+                let searched = if request.looks_in_formulas { entered_text(d.session.book, shadowed, scope.sheet, at, cell) } else { shown.clone() }
+                if !request.is_exact { searched = searched.lower() }
+                if !(if request.is_whole { searched == wanted } else { searched.contains(wanted) }) { continue }
+                count += 1
+                if count > request.limit { break }
+                text_size += shown.len()
+                if text_size > MOST_READ_TEXT { fail refuse("limit-exceeded", "a search returns at most $MOST_READ_TEXT bytes of text") }
+                json.open('{')
+                json.key("cell")
+                json.open('{')
+                json.cell_target(d.session.book, scope.sheet, at)
+                json.close('}')
+                json.key("text"); json.text(shown)
+                json.close('}')
+            }
+        }
+    }
+    json.close(']')
+    json.key("truncated"); json.flag(count > request.limit)
+    json.close('}')
+    json.text_of()
+}
+
+/// What was typed into a cell, without the apostrophe that makes it a text.
+fn entered_text(book: bloodsheet.model.Workbook, shadowed: bloodsheet.formula.ShadowedFunctions, sheet: u32, at: bloodsheet.model.CellRef, cell: bloodsheet.model.Cell) -> str {
+    if cell.formula is .None && cell.value is .Text { id } { return book.texts[id.to_u64()].clone() }
+    bloodsheet.edit.shown_input(book, shadowed, sheet, at).text
+}

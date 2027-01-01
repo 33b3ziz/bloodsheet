@@ -1,0 +1,287 @@
+/// How tables look: the parts a table style sets apart, and Excel's own styles
+/// (ECMA-376 part 1, presetTableStyles.xml, © Ecma International).
+namespace bloodsheet.model
+
+/// The parts of a table, one bit each. Where parts overlap, the higher one counts.
+pub const WHOLE_TABLE: u32 = 1
+pub const FIRST_COLUMN_STRIPE: u32 = 2
+pub const SECOND_COLUMN_STRIPE: u32 = 4
+pub const FIRST_ROW_STRIPE: u32 = 8
+pub const SECOND_ROW_STRIPE: u32 = 16
+pub const LAST_COLUMN: u32 = 32
+pub const FIRST_COLUMN: u32 = 64
+pub const HEADER_ROW: u32 = 128
+pub const TOTAL_ROW: u32 = 256
+pub const FIRST_HEADER_CELL: u32 = 512
+pub const LAST_HEADER_CELL: u32 = 1024
+pub const FIRST_TOTAL_CELL: u32 = 2048
+pub const LAST_TOTAL_CELL: u32 = 4096
+
+const TABLE_PARTS: [(str, u32); 13] = [
+    ("wholeTable", WHOLE_TABLE)
+    ("firstColumnStripe", FIRST_COLUMN_STRIPE)
+    ("secondColumnStripe", SECOND_COLUMN_STRIPE)
+    ("firstRowStripe", FIRST_ROW_STRIPE)
+    ("secondRowStripe", SECOND_ROW_STRIPE)
+    ("lastColumn", LAST_COLUMN)
+    ("firstColumn", FIRST_COLUMN)
+    ("headerRow", HEADER_ROW)
+    ("totalRow", TOTAL_ROW)
+    ("firstHeaderCell", FIRST_HEADER_CELL)
+    ("lastHeaderCell", LAST_HEADER_CELL)
+    ("firstTotalCell", FIRST_TOTAL_CELL)
+    ("lastTotalCell", LAST_TOTAL_CELL)
+]
+
+/// The part a file calls `name`.
+pub fn table_part(name: str) -> Option<u32> {
+    for (known, part) in TABLE_PARTS { if known == name { return .Some(part) } }
+    .None
+}
+
+/// How one part of a table looks. Stripes are `size` rows or columns wide.
+@derive(Copy, Eq, bind.Pack)
+pub struct TableElement {
+    pub part: u32
+    pub size: u32 = 1
+    pub change: StyleChange = StyleChange {}
+}
+
+/// Which parts of a table are to be shown.
+@derive(Copy, Eq, bind.Pack)
+pub struct ShownParts {
+    pub has_first_column: bool = false
+    pub has_last_column: bool = false
+    pub has_row_stripes: bool = false
+    pub has_column_stripes: bool = false
+}
+
+const ALWAYS_SHOWN: u32 = WHOLE_TABLE | HEADER_ROW | TOTAL_ROW
+const IN_FIRST_COLUMN: u32 = FIRST_COLUMN | FIRST_HEADER_CELL | FIRST_TOTAL_CELL
+const IN_LAST_COLUMN: u32 = LAST_COLUMN | LAST_HEADER_CELL | LAST_TOTAL_CELL
+pub const ROW_STRIPES: u32 = FIRST_ROW_STRIPE | SECOND_ROW_STRIPE
+pub const COLUMN_STRIPES: u32 = FIRST_COLUMN_STRIPE | SECOND_COLUMN_STRIPE
+
+fn ShownParts.bits(shown: ShownParts) -> u32 {
+    let bits = ALWAYS_SHOWN
+    if shown.has_first_column { bits |= IN_FIRST_COLUMN }
+    if shown.has_last_column { bits |= IN_LAST_COLUMN }
+    if shown.has_row_stripes { bits |= ROW_STRIPES }
+    if shown.has_column_stripes { bits |= COLUMN_STRIPES }
+    bits
+}
+
+/// The elements of a style that a table shows. None, if they change nothing.
+pub fn ShownParts.choose(shown: ShownParts, elements: Vec<TableElement>) -> Vec<TableElement> {
+    let bits = shown.bits()
+    let chosen: Vec<TableElement> = [element for element in elements if element.part & bits != 0]
+    for element in chosen { if element.change != (StyleChange {}) { return chosen } }
+    []
+}
+
+/// A color of the theme and its tint.
+const NO_TINT: (u32, f64) = (NO_SLOT, 0.0)
+const NO_SLOT: u32 = 99
+const LIGHT_1: u32 = 0
+const DARK_1: u32 = 1
+/// Stands for the accent color of the style within its family.
+const ACCENT: u32 = 100
+
+const AS_IS: f64 = 0.0
+const DARKER_50: f64 = -0.499_984_740_745_262
+const DARKER_35: f64 = -0.349_986_266_670_735_8
+const DARKER_25: f64 = -0.249_977_111_117_893
+const DARKER_15: f64 = -0.149_998_474_074_526_2
+const LIGHTER_15: f64 = 0.149_998_474_074_526_2
+const LIGHTER_25: f64 = 0.249_977_111_117_893
+const LIGHTER_45: f64 = 0.449_995_422_223_578_6
+const LIGHTER_60: f64 = 0.599_993_896_298_104_8
+const LIGHTER_80: f64 = 0.799_981_688_894_314_4
+
+/// Styles that are the same but for their accent color.
+struct PresetFamily {
+    name: str
+    first: u32
+    count: u32
+    accent: u32
+    step: u32
+    /// How many of `PRESET_PARTS` are its own.
+    parts: u64
+}
+
+@derive(Copy)
+struct PresetPart {
+    part: u32
+    is_bold: bool
+    text: (u32, f64)
+    fill: (u32, f64)
+}
+
+const PRESET_FAMILIES: [PresetFamily; 18] = [
+    PresetFamily { name: "TableStyleLight", first: 1, count: 1, accent: 0, step: 0, parts: 7 }
+    PresetFamily { name: "TableStyleLight", first: 2, count: 6, accent: 4, step: 1, parts: 7 }
+    PresetFamily { name: "TableStyleLight", first: 8, count: 1, accent: 0, step: 0, parts: 5 }
+    PresetFamily { name: "TableStyleLight", first: 9, count: 6, accent: 4, step: 1, parts: 5 }
+    PresetFamily { name: "TableStyleLight", first: 15, count: 1, accent: 0, step: 0, parts: 7 }
+    PresetFamily { name: "TableStyleLight", first: 16, count: 6, accent: 4, step: 1, parts: 7 }
+    PresetFamily { name: "TableStyleMedium", first: 1, count: 1, accent: 0, step: 0, parts: 7 }
+    PresetFamily { name: "TableStyleMedium", first: 2, count: 6, accent: 4, step: 1, parts: 7 }
+    PresetFamily { name: "TableStyleMedium", first: 8, count: 1, accent: 0, step: 0, parts: 7 }
+    PresetFamily { name: "TableStyleMedium", first: 9, count: 6, accent: 4, step: 1, parts: 7 }
+    PresetFamily { name: "TableStyleMedium", first: 15, count: 1, accent: 0, step: 0, parts: 6 }
+    PresetFamily { name: "TableStyleMedium", first: 16, count: 6, accent: 4, step: 1, parts: 6 }
+    PresetFamily { name: "TableStyleMedium", first: 22, count: 1, accent: 0, step: 0, parts: 7 }
+    PresetFamily { name: "TableStyleMedium", first: 23, count: 6, accent: 4, step: 1, parts: 7 }
+    PresetFamily { name: "TableStyleDark", first: 1, count: 1, accent: 0, step: 0, parts: 7 }
+    PresetFamily { name: "TableStyleDark", first: 2, count: 6, accent: 4, step: 1, parts: 7 }
+    PresetFamily { name: "TableStyleDark", first: 8, count: 1, accent: 0, step: 0, parts: 7 }
+    PresetFamily { name: "TableStyleDark", first: 9, count: 3, accent: 4, step: 2, parts: 7 }
+]
+
+const PRESET_PARTS: [PresetPart; 120] = [
+    PresetPart { part: WHOLE_TABLE, is_bold: false, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: FIRST_COLUMN_STRIPE, is_bold: false, text: NO_TINT, fill: (LIGHT_1, DARKER_15) }
+    PresetPart { part: FIRST_ROW_STRIPE, is_bold: false, text: NO_TINT, fill: (LIGHT_1, DARKER_15) }
+    PresetPart { part: LAST_COLUMN, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: FIRST_COLUMN, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: HEADER_ROW, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: TOTAL_ROW, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: WHOLE_TABLE, is_bold: false, text: (ACCENT, DARKER_25), fill: NO_TINT }
+    PresetPart { part: FIRST_COLUMN_STRIPE, is_bold: false, text: NO_TINT, fill: (ACCENT, LIGHTER_80) }
+    PresetPart { part: FIRST_ROW_STRIPE, is_bold: false, text: NO_TINT, fill: (ACCENT, LIGHTER_80) }
+    PresetPart { part: LAST_COLUMN, is_bold: true, text: (ACCENT, DARKER_25), fill: NO_TINT }
+    PresetPart { part: FIRST_COLUMN, is_bold: true, text: (ACCENT, DARKER_25), fill: NO_TINT }
+    PresetPart { part: HEADER_ROW, is_bold: true, text: (ACCENT, DARKER_25), fill: NO_TINT }
+    PresetPart { part: TOTAL_ROW, is_bold: true, text: (ACCENT, DARKER_25), fill: NO_TINT }
+    PresetPart { part: WHOLE_TABLE, is_bold: false, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: LAST_COLUMN, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: FIRST_COLUMN, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: HEADER_ROW, is_bold: true, text: (LIGHT_1, AS_IS), fill: (DARK_1, AS_IS) }
+    PresetPart { part: TOTAL_ROW, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: WHOLE_TABLE, is_bold: false, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: LAST_COLUMN, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: FIRST_COLUMN, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: HEADER_ROW, is_bold: true, text: (LIGHT_1, AS_IS), fill: (ACCENT, AS_IS) }
+    PresetPart { part: TOTAL_ROW, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: WHOLE_TABLE, is_bold: false, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: FIRST_COLUMN_STRIPE, is_bold: false, text: NO_TINT, fill: (LIGHT_1, DARKER_15) }
+    PresetPart { part: FIRST_ROW_STRIPE, is_bold: false, text: NO_TINT, fill: (LIGHT_1, DARKER_15) }
+    PresetPart { part: LAST_COLUMN, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: FIRST_COLUMN, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: HEADER_ROW, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: TOTAL_ROW, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: WHOLE_TABLE, is_bold: false, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: FIRST_COLUMN_STRIPE, is_bold: false, text: NO_TINT, fill: (ACCENT, LIGHTER_80) }
+    PresetPart { part: FIRST_ROW_STRIPE, is_bold: false, text: NO_TINT, fill: (ACCENT, LIGHTER_80) }
+    PresetPart { part: LAST_COLUMN, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: FIRST_COLUMN, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: HEADER_ROW, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: TOTAL_ROW, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: WHOLE_TABLE, is_bold: false, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: FIRST_COLUMN_STRIPE, is_bold: false, text: NO_TINT, fill: (LIGHT_1, DARKER_15) }
+    PresetPart { part: FIRST_ROW_STRIPE, is_bold: false, text: NO_TINT, fill: (LIGHT_1, DARKER_15) }
+    PresetPart { part: LAST_COLUMN, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: FIRST_COLUMN, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: HEADER_ROW, is_bold: true, text: (LIGHT_1, AS_IS), fill: (DARK_1, AS_IS) }
+    PresetPart { part: TOTAL_ROW, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: WHOLE_TABLE, is_bold: false, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: FIRST_COLUMN_STRIPE, is_bold: false, text: NO_TINT, fill: (ACCENT, LIGHTER_80) }
+    PresetPart { part: FIRST_ROW_STRIPE, is_bold: false, text: NO_TINT, fill: (ACCENT, LIGHTER_80) }
+    PresetPart { part: LAST_COLUMN, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: FIRST_COLUMN, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: HEADER_ROW, is_bold: true, text: (LIGHT_1, AS_IS), fill: (ACCENT, AS_IS) }
+    PresetPart { part: TOTAL_ROW, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: WHOLE_TABLE, is_bold: false, text: (DARK_1, AS_IS), fill: (LIGHT_1, DARKER_15) }
+    PresetPart { part: FIRST_COLUMN_STRIPE, is_bold: false, text: NO_TINT, fill: (LIGHT_1, DARKER_35) }
+    PresetPart { part: FIRST_ROW_STRIPE, is_bold: false, text: NO_TINT, fill: (LIGHT_1, DARKER_35) }
+    PresetPart { part: LAST_COLUMN, is_bold: true, text: (LIGHT_1, AS_IS), fill: (DARK_1, AS_IS) }
+    PresetPart { part: FIRST_COLUMN, is_bold: true, text: (LIGHT_1, AS_IS), fill: (DARK_1, AS_IS) }
+    PresetPart { part: HEADER_ROW, is_bold: true, text: (LIGHT_1, AS_IS), fill: (DARK_1, AS_IS) }
+    PresetPart { part: TOTAL_ROW, is_bold: true, text: (LIGHT_1, AS_IS), fill: (DARK_1, AS_IS) }
+    PresetPart { part: WHOLE_TABLE, is_bold: false, text: (DARK_1, AS_IS), fill: (ACCENT, LIGHTER_80) }
+    PresetPart { part: FIRST_COLUMN_STRIPE, is_bold: false, text: NO_TINT, fill: (ACCENT, LIGHTER_60) }
+    PresetPart { part: FIRST_ROW_STRIPE, is_bold: false, text: NO_TINT, fill: (ACCENT, LIGHTER_60) }
+    PresetPart { part: LAST_COLUMN, is_bold: true, text: (LIGHT_1, AS_IS), fill: (ACCENT, AS_IS) }
+    PresetPart { part: FIRST_COLUMN, is_bold: true, text: (LIGHT_1, AS_IS), fill: (ACCENT, AS_IS) }
+    PresetPart { part: HEADER_ROW, is_bold: true, text: (LIGHT_1, AS_IS), fill: (ACCENT, AS_IS) }
+    PresetPart { part: TOTAL_ROW, is_bold: true, text: (LIGHT_1, AS_IS), fill: (ACCENT, AS_IS) }
+    PresetPart { part: WHOLE_TABLE, is_bold: false, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: FIRST_COLUMN_STRIPE, is_bold: false, text: NO_TINT, fill: (LIGHT_1, DARKER_15) }
+    PresetPart { part: FIRST_ROW_STRIPE, is_bold: false, text: NO_TINT, fill: (LIGHT_1, DARKER_15) }
+    PresetPart { part: LAST_COLUMN, is_bold: true, text: (LIGHT_1, AS_IS), fill: (DARK_1, AS_IS) }
+    PresetPart { part: FIRST_COLUMN, is_bold: true, text: (LIGHT_1, AS_IS), fill: (DARK_1, AS_IS) }
+    PresetPart { part: HEADER_ROW, is_bold: true, text: (LIGHT_1, AS_IS), fill: (DARK_1, AS_IS) }
+    PresetPart { part: WHOLE_TABLE, is_bold: false, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: FIRST_COLUMN_STRIPE, is_bold: false, text: NO_TINT, fill: (LIGHT_1, DARKER_15) }
+    PresetPart { part: FIRST_ROW_STRIPE, is_bold: false, text: NO_TINT, fill: (LIGHT_1, DARKER_15) }
+    PresetPart { part: LAST_COLUMN, is_bold: true, text: (LIGHT_1, AS_IS), fill: (ACCENT, AS_IS) }
+    PresetPart { part: FIRST_COLUMN, is_bold: true, text: (LIGHT_1, AS_IS), fill: (ACCENT, AS_IS) }
+    PresetPart { part: HEADER_ROW, is_bold: true, text: (LIGHT_1, AS_IS), fill: (ACCENT, AS_IS) }
+    PresetPart { part: WHOLE_TABLE, is_bold: false, text: (DARK_1, AS_IS), fill: (LIGHT_1, DARKER_15) }
+    PresetPart { part: FIRST_COLUMN_STRIPE, is_bold: false, text: NO_TINT, fill: (LIGHT_1, DARKER_35) }
+    PresetPart { part: FIRST_ROW_STRIPE, is_bold: false, text: NO_TINT, fill: (LIGHT_1, DARKER_35) }
+    PresetPart { part: LAST_COLUMN, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: FIRST_COLUMN, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: HEADER_ROW, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: TOTAL_ROW, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: WHOLE_TABLE, is_bold: false, text: (DARK_1, AS_IS), fill: (ACCENT, LIGHTER_80) }
+    PresetPart { part: FIRST_COLUMN_STRIPE, is_bold: false, text: NO_TINT, fill: (ACCENT, LIGHTER_60) }
+    PresetPart { part: FIRST_ROW_STRIPE, is_bold: false, text: NO_TINT, fill: (ACCENT, LIGHTER_60) }
+    PresetPart { part: LAST_COLUMN, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: FIRST_COLUMN, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: HEADER_ROW, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: TOTAL_ROW, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: WHOLE_TABLE, is_bold: false, text: (LIGHT_1, AS_IS), fill: (DARK_1, LIGHTER_45) }
+    PresetPart { part: FIRST_COLUMN_STRIPE, is_bold: false, text: NO_TINT, fill: (DARK_1, LIGHTER_25) }
+    PresetPart { part: FIRST_ROW_STRIPE, is_bold: false, text: NO_TINT, fill: (DARK_1, LIGHTER_25) }
+    PresetPart { part: LAST_COLUMN, is_bold: true, text: (LIGHT_1, AS_IS), fill: (DARK_1, LIGHTER_25) }
+    PresetPart { part: FIRST_COLUMN, is_bold: true, text: (LIGHT_1, AS_IS), fill: (DARK_1, LIGHTER_25) }
+    PresetPart { part: HEADER_ROW, is_bold: true, text: (LIGHT_1, AS_IS), fill: (DARK_1, AS_IS) }
+    PresetPart { part: TOTAL_ROW, is_bold: true, text: (LIGHT_1, AS_IS), fill: (DARK_1, LIGHTER_15) }
+    PresetPart { part: WHOLE_TABLE, is_bold: false, text: (LIGHT_1, AS_IS), fill: (ACCENT, AS_IS) }
+    PresetPart { part: FIRST_COLUMN_STRIPE, is_bold: false, text: NO_TINT, fill: (ACCENT, DARKER_25) }
+    PresetPart { part: FIRST_ROW_STRIPE, is_bold: false, text: NO_TINT, fill: (ACCENT, DARKER_25) }
+    PresetPart { part: LAST_COLUMN, is_bold: true, text: (LIGHT_1, AS_IS), fill: (ACCENT, DARKER_25) }
+    PresetPart { part: FIRST_COLUMN, is_bold: true, text: (LIGHT_1, AS_IS), fill: (ACCENT, DARKER_25) }
+    PresetPart { part: HEADER_ROW, is_bold: true, text: (LIGHT_1, AS_IS), fill: (DARK_1, AS_IS) }
+    PresetPart { part: TOTAL_ROW, is_bold: true, text: (LIGHT_1, AS_IS), fill: (ACCENT, DARKER_50) }
+    PresetPart { part: WHOLE_TABLE, is_bold: false, text: NO_TINT, fill: (LIGHT_1, DARKER_15) }
+    PresetPart { part: FIRST_COLUMN_STRIPE, is_bold: false, text: NO_TINT, fill: (LIGHT_1, DARKER_35) }
+    PresetPart { part: FIRST_ROW_STRIPE, is_bold: false, text: NO_TINT, fill: (LIGHT_1, DARKER_35) }
+    PresetPart { part: LAST_COLUMN, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: FIRST_COLUMN, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: HEADER_ROW, is_bold: false, text: (LIGHT_1, AS_IS), fill: (DARK_1, AS_IS) }
+    PresetPart { part: TOTAL_ROW, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: WHOLE_TABLE, is_bold: false, text: NO_TINT, fill: (ACCENT, LIGHTER_80) }
+    PresetPart { part: FIRST_COLUMN_STRIPE, is_bold: false, text: NO_TINT, fill: (ACCENT, LIGHTER_60) }
+    PresetPart { part: FIRST_ROW_STRIPE, is_bold: false, text: NO_TINT, fill: (ACCENT, LIGHTER_60) }
+    PresetPart { part: LAST_COLUMN, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: FIRST_COLUMN, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+    PresetPart { part: HEADER_ROW, is_bold: false, text: (LIGHT_1, AS_IS), fill: (ACCENT + 1, AS_IS) }
+    PresetPart { part: TOTAL_ROW, is_bold: true, text: (DARK_1, AS_IS), fill: NO_TINT }
+]
+
+fn Palette.preset_color(palette: Palette, color: (u32, f64), accent: u32) -> Option<u32> {
+    let (slot, tint) = color
+    if slot == NO_SLOT { return .None }
+    palette.resolve(.Theme { slot: if slot >= ACCENT { slot - ACCENT + accent } else { slot }, tint })
+}
+
+fn Palette.preset_element(palette: Palette, preset: PresetPart, accent: u32) -> TableElement {
+    let is_bold: Option<bool> = if preset.is_bold { .Some(true) } else { .None }
+    TableElement { part: preset.part, change: StyleChange { text_color: palette.preset_color(preset.text, accent), fill: palette.preset_color(preset.fill, accent), is_bold } }
+}
+
+/// One of Excel's own styles, if there is one of that name.
+pub fn preset_table_style(name: str, palette: Palette) -> Option<Vec<TableElement>> {
+    let from: u64 = 0
+    for family in PRESET_FAMILIES {
+        for i in 0..family.count {
+            if name != "${family.name}${family.first + i}" { continue }
+            let accent = family.accent + i * family.step
+            return .Some([palette.preset_element(PRESET_PARTS[at], accent) for at in from..from + family.parts])
+        }
+        from += family.parts
+    }
+    .None
+}

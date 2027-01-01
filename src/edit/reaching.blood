@@ -1,0 +1,50 @@
+/// Works out what a change reached from the way back that was kept of it.
+namespace bloodsheet.edit
+
+/// What the change that `steps` lead back from may have made different.
+fn Session.reach_of(s: Session, steps: Vec<Restore>) -> bloodsheet.live.Reach {
+    let reach = bloodsheet.live.Reach {}
+    for step in steps {
+        match step {
+            .Cell { sheet, row, col, cell } => s.reach_cell(mut reach, sheet, cell, row, col)
+            .Frame { sheet, frame } => reach_frame(mut reach, sheet, frame.view(), s.book.sheets[sheet.to_u64()])
+            .Names { .. } => { reach.has_names = true }
+            .TakeSheet { .. } => { reach.added += 1 }
+            .Structure { layout } => s.reach_layout(mut reach, layout.view())
+            // Tables and the order of sheets are never shared, and proposals are beside the workbook.
+            .Tables { .. } | .GiveSheet { .. } | .MoveSheet { .. } | .Proposals { .. } => ()
+        }
+    }
+    reach
+}
+
+fn Session.reach_cell(s: Session, mut reach: bloodsheet.live.Reach, sheet: u32, before: Option<bloodsheet.model.Cell>, row: u32, col: u32) {
+    let old = before ?? bloodsheet.model.Cell { col }
+    let new = s.book.sheets[sheet.to_u64()].cell(row, col) ?? bloodsheet.model.Cell { col }
+    let own = bloodsheet.live.ReachedCell { sheet, row, col, has_content: !s.is_same_content(old, new), has_style: old.style != new.style }
+    if own.has_content || own.has_style { reach.cells.push(own) }
+}
+
+/// Compares everything about a sheet but its cells.
+fn reach_frame(mut reach: bloodsheet.live.Reach, sheet: u32, old: bloodsheet.model.Sheet, new: bloodsheet.model.Sheet) {
+    let parts = bloodsheet.live.ReachedParts {
+        sheet, pane: old.frozen != new.frozen, merges: old.merges != new.merges, links: old.hyperlinks != new.hyperlinks
+        rules: old.conditional_formats != new.conditional_formats, filter: old.auto_filter != new.auto_filter, charts: old.charts != new.charts
+    }
+    reach.note(parts)
+    for at in unlike_sizes(old.row_heights, new.row_heights) { reach.sizes.push(bloodsheet.live.ReachedSize { sheet, axis: .Rows, at }) }
+    for at in unlike_sizes(old.col_widths, new.col_widths) { reach.sizes.push(bloodsheet.live.ReachedSize { sheet, axis: .Cols, at }) }
+}
+
+/// Where two lists of sizes differ.
+fn unlike_sizes(old: std.BTreeMap<u32, f64>, new: std.BTreeMap<u32, f64>) -> Vec<u32> {
+    let places = [at for (at, size) in new.entries_cloned() if old.get_cloned(at) != .Some(size)]
+    for at in old.keys_cloned() { if !new.contains(at) { places.push(at) } }
+    places
+}
+
+fn Session.reach_layout(s: Session, mut reach: bloodsheet.live.Reach, layout: Layout) {
+    for (sheet, row, col) in s.changed_cells(layout) { s.reach_cell(mut reach, sheet, layout.sheets[sheet.to_u64()].cell(row, col), row, col) }
+    for i in 0..std.num.min(layout.sheets.len(), s.book.sheets.len()) { reach_frame(mut reach, i.to_u32(), layout.sheets[i], s.book.sheets[i]) }
+    if layout.names != s.book.names { reach.has_names = true }
+}

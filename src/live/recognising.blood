@@ -1,0 +1,111 @@
+/// Recognises the files that documents of earlier releases of the original are about.
+namespace bloodsheet.live
+
+const LAST_LAYOUT: u32 = 8
+/// The tagged fingerprints that came before those of today started like this.
+const DOMAIN_BEFORE: u32 = 6
+
+/// A style as releases knew it that had nothing but these parts.
+fn without_facets(style: bloodsheet.model.CellStyle) -> bloodsheet.model.CellStyle {
+    let alignment = basic_alignment(style.alignment ?? bloodsheet.model.Alignment {})
+    let kept: Option<bloodsheet.model.Alignment> = if alignment == (bloodsheet.model.Alignment {}) { .None } else { .Some(alignment) }
+    bloodsheet.model.CellStyle { font: style.font, fill: style.fill, border: style.border, format: style.format, alignment: kept }
+}
+
+fn basic_alignment(own: bloodsheet.model.Alignment) -> bloodsheet.model.Alignment { bloodsheet.model.Alignment { across: own.across, down: own.down, is_wrapped: own.is_wrapped, is_shrunk: own.is_shrunk } }
+
+/// A pattern used to be taken for its first color.
+fn without_pattern(fill: bloodsheet.model.Fill) -> bloodsheet.model.Fill { if fill is .Patterned { front, .. } { .Solid { color: front ?? .Automatic } } else { fill } }
+
+fn older_line(line: Option<bloodsheet.model.Line>) -> Option<bloodsheet.model.Line> {
+    let own = line?
+    let style: bloodsheet.model.LineStyle = match own.style {
+        .MediumDashed | .MediumDashDot | .MediumDashDotDot => .Medium
+        .DashDot | .DashDotDot | .SlantDashDot => .Dashed
+        _ => own.style
+    }
+    .Some(bloodsheet.model.Line { style, ..own })
+}
+
+fn older_border(own: bloodsheet.model.Border) -> bloodsheet.model.Border { bloodsheet.model.Border { left: older_line(own.left), right: older_line(own.right), top: older_line(own.top), bottom: older_line(own.bottom) } }
+
+/// The styles as releases saw them that read them like `reading` says.
+fn styles_by(reading: Reading, styles: bloodsheet.model.Styles) -> bloodsheet.model.Styles {
+    let own = styles.clone()
+    if !reading.has_facets { own.cells = [without_facets(style) for style in styles.cells] }
+    if !reading.has_patterns {
+        own.fills = [without_pattern(fill) for fill in styles.fills]
+        own.borders = [older_border(border) for border in styles.borders]
+    }
+    own
+}
+
+/// What a tag says about how the styles were read, if there is such a tag.
+fn reading_of(tag: str) -> Option<Reading> {
+    for has_facets in [false, true] { for has_patterns in [false, true] { for has_defaults in [false, true] {
+        let reading = Reading { has_facets, has_patterns, has_defaults }
+        if reading.tag() == tag { return .Some(reading) }
+    } } }
+    .None
+}
+
+/// The ways in which a fingerprint that starts like `reading` says may have been made.
+fn recipes(reading: Reading, layout: u32, defaults: Defaults) -> Vec<Recipe> {
+    let tag = reading.tag()
+    if layout < CHARTS_LAYOUT {
+        let bare = Recipe { domain: "$DOMAIN$layout", tag, layout }
+        // The first of these releases left out the names of the workbook at first.
+        return if layout < PANES_LAYOUT { [Recipe { has_names: false, ..bare.clone() }, bare] } else { [bare] }
+    }
+    let has_any = defaults.has_cols || defaults.has_rows
+    let name = reading.name()
+    if reading.has_defaults { return if has_any { [Recipe { domain: "$DOMAIN$DOMAIN_NOW-$name", tag, defaults }] } else { [] } }
+    let domains: Vec<str> = if name == "" { ["$DOMAIN$layout"] } else { ["$DOMAIN$DOMAIN_NOW-$name", "$DOMAIN$DOMAIN_BEFORE-$name"] }
+    let found: Vec<Recipe> = []
+    for domain in domains {
+        found.push(Recipe { domain: domain.clone(), tag: tag.clone() })
+        if defaults.has_cols { found.push(Recipe { domain: domain.clone(), tag: tag.clone(), defaults: Defaults { has_cols: true } }) }
+    }
+    if name == "" && has_any { found.push(Recipe { domain: "$DOMAIN$DOMAIN_BEFORE-style-defaults", tag, defaults }) }
+    found
+}
+
+/// A file, read in all the ways it has been read.
+struct OldFile {
+    book: bloodsheet.model.Workbook
+    /// The same with the sizes of rows and columns that were read before there were charts.
+    sized: bloodsheet.model.Workbook
+    styles: Vec<bloodsheet.model.Styles>
+}
+
+fn OldFile.read(file: [u8]) -> OldFile fails { BadShare } {
+    try {
+        let book = bloodsheet.read.read_workbook(file)?
+        let styles = bloodsheet.read.old_styles(file)?
+        // A cell can name a style that isn't there.
+        for own in mut styles { if own.cells.len() == 0 && book.styles.cells.len() > 0 { own.cells.push(bloodsheet.model.CellStyle {}) } }
+        OldFile { book, sized: bloodsheet.read.read_with_old_sizes(file)?, styles }
+    } catch { bloodsheet.read.BadWorkbook { reason } => { fail bad_state(reason) } }
+}
+
+/// Whether some release gave this file the fingerprint `text` in a document of this layout.
+fn OldFile.is_known_as(old: OldFile, text: str, layout: u32) -> bool {
+    let .Some(reading) = reading_of(tag_of(text)) else { return false }
+    let has_newer = has_newer_looks(old.book.styles)
+    let is_plain = reading == (Reading {})
+    if !is_plain && (layout < CHARTS_LAYOUT || (reading.has_patterns && !has_newer) || (!reading.has_facets && !reading.has_patterns)) { return false }
+    let ways = recipes(reading, std.num.min(layout, CHARTS_LAYOUT), Defaults.of(old.book))
+    for styles in old.styles {
+        let own = styles_by(reading, styles)
+        loop {
+            for way in ways {
+                if fingerprint_by(way, old.book, own).text == text { return true }
+                if layout < CHARTS_LAYOUT && fingerprint_by(way, old.sized, own).text == text { return true }
+            }
+            // Before there were palettes, nothing was said about them.
+            if own.palette.indexed.len() == 0 { break }
+            own.palette.indexed.clear()
+        }
+    }
+    false
+}

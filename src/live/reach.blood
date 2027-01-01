@@ -1,0 +1,65 @@
+/// What a change to a workbook reached, so that only that has to be compared with the document.
+namespace bloodsheet.live
+
+@derive(Copy, Eq)
+pub struct ReachedCell {
+    pub sheet: u32
+    pub row: u32
+    pub col: u32
+    pub has_content: bool
+    pub has_style: bool
+}
+
+/// The width of a column or the height of a row.
+@derive(Copy, Eq)
+pub struct ReachedSize {
+    pub sheet: u32
+    pub axis: Axis
+    pub at: u32
+}
+
+/// Which parts of a sheet are different, apart from its cells and sizes.
+@derive(Copy, Eq)
+pub struct ReachedParts {
+    pub sheet: u32
+    pub pane: bool = false
+    pub merges: bool = false
+    pub links: bool = false
+    pub rules: bool = false
+    pub filter: bool = false
+    pub charts: bool = false
+}
+
+pub struct Reach {
+    pub cells: Vec<ReachedCell> = []
+    pub sizes: Vec<ReachedSize> = []
+    pub parts: Vec<ReachedParts> = []
+    pub has_names: bool = false
+    /// How many sheets were put behind the others.
+    pub added: u64 = 0
+}
+
+pub fn Reach.is_nothing(reach: Reach) -> bool { reach.cells.len() == 0 && reach.sizes.len() == 0 && reach.parts.len() == 0 && !reach.has_names && reach.added == 0 }
+
+/// Adds what else is different about a sheet.
+pub fn Reach.note(mut reach: Reach, own: ReachedParts) {
+    if !own.pane && !own.merges && !own.links && !own.rules && !own.filter && !own.charts { return }
+    for i in 0..reach.parts.len() {
+        let known = reach.parts[i]
+        if known.sheet != own.sheet { continue }
+        reach.parts[i] = ReachedParts {
+            sheet: own.sheet, pane: known.pane || own.pane, merges: known.merges || own.merges, links: known.links || own.links
+            rules: known.rules || own.rules, filter: known.filter || own.filter, charts: known.charts || own.charts
+        }
+        return
+    }
+    reach.parts.push(own)
+}
+
+/// The places of the sheets, in the order of their keys.
+fn Replica.by_key(r: Replica) -> Vec<u32> {
+    let places: Vec<u32> = [i.to_u32() for i in 0..r.keys.len()]
+    let keys = r.keys.clone()
+    places.sort_by({ a, b => keys[a.to_u64()].cmp(keys[b.to_u64()]) })
+    places
+}

@@ -1,0 +1,440 @@
+/// Works out formulas down to single values.
+namespace bloodsheet.calc
+
+/// The single value `place` comes to. A range gives the cell in the formula's own row or column.
+fn Calc.evaluate(mut c: Calc, place: u32) -> bloodsheet.model.Value {
+    if is_given(place) { return c.given_at(place) }
+    match c.node(place) {
+        .Number { value } => num(value)
+        .Text { word } => {
+            let text = c.script.words[word.to_u64()].clone()
+            c.text_value(text)
+        }
+        .Bool { value } => flag(value)
+        .Error { kind } => wrong(kind)
+        .Omitted => .Empty
+        .Range { sheet, range, is_cell } => {
+            if is_cell {
+                let .Some(id) = c.sheet_of(sheet) else { return wrong(.Ref) }
+                return c.read(id, range.start.row, range.start.col)
+            }
+            let .Some(id) = c.sheet_of(sheet) else { return wrong(.Value) }
+            c.crossing(area_of(id, range))
+        }
+        .Table { .. } | .Span { .. } => match c.place_of(place) {
+            .Here { area } => c.crossing(area)
+            .Broken { kind } => wrong(kind)
+            .Nowhere => wrong(.Value)
+        }
+        .Name { sheet, name } => {
+            if c.binding(sheet, name) is .Some(at) { return c.bindings[at].value.first() }
+            try { c.name_value(sheet, name)? } catch { Wrong { kind } => wrong(kind) }
+        }
+        .Positive { of } => c.evaluate(of)
+        .Negative { of } => {
+            let value = c.evaluate(of)
+            c.negated(value)
+        }
+        .Percent { of } => {
+            let value = c.evaluate(of)
+            c.hundredth(value)
+        }
+        .Pair { operator, left, right } => {
+            let first = c.evaluate(left)
+            if is_wrong(first) { return first }
+            let second = c.evaluate(right)
+            c.combined(operator, first, second)
+        }
+        .Constant { .. } => c.answer(place).first()
+        .Call { name, function, args } => {
+            if function.is_only_for_blocks() || (function.takes_blocks() && c.has_block_calls(args, DEEPEST_BLOCK_CALL)) {
+                return c.answer(place).first()
+            }
+            c.call(name, function, args)
+        }
+    }
+}
+
+const DEEPEST_BLOCK_CALL: u64 = 32
+
+/// Whether functions that only work on whole blocks are used among `args`.
+fn Calc.has_block_calls(c: Calc, args: Args, depth: u64) -> bool {
+    for i in 0..args.count { if c.is_block_call(c.arg(args, i), depth) { return true } }
+    false
+}
+
+fn Calc.is_block_call(c: Calc, place: u32, depth: u64) -> bool {
+    if depth == 0 || is_given(place) { return false }
+    match c.node(place) {
+        .Call { function, args, .. } => function.is_only_for_blocks() || c.has_block_calls(args, depth - 1)
+        .Negative { of } | .Positive { of } | .Percent { of } => c.is_block_call(of, depth - 1)
+        .Pair { left, right, .. } => c.is_block_call(left, depth - 1) || c.is_block_call(right, depth - 1)
+        .Span { start, end } => c.is_block_call(start, depth - 1) || c.is_block_call(end, depth - 1)
+        _ => false
+    }
+}
+
+/// The answer of a function to arguments that each come to one value.
+fn Calc.call(mut c: Calc, name: u32, function: Func, args: Args) -> bloodsheet.model.Value {
+    if function == .Unknown { return c.missing_function(name) }
+    try { c.run(function, args)? } catch { Wrong { kind } => wrong(kind) }
+}
+
+/// Functions Excel has that need a service, a model or code from elsewhere.
+const OUT_OF_REACH: [str; 18] = [
+    "CALL", "COPILOT", "CUBEKPIMEMBER", "CUBEMEMBER", "CUBEMEMBERPROPERTY", "CUBERANKEDMEMBER", "CUBESET", "CUBESETCOUNT", "CUBEVALUE"
+    "DETECTLANGUAGE", "FIELDVALUE", "IMAGE", "PY", "REGISTER.ID", "RTD", "STOCKHISTORY", "TRANSLATE", "WEBSERVICE"
+]
+
+/// How messages name a function that nobody can work out here, if `name` is one.
+fn out_of_reach(name: str) -> Option<str> {
+    let bare = bare_function(name)
+    if bare.starts_with("_XLL.") || bare.starts_with("_XLUDF.") { return .Some(spelled_function(name)) }
+    while bare.starts_with("_XL") {
+        let point = bare.find(".") ?? return .None
+        bare = bare[point + 1..].clone()
+    }
+    for known in OUT_OF_REACH { if known == bare { return .Some(bare) } }
+    .None
+}
+
+/// How messages name a function there is no code for.
+fn missing_name(name: str) -> str { out_of_reach(name) ?? spelled_function(name) }
+
+fn Calc.missing_function(mut c: Calc, name: u32) -> bloodsheet.model.Value {
+    let word = c.script.words[name.to_u64()].clone()
+    add_name(mut c.missing, missing_name(word))
+    if out_of_reach(word) is .Some(_) { return wrong(.Value) }
+    c.unsupported += 1
+    wrong(.Name)
+}
+
+/// The cell of `area` in the formula's own row or column.
+fn Calc.crossing(mut c: Calc, area: Area) -> bloodsheet.model.Value {
+    let here: Option<bloodsheet.model.CellRef> = if c.block_depth == 0 { c.at } else { .None }
+    let row = own_line(area.row, area.rows, if here is .Some(at) { .Some(at.row) } else { .None })
+    let col = own_line(area.col, area.cols, if here is .Some(at) { .Some(at.col) } else { .None })
+    if row is .Some(r) && col is .Some(k) { return c.read(area.sheet, r, k) }
+    wrong(.Value)
+}
+
+fn own_line(start: u32, size: u64, here: Option<u32>) -> Option<u32> {
+    if size == 1 { return .Some(start) }
+    let at = here?
+    if at >= start && (at - start).to_u64() < size { .Some(at) } else { .None }
+}
+
+/// Reads a number out of a text, with or without a sign of money.
+fn Calc.text_number(c: Calc, text: str) -> Option<f64> {
+    if read_number(text) is .Some(value) { return .Some(value) }
+    if c.money.len() == 0 { .None } else { read_money(text, c.money) }
+}
+
+/// Like `text_number`, also reading `1,234.5`.
+fn Calc.loose_number(c: Calc, text: str) -> Option<f64> {
+    if c.text_number(text) is .Some(value) { return .Some(value) }
+    read_grouped(text.trim())
+}
+
+/// The value as a number. Dates written as text don't count.
+fn Calc.plain_number(c: Calc, value: bloodsheet.model.Value) -> f64 fails { Wrong } {
+    match value {
+        .Empty => 0.0
+        .Number { value: own } => own
+        .Bool { value: own } => if own { 1.0 } else { 0.0 }
+        .Text { id } => c.loose_number(c.words(id).to_owned()) ?? fail Wrong { kind: .Value }
+        .Error { kind } => fail Wrong { kind }
+    }
+}
+
+/// The same for the numbers of curves and matrices, where texts such as "1,234.5" don't count.
+fn Calc.ungrouped_number(c: Calc, value: bloodsheet.model.Value) -> f64 fails { Wrong } {
+    if value is .Text { id } { return c.text_number(c.words(id).to_owned()) ?? fail Wrong { kind: .Value } }
+    c.plain_number(value)?
+}
+
+/// The value as a number, reading dates in any way they are written.
+fn Calc.number_of(mut c: Calc, value: bloodsheet.model.Value) -> f64 fails { Wrong } {
+    let .Text { id } = value else { return c.plain_number(value)? }
+    let text = c.words(id).to_owned()
+    if c.loose_number(text) is .Some(number) { return number }
+    let day = c.date_in(text) ?? fail Wrong { kind: .Value }
+    day.to_f64()
+}
+
+/// The value as a number for an operator, which only reads dates that start with the year.
+fn Calc.operand(mut c: Calc, value: bloodsheet.model.Value) -> f64 fails { Wrong } {
+    let .Text { id } = value else { return c.plain_number(value)? }
+    let text = c.words(id).to_owned()
+    if c.loose_number(text) is .Some(number) { return number }
+    if year_first_date(text, c.book.date_system) is .Some(day) { return day }
+    if is_date_text(text) { c.unsupported += 1 }
+    fail Wrong { kind: .Value }
+}
+
+/// The value as text.
+fn Calc.text_of(c: Calc, value: bloodsheet.model.Value) -> str fails { Wrong } {
+    match value {
+        .Empty => ""
+        .Number { value: own } => number_text(own)
+        .Bool { value: own } => if own { "TRUE" } else { "FALSE" }
+        .Text { id } => c.words(id).to_owned()
+        .Error { kind } => fail Wrong { kind }
+    }
+}
+
+/// The value as true or false.
+fn Calc.truth_of(c: Calc, value: bloodsheet.model.Value) -> bool fails { Wrong } {
+    match value {
+        .Empty => false
+        .Bool { value: own } => own
+        .Number { value: own } => own != 0.0
+        .Text { id } => {
+            let upper = std.text.ascii_upper_str(c.words(id).to_owned())
+            if upper == "TRUE" { return true }
+            if upper != "FALSE" { fail Wrong { kind: .Value } }
+            false
+        }
+        .Error { kind } => fail Wrong { kind }
+    }
+}
+
+fn Calc.value(mut c: Calc, args: Args, i: u32) -> bloodsheet.model.Value { c.evaluate(c.arg(args, i)) }
+
+fn Calc.number(mut c: Calc, args: Args, i: u32) -> f64 fails { Wrong } {
+    let value = c.value(args, i)
+    c.number_of(value)?
+}
+
+/// Argument `i` without its fraction.
+/// A number without its fraction. The largest ones all come out the same, and those below 0 can
+/// be turned around.
+fn whole_of(x: f64) -> i64 { std.num.max(x.trunc().to_i64(), -std.i64.MAX) }
+
+const FARTHEST_DAY: f64 = 1e15
+
+/// The day a moment is on. What is too far off to be a date stays so.
+fn day_of(moment: f64) -> i64 { std.f64.clamp(moment.floor(), -FARTHEST_DAY, FARTHEST_DAY).to_i64() }
+
+fn Calc.whole(mut c: Calc, args: Args, i: u32) -> i64 fails { Wrong } { whole_of(c.number(args, i)?) }
+
+fn Calc.text(mut c: Calc, args: Args, i: u32) -> str fails { Wrong } {
+    let value = c.value(args, i)
+    c.text_of(value)?
+}
+
+fn Calc.truth(mut c: Calc, args: Args, i: u32) -> bool fails { Wrong } {
+    let value = c.value(args, i)
+    c.truth_of(value)?
+}
+
+/// Argument `i`, or `otherwise` if it isn't there.
+fn Calc.number_or(mut c: Calc, args: Args, i: u32, otherwise: f64) -> f64 fails { Wrong } { if c.has(args, i) { c.number(args, i)? } else { otherwise } }
+
+fn Calc.whole_or(mut c: Calc, args: Args, i: u32, otherwise: i64) -> i64 fails { Wrong } { if c.has(args, i) { c.whole(args, i)? } else { otherwise } }
+
+fn Calc.negated(mut c: Calc, value: bloodsheet.model.Value) -> bloodsheet.model.Value {
+    try { num(-c.operand(value)?) } catch { Wrong { kind } => wrong(kind) }
+}
+
+const PERCENT: f64 = 100.0
+
+fn Calc.hundredth(mut c: Calc, value: bloodsheet.model.Value) -> bloodsheet.model.Value {
+    try { num(c.operand(value)? / PERCENT) } catch { Wrong { kind } => wrong(kind) }
+}
+
+/// What an operator makes of two values.
+fn Calc.combined(mut c: Calc, operator: Operator, a: bloodsheet.model.Value, b: bloodsheet.model.Value) -> bloodsheet.model.Value {
+    if is_wrong(a) { return a }
+    if is_wrong(b) { return b }
+    match operator {
+        .Add | .Subtract | .Multiply | .Divide | .Raise => {
+            try {
+                let left = c.operand(a)?
+                calculated(operator, left, c.operand(b)?)
+            } catch { Wrong { kind } => wrong(kind) }
+        }
+        .Join => {
+            try {
+                let left = c.text_of(a)?
+                c.text_value("$left${c.text_of(b)?}")
+            } catch { Wrong { kind } => wrong(kind) }
+        }
+        .Equal | .Different | .Less | .AtMost | .More | .AtLeast => flag(is_true(operator, c.compare(a, b)))
+    }
+}
+
+fn is_true(operator: Operator, order: std.Ordering) -> bool {
+    match operator {
+        .Equal => order is .Equal
+        .Different => !(order is .Equal)
+        .Less => order is .Less
+        .AtMost => !(order is .Greater)
+        .More => order is .Greater
+        .AtLeast => !(order is .Less)
+        .Add | .Subtract | .Multiply | .Divide | .Raise | .Join => false
+    }
+}
+
+fn calculated(operator: Operator, a: f64, b: f64) -> bloodsheet.model.Value {
+    match operator {
+        .Add => num(a + b)
+        .Subtract => num(a - b)
+        .Multiply => num(a * b)
+        .Divide => if b == 0.0 { wrong(.Div0) } else { num(a / b) }
+        .Raise => raised(a, b)
+        .Join | .Equal | .Different | .Less | .AtMost | .More | .AtLeast => wrong(.Value)
+    }
+}
+
+fn raised(base: f64, exponent: f64) -> bloodsheet.model.Value {
+    let power = bloodsheet.maths.pow(base, exponent)
+    if !power.is_finite() && !power.is_nan() && exponent < 0.0 { return wrong(.Div0) }
+    if power.is_finite() && (base != 0.0 || exponent != 0.0) { num(power) } else { wrong(.Num) }
+}
+
+/// Numbers come before texts, those before true and false, and errors are last.
+fn Calc.compare(c: Calc, a: bloodsheet.model.Value, b: bloodsheet.model.Value) -> std.Ordering {
+    if a is .Number { value: x } && b is .Number { value: y } { return compare_numbers(x, y) }
+    if a is .Text { id: x } && b is .Text { id: y } { return if x == y { .Equal } else { compare_texts(c.words(x), c.words(y)) } }
+    let left = matched_empty(a, b)
+    let right = matched_empty(b, a)
+    if left is .Number { value: x } && right is .Number { value: y } { return compare_numbers(x, y) }
+    if left is .Bool { value: x } && right is .Bool { value: y } { return compare_counts(if x { 1 } else { 0 }, if y { 1 } else { 0 }) }
+    if a is .Empty && b is .Text { id } { return if c.words(id).len() == 0 { .Equal } else { .Less } }
+    if b is .Empty && a is .Text { id } { return if c.words(id).len() == 0 { .Equal } else { .Greater } }
+    compare_counts(kind_rank(left), kind_rank(right))
+}
+
+/// An empty value next to a number is 0 and next to true or false it is false.
+fn matched_empty(value: bloodsheet.model.Value, other: bloodsheet.model.Value) -> bloodsheet.model.Value {
+    if !(value is .Empty) { return value }
+    if other is .Bool { .. } { flag(false) } else { .Number { value: 0.0 } }
+}
+
+fn compare_numbers(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+fn compare_counts(a: u64, b: u64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+fn kind_rank(value: bloodsheet.model.Value) -> u64 {
+    match value {
+        .Empty | .Number { .. } => 0
+        .Text { .. } => 1
+        .Bool { .. } => 2
+        .Error { .. } => 3
+    }
+}
+
+/// How close to 0 a sum has to come, against its terms, to count as 0.
+const NOISE: f64 = 8.881784197001252e-16
+
+/// The value of a whole formula. Sums of a formula's outermost level lose rounding noise.
+fn Calc.evaluate_formula(mut c: Calc, root: u32, source: str) -> bloodsheet.model.Value {
+    if c.is_block_free() && c.special_call(root) is .Some(value) { return value }
+    let .Pair { operator, left, right } = c.node(root) else { return c.evaluate(root) }
+    if operator != .Add && operator != .Subtract { return c.evaluate(root) }
+    let first = c.evaluate(left)
+    if is_wrong(first) { return first }
+    let second = c.evaluate(right)
+    if is_wrong(second) { return second }
+    try {
+        let a = c.operand(first)?
+        let b = c.operand(second)?
+        let result = calculated(operator, a, b)
+        if result is .Number { value } && value != 0.0 && value.abs() <= NOISE * std.f64.max(a.abs(), b.abs()) && !is_bracketed(source) { return count(0) }
+        result
+    } catch { Wrong { kind } => wrong(kind) }
+}
+
+fn Calc.is_block_free(c: Calc) -> bool { c.block_depth == 0 }
+
+/// Whether one pair of brackets holds the whole formula.
+fn is_bracketed(source: str) -> bool {
+    let own = source.trim().clone()
+    if own.starts_with("=") { own = own[1..].trim().clone() }
+    if !own.starts_with("(") || !own.ends_with(")") { return false }
+    let depth: u64 = 0
+    let quote: u8 = 0
+    for i in 0..own.len() {
+        let byte = own.byte(i)
+        if quote != 0 {
+            if byte == quote { quote = 0 }
+            continue
+        }
+        if byte == '"' || byte == '\'' { quote = byte }
+        if byte == '(' { depth += 1 }
+        if byte == ')' {
+            if depth <= 1 { return i + 1 == own.len() }
+            depth -= 1
+        }
+    }
+    false
+}
+
+/// INDEX, MMULT and SERIESSUM take constants when nothing is around them.
+fn Calc.special_call(mut c: Calc, root: u32) -> Option<bloodsheet.model.Value> {
+    let .Call { function, args, .. } = c.node(root) else { return .None }
+    if function == .Index && args.count >= 2 && c.is_plain_constant(c.arg(args, 0)) && c.fits_places(args) { return .Some(c.answer(root).first()) }
+    if function == .Mmult && args.count == 2 && (c.is_plain_constant(c.arg(args, 0)) || c.is_plain_constant(c.arg(args, 1))) && c.is_matrix_source(c.arg(args, 0)) && c.is_matrix_source(c.arg(args, 1)) {
+        return .Some(try { c.product_corner(args, true)? } catch { Wrong { kind } => wrong(kind) })
+    }
+    if function == .SeriesSum && args.count == 4 && c.is_plain_constant(c.arg(args, 3)) && c.is_single(c.arg(args, 0)) && c.is_single(c.arg(args, 1)) && c.is_single(c.arg(args, 2)) {
+        return .Some(try { c.series_sum(args, true)? } catch { Wrong { kind } => wrong(kind) })
+    }
+    .None
+}
+
+/// Whether an argument of MMULT is read whole even without anything around the function.
+fn Calc.is_matrix_source(c: Calc, place: u32) -> bool { c.is_plain_constant(place) || c.is_single(place) || (!is_given(place) && c.node(place) is .Range { .. }) }
+
+/// Whether `place` is a constant of plain values.
+fn Calc.is_plain_constant(c: Calc, place: u32) -> bool {
+    let .Constant { items, .. } = c.node(place) else { return false }
+    for i in 0..items.count {
+        match c.node(c.arg(items, i)) {
+            .Number { .. } | .Text { .. } | .Bool { .. } | .Error { .. } => {}
+            .Negative { of } | .Positive { of } => { if !(c.node(of) is .Number { .. }) { return false } }
+            _ => return false
+        }
+    }
+    true
+}
+
+fn Calc.fits_places(mut c: Calc, args: Args) -> bool {
+    let .Constant { cols, items } = c.node(c.arg(args, 0)) else { return false }
+    let is_line = cols == 1 || cols == items.count
+    if !(args.count == 3 || (args.count == 2 && is_line)) { return false }
+    for i in 1..args.count {
+        if !c.is_single(c.arg(args, i)) { return false }
+        let .Number { value } = c.value(args, i) else { return false }
+        if value < 1.0 { return false }
+    }
+    true
+}
+
+/// Whether `place` is made of numbers and single cells only.
+fn Calc.is_single(c: Calc, place: u32) -> bool {
+    match c.node(place) {
+        .Number { .. } => true
+        .Range { is_cell, .. } => is_cell
+        .Negative { of } | .Positive { of } | .Percent { of } => c.is_single(of)
+        .Pair { left, right, .. } => c.is_single(left) && c.is_single(right)
+        _ => false
+    }
+}
+
+/// The constant in `IFERROR(__xludf.DUMMYFUNCTION("…"), 5)`, which is how Google Sheets saves
+/// what only it can work out.
+fn Calc.saved_constant(c: Calc, root: u32) -> u32 {
+    let .Call { function, args, .. } = c.node(root) else { return root }
+    if function != .IfError || args.count != 2 { return root }
+    let .Call { name, function: inner, .. } = c.node(c.arg(args, 0)) else { return root }
+    if inner != .Unknown || std.text.ascii_upper_str(c.script.words[name.to_u64()]) != "__XLUDF.DUMMYFUNCTION" { return root }
+    let value = c.arg(args, 1)
+    let is_constant = match c.node(value) {
+        .Number { .. } | .Text { .. } | .Bool { .. } => true
+        .Negative { of } | .Positive { of } => c.node(of) is .Number { .. }
+        _ => false
+    }
+    if is_constant { value } else { root }
+}

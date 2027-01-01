@@ -1,0 +1,212 @@
+/// The call that tells what a selection's cells have in common.
+namespace bloodsheet.api
+
+/// How cells of one style look, with defaults where nothing is said.
+struct CellLook {
+    kind: str
+    code: Option<str>
+    family: str
+    points: f64
+    is_bold: bool
+    is_italic: bool
+    is_struck: bool
+    text_color: u32
+    fill: u32
+    across: str
+    down: str
+    wrapping: str
+    border: bloodsheet.model.Border
+}
+
+const USUAL_FAMILY: str = "Calibri"
+const USUAL_POINTS: f64 = 11.0
+const WHITE: u32 = 0xffffff
+
+fn look_of_style(styles: bloodsheet.model.Styles, style: u32) -> CellLook {
+    let own = styles.own_style(.Some(style))
+    let font = styles.font(own)
+    let alignment = own.alignment ?? bloodsheet.model.Alignment {}
+    let (kind, code) = format_kind(styles, styles.format_id(.Some(style)))
+    CellLook {
+        kind, code, family: font.name ?? USUAL_FAMILY, points: font.points ?? USUAL_POINTS, is_bold: font.is_bold, is_italic: font.is_italic, is_struck: font.is_struck
+        text_color: resolved(styles, font.color) ?? 0
+        fill: match styles.fill(own) {
+            .None => WHITE
+            .Solid { color } => resolved(styles, .Some(color)) ?? WHITE
+            .Patterned { front, .. } => resolved(styles, front) ?? WHITE
+        }
+        across: match alignment.across ?? .General {
+            .Center | .CenterContinuous | .Distributed => "center"
+            .Right => "right"
+            .General | .Left | .Fill | .Justify => "left"
+        }
+        down: match alignment.down ?? .Bottom {
+            .Top => "top"
+            .Center | .Distributed | .Justify => "middle"
+            .Bottom => "bottom"
+        }
+        wrapping: if alignment.is_wrapped { "wrap" } else if alignment.is_shrunk { "clip" } else { "overflow" }
+        border: styles.border(own)
+    }
+}
+
+fn resolved(styles: bloodsheet.model.Styles, color: Option<bloodsheet.model.Color>) -> Option<u32> { styles.palette.resolve(color?) }
+
+const LAST_BUILTIN: u32 = 163
+
+fn format_kind(styles: bloodsheet.model.Styles, id: u32) -> (str, Option<str>) {
+    let .Some(code) = styles.own_code(id) else { return (builtin_kind(id), .None) }
+    (if id >= 1 && id <= LAST_BUILTIN { builtin_kind(id) } else { kind_of_code(code) }, .Some(code))
+}
+
+fn builtin_kind(id: u32) -> str {
+    match id {
+        0 => "automatic"
+        49 => "plainText"
+        9 | 10 => "percent"
+        11 | 48 => "scientific"
+        5 | 6 | 7 | 8 | 41 | 42 | 43 | 44 => "currency"
+        14 | 15 | 16 | 17 | 22 => "date"
+        18 | 19 | 20 | 21 | 45 | 46 | 47 => "time"
+        1 | 2 | 3 | 4 | 37 | 38 | 39 | 40 => "number"
+        _ => "custom"
+    }
+}
+
+fn kind_of_code(code: str) -> str {
+    if code.contains("$$") || code.contains("€") || code.contains("£") || code.contains("¥") { return "currency" }
+    if code.contains("%") { return "percent" }
+    if code.contains("E+") || code.contains("E-") { "scientific" } else { "custom" }
+}
+
+/// What all of `looks` say, if they say the same.
+fn agreed<T: Eq>(looks: Vec<CellLook>, pick: (CellLook) -> T) -> Option<T> {
+    if looks.len() == 0 { return .None }
+    let first = pick(looks[0])
+    for i in 1..looks.len() { if pick(looks[i]) != first { return .None } }
+    .Some(first)
+}
+
+fn line_kind(style: bloodsheet.model.LineStyle) -> str {
+    match style {
+        .Dashed | .MediumDashed | .DashDot | .MediumDashDot | .DashDotDot | .MediumDashDotDot | .SlantDashDot => "dashed"
+        .Dotted | .Hair => "dotted"
+        .Double => "double"
+        .Thin | .Medium | .Thick => "solid"
+    }
+}
+
+fn lines_of(looks: Vec<CellLook>) -> Vec<bloodsheet.model.Line> {
+    let lines: Vec<bloodsheet.model.Line> = []
+    for look in looks { for line in [look.border.left, look.border.top, look.border.right, look.border.bottom] { if line is .Some(own) { lines.push(own) } } }
+    lines
+}
+
+fn agreed_line(lines: Vec<bloodsheet.model.Line>, pick: (bloodsheet.model.Line) -> str) -> Option<str> {
+    if lines.len() == 0 { return .None }
+    let first = pick(lines[0])
+    for line in lines { if pick(line) != first { return .None } }
+    .Some(first)
+}
+
+const BORDER_NAMES: [str; 9] = ["all", "outer", "inner", "horizontal", "vertical", "left", "top", "right", "bottom"]
+
+/// Whether a cell has a line on a side when the range has the borders called `name`.
+/// `is_edge` tells whether that side is at the range's edge.
+priv fn expects_line(name: str, side: u64, is_edge: bool) -> bool {
+    match name {
+        "all" => true
+        "inner" => !is_edge
+        "horizontal" => side % 2 == 1 && !is_edge
+        "vertical" => side % 2 == 0 && !is_edge
+        "outer" => is_edge
+        "left" => side == 0 && is_edge
+        "top" => side == 1 && is_edge
+        "right" => side == 2 && is_edge
+        _ => side == 3 && is_edge
+    }
+}
+
+/// The cells of a selection and the different looks they have.
+struct Selected {
+    range: bloodsheet.model.CellRange
+    looks: Vec<CellLook> = []
+    /// For each cell, row by row, which look it has.
+    cells: Vec<u32> = []
+}
+
+fn Selected.of(sheet: bloodsheet.model.Sheet, styles: bloodsheet.model.Styles, range: bloodsheet.model.CellRange) -> Selected {
+    let own = Selected { range }
+    let known: std.Map<u32, u32> = std.Map.new()
+    for row in range.start.row..=range.end.row {
+        for col in range.start.col..=range.end.col {
+            let style: Option<u32> = if sheet.cell(row, col) is .Some(cell) { cell.style } else { sheet.inherited_style(row, col) }
+            let id = style ?? 0
+            if !known.contains(id) {
+                let _ = known.put(id, own.looks.len().to_u32())
+                own.looks.push(look_of_style(styles, id))
+            }
+            own.cells.push(known.get_cloned(id) ?? 0)
+        }
+    }
+    own
+}
+
+fn Selected.has_borders(own: Selected, name: str) -> bool {
+    let at: u64 = 0
+    for row in own.range.start.row..=own.range.end.row {
+        for col in own.range.start.col..=own.range.end.col {
+            let border = own.looks[own.cells[at].to_u64()].border
+            at += 1
+            let sides = [(border.left is .Some(_), col == own.range.start.col), (border.top is .Some(_), row == own.range.start.row), (border.right is .Some(_), col == own.range.end.col), (border.bottom is .Some(_), row == own.range.end.row)]
+            for side in 0..sides.len() { if sides[side].0 != expects_line(name, side, sides[side].1) { return false } }
+        }
+    }
+    true
+}
+
+fn Selected.borders(own: Selected) -> Option<str> {
+    if lines_of(own.looks).len() == 0 { return .Some("none") }
+    for name in BORDER_NAMES { if own.has_borders(name) { return .Some(name.clone()) } }
+    .None
+}
+
+fn JsonWriter.text_if_any(mut json: JsonWriter, key: str, value: Option<str>) { if value is .Some(own) { json.key(key); json.text(own) } }
+
+fn JsonWriter.flag_if_any(mut json: JsonWriter, key: str, value: Option<bool>) { if value is .Some(own) { json.key(key); json.flag(own) } }
+
+fn Document.selection_formatting(d: Document, args: std.json.Value) -> str fails { BadRequest } {
+    let range = typed_range(args)?
+    let sheet = d.worksheet_at(whole_field(args, "sheet")?)?
+    check_range(range)?
+    let styles = d.session.book.styles
+    let selected = Selected.of(d.session.book.sheets[sheet], styles, range)
+    let looks = selected.looks
+    let lines = lines_of(looks)
+    let json = JsonWriter {}
+    json.open('{')
+    json.text_if_any("numberFormat", agreed(looks, { look => look.kind.clone() }))
+    json.text_if_any("numberFormatPattern", agreed(looks, { look => look.code.clone() }) ?? .None)
+    json.text_if_any("fontFamily", agreed(looks, { look => look.family.clone() }))
+    if agreed(looks, { look => look.points }) is .Some(points) { json.key("fontSize"); json.number(points) }
+    json.flag_if_any("bold", agreed(looks, { look => look.is_bold }))
+    json.flag_if_any("italic", agreed(looks, { look => look.is_italic }))
+    json.flag_if_any("strikethrough", agreed(looks, { look => look.is_struck }))
+    if agreed(looks, { look => look.text_color }) is .Some(color) { json.key("textColor"); json.text(bloodsheet.model.color_text(color)) }
+    if agreed(looks, { look => look.fill }) is .Some(color) { json.key("fillColor"); json.text(bloodsheet.model.color_text(color)) }
+    json.text_if_any("borderPreset", selected.borders())
+    json.text_if_any("borderStyle", agreed_line(lines, { line => line_kind(line.style) }))
+    json.text_if_any("borderColor", agreed_line(lines, { line => bloodsheet.model.color_text(resolved(styles, line.color) ?? 0) }))
+    json.text_if_any("horizontalAlignment", agreed(looks, { look => look.across.clone() }))
+    json.text_if_any("verticalAlignment", agreed(looks, { look => look.down.clone() }))
+    json.text_if_any("textWrapping", agreed(looks, { look => look.wrapping.clone() }))
+    json.close('}')
+    json.text_of()
+}
+
+/// A sheet with cells that can be changed.
+fn Document.worksheet_at(d: Document, sheet: u32) -> u64 fails { BadRequest } {
+    let at = d.sheet_at(sheet)?
+    if d.session.book.sheets[at].facts.kind != .Worksheet { fail BadRequest { reason: "sheet $sheet is not an editable worksheet" } }
+    at
+}

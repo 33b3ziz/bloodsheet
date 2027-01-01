@@ -1,0 +1,207 @@
+/// Bringing updates into a document.
+namespace bloodsheet.share
+
+/// What became of an update.
+@derive(Copy, Eq)
+pub enum Outcome {
+    Complete
+    /// Some changes build on others that aren't known yet, and were left out.
+    Waiting
+}
+
+/// What is left to integrate, by client. Clients come in the order of their numbers, the largest first.
+struct Queue {
+    peer: u32
+    blocks: Vec<NewBlock>
+    next: u64 = 0
+}
+
+/// Applies an update between `begin` and `commit`.
+pub fn Doc.apply(mut d: Doc, move update: Update) -> Outcome fails { BadUpdate } {
+    let queues = d.queues(mut update)
+    let queue_of: Map<u32, u64> = Map.new()
+    for i in 0..queues.len() { queue_of.insert(queues[i].peer, i) }
+    let outcome: Outcome = .Complete
+    for first in 0..queues.len() {
+        // Whatever waits for a block of another client goes on right after it.
+        let open: Vec<u64> = [first]
+        while open.len() > 0 {
+            let current = open[open.len() - 1]
+            match d.advance(mut queues[current], update.pool)? {
+                .Done => open.truncate(open.len() - 1)
+                .Moved => open.truncate(std.num.max(open.len() - 1, 1))
+                .Needs(peer) => {
+                    let other = queue_of.get_cloned(peer)
+                    if other is .Some(place) && queues[place].next < queues[place].blocks.len() && !open.contains(place) {
+                        open.push(place)
+                    } else {
+                        outcome = .Waiting
+                        for place in open { queues[place].next = queues[place].blocks.len() }
+                        open.clear()
+                    }
+                }
+            }
+        }
+    }
+    if d.apply_removed(update.removed) == .Waiting { outcome = .Waiting }
+    outcome
+}
+
+/// Sorts the blocks of an update by client and clock, without those that are known already.
+fn Doc.queues(mut d: Doc, mut update: Update) -> Vec<Queue> {
+    let by_client: std.BTreeMap<u64, Vec<NewBlock>> = std.BTreeMap.new()
+    for client in update.clients {
+        let blocks = by_client.remove(client.client) ?? []
+        blocks.append_cloned(client.blocks)
+        by_client.insert(client.client, move blocks)
+    }
+    let queues: Vec<Queue> = []
+    while true {
+        let (client, blocks) = by_client.pop_last() ?? break
+        blocks.sort_by({ a, b => a.clock.cmp(b.clock) })
+        queues.push(Queue { peer: d.peer(client), blocks })
+    }
+    queues
+}
+
+@derive(Copy)
+enum Progress {
+    /// Nothing is left.
+    Done
+    /// One more block is known.
+    Moved
+    Needs(u32)
+}
+
+/// Integrates the next block of a client, unless it builds on something unknown.
+fn Doc.advance(mut d: Doc, mut queue: Queue, pool: Vec<u8>) -> Progress fails { BadUpdate } {
+    while queue.next < queue.blocks.len() {
+        let block = queue.blocks[queue.next]
+        let known = d.clock_of(queue.peer)
+        if block.clock > known { return .Needs(queue.peer) }
+        if block.clock + block.len > known {
+            let missing = d.missing(block)
+            if missing != NONE { return .Needs(missing) }
+            d.integrate_new(queue.peer, block, known - block.clock, pool)?
+            queue.next += 1
+            return .Moved
+        }
+        queue.next += 1
+    }
+    .Done
+}
+
+fn Doc.near_id(mut d: Doc, id: FarId) -> Id { if id.client == NO_CLIENT { Id {} } else { Id { peer: d.peer(id.client), clock: id.clock } } }
+
+/// The client whose changes a block needs first.
+fn Doc.missing(mut d: Doc, block: NewBlock) -> u32 {
+    let parent = if block.parent is .Inside(id) { id } else { FarId {} }
+    for needed in [block.origin, block.right_origin, parent] {
+        let id = d.near_id(needed)
+        if id.peer != NONE && id.clock >= d.clock_of(id.peer) { return id.peer }
+    }
+    NONE
+}
+
+/// Integrates a block without its first `offset` changes, which are known.
+fn Doc.integrate_new(mut d: Doc, peer: u32, new: NewBlock, offset: u32, pool: Vec<u8>) fails { BadUpdate } {
+    let id = Id { peer, clock: new.clock }
+    let block = Block { id, len: new.len, kind: new.kind, origin: d.near_id(new.origin), right_origin: d.near_id(new.right_origin) }
+    if new.kind == .Gone {
+        let _ = d.integrate_gone(Block { id: Id { peer, clock: new.clock + offset }, len: new.len - offset, ..block })
+        return
+    }
+    block.left = d.item_up_to(block.origin)
+    block.right = d.item_from(block.right_origin)
+    block.parent = d.parent_of(new, block, pool)?
+    if new.key.at != NONE && block.parent != NONE { block.slot = d.slot_or_new(block.parent, name_in(pool, new.key)) }
+    if new.kind == .Values {
+        block.at = d.pool.len().to_u32()
+        block.size = new.size
+        d.pool.push_bytes(pool.view_range(new.at.to_u64(), (new.at + new.size).to_u64()))
+    }
+    if new.kind == .Shared { block.at = d.add_shared(new.shared) }
+    if offset > 0 { d.cut_start(mut block, offset) }
+    let _ = d.integrate(block)
+}
+
+fn Doc.add_shared(mut d: Doc, kind: SharedKind) -> u32 {
+    d.shared.push(SharedType { kind, block: UNPLACED })
+    (d.shared.len() - 1).to_u32()
+}
+
+/// The block of a list or map that isn't in the document yet.
+const UNPLACED: u32 = 0xffff_fffe
+
+fn name_in(pool: Vec<u8>, name: Name) -> str { std.text.from_utf8_lossy(pool.view_range(name.at.to_u64(), (name.at + name.size).to_u64())) }
+
+/// Leaves out the first changes of a block, which are known. It then follows the last of them.
+fn Doc.cut_start(mut d: Doc, mut block: Block, offset: u32) {
+    if block.kind == .Values {
+        let start = d.value_at(block, offset)
+        block.size -= start - block.at
+        block.at = start
+    }
+    block.id.clock += offset
+    block.len -= offset
+    block.left = d.item_up_to(Id { peer: block.id.peer, clock: block.id.clock - 1 })
+    block.origin = if block.left == NONE { Id {} } else { d.block(block.left).last_id() }
+}
+
+/// The list or map a new block belongs to, or `NONE` if it's gone.
+fn Doc.parent_of(mut d: Doc, new: NewBlock, block: Block, pool: Vec<u8>) -> u32 fails { BadUpdate } {
+    let shared = d.named_parent(new, block, pool)?
+    let holder = if shared == NONE { NONE } else { d.shared[shared.to_u64()].block }
+    if d.drops_strays && holder != NONE && d.block(holder).is_deleted && !d.change.removed.holds(d.block(holder).id) { NONE } else { shared }
+}
+
+fn Doc.named_parent(mut d: Doc, new: NewBlock, block: Block, pool: Vec<u8>) -> u32 fails { BadUpdate } {
+    match new.parent {
+        .Neighbors => {
+            if block.left != NONE { return d.block(block.left).parent }
+            if block.right != NONE { return d.block(block.right).parent }
+            NONE
+        }
+        .Root(name) => d.root_or_new(name_in(pool, name), .Unknown)
+        .Inside(far) => {
+            let at = d.item(d.near_id(far))
+            if at == NONE || d.block(at).kind == .Deleted { return NONE }
+            if d.block(at).kind != .Shared { fail bad("block parent <${far.client}#${far.clock}> must be deleted or shared ref type. Type: $VALUES_BLOCK") }
+            d.block(at).at
+        }
+    }
+}
+
+/// Removes what others removed, as far as it's known here.
+fn Doc.apply_removed(mut d: Doc, removed: Vec<NewSpan>) -> Outcome {
+    let outcome: Outcome = .Complete
+    for far in removed {
+        let known_peer = d.peer_of.get_cloned(far.client)
+        let peer = known_peer ?? NONE
+        let known = if peer == NONE { 0 } else { d.clock_of(peer) }
+        if far.span.end > known { outcome = .Waiting }
+        let clock = far.span.start
+        let end = std.num.min(far.span.end, known)
+        while clock < end { clock = d.remove_from(Id { peer, clock }, end) }
+    }
+    outcome
+}
+
+/// Removes what starts at a change, up to the end of its block or to `end`. Gives where to go on.
+fn Doc.remove_from(mut d: Doc, id: Id, end: u32) -> u32 {
+    let place = d.place(id) ?? return end
+    let at = d.peers[id.peer.to_u64()].blocks[place]
+    let block = d.block(at)
+    if block.is_deleted { return block.id.clock + block.len }
+    if block.id.clock < id.clock {
+        at = d.split(at, id.clock - block.id.clock)
+        d.change.loose.push(id)
+        block = d.block(at)
+    }
+    if block.id.clock + block.len > end {
+        let rest = d.split(at, end - block.id.clock)
+        d.change.loose.push(d.block(rest).id)
+    }
+    d.remove(at)
+    std.num.min(block.id.clock + block.len, end)
+}

@@ -1,0 +1,155 @@
+/// The labels of single points.
+namespace bloodsheet.chart
+
+const MOST_LABEL_LETTERS: u64 = 600
+const USUAL_SEPARATOR: str = ", "
+
+/// One point of a family.
+@derive(Copy)
+struct Spot {
+    family: Family
+    series: u64
+    index: u64
+}
+
+/// The room for a label. `y` is the line it is written on.
+@derive(Copy)
+struct LabelRoom {
+    x: f64
+    y: f64
+    width: f64
+    side: TextSide
+}
+
+fn Series.label_look(s: Series, index: u64) -> Option<LabelLook> {
+    if s.point_at(index) is .Some(at) && s.points[at].look is .Some(_) { return s.points[at].look.clone() }
+    s.look.clone()
+}
+
+fn part_of(value: f64, total: f64) -> f64 { if total > 0.0 { value / total } else { 0.0 } }
+
+/// What the label of a point says. `total` is what the values it shares a whole with add up to.
+fn ChartSpace.label_text(space: ChartSpace, spot: Spot, total: f64) -> Option<str> {
+    let series = space.groups[spot.family.group].series[spot.series]
+    if series.known_value(spot.index) is .None { return .None }
+    let look = series.label_look(spot.index)
+    if series.point_at(spot.index) is .Some(at) {
+        if series.points[at].pieces is .Some(pieces) {
+            let format: Option<str> = if look is .Some(own) { own.format.clone() } else { .None }
+            let text = ""
+            for piece in pieces {
+                match piece {
+                    .Text { text: own } => text.push(first_letters(own, MOST_LETTERS))
+                    .Field { name } => text.push(space.field_text(name, spot, total, format))
+                }
+            }
+            return .Some(first_letters(text, MOST_LABEL_LETTERS))
+        }
+        if series.points[at].label is .Some(own) { return .Some(first_letters(own, MOST_LETTERS)) }
+    }
+    space.usual_label(look?, spot, total)
+}
+
+/// A label made of the parts its settings name.
+fn ChartSpace.usual_label(space: ChartSpace, look: LabelLook, spot: Spot, total: f64) -> Option<str> {
+    let series = space.groups[spot.family.group].series[spot.series]
+    let parts: Vec<str> = []
+    if look.shows_series && series.name is .Some(name) { parts.push(first_letters(name, MOST_LETTERS)) }
+    if look.shows_category { parts.push(first_letters(space.category(spot.family, spot.index), MOST_LETTERS)) }
+    let value = series.value(spot.index)
+    if look.shows_value { parts.push(shown_value(value, either(look.format, series.value_format))) }
+    if look.shows_percent { parts.push(shown_share(part_of(value, total), look.format)) }
+    if look.shows_bubble_size { parts.push(plain_number(series.bubble(spot.index))) }
+    if parts.len() == 0 { return .None }
+    let separator = first_letters(look.separator.clone() ?? USUAL_SEPARATOR.clone(), MOST_LETTERS)
+    let text = ""
+    for i in 0..parts.len() {
+        if i > 0 { text.push(separator) }
+        text.push(first_letters(parts[i], MOST_LETTERS))
+    }
+    .Some(text)
+}
+
+fn ChartSpace.field_text(space: ChartSpace, name: str, spot: Spot, total: f64, format: Option<str>) -> str {
+    let series = space.groups[spot.family.group].series[spot.series]
+    match name {
+        "SERIESNAME" => first_letters(series.name.clone() ?? "", MOST_LETTERS)
+        "CATEGORYNAME" => first_letters(space.category(spot.family, spot.index), MOST_LETTERS)
+        "VALUE" => shown_value(series.value(spot.index), either(format, series.value_format))
+        "PERCENTAGE" => shown_share(part_of(series.value(spot.index), total), format)
+        _ => ""
+    }
+}
+
+fn ChartSpace.label_lettering(space: ChartSpace, look: Option<LabelLook>) -> Lettering {
+    let own = if look is .Some(set) { set.text.clone() } else { TextLook {} }
+    own.over(space.text).settled(LABEL_SIZE)
+}
+
+const KEY_SIZE: f64 = 7.0
+const KEY_ROOM: f64 = 10.0
+
+/// The small square that tells which series or slice a label belongs to.
+fn ChartSpace.label_key(space: ChartSpace, mut pen: bloodsheet.draw.Pen, look: Option<LabelLook>, ink: Ink, at: (f64, f64)) {
+    if look is .Some(own) && own.shows_key { pen.rect(at.0 - KEY_ROOM, at.1 - KEY_SIZE, KEY_SIZE, KEY_SIZE, ink) }
+}
+
+/// Labels a point, if it has a label.
+fn ChartSpace.point_label(space: ChartSpace, mut pen: bloodsheet.draw.Pen, spot: Spot, room: LabelRoom) {
+    if !space.may_have_label(spot) { return }
+    let .Some(text) = space.label_text(spot, space.category_total(spot.family, spot.index)) else { return }
+    space.write_label(mut pen, spot, text, room)
+}
+
+/// A quick look, since most points have none.
+fn ChartSpace.may_have_label(space: ChartSpace, spot: Spot) -> bool {
+    let series = space.groups[spot.family.group].series[spot.series]
+    series.look is .Some(_) || series.places.len() > 0 || series.wildcard is .Some(_)
+}
+
+fn ChartSpace.write_label(space: ChartSpace, mut pen: bloodsheet.draw.Pen, spot: Spot, text: str, room: LabelRoom) {
+    let series = space.groups[spot.family.group].series[spot.series]
+    let look = series.label_look(spot.index)
+    let lettering = space.label_lettering(look)
+    let has_key = if look is .Some(own) { own.shows_key } else { false }
+    let is_measured = room.side == .End || has_key
+    let lines: Vec<(str, f64)> = []
+    let widest: f64 = 0.0
+    for part in text.split("\n") {
+        let line = part.trim().clone()
+        let width = if is_measured { lettering.width(line) } else { room.width }
+        widest = std.f64.max(widest, width)
+        lines.push((line, width))
+    }
+    let (x, width) = if room.side == .End { (room.x + room.width - widest, widest) } else { (room.x, room.width) }
+    let left = if room.side == .Center { x + (width - widest) / 2.0 } else { x }
+    space.label_key(mut pen, look, series.point_ink(spot.index), (left, room.y))
+    let step = lettering.size * LABEL_LINE
+    let top = room.y - step * (lines.len().to_f64() - 1.0) / 2.0
+    for i in 0..lines.len() {
+        let y = top + step * i.to_f64()
+        if room.side == .End { pen.text(lines[i].0, x + width - lines[i].1, y, lines[i].1, lettering, .End) } else { pen.text(lines[i].0, x, y, width, lettering, room.side) }
+    }
+}
+
+const LABEL_ROOM: f64 = 48.0
+const MARKER_GAP: f64 = 3.0
+
+/// Labels a point that has a marker of `size`.
+fn ChartSpace.marker_label(space: ChartSpace, mut pen: bloodsheet.draw.Pen, spot: Spot, at: (f64, f64), size: f64) {
+    if !space.may_have_label(spot) { return }
+    let look = space.groups[spot.family.group].series[spot.series].label_look(spot.index)
+    let letters = space.label_lettering(look).size
+    let reach = size / 2.0 + MARKER_GAP
+    let middle = at.1 + letters * 0.35
+    let centered = at.0 - LABEL_ROOM / 2.0
+    let place = if look is .Some(own) { own.place } else { LabelPlace.BestFit }
+    let (x, y, side) = match place {
+        .Above => (centered, at.1 - reach - letters * 0.25, TextSide.Center)
+        .Below => (centered, at.1 + reach + letters * 0.75, TextSide.Center)
+        .Center => (centered, middle, TextSide.Center)
+        .Left => (at.0 - reach - LABEL_ROOM, middle, TextSide.Center)
+        _ => (at.0 + reach, middle, TextSide.Start)
+    }
+    space.point_label(mut pen, spot, LabelRoom { x, y, width: LABEL_ROOM, side })
+}

@@ -1,0 +1,201 @@
+/// Updates: what some clients changed, as bytes from someone else.
+namespace bloodsheet.share
+
+/// The name of a change with the client itself instead of its place in a document.
+@derive(Copy, Eq)
+struct FarId { client: u64 = NO_CLIENT, clock: u32 = 0 }
+
+const NO_CLIENT: u64 = 0xffff_ffff_ffff_ffff
+
+/// Where a block of an update belongs.
+@derive(Copy, Eq)
+enum FarParent {
+    /// Where its neighbors are.
+    Neighbors
+    /// In an outermost list or map, by where its name is in the pool.
+    Root(Name)
+    /// In the list or map with this name.
+    Inside(FarId)
+}
+
+/// A text in the pool of an update.
+@derive(Copy, Eq)
+struct Name { at: u32, size: u32 }
+
+@derive(Copy)
+struct NewBlock {
+    clock: u32
+    len: u32
+    kind: Kind
+    origin: FarId = FarId {}
+    right_origin: FarId = FarId {}
+    parent: FarParent = .Neighbors
+    key: Name = Name { at: NONE, size: 0 }
+    shared: SharedKind = .Unknown
+    /// Where in the pool the values are.
+    at: u32 = 0
+    size: u32 = 0
+}
+
+struct NewBlocks { client: u64, blocks: Vec<NewBlock> = [] }
+
+@derive(Copy, Eq)
+struct NewSpan { client: u64, span: Span }
+
+pub struct Update {
+    clients: Vec<NewBlocks> = []
+    removed: Vec<NewSpan> = []
+    pool: Vec<u8> = []
+}
+
+const DELETED_BLOCK: u8 = 1
+const SHARED_BLOCK: u8 = 7
+const VALUES_BLOCK: u8 = 8
+const GONE_BLOCK: u8 = 0
+const SKIPPED_BLOCK: u8 = 10
+const HAS_ORIGIN: u8 = 128
+const HAS_RIGHT_ORIGIN: u8 = 64
+const HAS_KEY: u8 = 32
+const KIND_BITS: u8 = 15
+const LIST_TYPE: u8 = 0
+const MAP_TYPE: u8 = 1
+
+const MOST_CLIENTS: u64 = 65_536
+const MOST_BLOCKS: u64 = 1_000_000
+const MOST_SPANS: u64 = 1_000_000
+
+/// Who made an update decides how large it may be.
+@derive(Copy, Eq)
+pub enum Source {
+    /// Anyone: there are limits.
+    Anyone
+    /// This library, from a document it had checked.
+    Ourselves
+}
+
+@derive(Copy)
+struct Counts { blocks: u64 = 0, spans: u64 = 0, most: u64 }
+
+/// Whose changes are in an update.
+pub fn Update.changers(u: Update) -> Vec<u64> { [own.client for own in u.clients if own.blocks.len() > 0] }
+
+/// Adds the changes in `bytes` to an update.
+pub fn Update.read(mut u: Update, bytes: [u8], source: Source) fails { BadUpdate } {
+    let most = if source == .Anyone { MOST_VALUES } else { bytes.len() }
+    let r = Reader { most_values: most }
+    let counts = Counts { most }
+    let clients = r.small(bytes)?
+    if clients > MOST_CLIENTS { fail bad("update contains too many clients") }
+    for _ in 0..clients { u.read_client(bytes, mut r, mut counts)? }
+    let removals = r.small(bytes)?
+    if removals > MOST_CLIENTS { fail bad("update delete set contains too many clients") }
+    for _ in 0..removals { u.read_removed(bytes, mut r, mut counts)? }
+    if r.left(bytes) > 0 { fail bad("update contains trailing bytes") }
+}
+
+fn Update.read_client(mut u: Update, bytes: [u8], mut r: Reader, mut counts: Counts) fails { BadUpdate } {
+    let count = r.small(bytes)?
+    if count == 0 { fail bad("update contains an empty client block set") }
+    counts.blocks += count
+    if counts.blocks > counts.most || count > r.left(bytes) { fail bad("update contains too many blocks") }
+    let client = r.client(bytes)?
+    let clock = r.clock(bytes)?.to_u64()
+    let blocks: Vec<NewBlock> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let block = u.read_block(bytes, mut r, clock.to_u32())?
+        clock += block.len.to_u64()
+        let _ = check_clock(clock)?
+        if block.len > 0 && block.parent != SKIPPED { blocks.push(block) }
+    }
+    u.clients.push(NewBlocks { client, blocks })
+}
+
+/// Marks a block that only says that some changes are missing.
+const SKIPPED: FarParent = .Inside(FarId { client: NO_CLIENT, clock: 0 })
+
+fn read_length(bytes: [u8], mut r: Reader, problem: str) -> u32 fails { BadUpdate } {
+    let len = r.small(bytes)?
+    if len == 0 { fail bad(problem) }
+    len.to_u32()
+}
+
+fn Update.read_block(mut u: Update, bytes: [u8], mut r: Reader, clock: u32) -> NewBlock fails { BadUpdate } {
+    let info = r.byte(bytes)?
+    if info == SKIPPED_BLOCK { return NewBlock { clock, len: read_length(bytes, mut r, "update contains an empty skip block")?, kind: .Gone, parent: SKIPPED } }
+    if info == GONE_BLOCK { return NewBlock { clock, len: read_length(bytes, mut r, "update contains an empty GC block")?, kind: .Gone } }
+    let kind = kind_of(info)?
+    let block = NewBlock { clock, len: 0, kind }
+    if info & HAS_ORIGIN != 0 { block.origin = r.far_id(bytes)? }
+    if info & HAS_RIGHT_ORIGIN != 0 { block.right_origin = r.far_id(bytes)? }
+    if info & (HAS_ORIGIN | HAS_RIGHT_ORIGIN) == 0 {
+        block.parent = u.read_parent(bytes, mut r)?
+        if info & HAS_KEY != 0 { block.key = u.keep_name(r.text(bytes)?) }
+    }
+    u.read_content(bytes, mut r, mut block)?
+    block
+}
+
+fn kind_of(info: u8) -> Kind fails { BadUpdate } {
+    match info & KIND_BITS {
+        DELETED_BLOCK => .Deleted
+        SHARED_BLOCK => .Shared
+        VALUES_BLOCK => .Values
+        _ => { fail bad("update contains an unsupported block type") }
+    }
+}
+
+fn Reader.far_id(mut r: Reader, bytes: [u8]) -> FarId fails { BadUpdate } {
+    let client = r.client(bytes)?
+    FarId { client, clock: r.clock(bytes)? }
+}
+
+fn Update.keep_name(mut u: Update, name: str) -> Name {
+    u.pool.push_str(name)
+    Name { at: (u.pool.len() - name.len()).to_u32(), size: name.len().to_u32() }
+}
+
+fn Update.read_parent(mut u: Update, bytes: [u8], mut r: Reader) -> FarParent fails { BadUpdate } {
+    let is_root = r.small(bytes)?
+    if is_root == 1 { return .Root(u.keep_name(r.text(bytes)?)) }
+    if is_root != 0 { fail bad("update contains invalid parent info") }
+    .Inside(r.far_id(bytes)?)
+}
+
+fn Update.read_content(mut u: Update, bytes: [u8], mut r: Reader, mut block: NewBlock) fails { BadUpdate } {
+    match block.kind {
+        .Shared => {
+            let kind = r.byte(bytes)?
+            if kind != LIST_TYPE && kind != MAP_TYPE { fail bad("update contains an unsupported shared type") }
+            block.shared = if kind == LIST_TYPE { .List } else { .Map }
+            block.len = 1
+        }
+        .Values => {
+            let count = r.small(bytes)?
+            if count > r.most_values || count > r.left(bytes) { fail bad("update contains too many values") }
+            block.at = u.pool.len().to_u32()
+            for _ in 0..count { put_any(mut u.pool, r.any(bytes, 0)?) }
+            block.size = u.pool.len().to_u32() - block.at
+            block.len = count.to_u32()
+        }
+        _ => { block.len = r.small(bytes)?.to_u32() }
+    }
+}
+
+fn Update.read_removed(mut u: Update, bytes: [u8], mut r: Reader, mut counts: Counts) fails { BadUpdate } {
+    let client = r.client(bytes)?
+    let count = r.small(bytes)?
+    counts.spans += count
+    if counts.spans > counts.most || count > r.left(bytes) { fail bad("update contains too many delete ranges") }
+    for _ in 0..count {
+        let start = r.clock(bytes)?
+        let len = r.small(bytes)?
+        if len == 0 { fail bad("update contains an empty delete range") }
+        let end = check_clock(start.to_u64() + len)?
+        u.removed.push(NewSpan { client, span: Span { start, end } })
+    }
+}
+
+const NO_CHANGES: [u8; 2] = [0, 0]
+
+/// Whether these are the bytes of an update that changes nothing.
+pub fn is_no_change(update: [u8]) -> bool { update == NO_CHANGES[..] }

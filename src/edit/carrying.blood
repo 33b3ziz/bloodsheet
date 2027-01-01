@@ -1,0 +1,57 @@
+/// Keeps what formulas came to last while cells move back to where they were.
+namespace bloodsheet.edit
+
+/// Where the cells of a layout are in the one it takes the place of.
+struct Trace {
+    /// The change between the two, or none if everything is where it was.
+    record: Option<bloodsheet.model.MoveRecord> = .None
+    /// Whether the change is taken back. Otherwise it is made again.
+    is_undone: bool = false
+}
+
+fn Trace.between(from: Vec<bloodsheet.model.MoveRecord>, to: Vec<bloodsheet.model.MoveRecord>) -> Trace {
+    if from.len() == to.len() { return Trace {} }
+    let is_undone = from.len() > to.len()
+    let longer = if is_undone { from } else { to }
+    Trace { record: .Some(longer[longer.len() - 1].clone()), is_undone }
+}
+
+/// Where a cell came from, if it was there.
+fn Trace.origin(trace: Trace, sheet: u32, at: bloodsheet.model.CellRef) -> Option<(u32, bloodsheet.model.CellRef)> {
+    let .Some(record) = trace.record else { return .Some((sheet, at)) }
+    match record.change {
+        .Shifted { sheet: name, shift, .. } => {
+            if sheet.to_u64() >= record.sheets.len() || record.sheets[sheet.to_u64()] != name { return .Some((sheet, at)) }
+            let own = if trace.is_undone { shift } else { bloodsheet.model.Shift { is_insert: !shift.is_insert, ..shift } }
+            .Some((sheet, own.cell(at)?))
+        }
+        .Removed { sheet: name, .. } => {
+            let place = (place_of(record.sheets, name)?).to_u32()
+            if !trace.is_undone { return .Some((if sheet >= place { sheet + 1 } else { sheet }, at)) }
+            if sheet == place { .None } else { .Some((if sheet > place { sheet - 1 } else { sheet }, at)) }
+        }
+        _ => .Some((sheet, at))
+    }
+}
+
+fn place_of(names: Vec<str>, wanted: str) -> Option<u64> {
+    for i in 0..names.len() { if names[i] == wanted { return .Some(i) } }
+    .None
+}
+
+/// Formulas that `old`, whose place this layout took, has too keep the values they had there.
+fn Session.carry_values(mut s: Session, old: Layout) {
+    let trace = Trace.between(old.moves, s.book.moves)
+    for i in 0..s.book.sheets.len() {
+        for j in 0..s.book.sheets[i].rows.len() {
+            for k in 0..s.book.sheets[i].rows[j].cells.len() {
+                let cell = s.book.sheets[i].rows[j].cells[k]
+                if cell.formula is .None { continue }
+                let (sheet, at) = trace.origin(i.to_u32(), bloodsheet.model.CellRef { row: s.book.sheets[i].rows[j].row, col: cell.col }) ?? continue
+                if sheet.to_u64() >= old.sheets.len() { continue }
+                let was = old.sheets[sheet.to_u64()].cell(at.row, at.col) ?? continue
+                if was.formula == cell.formula { s.book.sheets[i].rows[j].cells[k].value = was.value }
+            }
+        }
+    }
+}

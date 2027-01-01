@@ -1,0 +1,120 @@
+/// How much of what something cost is written off each year.
+namespace bloodsheet.calc
+
+const YEAR_MONTHS: f64 = 12.0
+const RATE_DIGITS: f64 = 1000.0
+
+/// Something bought for `cost` that is worth `salvage` after `life`.
+@derive(Copy)
+struct Purchase {
+    cost: f64
+    salvage: f64
+    life: f64
+}
+
+fn Calc.purchase(mut c: Calc, args: Args) -> Purchase fails { Wrong } {
+    let (cost, salvage, life) = c.three_numbers(args)?
+    Purchase { cost, salvage, life }
+}
+
+fn Purchase.must_be_possible(own: Purchase) fails { Wrong } { must_hold(own.cost >= 0.0 && own.salvage >= 0.0 && own.life > 0.0)? }
+
+/// SLN.
+fn Calc.straight_line(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 3)?
+    let own = c.purchase(args)?
+    num(share(own.cost - own.salvage, own.life)?)
+}
+
+/// SYD.
+fn Calc.sum_of_years(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 4, 4)?
+    let own = c.purchase(args)?
+    let period = c.number(args, 3)?
+    must_hold(own.life > 0.0 && period > 0.0 && period <= own.life)?
+    num((own.cost - own.salvage) * (own.life - period + 1.0) * 2.0 / (own.life * (own.life + 1.0)))
+}
+
+/// DB.
+fn Calc.fixed_declining(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 4, 5)?
+    let own = c.purchase(args)?
+    let period = c.number(args, 3)?.trunc()
+    let months = c.number_or(args, 4, YEAR_MONTHS)?.trunc()
+    own.must_be_possible()?
+    let last = if months < YEAR_MONTHS { own.life + 1.0 } else { own.life }
+    must_hold(period > 0.0 && months >= 1.0 && months <= YEAR_MONTHS && period <= last)?
+    if own.salvage >= own.cost { return num(0.0) }
+    c.must_spend(period.to_u64())?
+    let rate = std.f64.round((1.0 - bloodsheet.maths.pow(own.salvage / own.cost, 1.0 / own.life)) * RATE_DIGITS) / RATE_DIGITS
+    let amount = own.cost * rate * months / YEAR_MONTHS
+    let total = amount
+    for year in 2..period.to_u64() + 1 {
+        amount = (own.cost - total) * rate
+        if year.to_f64() > own.life { amount *= (YEAR_MONTHS - months) / YEAR_MONTHS }
+        total += amount
+    }
+    num(amount)
+}
+
+/// What is written off in `period` if each year takes the same share of what is left.
+fn Purchase.declining(own: Purchase, period: f64, factor: f64) -> f64 {
+    let rate = std.num.min(factor / own.life, 1.0)
+    let before = own.cost * bloodsheet.maths.pow(1.0 - rate, period - 1.0)
+    let after = own.cost * bloodsheet.maths.pow(1.0 - rate, period)
+    std.num.max(before - (if after < own.salvage { own.salvage } else { after }), 0.0)
+}
+
+const DOUBLE: f64 = 2.0
+
+/// DDB.
+fn Calc.double_declining(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 4, 5)?
+    let own = c.purchase(args)?
+    let period = c.number(args, 3)?
+    let factor = c.number_or(args, 4, DOUBLE)?
+    own.must_be_possible()?
+    must_hold(period > 0.0 && factor > 0.0 && period <= own.life)?
+    num(own.declining(period, factor))
+}
+
+/// VDB.
+fn Calc.variable_declining(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 5, 7)?
+    let own = c.purchase(args)?
+    let start = c.number(args, 3)?
+    let end = c.number(args, 4)?
+    let factor = c.number_or(args, 5, DOUBLE)?
+    let may_switch = c.number_or(args, 6, 0.0)? == 0.0
+    own.must_be_possible()?
+    must_hold(factor > 0.0 && start >= 0.0 && end >= start && end <= own.life)?
+    c.must_spend(end.ceil().to_u64())?
+    let amounts = own.schedule(end.ceil().to_u64(), factor, may_switch)
+    num(written_off(amounts, end) - written_off(amounts, start))
+}
+
+/// What is written off in each period, going over to equal amounts once those are larger.
+fn Purchase.schedule(own: Purchase, periods: u64, factor: f64, may_switch: bool) -> Vec<f64> {
+    let amounts: Vec<f64> = std.Vec.with_capacity(periods)
+    let total = 0.0
+    let even: Option<f64> = .None
+    for i in 0..periods {
+        let amount: f64 = if even is .Some(same) { same } else {
+            let declined = own.declining(i.to_f64() + 1.0, factor)
+            let left = (own.cost - own.salvage - total) / (own.life - i.to_f64())
+            if may_switch && left > declined { even = .Some(left) }
+            if may_switch && left > declined { left } else { declined }
+        }
+        total += amount
+        amounts.push(amount)
+    }
+    amounts
+}
+
+/// All that is written off up to a time, which may be within a period.
+fn written_off(amounts: [f64], time: f64) -> f64 {
+    let whole = time.floor().to_u64()
+    let total = 0.0
+    for i in 0..whole { total += amounts[i] }
+    if whole < amounts.len() { total + (time - whole.to_f64()) * amounts[whole] } else { total }
+}

@@ -1,0 +1,277 @@
+/// Fonts put together again from a WOFF2 file whose tables aren't compressed themselves. The rules
+/// are those of https://www.w3.org/TR/WOFF2/, for one TrueType font without other changed tables.
+namespace bloodsheet.font
+
+/// Where to read next in some bytes, and where they end.
+@derive(Copy)
+struct Stream { at: u64, end: u64 }
+
+const HEADER_SIZE: u64 = 48
+const DIRECTORY_START: u64 = 12
+const DIRECTORY_ENTRY: u64 = 16
+const MOST_TABLES: u64 = 256
+/// How often a table may be larger than the whole packed font.
+const LARGEST_GROWTH: u64 = 8
+
+const TAG_OF_TABLE: u8 = 63
+const OWN_TAG: u8 = 63
+const TRUETYPE: u32 = 0x0001_0000
+const WOFF2_MARK: u32 = 0x774f_4632
+const CHECKSUM_OF_FONT: u32 = 0xb1b0_afba
+/// Where `head` keeps what makes the checksum of the whole font come out.
+const ADJUSTMENT_START: u64 = 8
+const ADJUSTMENT_END: u64 = 12
+/// `hhea` must at least reach its last number.
+const SMALLEST_HHEA: u64 = 36
+
+const TABLE_NAMES: str = "cmapheadhheahmtxmaxpnameOS/2postcvt fpgmglyflocaprepCFF VORGEBDTEBLCgasphdmxkernLTSHPCLTVDMXvheavmtxBASEGDEFGPOSGSUBEBSCJSTFMATHCBDTCBLCCOLRCPALSVG sbixacntavarbdatblocbslncvarfdscfeatfmtxfvargvarhstyjustlcarmortmorxopbdproptrakZapfSilfGlatGlocFeatSill"
+const NAME_SIZE: u64 = 4
+
+/// One table of the font: its size there, and where its bytes are in the packed one.
+struct Table { name: str, size: u64, stored: Stream }
+
+struct Tables {
+    all: Vec<Table> = []
+    flavor: u32
+}
+
+fn wrong_parts() -> BadFont { BadFont { reason: "font face WOFF2 reconstruction failed" } }
+
+fn check(holds: bool) fails { BadFont } { if !holds { fail wrong_parts() } }
+
+fn Stream.left(s: Stream) -> u64 { s.end - s.at }
+
+/// Takes the next `count` bytes as a stream of their own.
+fn Stream.take(mut s: Stream, count: u64) -> Stream fails { BadFont } {
+    check(count <= s.left())?
+    let taken = Stream { at: s.at, end: s.at + count }
+    s.at = taken.end
+    taken
+}
+
+/// Reads a number of `size` bytes, the most important one first.
+fn Stream.number(mut s: Stream, bytes: [u8], size: u64) -> u64 fails { BadFont } {
+    let taken = s.take(size)?
+    let value: u64 = 0
+    for i in taken.at..taken.end { value = (value << 8) | bytes[i].to_u64() }
+    value
+}
+
+const MOST_SEVENS: u64 = 5
+const SEVEN_BITS: u64 = 127
+const GOES_ON: u64 = 128
+const LARGEST_32_BITS: u64 = 0xffff_ffff
+
+/// Reads a number stored in groups of seven bits.
+fn Stream.sevens(mut s: Stream, bytes: [u8]) -> u64 fails { BadFont } {
+    let value: u64 = 0
+    for i in 0..MOST_SEVENS {
+        let next = s.number(bytes, 1)?
+        check(i > 0 || next != GOES_ON)?
+        value = (value << 7) | (next & SEVEN_BITS)
+        check(value <= LARGEST_32_BITS)?
+        if next & GOES_ON == 0 { return value }
+    }
+    fail wrong_parts()
+}
+
+const TWO_BYTES_FOLLOW: u64 = 253
+const FAR_BYTE_FOLLOWS: u64 = 254
+const NEAR_BYTE_FOLLOWS: u64 = 255
+
+/// Reads a number that takes one byte if it is small and up to three otherwise.
+fn Stream.short(mut s: Stream, bytes: [u8]) -> u64 fails { BadFont } {
+    let first = s.number(bytes, 1)?
+    if first == TWO_BYTES_FOLLOW { return s.number(bytes, 2)? }
+    if first == FAR_BYTE_FOLLOWS { return 2 * TWO_BYTES_FOLLOW + s.number(bytes, 1)? }
+    if first == NEAR_BYTE_FOLLOWS { return TWO_BYTES_FOLLOW + s.number(bytes, 1)? }
+    first
+}
+
+fn padded(size: u64) -> u64 { (size + 3) / 4 * 4 }
+
+fn pad_to_four(mut b: std.bytes.Bytes) { b.resize(padded(b.len()), 0) }
+
+/// The sum of all numbers of four bytes.
+fn checksum(bytes: [u8]) -> u32 {
+    let sum: u32 = 0
+    let at: u64 = 0
+    while at < bytes.len() {
+        let word: u32 = 0
+        for i in at..at + 4 { word = (word << 8) | (if i < bytes.len() { bytes[i].to_u32() } else { 0 }) }
+        sum = sum.wrapping_add(word)
+        at += 4
+    }
+    sum
+}
+
+/// The font that `packed` holds, of at most `limit` bytes.
+fn put_together(packed: [u8], limit: u64) -> Vec<u8> fails { BadFont } {
+    let tables = read_tables(packed, limit)?
+    let glyphs = tables.named("glyf") ?? fail wrong_parts()
+    let index = tables.named("loca") ?? fail wrong_parts()
+    let outlines = rebuild_outlines(packed, glyphs.stored, glyphs.size, limit)?
+    check(outlines.index.len() == index.size)?
+    let font = tables.assemble(packed, outlines, limit)?
+    check_size(font.len(), limit)?
+    font.into_vec()
+}
+
+fn Tables.named(tables: Tables, name: str) -> Option<Table> {
+    for table in tables.all { if table.name == name { return .Some(table.clone()) } }
+    .None
+}
+
+/// Reads what comes before the tables, and finds each of them.
+fn read_tables(packed: [u8], limit: u64) -> Tables fails { BadFont } {
+    let s = Stream { at: 0, end: packed.len() }
+    check(s.number(packed, 4)?.to_u32() == WOFF2_MARK)?
+    let flavor = s.number(packed, 4)?.to_u32()
+    check(flavor == TRUETYPE && s.number(packed, 4)? == packed.len())?
+    let count = s.number(packed, 2)?
+    let _ = s.take(2)?
+    let font_size = s.number(packed, 4)?
+    let stream_size = s.number(packed, 4)?
+    check(count >= 1 && count <= MOST_TABLES && font_size >= DIRECTORY_START + DIRECTORY_ENTRY * count && font_size <= limit)?
+    let _ = s.take(4)?
+    let extras = read_extras(packed, mut s)?
+    check(s.at == HEADER_SIZE)?
+    let tables = Tables { flavor }
+    let stored: u64 = 0
+    let whole = DIRECTORY_START + DIRECTORY_ENTRY * count
+    for _ in 0..count {
+        let table = read_table(packed, mut s)?
+        check(table.size <= packed.len() * LARGEST_GROWTH)?
+        whole += padded(table.size)
+        // The tables follow one another after this directory, whose end isn't known yet.
+        let size = table.stored.end
+        table.stored = Stream { at: stored, end: stored + size }
+        stored += size
+        check(whole <= limit && stored <= stream_size && is_new(tables, table.name))?
+        tables.all.push(table)
+    }
+    let content = s.take(stream_size)?
+    check(stored == stream_size && end_with(extras, content.end) == padded(packed.len()))?
+    for i in 0..tables.all.len() {
+        tables.all[i].stored.at += content.at
+        tables.all[i].stored.end += content.at
+    }
+    tables
+}
+
+/// The outlines and their index may only be there once.
+fn is_new(tables: Tables, name: str) -> bool { (name != "glyf" && name != "loca") || tables.named(name) is .None }
+
+/// Reads where the description of the font and its private data are, if there are any.
+fn read_extras(packed: [u8], mut s: Stream) -> Vec<Stream> fails { BadFont } {
+    let start = s.number(packed, 4)?
+    let description = Stream { at: start, end: start + s.number(packed, 4)? }
+    let _ = s.take(4)?
+    let own_start = s.number(packed, 4)?
+    let own = Stream { at: own_start, end: own_start + s.number(packed, 4)? }
+    check(description.end <= packed.len() && own.end <= packed.len())?
+    [description, own]
+}
+
+/// Where a file ends whose `extras` come right after `content_end`, or 0 if one is elsewhere.
+fn end_with(extras: Vec<Stream>, content_end: u64) -> u64 {
+    let end = padded(content_end)
+    for extra in extras {
+        if extra.at == 0 { continue }
+        if extra.at != end { return 0 }
+        end = padded(extra.end)
+    }
+    end
+}
+
+/// Reads an entry of the directory. Where its table is stored ends at its size there.
+fn read_table(packed: [u8], mut s: Stream) -> Table fails { BadFont } {
+    let flags = packed[s.take(1)?.at]
+    // Only the outlines may be changed, and only in the usual way.
+    check(flags <= TAG_OF_TABLE)?
+    let name = if flags == OWN_TAG { name_at(packed, s.take(NAME_SIZE)?) } else { known_name(flags) }
+    let size = s.sevens(packed)?
+    let stored = if name == "glyf" || name == "loca" { s.sevens(packed)? } else { size }
+    check(name != "loca" || stored == 0)?
+    Table { name, size, stored: Stream { at: 0, end: stored } }
+}
+
+fn known_name(number: u8) -> str {
+    let start = number.to_u64() * NAME_SIZE
+    TABLE_NAMES[start..start + NAME_SIZE].clone()
+}
+
+/// A name as text in which each byte is a letter of its own, so that names sort like their bytes.
+fn name_at(bytes: [u8], place: Stream) -> str {
+    let name = ""
+    for i in place.at..place.end { std.text.push_scalar(mut name, bytes[i].to_u32()) }
+    name
+}
+
+/// Tables in the order their contents are written: by name, but the index comes with its outlines.
+fn as_written(sorted: Vec<Table>) -> Vec<Table> {
+    let ordered: Vec<Table> = []
+    for table in sorted {
+        if table.name == "loca" { continue }
+        ordered.push(table.clone())
+        if table.name != "glyf" { continue }
+        for other in sorted { if other.name == "loca" { ordered.push(other.clone()) } }
+    }
+    ordered
+}
+
+/// Writes the font: a directory by name, then the tables.
+fn Tables.assemble(tables: Tables, packed: [u8], outlines: Outlines, limit: u64) -> std.bytes.Bytes fails { BadFont } {
+    let sorted = tables.all.clone()
+    sorted.sort_by_key(|table| table.name.clone())
+    let font = std.bytes.Bytes.new()
+    write_directory(sorted, tables.flavor, mut font)
+    let total = checksum(font.view_of())
+    let adjustment: Option<u64> = .None
+    for table in as_written(sorted) {
+        let start = font.len()
+        let content = if table.name == "glyf" { outlines.glyphs.view_of() } else if table.name == "loca" { outlines.index.view_of() } else { packed[table.stored.at..table.stored.end] }
+        let sum = checksum(content)
+        if table.name == "head" {
+            check(content.len() >= ADJUSTMENT_END)?
+            sum = sum.wrapping_sub(checksum(content[ADJUSTMENT_START..ADJUSTMENT_END]))
+            adjustment = .Some(start + ADJUSTMENT_START)
+        }
+        check(table.name != "hhea" || content.len() >= SMALLEST_HHEA)?
+        font.push_bytes(content)
+        pad_to_four(mut font)
+        check(font.len() <= limit)?
+        let entry = entry_named(sorted, table.name)
+        font.put_u32_be(entry + 4, sum)
+        font.put_u32_be(entry + 8, start.to_u32())
+        font.put_u32_be(entry + 12, content.len().to_u32())
+        // Once for the table and once for the directory, which tells the same sum.
+        total = total.wrapping_add(sum).wrapping_add(sum).wrapping_add(start.to_u32()).wrapping_add(content.len().to_u32())
+    }
+    if adjustment is .Some(at) { font.put_u32_be(at, CHECKSUM_OF_FONT.wrapping_sub(total)) }
+    font
+}
+
+/// Where the directory tells about the last table with a name.
+fn entry_named(sorted: Vec<Table>, name: str) -> u64 {
+    let last: u64 = 0
+    for i in 0..sorted.len() { if sorted[i].name == name { last = i } }
+    DIRECTORY_START + DIRECTORY_ENTRY * last
+}
+
+/// Writes a directory that doesn't tell yet where the tables are.
+fn write_directory(sorted: Vec<Table>, flavor: u32, mut out: std.bytes.Bytes) {
+    let count = sorted.len()
+    let power: u64 = 0
+    while (2 << power) <= count { power += 1 }
+    let range = DIRECTORY_ENTRY << power
+    out.push_u32_be(flavor)
+    out.push_u16_be(count.to_u16())
+    out.push_u16_be(range.to_u16())
+    out.push_u16_be(power.to_u16())
+    out.push_u16_be((DIRECTORY_ENTRY * count - range).to_u16())
+    for table in sorted {
+        for letter in table.name.chars() { out.push_byte(letter.to_u8()) }
+        out.resize(out.len() + DIRECTORY_ENTRY - NAME_SIZE, 0)
+    }
+}

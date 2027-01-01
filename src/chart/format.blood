@@ -1,0 +1,191 @@
+/// Shows numbers in charts, which know fewer formats than cells.
+namespace bloodsheet.chart
+
+const FIRST_WITHOUT_DECIMALS: f64 = 100.0
+const ALMOST_WHOLE: f64 = 0.01
+const MOST_DIGITS: u64 = 9
+
+fn plain_number(value: f64) -> str { std.text.fmt_f64_fixed_ties_even(value, if value.abs() >= FIRST_WITHOUT_DECIMALS || (value - value.trunc()).abs() < ALMOST_WHOLE { 0 } else { 1 }) }
+
+fn percent_text(value: f64) -> str {
+    let scaled = value * 100.0
+    "${plain_number(if (scaled - scaled.round()).abs() < 1e-6 { scaled.round() } else { scaled })}%"
+}
+
+fn shown_value(value: f64, code: Option<str>) -> str { shown_with(value, code) ?? plain_number(value) }
+
+/// A part of a whole.
+fn shown_share(share: f64, code: Option<str>) -> str {
+    if code is .Some(own) && std.text.ascii_lower_str(own) == "general" { return percent_text(share) }
+    shown_with(share, code) ?? percent_text(share)
+}
+
+/// What stands around the digits of a format, and the format of the digits.
+struct NumberSection {
+    before: str = ""
+    after: str = ""
+    /// Everything that isn't quoted.
+    codes: str = ""
+    /// Only the digits and the point.
+    digits: str = ""
+}
+
+/// `value` shown through a format, or nothing for formats this doesn't know.
+fn shown_with(value: f64, format: Option<str>) -> Option<str> {
+    let code = format?
+    if !value.is_finite() || code == "" { return .None }
+    let sections = sections_of(code)
+    let is_negative_section = value < 0.0 && sections.len() > 1
+    let section = if is_negative_section { sections[1].clone() } else if value == 0.0 && sections.len() > 2 { sections[2].clone() } else { sections[0].clone() }
+    let shows_sign = !is_negative_section && !(value == 0.0 && sections.len() > 2)
+    if std.text.ascii_lower_str(section) == "general" { return .Some(plain_number(value)) }
+    let parts = section_parts(without_brackets(section)?)
+    if has_any(parts.codes, "yYmMdDhHsSeE/") { return .None }
+    if !has_any(parts.codes, "0#?") { return .Some("${parts.before}${parts.after}") }
+    let scaled = if parts.codes.contains("%") { value * 100.0 } else { value }
+    let body = digits_through(scaled, parts.digits)
+    if parts.codes.contains(",") { body = with_commas(body) }
+    let sign = if shows_sign && scaled < 0.0 && has_other(body, "0.,") { "-" } else { "" }
+    .Some("$sign${parts.before}$body${parts.after}")
+}
+
+fn has_any(text: str, letters: str) -> bool {
+    for i in 0..letters.len() { if text.contains(letters[i..i + 1]) { return true } }
+    false
+}
+
+/// Whether anything but `letters` is in `text`.
+fn has_other(text: str, letters: str) -> bool {
+    for i in 0..text.len() { if !letters.contains(text[i..i + 1]) { return true } }
+    false
+}
+
+/// The parts of a format between semicolons.
+fn sections_of(code: str) -> Vec<str> {
+    let sections: Vec<str> = []
+    let start: u64 = 0
+    let is_quoted = false
+    let is_literal = false
+    for i in 0..code.len() {
+        let byte = code.byte(i)
+        // The rest of a longer letter belongs to it.
+        if byte >= 0x80 && byte < 0xC0 { continue }
+        if is_literal {
+            is_literal = false
+            continue
+        }
+        if byte == '"' { is_quoted = !is_quoted }
+        else if !is_quoted && (byte == '\\' || byte == '_' || byte == '*') { is_literal = true }
+        else if !is_quoted && byte == ';' {
+            sections.push(code[start..i].clone())
+            start = i + 1
+        }
+    }
+    sections.push(code[start..].clone())
+    sections
+}
+
+const COLOR_NAMES: str = "|black|blue|cyan|green|magenta|red|white|yellow|"
+
+/// Drops colors, keeps the signs of currencies and gives up on conditions.
+fn without_brackets(section: str) -> Option<str> {
+    let out = ""
+    let rest = section.clone()
+    loop {
+        let open = rest.find("[") ?? break
+        let length = rest[open..].find("]") ?? return .None
+        let inside = rest[open + 1..open + length].clone()
+        out.push(rest[0..open])
+        rest = rest[open + length + 1..].clone()
+        if inside.starts_with("$$") {
+            let end = inside.find("-") ?? inside.len()
+            for letter in std.text.chars(inside[1..std.num.max(end, 1)]) {
+                out.push("\\")
+                out.push_char(letter)
+            }
+            continue
+        }
+        let name = std.text.ascii_lower_str(inside)
+        if !(name != "" && COLOR_NAMES.contains("|$name|")) && !name.starts_with("color") { return .None }
+    }
+    out.push(rest)
+    .Some(out)
+}
+
+fn section_parts(section: str) -> NumberSection {
+    let parts = NumberSection {}
+    let is_past = false
+    let at: u64 = 0
+    while at < section.len() {
+        let byte = section.byte(at)
+        let next = at + std.text.decode_char(section, at).len
+        let from = at
+        at = next
+        if byte == '"' {
+            let end = quote_end(section, next)
+            parts.add(section[next..end], is_past)
+            at = std.num.min(end + 1, section.len())
+        } else if byte == '\\' || byte == '_' || byte == '*' {
+            if next == section.len() { break }
+            at = next + std.text.decode_char(section, next).len
+            if byte == '\\' { parts.add(section[next..at], is_past) }
+        } else {
+            let letter = section[from..next].clone()
+            parts.codes.push(letter)
+            if letter is ("0" | "#" | "?" | "." | ",") {
+                is_past = true
+                if letter != "," && !(letter == "." && parts.digits.contains(".")) { parts.digits.push(letter) }
+            } else { parts.add(letter, is_past) }
+        }
+    }
+    parts
+}
+
+fn quote_end(section: str, from: u64) -> u64 {
+    let end = from
+    while end < section.len() && section.byte(end) != '"' { end += 1 }
+    end
+}
+
+fn NumberSection.add(mut parts: NumberSection, text: str, is_past: bool) { if is_past { parts.after.push(text) } else { parts.before.push(text) } }
+
+/// The digits of a number through a format such as `#0.0?`.
+fn digits_through(value: f64, pattern: str) -> str {
+    let point = pattern.find(".") ?? pattern.len()
+    let has_point = point < pattern.len()
+    let places = if has_point { pattern[point + 1..].clone() } else { "" }
+    let count = std.num.min(places.len(), MOST_DIGITS)
+    let factor = bloodsheet.maths.powi(10.0, count.to_i64())
+    let fixed = std.text.fmt_f64_fixed_ties_even((value.abs() * factor).round() / factor, count)
+    let end = fixed.find(".") ?? fixed.len()
+    let whole = fixed[0..end].clone()
+    let least: u64 = 0
+    for i in 0..point { if pattern.byte(i) == '0' { least += 1 } }
+    let out = if whole == "0" && least == 0 { "" } else { "${"0".repeat(least - std.num.min(least, whole.len()))}$whole" }
+    if !has_point { return out }
+    out.push(".")
+    if end < fixed.len() { out.push(trimmed_decimals(fixed[end + 1..], places)) }
+    out
+}
+
+/// Takes out zeros at the end where the format doesn't insist on them.
+fn trimmed_decimals(decimals: str, places: str) -> str {
+    let end = decimals.len()
+    let spaces = ""
+    while end > 0 && decimals.byte(end - 1) == '0' && end <= places.len() && places.byte(end - 1) != '0' {
+        if places.byte(end - 1) == '?' { spaces.push(" ") }
+        end -= 1
+    }
+    "${decimals[0..end]}$spaces"
+}
+
+fn with_commas(body: str) -> str {
+    let end = body.find(".") ?? body.len()
+    let out = ""
+    for i in 0..end {
+        if i > 0 && (end - i) % 3 == 0 { out.push(",") }
+        out.push(body[i..i + 1])
+    }
+    out.push(body[end..])
+    out
+}

@@ -1,0 +1,133 @@
+/// Brings the values a chart remembers up to date with the cells it refers to.
+namespace bloodsheet.chart
+
+const MOST_REFRESHED: u64 = 4096
+const MOST_REFRESHED_REFERENCES: u64 = 256
+const CHART_EX_NAMES: str = "http://schemas.microsoft.com/office/drawing/2014/chartex"
+/// Charts with any of these get their values from somewhere else.
+const FOREIGN_WORDS: [str; 4] = ["pivotSource", "externalData", "sqref", "chartex"]
+
+/// A chart whose caches can be brought up to date.
+struct Refreshable {
+    tree: bloodsheet.read.Tree
+    sites: Vec<bloodsheet.read.ReferenceSite>
+}
+
+fn Refreshable.of(text: str) -> Option<Refreshable> {
+    for word in FOREIGN_WORDS { if text.contains(word) { return .None } }
+    let tree = tree_of(text)?
+    if !tree.is(bloodsheet.read.ROOT, bloodsheet.read.CHART_NAMES, "chartSpace") || has_foreign_references(tree) { return .None }
+    let sites = bloodsheet.read.drawn_reference_sites(tree)
+    if sites.len() > MOST_REFRESHED_REFERENCES { .None } else { .Some(Refreshable { tree, sites }) }
+}
+
+/// The text of a chart with the current values of its cells, as far as they can be told. `sheet`
+/// is where the chart is.
+pub fn refreshed_text(text: str, book: bloodsheet.model.Workbook, sheet: u64) -> Option<str> {
+    let own = Refreshable.of(text)?
+    let refresh = Refresh {}
+    for site in own.sites { refresh.take(site, site.formula, book, sheet) }
+    let splices = refresh.kept()
+    if splices.len() == 0 { .None } else { .Some(own.tree.spliced(splices)) }
+}
+
+fn has_foreign_references(tree: bloodsheet.read.Tree) -> bool {
+    for i in 0..tree.elements.len() {
+        let name = tree.elements[i].name
+        if name == "sqref" || (tree.is_from(i, bloodsheet.read.CHART_NAMES) && (name == "pivotSource" || name == "externalData")) || (name == "f" && !tree.is_from(i, bloodsheet.read.CHART_NAMES)) || tree.is_from(i, CHART_EX_NAMES) { return true }
+    }
+    false
+}
+
+struct FreshCache {
+    series: Option<u64>
+    splice: bloodsheet.read.Splice
+}
+
+struct Refresh {
+    maker: CacheMaker = CacheMaker { use: .Drawing, room: MOST_REFRESHED }
+    caches: Vec<FreshCache> = []
+    /// Series with something that can't be told. All of what they remember stays.
+    declined: std.Map<u64, bool> = std.Map.new()
+}
+
+fn Refresh.take(mut refresh: Refresh, site: bloodsheet.read.ReferenceSite, formula: str, book: bloodsheet.model.Workbook, sheet: u64) {
+    let .Some(cache) = site.cache else { return }
+    refresh.put(site, cache, refresh.markup(cache, formula, book, sheet))
+}
+
+/// Notes what a cache is to hold, or that this can't be told.
+fn Refresh.put(mut refresh: Refresh, site: bloodsheet.read.ReferenceSite, cache: bloodsheet.read.ChartCache, markup: Option<str>) {
+    if markup is .Some(content) && cache.span is .Some(span) {
+        let tag = "${cache.prefix}${cache.name}"
+        refresh.caches.push(FreshCache { series: site.series, splice: bloodsheet.read.Splice { start: span.0, end: span.1, content: if cache.is_made { "<$tag>$content</$tag>" } else { content.clone() } } })
+    } else if site.series is .Some(series) { let _ = refresh.declined.put(series, true) }
+}
+
+fn Refresh.kept(mut refresh: Refresh) -> Vec<bloodsheet.read.Splice> { in_order([own.splice.clone() for own in refresh.caches if !(own.series is .Some(series) && refresh.declined.contains(series))]) }
+
+fn in_order(move splices: Vec<bloodsheet.read.Splice>) -> Vec<bloodsheet.read.Splice> {
+    std.slice.sort_by(mut splices, { a, b => if a.start < b.start { .Less } else if a.start > b.start { .Greater } else { .Equal } })
+    splices
+}
+
+fn Refresh.markup(mut refresh: Refresh, cache: bloodsheet.read.ChartCache, formula: str, book: bloodsheet.model.Workbook, sheet: u64) -> Option<str> {
+    let cells = refresh.maker.cells(formula, book, sheet)?
+    refresh.maker.room -= cells.len()
+    refresh.maker.content(cache, cells, CacheOrder { keeps_known: true }, book)
+}
+
+/// A range of cells on a sheet.
+@derive(Copy)
+struct Referred {
+    sheet: u64
+    range: bloodsheet.model.CellRange
+}
+
+/// Where a formula that is nothing but a range on some sheet of the workbook leads.
+fn referred(formula: str, book: bloodsheet.model.Workbook, sheet: u64) -> Option<Referred> {
+    let (name, area) = sheet_and_area(formula)?
+    let at = sheet
+    if name is .Some(own) { at = sheet_named(book, own)? }
+    let bytes: [u8] = area
+    .Some(Referred { sheet: at, range: range_in(bytes)? })
+}
+
+fn range_in(area: [u8]) -> Option<bloodsheet.model.CellRange> { try { .Some(bloodsheet.model.CellRange.parse(area)?) } catch { bloodsheet.model.BadAddress { .. } => .None } }
+
+fn sheet_named(book: bloodsheet.model.Workbook, name: str) -> Option<u64> {
+    for i in 0..book.sheets.len() { if std.text.ascii_lower_str(book.sheets[i].name) == std.text.ascii_lower_str(name) { return .Some(i) } }
+    .None
+}
+
+fn is_expression(text: str) -> bool { text.contains(",") || text.contains("(") || text.contains("[") }
+
+fn is_sheet_name(name: str) -> bool { name != "" && !name.contains(":") && !name.contains("[") && !name.contains("/") && !name.contains("\\") }
+
+/// The sheet a reference names, if any, and the cells on it.
+fn sheet_and_area(formula: str) -> Option<(Option<str>, str)> {
+    if !formula.starts_with("'") {
+        if is_expression(formula) { return .None }
+        let mark = formula.find("!") ?? return .Some((.None, formula.clone()))
+        let name = formula[0..mark].clone()
+        return if is_sheet_name(name) { .Some((.Some(name), formula[mark + 1..].clone())) } else { .None }
+    }
+    let name = ""
+    let at: u64 = 1
+    while at < formula.len() {
+        if formula.byte(at) == '\'' {
+            if at + 1 < formula.len() && formula.byte(at + 1) == '\'' {
+                name.push("'")
+                at += 2
+                continue
+            }
+            let rest = formula[at + 1..].clone()
+            if !rest.starts_with("!") || !is_sheet_name(name) || is_expression(rest) { return .None }
+            return .Some((.Some(name), rest[1..].clone()))
+        }
+        let next = at + std.text.decode_char(formula, at).len
+        name.push(formula[at..next])
+        at = next
+    }
+    .None
+}

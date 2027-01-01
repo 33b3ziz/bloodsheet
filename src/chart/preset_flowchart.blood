@@ -1,0 +1,70 @@
+/// The outlines of what stands in a flow chart.
+/// They follow the measures the format gives them, under the names it uses.
+namespace bloodsheet.chart
+
+fn flow_chart_collate_shape() -> Vec<bloodsheet.draw.Step> {
+    let path = path_in(ShapeFrame { w: 2.0, h: 2.0 })
+    path.corners([(0.0, 0.0), (2.0, 0.0), (1.0, 1.0), (2.0, 2.0), (0.0, 2.0), (1.0, 1.0)])
+    path.close()
+    path.steps
+}
+
+fn flow_chart_delay_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let path = path_in(frame)
+    path.corners([(0.0, 0.0), (frame.w / 2.0, 0.0)])
+    path.arc(frame.w / 2.0, frame.h / 2.0, THREE_QUARTERS_OF_CIRCLE, HALF_CIRCLE)
+    path.line(0.0, frame.h)
+    path.close()
+    path.steps
+}
+
+fn flow_chart_document_shape() -> Vec<bloodsheet.draw.Step> {
+    let path = path_in(ShapeFrame { w: 21600.0, h: 21600.0 })
+    path.corners([(0.0, 0.0), (21600.0, 0.0), (21600.0, 17322.0)])
+    path.long_curve(10800.0, 17322.0, 10800.0, 23922.0, 0.0, 20172.0)
+    path.close()
+    path.steps
+}
+
+fn flow_chart_extract_shape() -> Vec<bloodsheet.draw.Step> {
+    let path = path_in(ShapeFrame { w: 2.0, h: 2.0 })
+    path.corners([(0.0, 2.0), (1.0, 0.0), (2.0, 2.0)])
+    path.close()
+    path.steps
+}
+
+fn flow_chart_merge_shape() -> Vec<bloodsheet.draw.Step> {
+    let path = path_in(ShapeFrame { w: 2.0, h: 2.0 })
+    path.corners([(0.0, 0.0), (2.0, 0.0), (1.0, 2.0)])
+    path.close()
+    path.steps
+}
+
+fn flow_chart_online_storage_shape() -> Vec<bloodsheet.draw.Step> {
+    let path = path_in(ShapeFrame { w: 6.0, h: 6.0 })
+    path.corners([(1.0, 0.0), (6.0, 0.0)])
+    path.arc(1.0, 3.0, THREE_QUARTERS_OF_CIRCLE, -HALF_CIRCLE)
+    path.line(1.0, 6.0)
+    path.arc(1.0, 3.0, QUARTER_CIRCLE, HALF_CIRCLE)
+    path.close()
+    path.steps
+}
+
+fn flow_chart_punched_card_shape() -> Vec<bloodsheet.draw.Step> {
+    let path = path_in(ShapeFrame { w: 5.0, h: 5.0 })
+    path.corners([(0.0, 1.0), (1.0, 0.0), (5.0, 0.0), (5.0, 5.0), (0.0, 5.0)])
+    path.close()
+    path.steps
+}
+
+fn flow_chart_punched_tape_shape() -> Vec<bloodsheet.draw.Step> {
+    let path = path_in(ShapeFrame { w: 20.0, h: 20.0 })
+    path.start(0.0, 2.0)
+    path.arc(5.0, 2.0, HALF_CIRCLE, -HALF_CIRCLE)
+    path.arc(5.0, 2.0, HALF_CIRCLE, HALF_CIRCLE)
+    path.line(20.0, 18.0)
+    path.arc(5.0, 2.0, 0.0, -HALF_CIRCLE)
+    path.arc(5.0, 2.0, 0.0, HALF_CIRCLE)
+    path.close()
+    path.steps
+}

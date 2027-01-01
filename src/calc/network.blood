@@ -1,0 +1,333 @@
+/// Which formulas refer to which, and the order that asks for.
+///
+/// A formula can refer to many others at once, so stretches of a column get nodes of their own:
+/// each column has a binary tree over its formulas, and a range points to the few nodes that
+/// make it up.
+namespace bloodsheet.calc
+
+/// Connections between nodes: those of node `n` are from `starts[n]` to before `starts[n + 1]`.
+struct Links {
+    starts: Vec<u32>
+    ends: Vec<u32>
+}
+
+@derive(Copy)
+struct Link {
+    from: u32
+    to: u32
+}
+
+@derive(Copy)
+struct ReadArea {
+    reader: u32
+    area: Area
+}
+
+struct Network {
+    /// The formulas by where they are. Nodes from here on are stretches of a column.
+    formulas: Vec<u32> = []
+    /// The node of each formula.
+    nodes: Vec<u32> = []
+    /// Whether a formula refers to its own cell.
+    reads_itself: Vec<bool> = []
+    areas: Vec<ReadArea> = []
+    reads: Links = Links { starts: [0], ends: [] }
+    readers: Links = Links { starts: [0], ends: [] }
+    /// The cells that array formulas filled when it was made.
+    fills: Vec<Vec<Fill>> = []
+    /// How many connections there were then.
+    links_at_first: u64 = 0
+}
+
+fn Links.over(nodes: u64, links: Vec<Link>, is_reversed: bool) -> Links {
+    let starts = std.Vec.filled(nodes + 1, NOTHING)
+    for link in links { starts[(if is_reversed { link.to } else { link.from }).to_u64() + 1] += 1 }
+    for i in 0..nodes { starts[i + 1] += starts[i] }
+    let next = starts.clone()
+    let ends = std.Vec.filled(links.len(), NOTHING)
+    for link in links {
+        let from = (if is_reversed { link.to } else { link.from }).to_u64()
+        ends[next[from].to_u64()] = if is_reversed { link.from } else { link.to }
+        next[from] += 1
+    }
+    Links { starts, ends }
+}
+
+fn Links.nodes(links: Links) -> u64 { links.starts.len() - 1 }
+
+/// A network that is being put together.
+struct Weaving {
+    links: Vec<Link> = []
+    reads_itself: Vec<bool>
+    count: u32
+    /// The first node of the tree over each column of each sheet, once there is one.
+    trees: Vec<Vec<Option<u32>>>
+}
+
+fn Weaving.link(mut w: Weaving, from: u32, to: u32) { if from == to { w.reads_itself[from.to_u64()] = true } else { w.links.push(Link { from, to }) } }
+
+/// Connects everything all formulas refer to.
+fn Calc.network(mut c: Calc) -> Network {
+    let formulas = c.placed.clone()
+    let nodes = std.Vec.filled(c.cells.len(), NO_NODE)
+    for i in 0..formulas.len() { nodes[formulas[i].to_u64()] = i.to_u32() }
+    let network = Network { formulas, nodes, reads_itself: [] }
+    let weaving = Weaving { reads_itself: std.Vec.filled(network.formulas.len(), false), count: network.formulas.len().to_u32(), trees: [[none_yet(column) for column in columns] for columns in c.columns] }
+    for i in 0..network.formulas.len() {
+        let reader = i.to_u32()
+        let reached = c.references(network.formulas[i])
+        c.cells[network.formulas[i].to_u64()].is_loose = reached.is_loose
+        for area in reached.areas {
+            network.areas.push(ReadArea { reader, area })
+            c.link_area(mut weaving, network, reader, area)
+        }
+    }
+    network.fills = c.fills.clone()
+    network.links_at_first = weaving.links.len()
+    network.tie(weaving)
+    network
+}
+
+/// Puts in the finished connections.
+fn Network.tie(mut network: Network, move weaving: Weaving) {
+    let count = weaving.count.to_u64()
+    network.reads = Links.over(count, weaving.links, false)
+    network.readers = Links.over(count, weaving.links, true)
+    network.reads_itself = weaving.reads_itself
+}
+
+const NO_NODE: u32 = 0xffff_ffff
+const NOTHING: u32 = 0
+
+fn none_yet(_column: FormulaColumn) -> Option<u32> { .None }
+
+fn Calc.link_area(c: Calc, mut w: Weaving, network: Network, reader: u32, area: Area) {
+    let sheet = area.sheet.to_u64()
+    let at = column_from(c.columns[sheet], area.col)
+    while at < c.columns[sheet].len() && c.columns[sheet][at].col <= area.last_col() {
+        let first = c.columns[sheet][at].first_from(area.row)
+        let end = c.columns[sheet][at].first_from(area.last_row() + 1)
+        if end == first + 1 { w.link(reader, network.nodes[c.columns[sheet][at].formulas[first].to_u64()]) }
+        else if end > first { c.link_stretch(mut w, network, reader, sheet, at, first, end) }
+        at += 1
+    }
+    c.link_fills(mut w, network, reader, area)
+}
+
+/// Connects a reader to the array formulas that fill cells it refers to.
+fn Calc.link_fills(c: Calc, mut w: Weaving, network: Network, reader: u32, area: Area) {
+    for formula in c.array_cells(area) {
+        let source = network.nodes[formula.to_u64()]
+        if source != reader { w.link(reader, source) }
+    }
+}
+
+/// Connects a reader to the formulas from `first` to before `end` of a column.
+fn Calc.link_stretch(c: Calc, mut w: Weaving, network: Network, reader: u32, sheet: u64, column: u64, first: u64, end: u64) {
+    let size = c.columns[sheet][column].formulas.len()
+    let tree = w.trees[sheet][column] ?? c.add_tree(mut w, network, sheet, column)
+    let low = first + size
+    let high = end + size
+    while low < high {
+        if low % 2 == 1 {
+            w.link(reader, c.tree_node(network, sheet, column, tree, low))
+            low += 1
+        }
+        if high % 2 == 1 {
+            high -= 1
+            w.link(reader, c.tree_node(network, sheet, column, tree, high))
+        }
+        low /= 2
+        high /= 2
+    }
+}
+
+/// The tree has its root at 1, the halves of node `n` at `2 * n` and `2 * n + 1`, and the
+/// formulas of the column at its end.
+fn Calc.add_tree(c: Calc, mut w: Weaving, network: Network, sheet: u64, column: u64) -> u32 {
+    let size = c.columns[sheet][column].formulas.len()
+    let tree = w.count
+    w.count += size.to_u32() - 1
+    for at in 1..size {
+        let node = c.tree_node(network, sheet, column, tree, at)
+        w.link(node, c.tree_node(network, sheet, column, tree, 2 * at))
+        w.link(node, c.tree_node(network, sheet, column, tree, 2 * at + 1))
+    }
+    w.trees[sheet][column] = .Some(tree)
+    tree
+}
+
+fn Calc.tree_node(c: Calc, network: Network, sheet: u64, column: u64, tree: u32, at: u64) -> u32 {
+    let size = c.columns[sheet][column].formulas.len()
+    if at < size { tree + at.to_u32() - 1 } else { network.nodes[c.columns[sheet][column].formulas[at - size].to_u64()] }
+}
+
+/// The formulas that refer to the one at `node`, or to what it fills.
+fn Network.readers_of(network: Network, node: u32) -> Vec<u32> {
+    let found: Vec<u32> = []
+    let open: Vec<u32> = [node]
+    loop {
+        let at = open.pop() ?? break
+        for i in network.readers.starts[at.to_u64()]..network.readers.starts[at.to_u64() + 1] {
+            let reader = network.readers.ends[i.to_u64()]
+            if network.is_formula(reader) { found.push(reader) } else { open.push(reader) }
+        }
+    }
+    found
+}
+
+fn Network.is_formula(network: Network, node: u32) -> bool { node.to_u64() < network.formulas.len() }
+
+/// The nodes that depend on `start`, however far removed. A node is only among them itself when
+/// something in `start` leads to it.
+fn Network.reach_of(network: Network, start: Vec<u32>) -> Vec<bool> {
+    let is_reached = std.Vec.filled(network.readers.nodes(), false)
+    let is_seen = std.Vec.filled(network.readers.nodes(), false)
+    let open = start.clone()
+    loop {
+        let at = open.pop() ?? break
+        if is_seen[at.to_u64()] { continue }
+        is_seen[at.to_u64()] = true
+        for i in network.readers.starts[at.to_u64()]..network.readers.starts[at.to_u64() + 1] {
+            let reader = network.readers.ends[i.to_u64()]
+            is_reached[reader.to_u64()] = true
+            open.push(reader)
+        }
+    }
+    is_reached
+}
+
+/// Nodes that all depend on each other, or single ones.
+struct Groups {
+    /// The group each node is in.
+    of: Vec<u32>
+    /// The nodes of group `g` are from `starts[g]` to before `starts[g + 1]`.
+    nodes: Vec<u32> = []
+    starts: Vec<u32> = [0]
+}
+
+const NOT_SEEN: u32 = 0
+
+/// A node whose links are being gone through.
+@derive(Copy)
+struct Visit {
+    node: u32
+    at: u32
+}
+
+/// Finds the groups among the open nodes (Tarjan's way).
+fn Network.groups(network: Network, is_open: [bool]) -> Groups {
+    let count = network.reads.nodes()
+    let groups = Groups { of: std.Vec.filled(count, NO_NODE) }
+    let seen = std.Vec.filled(count, NOT_SEEN)
+    let lowest = std.Vec.filled(count, NOT_SEEN)
+    let is_waiting = std.Vec.filled(count, false)
+    let waiting: Vec<u32> = []
+    let visits: Vec<Visit> = []
+    let next: u32 = NOT_SEEN
+    for root in 0..count {
+        if seen[root] != NOT_SEEN || !is_open[root] { continue }
+        visits.push(Visit { node: root.to_u32(), at: network.reads.starts[root] })
+        while visits.len() > 0 {
+            let top = visits.len() - 1
+            let node = visits[top].node.to_u64()
+            if seen[node] == NOT_SEEN {
+                next += 1
+                seen[node] = next
+                lowest[node] = next
+                waiting.push(node.to_u32())
+                is_waiting[node] = true
+            }
+            if visits[top].at < network.reads.starts[node + 1] {
+                let target = network.reads.ends[visits[top].at.to_u64()]
+                visits[top].at += 1
+                if !is_open[target.to_u64()] { continue }
+                if seen[target.to_u64()] == NOT_SEEN { visits.push(Visit { node: target, at: network.reads.starts[target.to_u64()] }) }
+                else if is_waiting[target.to_u64()] { lowest[node] = std.num.min(lowest[node], seen[target.to_u64()]) }
+                continue
+            }
+            visits.truncate(top)
+            if top > 0 {
+                let parent = visits[top - 1].node.to_u64()
+                lowest[parent] = std.num.min(lowest[parent], lowest[node])
+            }
+            if lowest[node] != seen[node] { continue }
+            let group = groups.starts.len().to_u32() - 1
+            loop {
+                let member = waiting.pop() ?? break
+                is_waiting[member.to_u64()] = false
+                groups.of[member.to_u64()] = group
+                groups.nodes.push(member)
+                if member.to_u64() == node { break }
+            }
+            groups.starts.push(groups.nodes.len().to_u32())
+        }
+    }
+    groups
+}
+
+fn Groups.count(groups: Groups) -> u64 { groups.starts.len() - 1 }
+
+/// A formula to work out, or several that depend on each other.
+struct Step {
+    members: Vec<u32>
+    is_circle: bool
+}
+
+/// The open formulas in the order to work them out: whatever has everything it needs goes to
+/// the end of the queue, those that get ready together by where they are.
+fn Network.steps(network: Network, is_open: [bool]) -> Vec<Step> {
+    let groups = network.groups(is_open)
+    let missing = std.Vec.filled(groups.count(), NOTHING)
+    let leads = std.Vec.filled(groups.count(), NO_NODE)
+    for node in 0..groups.of.len() {
+        let group = groups.of[node]
+        if group == NO_NODE { continue }
+        if network.is_formula(node.to_u32()) { leads[group.to_u64()] = std.num.min(leads[group.to_u64()], node.to_u32()) }
+        for i in network.reads.starts[node]..network.reads.starts[node + 1] {
+            let other = groups.of[network.reads.ends[i.to_u64()].to_u64()]
+            if other != group && other != NO_NODE { missing[group.to_u64()] += 1 }
+        }
+    }
+    let ready: Vec<u32> = []
+    let released: Vec<u32> = []
+    for group in 0..groups.count() { if missing[group] == 0 { if leads[group] == NO_NODE { released.push(group.to_u32()) } else { ready.push(group.to_u32()) } } }
+    let queue: Vec<u32> = []
+    let steps: Vec<Step> = []
+    loop {
+        loop { network.release(groups, released.pop() ?? break, leads, mut missing, mut ready, mut released) }
+        std.slice.sort_by(mut ready, { a, b => compare_counts(leads[a.to_u64()].to_u64(), leads[b.to_u64()].to_u64()) })
+        for group in ready { queue.push(group) }
+        ready.clear()
+        if steps.len() == queue.len() { break }
+        let next = queue[steps.len()]
+        steps.push(network.step(groups, next))
+        released.push(next)
+    }
+    steps
+}
+
+/// Notes that `done` is out of the way for all that depend on it.
+fn Network.release(network: Network, groups: Groups, done: u32, leads: [u32], mut missing: Vec<u32>, mut ready: Vec<u32>, mut released: Vec<u32>) {
+    for at in groups.starts[done.to_u64()]..groups.starts[done.to_u64() + 1] {
+        let node = groups.nodes[at.to_u64()].to_u64()
+        for i in network.readers.starts[node]..network.readers.starts[node + 1] {
+            let group = groups.of[network.readers.ends[i.to_u64()].to_u64()]
+            if group == done || group == NO_NODE { continue }
+            missing[group.to_u64()] -= 1
+            if missing[group.to_u64()] > 0 { continue }
+            if leads[group.to_u64()] == NO_NODE { released.push(group) } else { ready.push(group) }
+        }
+    }
+}
+
+fn Network.step(network: Network, groups: Groups, group: u32) -> Step {
+    let nodes: Vec<u32> = []
+    for at in groups.starts[group.to_u64()]..groups.starts[group.to_u64() + 1] {
+        let node = groups.nodes[at.to_u64()]
+        if network.is_formula(node) { nodes.push(node) }
+    }
+    std.slice.sort_by(mut nodes, { a, b => compare_counts(a.to_u64(), b.to_u64()) })
+    let is_circle = groups.starts[group.to_u64() + 1] - groups.starts[group.to_u64()] > 1 || network.reads_itself[nodes[0].to_u64()]
+    Step { members: [network.formulas[node.to_u64()] for node in nodes], is_circle }
+}

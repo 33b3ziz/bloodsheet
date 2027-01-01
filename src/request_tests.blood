@@ -1,0 +1,78 @@
+/// How a document takes what programs ask of it. `web/` hands it the same calls.
+namespace bloodsheet
+
+const FRAME: str = "xl/drawings/drawing1.xml#0"
+
+/// Why a call is refused, or nothing if it isn't.
+fn refusal(mut document: bloodsheet.api.Document, call: str, request: str) -> str fails { std.json.Bad } {
+    try {
+        let _ = proposal_answer(mut document, call, request)?
+        ""
+    } catch {
+        bloodsheet.api.BadRequest { reason } => reason
+        _ => ?
+    }
+}
+
+test "requests that make no sense are refused by what is wrong with them" {
+    let document = chart_document()?
+    assert refusal(mut document, "readCellsJson", "{'ranges':3}")?.starts_with("malformed request: ")
+    assert refusal(mut document, "readCellsJson", "{'cells':[]}")? == "malformed request: unknown field `cells`"
+    assert refusal(mut document, "findTextJson", "{'text':'a','lookIn':'notes'}")? == "malformed request: unknown variant `notes`"
+    assert refusal(mut document, "applyOpsJson", "{'ops':[{'type':'dance'}]}")? == "bad ops: unknown variant `dance`"
+}
+
+/// A move of the only chart, whose part is `part`.
+fn repinning(part: str, from: str, to: str) -> str { "{'ops':[{'type':'setChartAnchor','sheet':0,'frame':'$FRAME','part':'$part','from':$from,'to':$to}]}" }
+
+fn spanning(start: (u32, u32), end: (u32, u32), follows: str) -> str {
+    "{'kind':'twoCell','from':{'col':${start.0},'colOff':0,'row':${start.1},'rowOff':0},'to':{'col':${end.0},'colOff':0,'row':${end.1},'rowOff':0},'edit_as':'$follows'}"
+}
+
+test "a recorded move of a chart is only made where it was recorded" {
+    let document = chart_document()?
+    let part = document.session.book.sheets[0].charts[0].part.clone()
+    let (here, there) = (spanning((3, 4), (6, 9), "twoCell"), spanning((1, 1), (4, 6), "twoCell"))
+    assert refusal(mut document, "applyOpsJson", repinning(part, there, here))?.contains("does not hold the chart part and anchor this op was recorded against")
+    assert refusal(mut document, "applyOpsJson", repinning(part, here, spanning((3, 4), (6, 9), "oneCell")))?.contains("cannot change how it follows a grid edit")
+    assert refusal(mut document, "applyOpsJson", repinning(part, here, spanning((3, 4), (3, 4), "twoCell")))? == "anchor corners are inverted or coincident"
+    assert refusal(mut document, "applyOpsJson", repinning(part, here, "{'kind':'round'}"))? == "bad ops: unknown variant `round`"
+    assert refusal(mut document, "applyOpsJson", repinning(part, here, there))? == ""
+    assert answer(mut document, LIST)?.contains("B2:E7")
+}
+
+test "working everything out only makes a new version if something changes" {
+    let document = chart_document()?
+    let before = document.version()
+    let _ = answer(mut document, "[\"recalculateJson\"]")?
+    let once = document.version()
+    let _ = answer(mut document, "[\"recalculateJson\"]")?
+    assert document.version() == once
+    let _ = proposal_answer(mut document, "editCellJson", "{'sheet':0,'row':20,'col':3,'input':'=NOW()'}")?
+    let typed = document.version()
+    let _ = document.call(bloodsheet.api.Call.of(std.json.Value.parse("[\"recalculateJson\"]")?), bloodsheet.api.Moment { now: 45_293.0 })?
+    assert document.version() != typed
+    assert before != typed
+}
+
+test "formulas may name other workbooks by their numbers" {
+    for formula in ["[1]Sheet1!B2*2", "[2]!Rate", "SUM([1]Prices!$$B$$2:$$B$$4)", "'[1]Other sheet'!C3", "[1]!Table1[Amount]"] { assert bloodsheet.calc.is_formula(formula) }
+    for formula in ["[1]", "[1]Sheet1", "[x]Sheet1!A1", "[1]Sheet1!A1 +"] { assert !bloodsheet.calc.is_formula(formula) }
+}
+
+const GERMAN: str = "'formatConventions':{'decimal':',','group':'.','dates':{'language':'de','shortDate':'dd.mm.yyyy','longDate':'dddd, d. mmmm yyyy','time':'hh:mm:ss'}}"
+
+test "numbers and dates are read and shown the way of a country" {
+    let document = chart_document()?
+    let _ = proposal_answer(mut document, "editCellJson", "{'sheet':0,'row':6,'col':0,'input':'1.234,5',$GERMAN}")?
+    let _ = proposal_answer(mut document, "editCellJson", "{'sheet':0,'row':7,'col':0,'input':'3.2.2024',$GERMAN}")?
+    assert proposal_answer(mut document, "cellJson", "{'sheet':0,'row':6,'col':0}")?.contains("\"input\":\"1234.5\"")
+    let local = proposal_answer(mut document, "rangeCellsJson", "{'sheet':0,'range':'A7:A8',$GERMAN}")?
+    assert local.contains("\"input\":\"1234,5\"")
+    assert local.contains("\"input\":\"03.02.2024\"")
+    let drawing = proposal_answer(mut document, "displayListJson", "{'x':0,'y':0,'width':600,'height':400,$GERMAN}")?
+    assert drawing.contains("1.234,50")
+    assert drawing.contains("03.02.2024")
+    assert drawing.ends_with("\"numberDecimal\":\",\"}")
+    assert proposal_answer(mut document, "displayListJson", "{'x':0,'y':0,'width':600,'height':400}")?.contains("1,234.50")
+}

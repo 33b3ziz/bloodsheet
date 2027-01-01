@@ -1,0 +1,351 @@
+/// Elementary functions that give the same last digit as the FreeBSD library most spreadsheets'
+/// maths comes from (msun, by way of musl). Blood's own are as good, but round differently now
+/// and then, which would show in a comparison of saved results.
+namespace bloodsheet.maths
+
+const LN2_HIGH: f64 = 6.93147180369123816490e-01
+const LN2_LOW: f64 = 1.90821492927058770002e-10
+const INVERSE_LN2: f64 = 1.44269504088896338700e+00
+const LOW_WORD: u64 = 0xffff_ffff
+const SIGN_BIT: u64 = 0x8000_0000_0000_0000
+const BIAS: i64 = 0x3ff
+const TWO_1023: f64 = std.f64.from_bits(0x7fe0_0000_0000_0000)
+const TWO_54: f64 = 18014398509481984.0
+
+fn high_word(x: f64) -> u32 { (x.to_bits() >> 32).to_u32() }
+fn magnitude_word(x: f64) -> u32 { high_word(x) & 0x7fff_ffff }
+fn is_negative(x: f64) -> bool { x.to_bits() >= SIGN_BIT }
+/// `x` with the lower half of its digits zero, so that products of it are exact.
+fn upper_half(x: f64) -> f64 { std.f64.from_bits(x.to_bits() & ~LOW_WORD) }
+fn with_high_word(x: f64, word: u32) -> f64 { std.f64.from_bits((word.to_u64() << 32) | (x.to_bits() & LOW_WORD)) }
+fn power_of_two(exponent: i64) -> f64 { std.f64.from_bits((BIAS + exponent).to_u64() << 52) }
+
+const LARGEST: i64 = 1023
+const SMALLEST: i64 = -1022
+const STEP_DOWN: i64 = 1022 - 53
+
+/// `x * 2^n`, also where the answer or 2^n is out of the usual range.
+pub fn scale(x: f64, n: i64) -> f64 {
+    let left = n
+    let y = x
+    for _ in 0..2 {
+        if left > LARGEST {
+            y *= TWO_1023
+            left -= LARGEST
+        } else if left < SMALLEST {
+            y *= power_of_two(-STEP_DOWN)
+            left += STEP_DOWN
+        }
+    }
+    y * power_of_two(std.num.clamp(left, SMALLEST, LARGEST))
+}
+
+// e^x
+
+const EXP_1: f64 = 1.66666666666666019037e-01
+const EXP_2: f64 = -2.77777777770155933842e-03
+const EXP_3: f64 = 6.61375632143793436117e-05
+const EXP_4: f64 = -1.65339022054652515390e-06
+const EXP_5: f64 = 4.13813679705723846039e-08
+const EXP_OVERFLOW: f64 = 709.782712893383973096
+const EXP_UNDERFLOW: f64 = -745.13321910194110842
+
+fn exp_series(square: f64) -> f64 { square * (EXP_1 + square * (EXP_2 + square * (EXP_3 + square * (EXP_4 + square * EXP_5)))) }
+
+pub fn exp(x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    if x > EXP_OVERFLOW { return std.f64.INFINITY }
+    if x < EXP_UNDERFLOW { return 0.0 }
+    let word = magnitude_word(x)
+    if word <= 0x3e30_0000 { return 1.0 + x }
+    let k: i64 = if word <= 0x3fd6_2e42 {
+        0
+    } else if word >= 0x3ff0_a2b2 {
+        (INVERSE_LN2 * x + (if x < 0.0 { -0.5 } else { 0.5 })).to_i64()
+    } else if x < 0.0 {
+        -1
+    } else {
+        1
+    }
+    let high = x - k.to_f64() * LN2_HIGH
+    let low = k.to_f64() * LN2_LOW
+    let r = if k == 0 { x } else { high - low }
+    let c = r - exp_series(r * r)
+    let y = 1.0 + (r * c / (2.0 - c) - low + high)
+    if k == 0 { y } else { scale(y, k) }
+}
+
+const EXPM1_1: f64 = -3.33333333333331316428e-02
+const EXPM1_2: f64 = 1.58730158725481460165e-03
+const EXPM1_3: f64 = -7.93650757867487942473e-05
+const EXPM1_4: f64 = 4.00821782732936239552e-06
+const EXPM1_5: f64 = -2.01099218183624371326e-07
+
+/// e^x - 1, exact near 0.
+pub fn expm1(x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    let word = magnitude_word(x)
+    if word >= 0x4043_687a {
+        if x < 0.0 { return -1.0 }
+        if x > EXP_OVERFLOW { return std.f64.INFINITY }
+    }
+    if word < 0x3c90_0000 { return x }
+    let k: i64 = if word <= 0x3fd6_2e42 {
+        0
+    } else if word >= 0x3ff0_a2b2 {
+        (INVERSE_LN2 * x + (if x < 0.0 { -0.5 } else { 0.5 })).to_i64()
+    } else if x < 0.0 {
+        -1
+    } else {
+        1
+    }
+    let high = x - k.to_f64() * LN2_HIGH
+    let low = k.to_f64() * LN2_LOW
+    let r = if k == 0 { x } else { high - low }
+    let lost = if k == 0 { 0.0 } else { (high - r) - low }
+    let half = 0.5 * r
+    let hxs = r * half
+    let r1 = 1.0 + hxs * (EXPM1_1 + hxs * (EXPM1_2 + hxs * (EXPM1_3 + hxs * (EXPM1_4 + hxs * EXPM1_5))))
+    let t = 3.0 - r1 * half
+    let e = hxs * ((r1 - t) / (6.0 - r * t))
+    if k == 0 { return r - (r * e - hxs) }
+    e = r * (e - lost) - lost
+    e -= hxs
+    if k == -1 { return 0.5 * (r - e) - 0.5 }
+    if k == 1 { return if r < -0.25 { -2.0 * (e - (r + 0.5)) } else { 1.0 + 2.0 * (r - e) } }
+    if k < 0 || k > 56 {
+        let y = r - e + 1.0
+        return (if k == 1024 { y * 2.0 * TWO_1023 } else { y * power_of_two(k) }) - 1.0
+    }
+    let small = power_of_two(-k)
+    if k < 20 { (r - e + (1.0 - small)) * power_of_two(k) } else { (r - (e + small) + 1.0) * power_of_two(k) }
+}
+
+// Logarithms
+
+const LOG_1: f64 = 6.666666666666735130e-01
+const LOG_2: f64 = 3.999999999940941908e-01
+const LOG_3: f64 = 2.857142874366239149e-01
+const LOG_4: f64 = 2.222219843214978396e-01
+const LOG_5: f64 = 1.818357216161805012e-01
+const LOG_6: f64 = 1.531383769920937332e-01
+const LOG_7: f64 = 1.479819860511658591e-01
+
+/// The upper half of √2/2, where fractions are split.
+const ROOT_HALF_WORD: u32 = 0x3fe6_a09e
+const ONE_WORD: u32 = 0x3ff0_0000
+
+/// A number as `2^k * (1 + f)` with `1 + f` between √2/2 and √2.
+@derive(Copy)
+struct Scaled {
+    k: i64
+    f: f64
+}
+
+fn scaled(x: f64) -> Scaled {
+    let is_tiny = high_word(x) < 0x0010_0000
+    let bits = (if is_tiny { x * TWO_54 } else { x }).to_bits()
+    let word = (bits >> 32).to_u32() + (ONE_WORD - ROOT_HALF_WORD)
+    let k = (word >> 20).to_i64() - BIAS
+    let fraction = (word & 0x000f_ffff) + ROOT_HALF_WORD
+    Scaled { k: if is_tiny { k - 54 } else { k }, f: std.f64.from_bits((fraction.to_u64() << 32) | (bits & LOW_WORD)) - 1.0 }
+}
+
+/// What is left of ln(1 + f) after `f - f²/2`, over `s = f / (2 + f)`.
+fn log_series(s: f64) -> f64 {
+    let z = s * s
+    let w = z * z
+    let t1 = w * (LOG_2 + w * (LOG_4 + w * LOG_6))
+    let t2 = z * (LOG_1 + w * (LOG_3 + w * (LOG_5 + w * LOG_7)))
+    t2 + t1
+}
+
+/// The logarithm of 0, of numbers below it, and of what isn't a finite number.
+fn log_of_odd(x: f64) -> Option<f64> {
+    if x == 0.0 { return .Some(std.f64.NEG_INFINITY) }
+    if x < 0.0 { return .Some(std.f64.NAN) }
+    if !std.f64.is_finite(x) { return .Some(x) }
+    if x == 1.0 { return .Some(0.0) }
+    .None
+}
+
+pub fn ln(x: f64) -> f64 {
+    if log_of_odd(x) is .Some(odd) { return odd }
+    let parts = scaled(x)
+    let f = parts.f
+    let dk = parts.k.to_f64()
+    let half_square = 0.5 * f * f
+    let s = f / (2.0 + f)
+    s * (half_square + log_series(s)) + dk * LN2_LOW - half_square + f + dk * LN2_HIGH
+}
+
+/// ln(1 + x), exact near 0.
+pub fn log1p(x: f64) -> f64 {
+    if x == -1.0 { return std.f64.NEG_INFINITY }
+    if x < -1.0 { return std.f64.NAN }
+    if !std.f64.is_finite(x) { return x }
+    let word = high_word(x)
+    if (word << 1) < (0x3ca0_0000 << 1) { return x }
+    let is_small = (word < 0x3fda_827a || is_negative(x)) && word <= 0xbfd2_bec4
+    let sum = 1.0 + x
+    let parts = if is_small { Scaled { k: 0, f: x } } else { scaled(sum) }
+    let lost = if is_small || parts.k >= 54 {
+        0.0
+    } else {
+        (if parts.k >= 2 { 1.0 - (sum - x) } else { x - (sum - 1.0) }) / sum
+    }
+    let f = parts.f
+    let dk = parts.k.to_f64()
+    let half_square = 0.5 * f * f
+    let s = f / (2.0 + f)
+    s * (half_square + log_series(s)) + (dk * LN2_LOW + lost) - half_square + f + dk * LN2_HIGH
+}
+
+/// ln(1 + f) as a sum of two, the first of them with few digits.
+fn split_log(f: f64) -> (f64, f64) {
+    let half_square = 0.5 * f * f
+    let s = f / (2.0 + f)
+    let high = upper_half(f - half_square)
+    (high, f - high - half_square + s * (half_square + log_series(s)))
+}
+
+const INVERSE_LN10_HIGH: f64 = 4.34294481878168880939e-01
+const INVERSE_LN10_LOW: f64 = 2.50829467116452752298e-11
+const LOG10_2_HIGH: f64 = 3.01029995663611771306e-01
+const LOG10_2_LOW: f64 = 3.69423907715893078616e-13
+
+pub fn log10(x: f64) -> f64 {
+    if log_of_odd(x) is .Some(odd) { return odd }
+    let parts = scaled(x)
+    let (high, low) = split_log(parts.f)
+    let dk = parts.k.to_f64()
+    let value = high * INVERSE_LN10_HIGH
+    let y = dk * LOG10_2_HIGH
+    let rest = dk * LOG10_2_LOW + (low + high) * INVERSE_LN10_LOW + low * INVERSE_LN10_HIGH
+    let sum = y + value
+    rest + ((y - sum) + value) + sum
+}
+
+const INVERSE_LN2_HIGH: f64 = 1.44269504072144627571e+00
+const INVERSE_LN2_LOW: f64 = 1.67517131648865118353e-10
+
+pub fn log2(x: f64) -> f64 {
+    if log_of_odd(x) is .Some(odd) { return odd }
+    let parts = scaled(x)
+    let (high, low) = split_log(parts.f)
+    let y = parts.k.to_f64()
+    let value = high * INVERSE_LN2_HIGH
+    let sum = y + value
+    (low + high) * INVERSE_LN2_LOW + low * INVERSE_LN2_HIGH + ((y - sum) + value) + sum
+}
+
+pub fn log(x: f64, base: f64) -> f64 { ln(x) / ln(base) }
+
+// Hyperbolic functions
+
+const STEPS: i64 = 2043
+
+/// e^x / 2 for x so large that e^x itself is out of range.
+fn half_exp(x: f64) -> f64 {
+    let step = power_of_two(STEPS / 2)
+    exp(x - std.f64.from_bits(0x4096_2066_151a_dd8b)) * step * step
+}
+
+const EXP_LIMIT_WORD: u32 = 0x4086_2e42
+const TINY_WORD: u32 = 0x3ff0_0000 - (26 << 20)
+
+pub fn sinh(x: f64) -> f64 {
+    let half = if is_negative(x) { -0.5 } else { 0.5 }
+    let size = x.abs()
+    let word = high_word(size)
+    if word >= EXP_LIMIT_WORD { return 2.0 * half * half_exp(size) }
+    if word < TINY_WORD { return x }
+    let t = expm1(size)
+    if word < ONE_WORD { half * (2.0 * t - t * t / (t + 1.0)) } else { half * (t + t / (t + 1.0)) }
+}
+
+pub fn cosh(x: f64) -> f64 {
+    let size = x.abs()
+    let word = high_word(size)
+    if word >= EXP_LIMIT_WORD { return half_exp(size) }
+    if word < TINY_WORD { return 1.0 }
+    if word < 0x3fe6_2e42 {
+        let t = expm1(size)
+        return 1.0 + t * t / (2.0 * (1.0 + t))
+    }
+    let t = exp(size)
+    0.5 * (t + 1.0 / t)
+}
+
+pub fn tanh(x: f64) -> f64 {
+    let size = x.abs()
+    let word = high_word(size)
+    let t = if word > 0x4034_0000 {
+        1.0 - 0.0 / size
+    } else if word > 0x3fe1_93ea {
+        1.0 - 2.0 / (expm1(2.0 * size) + 2.0)
+    } else if word > 0x3fd0_58ae {
+        let t = expm1(2.0 * size)
+        t / (t + 2.0)
+    } else if word >= 0x0010_0000 {
+        let t = expm1(-2.0 * size)
+        -t / (t + 2.0)
+    } else {
+        size
+    }
+    if is_negative(x) { -t } else { t }
+}
+
+/// Beyond this 1 is lost next to the square of a number.
+const FAR_FROM_ONE: f64 = 67108864.0
+const NEAR_ZERO: f64 = 1.0 / FAR_FROM_ONE
+const LN2: f64 = 0.693147180559945309417232121458176568
+
+pub fn asinh(x: f64) -> f64 {
+    let size = x.abs()
+    let answer = if size >= FAR_FROM_ONE {
+        ln(size) + LN2
+    } else if size >= 2.0 {
+        ln(2.0 * size + 1.0 / ((size * size + 1.0).sqrt() + size))
+    } else if size >= NEAR_ZERO {
+        log1p(size + size * size / ((size * size + 1.0).sqrt() + 1.0))
+    } else {
+        size
+    }
+    std.f64.copysign(answer, x)
+}
+
+pub fn acosh(x: f64) -> f64 {
+    if x < 1.0 { return std.f64.NAN }
+    if x < 2.0 { return log1p(x - 1.0 + ((x - 1.0) * (x - 1.0) + 2.0 * (x - 1.0)).sqrt()) }
+    if x < FAR_FROM_ONE { return ln(2.0 * x - 1.0 / (x + (x * x - 1.0).sqrt())) }
+    ln(x) + LN2
+}
+
+pub fn atanh(x: f64) -> f64 { 0.5 * log1p(2.0 * x / (1.0 - x)) }
+
+const SPLITTER: f64 = 134217729.0
+
+/// x² as a sum of two, exactly.
+fn exact_square(x: f64) -> (f64, f64) {
+    let shifted = x * SPLITTER
+    let high = x - shifted + shifted
+    let low = x - high
+    let square = x * x
+    (square, high * high - square + 2.0 * high * low + low * low)
+}
+
+pub fn hypot(a: f64, b: f64) -> f64 {
+    let x = std.f64.max(a.abs(), b.abs())
+    let y = std.f64.min(a.abs(), b.abs())
+    if std.f64.is_infinite(x) { return x }
+    if std.f64.is_nan(a) || std.f64.is_nan(b) { return std.f64.NAN }
+    if y == 0.0 { return x }
+    let x_exponent = (x.to_bits() >> 52).to_i64()
+    let y_exponent = (y.to_bits() >> 52).to_i64()
+    if x_exponent - y_exponent > 64 { return x + y }
+    let factor = if x_exponent > BIAS + 510 { power_of_two(700) } else if y_exponent < BIAS - 450 { power_of_two(-700) } else { 1.0 }
+    let (x_high, x_low) = exact_square(x / factor)
+    let (y_high, y_low) = exact_square(y / factor)
+    factor * (y_low + x_low + y_high + x_high).sqrt()
+}

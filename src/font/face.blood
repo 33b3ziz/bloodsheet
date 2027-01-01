@@ -1,0 +1,91 @@
+/// Fonts as they travel in font packs: compressed with zstd, some of them against another font,
+/// and some with their outlines taken apart first.
+namespace bloodsheet.font
+
+/// Why a font can't be read.
+pub struct BadFont { reason: str }
+
+/// How a font is packed.
+@derive(Copy)
+pub enum Codec {
+    /// Only compressed.
+    Zstd
+    /// Taken apart the way WOFF2 does it and then compressed.
+    ApartZstd
+}
+
+pub struct Face {
+    pub font: Vec<u8>
+    /// What the font was put together from. Other fonts may be compressed against it.
+    pub payload: Option<Vec<u8>> = .None
+}
+
+const ZSTD_MARK: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd]
+
+/// A font that has to be put together may never be larger than this.
+const LARGEST_APART: u64 = 67_108_864
+
+const CORRUPT: str = "font face is corrupt or uses a wrong dictionary"
+const TRUNCATED: str = "font face is truncated"
+
+pub fn Codec.named(name: str) -> Codec fails { BadFont } {
+    match name {
+        "zstd" => .Zstd
+        "woff2t+zstd" => .ApartZstd
+        _ => fail BadFont { reason: "unsupported font face codec: $name" }
+    }
+}
+
+/// Reads a font of at most `limit` bytes. `dictionary` is what it was compressed against. Bytes
+/// that aren't compressed are a font already.
+pub fn unpack(bytes: [u8], codec: Codec, dictionary: Option<[u8]>, limit: u64) -> Face fails { BadFont } {
+    if !is_compressed(bytes) { return Face { font: bytes.to_vec() } }
+    match codec {
+        .Zstd => Face { font: decompressed(bytes, dictionary, limit)? }
+        .ApartZstd => {
+            let own_limit = std.num.min(limit, LARGEST_APART)
+            check_size(std.num.max(bytes.len(), dictionary_size(dictionary)), own_limit)?
+            let payload = decompressed(bytes, dictionary, own_limit)?
+            Face { font: put_together(payload, own_limit)?, payload: .Some(payload) }
+        }
+    }
+}
+
+fn dictionary_size(dictionary: Option<[u8]>) -> u64 { if dictionary is .Some(bytes) { bytes.len() } else { 0 } }
+
+fn is_compressed(bytes: [u8]) -> bool {
+    if bytes.len() < ZSTD_MARK.len() { return false }
+    for i in 0..ZSTD_MARK.len() { if bytes[i] != ZSTD_MARK[i] { return false } }
+    true
+}
+
+fn check_size(size: u64, limit: u64) fails { BadFont } {
+    if size > limit { fail BadFont { reason: "font face is too large: $size decoded bytes exceed $limit" } }
+}
+
+/// Decompresses bytes that must tell their size, hold a checksum and have nothing after them.
+fn decompressed(bytes: [u8], dictionary: Option<[u8]>, limit: u64) -> Vec<u8> fails { BadFont } {
+    if bytes.len() == ZSTD_MARK.len() { fail BadFont { reason: TRUNCATED } }
+    let header = try { std.compress.zstd.inspect_frame_header(bytes)? } catch { _ => fail BadFont { reason: CORRUPT } }
+    let size = header.content_size ?? fail BadFont { reason: "font face has no decoded content size" }
+    check_size(size, limit)?
+    if !header.has_checksum { fail BadFont { reason: "font face has no content checksum" } }
+    let (_, length) = try { std.compress.zstd.scan_frame(bytes)? } catch { problem => fail BadFont { reason: if problem == .Truncated { TRUNCATED } else { CORRUPT } } }
+    if length != bytes.len() { fail BadFont { reason: "font face must contain exactly one zstd frame" } }
+    let content = try {
+        if dictionary is .Some(known) {
+            std.compress.zstd.decompress_with_dict(bytes, std.compress.zstd.Dict.raw_content(known), size)?
+        } else {
+            std.compress.zstd.decompress(bytes, size)?
+        }
+    } catch { problem => fail BadFont { reason: reason_of(problem) } }
+    if content.len() != size { fail BadFont { reason: CORRUPT } }
+    content
+}
+
+fn reason_of(problem: std.compress.zstd.Error) -> str {
+    match problem {
+        .ChecksumMismatch => "font face checksum failed: corrupt face or wrong dictionary"
+        _ => CORRUPT
+    }
+}

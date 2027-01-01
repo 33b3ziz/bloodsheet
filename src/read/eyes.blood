@@ -1,0 +1,30 @@
+/// Reads files the way earlier releases of the original did, to recognise what they wrote about them.
+namespace bloodsheet.read
+
+/// What is read differently.
+@derive(Copy)
+pub struct Eyes {
+    /// Hidden rows and columns are as large as the file says, and columns may have any width.
+    has_old_sizes: bool = false
+    /// A style only has the font, fill, border and number format that it says it applies.
+    needs_flags: bool = false
+    /// A font is underlined or not, no matter how.
+    has_plain_underlines: bool = false
+    /// The number formats of style changes count as the workbook's own.
+    has_all_formats: bool = false
+}
+
+/// The workbook with the sizes that earlier releases read.
+pub fn read_with_old_sizes(file: [u8]) -> bloodsheet.model.Workbook fails { BadWorkbook } { read_workbook_with(file, Eyes { has_old_sizes: true })? }
+
+/// The styles in all the ways releases have read them, the way of today first.
+pub fn old_styles(file: [u8]) -> Vec<bloodsheet.model.Styles> fails { BadWorkbook } {
+    let package = Package.open(file)?
+    let relations = package.relations(WORKBOOK_PART)?
+    let (styles, theme) = (package.related(relations, "styles", STYLES_PART)?, package.related(relations, "theme", THEME_PART)?)
+    let found: Vec<bloodsheet.model.Styles> = []
+    for (has_plain_underlines, has_all_formats) in [(false, false), (true, true), (true, false)] {
+        for needs_flags in [false, true] { found.push(read_styles_with(styles, theme, Eyes { needs_flags, has_plain_underlines, has_all_formats })?) }
+    }
+    found
+}

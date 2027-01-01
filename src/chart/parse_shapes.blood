@@ -1,0 +1,201 @@
+/// Reads the shapes someone drew over a chart.
+namespace bloodsheet.chart
+
+const MOST_SHAPES: u64 = 1024
+const MOST_SHAPE_RUNS: u64 = 4096
+const MOST_SHAPE_LETTERS: u64 = 8192
+const DEEPEST_GROUP: u32 = 64
+/// The room in a shape around its text, in EMU.
+const USUAL_INSETS: [f64; 4] = [91_440.0, 45_720.0, 91_440.0, 45_720.0]
+const INSET_NAMES: [str; 4] = ["lIns", "tIns", "rIns", "bIns"]
+/// Fills from here on are for backgrounds.
+const FIRST_BACKGROUND: u64 = 1000
+
+fn read_shapes(part: [u8], theme: [u32; 12]) -> Vec<Shape> {
+    let .Some(tree) = tree_of(part) else { return [] }
+    let shapes: Vec<Shape> = []
+    if !tree.is(bloodsheet.read.ROOT, bloodsheet.read.CHART_NAMES, "userShapes") { return shapes }
+    let r = ChartReader { tree, theme }
+    for at in r.tree.children(bloodsheet.read.ROOT) {
+        let .Some(place) = r.shape_place(at) else { continue }
+        for child in r.tree.children(at) { r.collect_shapes(child, place, .None, 0, mut shapes) }
+    }
+    shapes
+}
+
+fn ChartReader.number_text(r: ChartReader, at: u64, name: str) -> Option<f64> { chart_number(r.tree.text(r.tree.child(at, name)?)) }
+
+fn ChartReader.number_attribute(r: ChartReader, at: u64, name: str) -> Option<f64> { chart_number(r.tree.attribute(at, name)?) }
+
+fn ChartReader.shape_place(r: ChartReader, at: u64) -> Option<ShapePlace> {
+    let from = r.tree.child(at, "from")?
+    let x = r.number_text(from, "x")?
+    let y = r.number_text(from, "y")?
+    match r.tree.elements[at].name {
+        "relSizeAnchor" => {
+            let to = r.tree.child(at, "to")?
+            .Some(.Between { x, y, to_x: r.number_text(to, "x")?, to_y: r.number_text(to, "y")? })
+        }
+        "absSizeAnchor" => {
+            let size = r.tree.child(at, "ext")?
+            .Some(.At { x, y, width: r.number_attribute(size, "cx")?, height: r.number_attribute(size, "cy")? })
+        }
+        _ => .None
+    }
+}
+
+fn ChartReader.collect_shapes(r: ChartReader, at: u64, place: ShapePlace, bounds: Option<Share>, depth: u32, mut shapes: Vec<Shape>) {
+    if shapes.len() >= MOST_SHAPES { return }
+    let name = r.tree.elements[at].name
+    if name == "sp" { shapes.push(r.shape(at, place, bounds)) }
+    if name != "grpSp" || depth >= DEEPEST_GROUP { return }
+    let .Some(group) = r.group_frame(at, "grpSpPr") else { return }
+    for member in r.tree.children(at) {
+        let own = r.group_frame(member, "spPr")
+        if own is .None { own = r.group_frame(member, "grpSpPr") }
+        let placed = bounds
+        if own is .Some(frame) && frame.at is .Some(from) && frame.size is .Some(size) { placed = .Some(group.share_of(from, size, bounds) ?? continue) }
+        r.collect_shapes(member, place, placed, depth + 1, mut shapes)
+    }
+}
+
+/// Where a shape is, and what its members count from when it is a group.
+@derive(Copy)
+struct GroupFrame {
+    at: Option<(f64, f64)>
+    size: Option<(f64, f64)>
+    inner_at: Option<(f64, f64)>
+    inner_size: Option<(f64, f64)>
+}
+
+fn ChartReader.group_frame(r: ChartReader, at: u64, properties: str) -> Option<GroupFrame> {
+    let frame = r.tree.child_if(r.tree.child(at, properties), "xfrm")?
+    let found = GroupFrame { at: r.pair(frame, "off", "x", "y"), size: r.pair(frame, "ext", "cx", "cy"), inner_at: r.pair(frame, "chOff", "x", "y"), inner_size: r.pair(frame, "chExt", "cx", "cy") }
+    let is_placed = found.at is .Some(_) && found.size is .Some(_)
+    let is_group = properties == "grpSpPr" && found.inner_at is .Some(_) && found.inner_size is .Some(_)
+    if is_placed || is_group { .Some(found) } else { .None }
+}
+
+fn ChartReader.pair(r: ChartReader, at: u64, name: str, first: str, second: str) -> Option<(f64, f64)> {
+    let own = r.tree.child(at, name)?
+    .Some((r.number_attribute(own, first)?, r.number_attribute(own, second)?))
+}
+
+/// The part of everything that a member of the group takes up.
+fn GroupFrame.share_of(group: GroupFrame, at: (f64, f64), size: (f64, f64), outer: Option<Share>) -> Option<Share> {
+    let (x, y) = either(group.inner_at, group.at)?
+    let (w, h) = either(group.inner_size, group.size)?
+    if w <= 0.0 || h <= 0.0 { return .None }
+    let whole = outer ?? Share { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+    let share = Share { x: whole.x + (at.0 - x) / w * whole.w, y: whole.y + (at.1 - y) / h * whole.h, w: size.0 / w * whole.w, h: size.1 / h * whole.h }
+    if share.x.is_finite() && share.y.is_finite() && share.w.is_finite() && share.h.is_finite() { .Some(share) } else { .None }
+}
+
+fn ChartReader.shape(r: ChartReader, at: u64, place: ShapePlace, bounds: Option<Share>) -> Shape {
+    let properties = r.tree.child(at, "spPr")
+    let style = r.tree.child(at, "style")
+    let line = r.line(properties)
+    if r.style_ink(style, "lnRef") is .Some(ink) {
+        let own = line ?? LineLook {}
+        line = .Some(LineLook { ink: .Some(own.ink ?? ink), ..own })
+    }
+    let fill = r.fill(properties)
+    if fill is .None && r.style_ink(style, "fillRef") is .Some(ink) { fill = .Some(.Plain { ink }) }
+    let geometry = r.tree.child_if(properties, "prstGeom")
+    Shape {
+        place, bounds, fill, line
+        geometry: if geometry is .Some(own) { r.tree.attribute(own, "prst") } else { .None }
+        text: if r.tree.child(at, "txBody") is .Some(body) { .Some(r.shape_text(body, r.style_ink(style, "fontRef"))) } else { .None }
+    }
+}
+
+/// The color a shape gets from the theme's styles.
+fn ChartReader.style_ink(r: ChartReader, style: Option<u64>, name: str) -> Option<Ink> {
+    let at = r.tree.child_if(style, name)?
+    if index_of(r.tree.attribute(at, "idx")) is .Some(index) && (index == 0 || (name == "fillRef" && index >= FIRST_BACKGROUND)) { return .None }
+    r.ink_in(at)
+}
+
+/// How much text a shape may still have.
+@derive(Copy)
+struct TextRoom {
+    runs: u64 = MOST_SHAPE_RUNS
+    letters: u64 = MOST_SHAPE_LETTERS
+}
+
+fn ChartReader.shape_text(r: ChartReader, body: u64, ink: Option<Ink>) -> ShapeText {
+    let insets = USUAL_INSETS
+    let height: TextHeight = .Top
+    let is_wrapped = true
+    if r.tree.child(body, "bodyPr") is .Some(own) {
+        for i in 0..insets.len() { if r.number_attribute(own, INSET_NAMES[i]) is .Some(inset) && inset >= 0.0 { insets[i] = inset } }
+        height = match r.tree.attribute(own, "anchor") ?? "" { "ctr" => .Center, "b" => .Bottom, _ => .Top }
+        is_wrapped = r.tree.attribute(own, "wrap") != .Some("none")
+    }
+    let room = TextRoom {}
+    let paragraphs: Vec<ShapeParagraph> = []
+    for at in r.tree.children_named(body, "p") {
+        if room.runs == 0 { break }
+        room.runs -= 1
+        paragraphs.push(r.shape_paragraph(at, r.tree.child(body, "lstStyle"), ink, mut room))
+    }
+    ShapeText { paragraphs, height, insets, is_wrapped }
+}
+
+const LAST_LEVEL: u64 = 8
+
+fn ChartReader.shape_paragraph(r: ChartReader, at: u64, list: Option<u64>, ink: Option<Ink>, mut room: TextRoom) -> ShapeParagraph {
+    let properties = r.tree.child(at, "pPr")
+    let level: u64 = 0
+    if properties is .Some(own) { level = std.text.parse_u64((r.tree.attribute(own, "lvl") ?? "").trim()) ?? 0 }
+    let look = TextLook { ink }
+    let side: Option<str> = .None
+    for scope in [r.tree.child_if(list, "defPPr"), if level <= LAST_LEVEL { r.tree.child_if(list, "lvl${level + 1}pPr") } else { .None }, properties] {
+        let .Some(own) = scope else { continue }
+        if r.tree.attribute(own, "algn") is .Some(name) { side = .Some(name) }
+        if r.tree.child(own, "defRPr") is .Some(run) { look = r.shape_look(run).over(look) }
+    }
+    let runs: Vec<ShapeRun> = []
+    for node in r.tree.children(at) {
+        let name = r.tree.elements[node].name
+        if name != "r" && name != "fld" && name != "br" { continue }
+        let text = if name == "br" { "\n" } else if r.tree.child(node, "t") is .Some(own) { r.tree.text(own) } else { "" }
+        text = room.fitting(text)
+        if room.runs == 0 { break }
+        room.runs -= 1
+        runs.push(ShapeRun { text, look: if r.tree.child(node, "rPr") is .Some(run) { r.shape_look(run).over(look) } else { look.clone() } })
+    }
+    if runs.len() == 0 && r.tree.child(at, "endParaRPr") is .Some(end) { look = r.shape_look(end).over(look) }
+    ShapeParagraph { side: match side ?? "" { "ctr" => .Center, "r" => .End, _ => .Start }, look, runs }
+}
+
+/// As much of `text` as there is room for.
+fn TextRoom.fitting(mut room: TextRoom, text: str) -> str {
+    let start = first_letters(text, room.letters)
+    room.letters -= letter_count(start)
+    start
+}
+
+/// The first `count` letters of `text`.
+pub fn first_letters(text: str, count: u64) -> str {
+    if text.len() <= count { return text.clone() }
+    let at: u64 = 0
+    for _ in 0..count {
+        if at == text.len() { break }
+        at += std.text.decode_char(text, at).len
+    }
+    text[0..at].clone()
+}
+
+pub fn letter_count(text: str) -> u64 {
+    let count: u64 = 0
+    for _ in std.text.chars(text) { count += 1 }
+    count
+}
+
+/// Fonts of the theme aren't known by name here.
+fn ChartReader.shape_look(r: ChartReader, run: u64) -> TextLook {
+    let look = r.run_look(run)
+    if look.font is .Some(font) && font.starts_with("+") { look.font = .None }
+    look
+}

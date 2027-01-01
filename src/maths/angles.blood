@@ -1,0 +1,523 @@
+/// Trigonometric functions, with the angle brought between -π/4 and π/4 first.
+namespace bloodsheet.maths
+
+const SIN_1: f64 = -1.66666666666666324348e-01
+const SIN_2: f64 = 8.33333333332248946124e-03
+const SIN_3: f64 = -1.98412698298579493134e-04
+const SIN_4: f64 = 2.75573137070700676789e-06
+const SIN_5: f64 = -2.50507602534068634195e-08
+const SIN_6: f64 = 1.58969099521155010221e-10
+const COS_1: f64 = 4.16666666666666019037e-02
+const COS_2: f64 = -1.38888888888741095749e-03
+const COS_3: f64 = 2.48015872894767294178e-05
+const COS_4: f64 = -2.75573143513906633035e-07
+const COS_5: f64 = 2.08757232129817482790e-09
+const COS_6: f64 = -1.13596475577881948265e-11
+const TAN_0: f64 = 3.33333333333334091986e-01
+const TAN_1: f64 = 1.33333333333201242699e-01
+const TAN_2: f64 = 5.39682539762260521377e-02
+const TAN_3: f64 = 2.18694882948595424599e-02
+const TAN_4: f64 = 8.86323982359930005737e-03
+const TAN_5: f64 = 3.59207910759131235356e-03
+const TAN_6: f64 = 1.45620945432529025516e-03
+const TAN_7: f64 = 5.88041240820264096874e-04
+const TAN_8: f64 = 2.46463134818469906812e-04
+const TAN_9: f64 = 7.81794442939557092300e-05
+const TAN_10: f64 = 7.14072491382608190305e-05
+const TAN_11: f64 = -1.85586374855275456654e-05
+const TAN_12: f64 = 2.59073051863633712884e-05
+const QUARTER_PI: f64 = 7.85398163397448278999e-01
+const QUARTER_PI_REST: f64 = 3.06161699786838301793e-17
+const QUARTER_PI_WORD: u32 = 0x3fe9_21fb
+
+/// An angle less `quarter` right angles, as a sum of two.
+@derive(Copy)
+struct Turned {
+    quarter: i64
+    high: f64
+    low: f64
+}
+
+fn sin_near_zero(x: f64, rest: f64) -> f64 {
+    let z = x * x
+    let w = z * z
+    let r = SIN_2 + z * (SIN_3 + z * SIN_4) + z * w * (SIN_5 + z * SIN_6)
+    let v = z * x
+    x - ((z * (0.5 * rest - v * r) - rest) - v * SIN_1)
+}
+
+fn sin_small(x: f64) -> f64 {
+    let z = x * x
+    let w = z * z
+    let r = SIN_2 + z * (SIN_3 + z * SIN_4) + z * w * (SIN_5 + z * SIN_6)
+    x + z * x * (SIN_1 + z * r)
+}
+
+fn cos_near_zero(x: f64, rest: f64) -> f64 {
+    let z = x * x
+    let w = z * z
+    let r = z * (COS_1 + z * (COS_2 + z * COS_3)) + w * w * (COS_4 + z * (COS_5 + z * COS_6))
+    let half = 0.5 * z
+    let whole = 1.0 - half
+    whole + (((1.0 - whole) - half) + (z * r - x * rest))
+}
+
+/// The tangent, or for an odd number of right angles -1 over it.
+fn tan_near_zero(angle: f64, angle_rest: f64, is_odd: bool) -> f64 {
+    let is_big = magnitude_word(angle) >= 0x3fe5_9428
+    let is_below = is_negative(angle)
+    let x = angle
+    let rest = angle_rest
+    if is_big {
+        if is_below {
+            x = -x
+            rest = -rest
+        }
+        x = (QUARTER_PI - x) + (QUARTER_PI_REST - rest)
+        rest = 0.0
+    }
+    let z = x * x
+    let w = z * z
+    let odd_terms = TAN_1 + w * (TAN_3 + w * (TAN_5 + w * (TAN_7 + w * (TAN_9 + w * TAN_11))))
+    let even_terms = z * (TAN_2 + w * (TAN_4 + w * (TAN_6 + w * (TAN_8 + w * (TAN_10 + w * TAN_12)))))
+    let s = z * x
+    let r = rest + z * (s * (odd_terms + even_terms) + rest) + s * TAN_0
+    let sum = x + r
+    if is_big {
+        let sign = if is_odd { -1.0 } else { 1.0 }
+        let v = sign - 2.0 * (x + (r - sum * sum / (sum + sign)))
+        return if is_below { -v } else { v }
+    }
+    if !is_odd { return sum }
+    let sum_high = upper_half(sum)
+    let v = r - (sum_high - x)
+    let a = -1.0 / sum
+    let a_high = upper_half(a)
+    a_high + a * (1.0 + a_high * sum_high + a_high * v)
+}
+
+pub fn sin(x: f64) -> f64 {
+    if !std.f64.is_finite(x) { return std.f64.NAN }
+    let word = magnitude_word(x)
+    if word < 0x3e50_0000 { return x }
+    if word <= QUARTER_PI_WORD { return sin_small(x) }
+    let t = turned(x)
+    match t.quarter & 3 {
+        0 => sin_near_zero(t.high, t.low)
+        1 => cos_near_zero(t.high, t.low)
+        2 => -sin_near_zero(t.high, t.low)
+        _ => -cos_near_zero(t.high, t.low)
+    }
+}
+
+pub fn cos(x: f64) -> f64 {
+    if !std.f64.is_finite(x) { return std.f64.NAN }
+    let word = magnitude_word(x)
+    if word < 0x3e46_a09e { return 1.0 }
+    if word <= QUARTER_PI_WORD { return cos_near_zero(x, 0.0) }
+    let t = turned(x)
+    match t.quarter & 3 {
+        0 => cos_near_zero(t.high, t.low)
+        1 => -sin_near_zero(t.high, t.low)
+        2 => -cos_near_zero(t.high, t.low)
+        _ => sin_near_zero(t.high, t.low)
+    }
+}
+
+pub fn tan(x: f64) -> f64 {
+    if !std.f64.is_finite(x) { return std.f64.NAN }
+    let word = magnitude_word(x)
+    if word < 0x3e40_0000 { return x }
+    if word <= QUARTER_PI_WORD { return tan_near_zero(x, 0.0, false) }
+    let t = turned(x)
+    tan_near_zero(t.high, t.low, (t.quarter & 1) == 1)
+}
+
+// Bringing an angle near 0
+
+const RIGHT_ANGLES_PER_UNIT: f64 = 6.36619772367581382433e-01
+
+/// π/2 in parts of 33 digits each, and what is left after each of them.
+const HALF_PI_1: f64 = 1.57079632673412561417e+00
+const HALF_PI_1_REST: f64 = 6.07710050650619224932e-11
+const HALF_PI_2: f64 = 6.07710050630396597660e-11
+const HALF_PI_2_REST: f64 = 2.02226624879595063154e-21
+const HALF_PI_3: f64 = 2.02226624871116645580e-21
+const HALF_PI_3_REST: f64 = 8.47842766036889956997e-32
+
+/// Adding this drops what is behind the decimal point.
+const ROUNDER: f64 = 6755399441055744.0
+
+fn turned(x: f64) -> Turned {
+    let word = magnitude_word(x)
+    if word >= 0x4139_21fb { return turned_far(x) }
+    let is_near_whole = (word & 0x000f_ffff) == 0x921fb || word == 0x4012_d97c || word == 0x4019_21fb
+    if word > 0x401c_463b || is_near_whole { return turned_carefully(x, word) }
+    let n = if word <= 0x4002_d97c { 1.0 } else if word <= 0x400f_6a7a { 2.0 } else if word <= 0x4015_fdbc { 3.0 } else { 4.0 }
+    let count = if x < 0.0 { -n } else { n }
+    let z = x - count * HALF_PI_1
+    let high = z - count * HALF_PI_1_REST
+    Turned { quarter: count.to_i64(), high, low: (z - high) - count * HALF_PI_1_REST }
+}
+
+fn exponent_of(x: f64) -> i64 { ((x.to_bits() >> 52) & 0x7ff).to_i64() }
+
+const LOST_FIRST: i64 = 16
+const LOST_SECOND: i64 = 49
+
+fn turned_carefully(x: f64, word: u32) -> Turned {
+    let count = x * RIGHT_ANGLES_PER_UNIT + ROUNDER - ROUNDER
+    let exponent = (word >> 20).to_i64()
+    let r = x - count * HALF_PI_1
+    let w = count * HALF_PI_1_REST
+    let high = r - w
+    if exponent - exponent_of(high) > LOST_FIRST {
+        let t = r
+        w = count * HALF_PI_2
+        r = t - w
+        w = count * HALF_PI_2_REST - ((t - r) - w)
+        high = r - w
+        if exponent - exponent_of(high) > LOST_SECOND {
+            let t2 = r
+            w = count * HALF_PI_3
+            r = t2 - w
+            w = count * HALF_PI_3_REST - ((t2 - r) - w)
+            high = r - w
+        }
+    }
+    Turned { quarter: count.to_i64(), high, low: (r - high) - w }
+}
+
+/// Digits of a number in base 2^24.
+const DIGIT: f64 = 16777216.0
+const DIGIT_BITS: i64 = 24
+
+/// 2/π in digits of base 2^24.
+const TWO_OVER_PI: [f64; 66] = [
+    10680707.0, 7228996.0, 1387004.0, 2578385.0, 16069853.0, 12639074.0,
+    9804092.0, 4427841.0, 16666979.0, 11263675.0, 12935607.0, 2387514.0,
+    4345298.0, 14681673.0, 3074569.0, 13734428.0, 16653803.0, 1880361.0,
+    10960616.0, 8533493.0, 3062596.0, 8710556.0, 7349940.0, 6258241.0,
+    3772886.0, 3769171.0, 3798172.0, 8675211.0, 12450088.0, 3874808.0,
+    9961438.0, 366607.0, 15675153.0, 9132554.0, 7151469.0, 3571407.0,
+    2607881.0, 12013382.0, 4155038.0, 6285869.0, 7677882.0, 13102053.0,
+    15825725.0, 473591.0, 9065106.0, 15363067.0, 6271263.0, 9264392.0,
+    5636912.0, 4652155.0, 7056368.0, 13614112.0, 10155062.0, 1944035.0,
+    9527646.0, 15080200.0, 6658437.0, 6231200.0, 6832269.0, 16767104.0,
+    5075751.0, 3212806.0, 1398474.0, 7579849.0, 6349435.0, 12618859.0,
+]
+/// π/2 in parts of 24 digits.
+const HALF_PI_PARTS: [f64; 8] = [
+    1.57079625129699707031e+00
+    7.54978941586159635335e-08
+    5.39030252995776476554e-15
+    3.28200341580791294123e-22
+    1.27065575308067607349e-29
+    1.22933308981111328932e-36
+    2.73370053816464559624e-44
+    2.16741683877804819444e-51
+]
+
+/// Payne and Hanek's way for angles above about 1.6 million: only the digits of 2/π that matter
+/// are multiplied.
+fn turned_far(x: f64) -> Turned {
+    let left = std.f64.from_bits((x.to_bits() & 0x000f_ffff_ffff_ffff) | ((BIAS + 23).to_u64() << 52))
+    let digits: Vec<f64> = []
+    for _ in 0..2 {
+        digits.push(left.trunc())
+        left = (left - left.trunc()) * DIGIT
+    }
+    digits.push(left)
+    while digits.len() > 1 && digits[digits.len() - 1] == 0.0 { digits.truncate(digits.len() - 1) }
+    let t = turned_digits(digits, exponent_of(x) - (BIAS + 23))
+    if x < 0.0 { Turned { quarter: -t.quarter, high: -t.high, low: -t.low } } else { t }
+}
+
+/// Digit `place` of the digits' product with 2/π from its digit `from` on.
+fn product_digit(digits: [f64], from: i64, place: u64) -> f64 {
+    let sum = 0.0
+    for j in 0..digits.len() {
+        let at = from + place.to_i64() - j.to_i64()
+        if at >= 0 { sum += digits[j] * TWO_OVER_PI[at.to_u64()] }
+    }
+    sum
+}
+
+const FIRST_COUNT: u64 = 4
+
+/// The remainder of digits, the first of which stands for `exponent` more than itself.
+fn turned_digits(digits: [f64], exponent: i64) -> Turned {
+    let from = std.num.max((exponent - 3) / DIGIT_BITS, 0)
+    let q0 = exponent - DIGIT_BITS * (from + 1)
+    let q: Vec<f64> = []
+    for i in 0..=FIRST_COUNT { q.push(product_digit(digits, from, i)) }
+    let whole = distilled(q, q0)
+    while whole.fraction == 0.0 && whole.is_empty_from(FIRST_COUNT) {
+        let more: u64 = 1
+        while whole.digits[FIRST_COUNT - more] == 0 { more += 1 }
+        for _ in 0..more { q.push(product_digit(digits, from, q.len())) }
+        whole = distilled(q, q0)
+    }
+    let scaled_by = q0
+    if whole.fraction == 0.0 {
+        whole.digits.truncate(whole.digits.len() - 1)
+        scaled_by -= DIGIT_BITS
+        while whole.digits[whole.digits.len() - 1] == 0 {
+            whole.digits.truncate(whole.digits.len() - 1)
+            scaled_by -= DIGIT_BITS
+        }
+    } else {
+        let last = whole.digits.len() - 1
+        let z = scale(whole.fraction, -q0)
+        if z >= DIGIT {
+            let above = (z / DIGIT).trunc()
+            whole.digits[last] = (z - DIGIT * above).to_i64()
+            whole.digits.push(above.to_i64())
+            scaled_by += DIGIT_BITS
+        } else {
+            whole.digits[last] = z.to_i64()
+        }
+    }
+    let (high, low) = times_half_pi(whole.digits, scaled_by)
+    let is_flipped = whole.is_flipped
+    Turned { quarter: whole.quarter & 7, high: if is_flipped { -high } else { high }, low: if is_flipped { -low } else { low } }
+}
+
+struct Distilled {
+    /// Whole digits, the last of them still to be filled in from the fraction.
+    digits: Vec<i64>
+    fraction: f64
+    quarter: i64
+    /// Whether the remainder is what is missing up to the next quarter.
+    is_flipped: bool
+}
+
+fn Distilled.is_empty_from(d: Distilled, first: u64) -> bool {
+    for i in first..(d.digits.len() - 1) { if d.digits[i] != 0 { return false } }
+    true
+}
+
+fn distilled(q: [f64], q0: i64) -> Distilled {
+    let last = q.len() - 1
+    let digits: Vec<i64> = []
+    let z = q[last]
+    let j = last
+    while j > 0 {
+        let above = (z / DIGIT).trunc()
+        digits.push((z - DIGIT * above).to_i64())
+        z = q[j - 1] + above
+        j -= 1
+    }
+    z = scale(z, q0)
+    z -= 8.0 * (z * 0.125).floor()
+    let quarter = z.to_i64()
+    z -= quarter.to_f64()
+    let half: i64 = 0
+    if q0 > 0 {
+        let above = digits[last - 1] >> (DIGIT_BITS - q0)
+        quarter += above
+        digits[last - 1] -= above << (DIGIT_BITS - q0)
+        half = digits[last - 1] >> (DIGIT_BITS - 1 - q0)
+    } else if q0 == 0 {
+        half = digits[last - 1] >> (DIGIT_BITS - 1)
+    } else if z >= 0.5 {
+        half = 2
+    }
+    if half > 0 {
+        quarter += 1
+        let has_borrowed = flip(mut digits)
+        if q0 == 1 || q0 == 2 { digits[last - 1] = digits[last - 1] & ((1 << (DIGIT_BITS - q0)) - 1) }
+        if half == 2 {
+            z = 1.0 - z
+            if has_borrowed { z -= scale(1.0, q0) }
+        }
+    }
+    digits.push(0)
+    Distilled { digits, fraction: z, quarter, is_flipped: half > 0 }
+}
+
+/// Takes the digits from the next whole number. Says whether any of them wasn't 0.
+fn flip(mut digits: [i64]) -> bool {
+    let has_borrowed = false
+    for i in 0..digits.len() {
+        let digit = digits[i]
+        if has_borrowed {
+            digits[i] = 0xff_ffff - digit
+        } else if digit != 0 {
+            has_borrowed = true
+            digits[i] = 0x100_0000 - digit
+        }
+    }
+    has_borrowed
+}
+
+const PARTS: u64 = 4
+
+fn times_half_pi(digits: [i64], exponent: i64) -> (f64, f64) {
+    let count = digits.len()
+    let values: Vec<f64> = std.Vec.filled(count, 0.0)
+    let factor = scale(1.0, exponent)
+    let i = count
+    while i > 0 {
+        i -= 1
+        values[i] = factor * digits[i].to_f64()
+        factor = factor / DIGIT
+    }
+    let products: Vec<f64> = []
+    i = count
+    while i > 0 {
+        i -= 1
+        let sum = 0.0
+        let k: u64 = 0
+        while k <= PARTS && k <= count - 1 - i {
+            sum += HALF_PI_PARTS[k] * values[i + k]
+            k += 1
+        }
+        products.push(sum)
+    }
+    let high = 0.0
+    i = count
+    while i > 0 {
+        i -= 1
+        high += products[i]
+    }
+    let low = products[0] - high
+    for n in 1..count { low += products[n] }
+    (high, low)
+}
+
+// Inverse functions
+
+const HALF_PI_HIGH: f64 = 1.57079632679489655800e+00
+const HALF_PI_LOW: f64 = 6.12323399573676603587e-17
+const ASIN_P0: f64 = 1.66666666666666657415e-01
+const ASIN_P1: f64 = -3.25565818622400915405e-01
+const ASIN_P2: f64 = 2.01212532134862925881e-01
+const ASIN_P3: f64 = -4.00555345006794114027e-02
+const ASIN_P4: f64 = 7.91534994289814532176e-04
+const ASIN_P5: f64 = 3.47933107596021167570e-05
+const ASIN_Q1: f64 = -2.40339491173441421878e+00
+const ASIN_Q2: f64 = 2.02094576023350569471e+00
+const ASIN_Q3: f64 = -6.88283971605453293030e-01
+const ASIN_Q4: f64 = 7.70381505559019352791e-02
+
+fn asin_rest(z: f64) -> f64 {
+    let p = z * (ASIN_P0 + z * (ASIN_P1 + z * (ASIN_P2 + z * (ASIN_P3 + z * (ASIN_P4 + z * ASIN_P5)))))
+    let q = 1.0 + z * (ASIN_Q1 + z * (ASIN_Q2 + z * (ASIN_Q3 + z * ASIN_Q4)))
+    p / q
+}
+
+pub fn asin(x: f64) -> f64 {
+    let size = x.abs()
+    if !(size <= 1.0) { return std.f64.NAN }
+    if size == 1.0 { return x * HALF_PI_HIGH }
+    let word = high_word(size)
+    if word < 0x3fe0_0000 { return if word < 0x3e50_0000 { x } else { x + x * asin_rest(x * x) } }
+    let z = (1.0 - size) * 0.5
+    let s = z.sqrt()
+    let r = asin_rest(z)
+    let answer = if word >= 0x3fef_3333 {
+        HALF_PI_HIGH - (2.0 * (s + s * r) - HALF_PI_LOW)
+    } else {
+        let f = upper_half(s)
+        let c = (z - f * f) / (s + f)
+        0.5 * HALF_PI_HIGH - (2.0 * s * r - (HALF_PI_LOW - 2.0 * c) - (0.5 * HALF_PI_HIGH - 2.0 * f))
+    }
+    if x < 0.0 { -answer } else { answer }
+}
+
+pub fn acos(x: f64) -> f64 {
+    let size = x.abs()
+    if !(size <= 1.0) { return std.f64.NAN }
+    if size == 1.0 { return if x > 0.0 { 0.0 } else { 2.0 * HALF_PI_HIGH } }
+    let word = high_word(size)
+    if word < 0x3fe0_0000 {
+        return if word <= 0x3c60_0000 { HALF_PI_HIGH } else { HALF_PI_HIGH - (x - (HALF_PI_LOW - x * asin_rest(x * x))) }
+    }
+    let z = (1.0 - size) * 0.5
+    let s = z.sqrt()
+    if x < 0.0 { return 2.0 * (HALF_PI_HIGH - (s + (asin_rest(z) * s - HALF_PI_LOW))) }
+    let f = upper_half(s)
+    let c = (z - f * f) / (s + f)
+    2.0 * (f + (asin_rest(z) * s + c))
+}
+
+const ATAN_ODD: [f64; 6] = [
+    3.33333333333329318027e-01
+    1.42857142725034663711e-01
+    9.09088713343650656196e-02
+    6.66107313738753120669e-02
+    4.97687799461593236017e-02
+    1.62858201153657823623e-02
+]
+const ATAN_EVEN: [f64; 5] = [
+    -1.99999999998764832476e-01
+    -1.11111104054623557880e-01
+    -7.69187620504482999495e-02
+    -5.83357013379057348645e-02
+    -3.65315727442169155270e-02
+]
+
+/// The sum of `terms[i] * w^i`.
+fn polynomial(terms: [f64], w: f64) -> f64 {
+    let i = terms.len() - 1
+    let sum = terms[i]
+    while i > 0 {
+        i -= 1
+        sum = terms[i] + w * sum
+    }
+    sum
+}
+
+pub fn atan(x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    let word = magnitude_word(x)
+    if word >= 0x4410_0000 { return std.f64.copysign(HALF_PI_HIGH, x) }
+    if word < 0x3e40_0000 { return x }
+    if word < 0x3fdc_0000 { return x - x * atan_series(x) }
+    let size = x.abs()
+    let (near, high, low): (f64, f64, f64) = if word < 0x3fe6_0000 {
+        ((2.0 * size - 1.0) / (2.0 + size), 4.63647609000806093515e-01, 2.26987774529616870924e-17)
+    } else if word < 0x3ff3_0000 {
+        ((size - 1.0) / (size + 1.0), QUARTER_PI, QUARTER_PI_REST)
+    } else if word < 0x4003_8000 {
+        ((size - 1.5) / (1.0 + 1.5 * size), 9.82793723247329054082e-01, 1.39033110312309984516e-17)
+    } else {
+        (-1.0 / size, HALF_PI_HIGH, HALF_PI_LOW)
+    }
+    let answer = high - (near * atan_series(near) - low - near)
+    if x < 0.0 { -answer } else { answer }
+}
+
+fn atan_series(x: f64) -> f64 {
+    let z = x * x
+    let w = z * z
+    z * polynomial(ATAN_ODD, w) + w * polynomial(ATAN_EVEN, w)
+}
+
+const PI: f64 = 3.1415926535897931160
+const PI_REST: f64 = 1.2246467991473531772e-16
+const FAR: u32 = 64 << 20
+
+pub fn atan2(y: f64, x: f64) -> f64 {
+    if std.f64.is_nan(x) || std.f64.is_nan(y) { return x + y }
+    if x == 1.0 { return atan(y) }
+    let is_left = is_negative(x)
+    if y == 0.0 { return if is_left { std.f64.copysign(PI, y) } else { y } }
+    if x == 0.0 { return std.f64.copysign(PI / 2.0, y) }
+    let x_word = magnitude_word(x)
+    let y_word = magnitude_word(y)
+    if std.f64.is_infinite(x) {
+        let size = if std.f64.is_infinite(y) { if is_left { 3.0 * PI / 4.0 } else { PI / 4.0 } } else if is_left { PI } else { 0.0 }
+        return std.f64.copysign(size, y)
+    }
+    if x_word + FAR < y_word || std.f64.is_infinite(y) { return std.f64.copysign(PI / 2.0, y) }
+    let z = if is_left && y_word + FAR < x_word { 0.0 } else { atan((y / x).abs()) }
+    if is_left {
+        if y < 0.0 { (z - PI_REST) - PI } else { PI - (z - PI_REST) }
+    } else if y < 0.0 {
+        -z
+    } else {
+        z
+    }
+}

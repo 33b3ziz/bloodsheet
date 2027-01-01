@@ -1,0 +1,152 @@
+/// What formulas come out as while they are worked out.
+namespace bloodsheet.calc
+
+/// A function's way of answering with an error.
+@derive(Copy)
+struct Wrong {
+    kind: bloodsheet.model.ErrorKind
+}
+
+/// Rows and columns of values, row by row.
+struct Block {
+    rows: u64
+    cols: u64
+    cells: Vec<bloodsheet.model.Value>
+}
+
+enum Answer {
+    One { value: bloodsheet.model.Value }
+    Many { block: Block }
+    /// A function made with LAMBDA, by its place in the list of those.
+    Function { place: u32 }
+}
+
+/// A rectangle on a sheet.
+@derive(Copy, Eq)
+struct Area {
+    sheet: u32
+    row: u32
+    col: u32
+    rows: u64
+    cols: u64
+}
+
+const MOST_BLOCK_CELLS: u64 = 1_048_576
+const LONGEST_CELL_TEXT: u64 = 32_767
+
+fn num(x: f64) -> bloodsheet.model.Value { if x.is_finite() { .Number { value: x } } else { wrong(.Num) } }
+
+fn count(n: u64) -> bloodsheet.model.Value { .Number { value: n.to_f64() } }
+
+fn whole(n: i64) -> bloodsheet.model.Value { .Number { value: n.to_f64() } }
+
+fn flag(value: bool) -> bloodsheet.model.Value { .Bool { value } }
+
+fn wrong(kind: bloodsheet.model.ErrorKind) -> bloodsheet.model.Value { .Error { kind } }
+
+fn one(value: bloodsheet.model.Value) -> Answer { .One { value } }
+
+fn is_wrong(value: bloodsheet.model.Value) -> bool { value is .Error { .. } }
+
+/// `value`, unless it is an error.
+fn right(value: bloodsheet.model.Value) -> bloodsheet.model.Value fails { Wrong } {
+    if value is .Error { kind } { fail Wrong { kind } }
+    value
+}
+
+/// An empty cell as the answer of a formula counts as 0.
+fn filled(value: bloodsheet.model.Value) -> bloodsheet.model.Value { if value is .Empty { .Number { value: 0.0 } } else { value } }
+
+/// Fails unless there are `least` to `most` arguments.
+fn check_count(args: Args, least: u32, most: u32) fails { Wrong } {
+    if args.count < least || args.count > most { fail Wrong { kind: .Value } }
+}
+
+fn checked_size(rows: u64, cols: u64) -> u64 fails { Wrong } {
+    if rows > MOST_BLOCK_CELLS || cols > MOST_BLOCK_CELLS || rows * cols > MOST_BLOCK_CELLS { fail Wrong { kind: .Num } }
+    rows * cols
+}
+
+/// A block, or a single value when that's all there is.
+fn block_answer(rows: u64, cols: u64, move cells: Vec<bloodsheet.model.Value>) -> Answer {
+    if rows == 0 || cols == 0 || cells.len() != rows * cols { return one(wrong(.Value)) }
+    if cells.len() == 1 { return one(cells[0]) }
+    .Many { block: Block { rows, cols, cells } }
+}
+
+fn Block.at(block: Block, row: u64, col: u64) -> bloodsheet.model.Value {
+    if row >= block.rows || col >= block.cols { return wrong(.NotAvailable) }
+    block.cells[row * block.cols + col]
+}
+
+/// The value at a place of a larger block this one is stretched over.
+fn Block.stretched(block: Block, row: u64, col: u64) -> bloodsheet.model.Value {
+    block.at(if block.rows == 1 { 0 } else { row }, if block.cols == 1 { 0 } else { col })
+}
+
+fn Block.is_line(block: Block) -> bool { block.rows == 1 || block.cols == 1 }
+
+fn Answer.size(answer: Answer) -> (u64, u64) {
+    match answer {
+        .Many { block } => (block.rows, block.cols)
+        .One { .. } | .Function { .. } => (1, 1)
+    }
+}
+
+fn Answer.stretched(answer: Answer, row: u64, col: u64) -> bloodsheet.model.Value {
+    match answer {
+        .Many { block } => block.stretched(row, col)
+        .One { value } => value
+        .Function { .. } => wrong(.Value)
+    }
+}
+
+/// The single value, or the first of several.
+fn Answer.first(answer: Answer) -> bloodsheet.model.Value { answer.stretched(0, 0) }
+
+/// The answer as a block. A single error is passed on as one.
+fn block_of(move answer: Answer) -> Block fails { Wrong } {
+    match answer {
+        .Many { block } => block
+        .One { value } => Block { rows: 1, cols: 1, cells: [right(value)?] }
+        .Function { .. } => fail Wrong { kind: .Value }
+    }
+}
+
+/// The answer as a block, errors and all.
+fn any_block(move answer: Answer) -> Block {
+    match answer {
+        .Many { block } => block
+        .One { value } => Block { rows: 1, cols: 1, cells: [value] }
+        .Function { .. } => Block { rows: 1, cols: 1, cells: [wrong(.Value)] }
+    }
+}
+
+fn Area.count(area: Area) -> u64 { area.rows * area.cols }
+
+fn Area.last_row(area: Area) -> u32 { area.row + (area.rows - 1).to_u32() }
+
+fn Area.last_col(area: Area) -> u32 { area.col + (area.cols - 1).to_u32() }
+
+fn Area.range(area: Area) -> bloodsheet.model.CellRange {
+    bloodsheet.model.CellRange {
+        start: bloodsheet.model.CellRef { row: area.row, col: area.col }
+        end: bloodsheet.model.CellRef { row: area.last_row(), col: area.last_col() }
+    }
+}
+
+fn Area.overlaps(area: Area, other: Area) -> bool {
+    area.sheet == other.sheet && area.row <= other.last_row() && other.row <= area.last_row() && area.col <= other.last_col() && other.col <= area.last_col()
+}
+
+fn Area.holds(area: Area, row: u32, col: u32) -> bool { area.row <= row && row <= area.last_row() && area.col <= col && col <= area.last_col() }
+
+fn area_of(sheet: u32, range: bloodsheet.model.CellRange) -> Area {
+    Area {
+        sheet
+        row: range.start.row
+        col: range.start.col
+        rows: (range.end.row - range.start.row).to_u64() + 1
+        cols: (range.end.col - range.start.col).to_u64() + 1
+    }
+}

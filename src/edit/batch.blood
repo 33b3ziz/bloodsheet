@@ -1,0 +1,249 @@
+/// Changes made in parts that are looked at one by one, and kept or taken back together.
+namespace bloodsheet.edit
+
+/// What a part of a batch comes down to.
+pub enum Work {
+    Nothing
+    /// Cells that were worked out before anything else was changed.
+    Place { sheet: u32, cells: Vec<PlacedCell> }
+    Write { sheet: u32, cells: Vec<(bloodsheet.model.CellRef, NewCell)> }
+    Make { edits: Vec<Edit> }
+}
+
+/// What a part changed.
+pub struct PartChanges {
+    /// The cells, in order.
+    pub cells: Vec<bloodsheet.calc.CellPlace> = []
+    /// Whether anything apart from cells and references changed.
+    pub has_layout: bool = false
+}
+
+/// How to take back what was done so far.
+pub struct Batch {
+    steps: Vec<Restore> = []
+    /// The styles from before.
+    styles: bloodsheet.model.Styles
+    ends: Vec<Option<bloodsheet.model.CellRef>>
+}
+
+/// Whether a batch can be taken back later.
+@derive(Copy, Eq)
+pub enum Recording {
+    Undoable
+    Lasting
+}
+
+pub fn Session.start_batch(s: Session) -> Batch { Batch { styles: s.book.styles.clone(), ends: s.used_ends() } }
+
+/// Does `work`. If that fails, what was done before stays.
+pub fn Session.do_part(mut s: Session, mut batch: Batch, work: Work) -> PartChanges fails { BadEdit } {
+    let steps: Vec<Restore> = []
+    try { s.do_work(work, mut steps)? } catch { BadEdit { reason } => {
+        let _ = s.put_back(steps)
+        fail BadEdit { reason }
+    } }
+    let changes = s.changes_of(steps)
+    batch.steps.append_move(move steps)
+    changes
+}
+
+fn Session.do_work(mut s: Session, work: Work, mut steps: Vec<Restore>) fails { BadEdit } {
+    match work {
+        .Nothing => ()
+        .Place { sheet, cells } => { for new in cells { if !s.has_cell(sheet, new.row, new.cell) { steps.push(s.swap_cell(sheet, new.row, new.cell.col, .Some(new.cell))) } } }
+        .Write { sheet, cells } => { for (at, cell) in cells { s.put(sheet, at, cell, mut steps)? } }
+        .Make { edits } => { for edit in edits { s.make(edit, mut steps)? } }
+    }
+}
+
+/// Tells whether `edits` could be made, without making them.
+pub fn Session.check_edits(mut s: Session, edits: Vec<Edit>) fails { BadEdit } {
+    let steps: Vec<Restore> = []
+    let styles = s.book.styles.clone()
+    let problem: Option<str> = try { for edit in edits { s.make(edit, mut steps)? }; .None } catch { BadEdit { reason } => .Some(reason) }
+    let _ = s.put_back(steps)
+    s.book.styles = styles
+    if problem is .Some(reason) { fail BadEdit { reason } }
+}
+
+/// Whether a cell is just as `cell` already.
+fn Session.has_cell(s: Session, sheet: u32, row: u32, cell: bloodsheet.model.Cell) -> bool {
+    let .Some(own) = s.book.sheets[sheet.to_u64()].cell(row, cell.col) else { return cell.is_blank() }
+    own.style == cell.style && s.has_same_formula(own, cell) && s.is_same_value(own.value, cell.value)
+}
+
+fn Session.has_same_formula(s: Session, a: bloodsheet.model.Cell, b: bloodsheet.model.Cell) -> bool {
+    let .Some(x) = a.formula else { return b.formula is .None }
+    let .Some(y) = b.formula else { return false }
+    s.book.formulas[x.to_u64()] == s.book.formulas[y.to_u64()]
+}
+
+/// Whether writing `new` changes a cell.
+pub fn Session.is_new(s: Session, sheet: u32, at: bloodsheet.model.CellRef, new: NewCell) -> bool {
+    match new {
+        .Kept => false
+        .Header { .. } => true
+        .Filled { cell } => {
+            let old = s.book.sheets[sheet.to_u64()].cell(at.row, at.col)
+            if old is .None { !cell.is_blank() } else { !s.is_same_cell(old, .Some(cell)) }
+        }
+    }
+}
+
+fn Session.changes_of(s: Session, steps: Vec<Restore>) -> PartChanges {
+    let changes = PartChanges {}
+    let places: std.BTreeMap<(u32, u32, u32), bool> = std.BTreeMap.new()
+    for step in steps {
+        match step {
+            .Cell { sheet, row, col, .. } => { if s.changes_something(step) { places.insert((sheet, row, col), true) } }
+            .Structure { layout } => {
+                for at in s.changed_cells(layout.view()) { places.insert(at, true) }
+                if layout.view().names != s.book.names { changes.has_layout = true }
+            }
+            // Proposals follow by themselves, and are beside the workbook.
+            .Proposals { .. } => ()
+            _ => { if s.changes_something(step) { changes.has_layout = true } }
+        }
+    }
+    for (sheet, row, col) in places.keys_cloned() { changes.cells.push(bloodsheet.calc.CellPlace { sheet, row, col }) }
+    changes
+}
+
+/// The cells that aren't what they were in `layout`, which had the same sheets.
+fn Session.changed_cells(s: Session, layout: Layout) -> Vec<(u32, u32, u32)> {
+    let changed: Vec<(u32, u32, u32)> = []
+    for i in 0..std.num.min(layout.sheets.len(), s.book.sheets.len()) { for (row, col) in s.unlike_cells(layout.sheets[i], s.book.sheets[i]) { changed.push((i.to_u32(), row, col)) } }
+    changed
+}
+
+/// Where the cells of two sheets differ, in order.
+fn Session.unlike_cells(s: Session, before: bloodsheet.model.Sheet, now: bloodsheet.model.Sheet) -> Vec<(u32, u32)> {
+    let places: std.BTreeMap<(u32, u32), bool> = std.BTreeMap.new()
+    note_cells(mut places, before)
+    note_cells(mut places, now)
+    let unlike: Vec<(u32, u32)> = []
+    for (row, col) in places.keys_cloned() {
+        let old = before.cell(row, col) ?? bloodsheet.model.Cell { col }
+        let new = now.cell(row, col) ?? bloodsheet.model.Cell { col }
+        if old.style != new.style || !s.has_same_formula(old, new) || !s.is_same_value(old.value, new.value) { unlike.push((row, col)) }
+    }
+    unlike
+}
+
+fn note_cells(mut places: std.BTreeMap<(u32, u32), bool>, sheet: bloodsheet.model.Sheet) { for row in sheet.rows { for cell in row.cells { places.insert((row.row, cell.col), true) } } }
+
+/// Has the workbook as it was before the batch.
+pub fn Session.drop_batch(mut s: Session, move batch: Batch) {
+    let _ = s.put_back(batch.steps)
+    s.book.styles = batch.styles
+}
+
+/// Keeps the batch and works out what depends on it. `seeds` are the cells that got other
+/// contents, and `is_far` tells whether any formula may be concerned.
+pub fn Session.keep_batch(mut s: Session, move batch: Batch, recording: Recording, seeds: Vec<bloodsheet.calc.CellPlace>, is_far: bool) fails { BadEdit } {
+    try { s.tell_others(batch.steps, if recording == .Undoable { .Undoable } else { .Lasting })? } catch { BadEdit { reason } => {
+        s.drop_batch(batch)
+        fail BadEdit { reason }
+    } }
+    let effect = Effect.None
+    let has_sizes = false
+    for step in batch.steps {
+        effect = effect.or(s.effect_of(step))
+        if step is .Frame { .. } && s.effect_of(step) == .Values { has_sizes = true }
+    }
+    s.note_effect(effect, batch.steps)
+    if recording == .Undoable { s.keep_steps(batch.steps) }
+    s.count_change()
+    if is_far || has_sizes || effect == .References { s.calculate() } else { s.report = s.engine.follow(mut s.book, seeds, s.calculation) }
+}
+
+/// The sheets on which the batch had formulas follow a column that is called differently now.
+pub fn Session.sheets_with_other_formulas(s: Session, batch: Batch) -> Vec<u32> {
+    let sheets: Vec<u32> = []
+    for step in batch.steps {
+        let .Structure { layout: kept } = step else { continue }
+        let layout = kept.view()
+        for i in 0..std.num.min(layout.sheets.len(), s.book.sheets.len()) { if !s.has_same_formulas(layout.sheets[i], s.book.sheets[i]) { sheets.push(i.to_u32()) } }
+    }
+    sheets
+}
+
+/// Makes a change to the structure as part of a batch, and tells whether it makes a difference.
+pub fn Session.changes_structure(mut s: Session, mut batch: Batch, edit: Edit) -> bool fails { BadEdit } {
+    let start = batch.steps.len()
+    s.make(edit, mut batch.steps)?
+    batch.steps.len() > start && s.has_change(batch.steps)
+}
+
+/// The sheets on which the last change had references follow it, or changed a name.
+pub fn Session.followed_sheets(s: Session) -> Vec<u32> {
+    let sheets: Vec<u32> = []
+    if s.undo_steps.len() == 0 { return sheets }
+    for step in s.undo_steps[s.undo_steps.len() - 1] { if step is .Structure { layout } { sheets.append_move(s.sheets_unlike(layout.view())) } }
+    sheets
+}
+
+fn Session.sheets_unlike(s: Session, layout: Layout) -> Vec<u32> {
+    let sheets: Vec<u32> = []
+    for i in 0..std.num.min(layout.sheets.len(), s.book.sheets.len()) {
+        let old = layout.sheets[i]
+        let new = s.book.sheets[i]
+        let is_other = old.hyperlinks != new.hyperlinks || old.conditional_formats != new.conditional_formats || old.charts != new.charts || !s.has_same_formulas(old, new)
+        for name in s.book.names { if name.sheet == .Some(i.to_u32()) && !has_name(layout.names, name) { is_other = true } }
+        if is_other { sheets.push(i.to_u32()) }
+    }
+    sheets
+}
+
+fn has_name(names: Vec<bloodsheet.model.DefinedName>, wanted: bloodsheet.model.DefinedName) -> bool {
+    for name in names { if name.sheet == wanted.sheet && name.name == wanted.name && name.formula == wanted.formula { return true } }
+    false
+}
+
+fn Session.has_same_formulas(s: Session, a: bloodsheet.model.Sheet, b: bloodsheet.model.Sheet) -> bool {
+    if a.rows.len() != b.rows.len() { return false }
+    for i in 0..a.rows.len() {
+        if a.rows[i].cells.len() != b.rows[i].cells.len() { return false }
+        for j in 0..a.rows[i].cells.len() { if !s.has_same_formula(a.rows[i].cells[j], b.rows[i].cells[j]) { return false } }
+    }
+    true
+}
+
+/// The looks of a range, to be given to other cells.
+pub fn Session.copied_looks(s: Session, sheet: u32, range: bloodsheet.model.CellRange) -> CopiedLooks {
+    let copied = CopiedLooks { rows: range.end.row - range.start.row + 1, cols: range.end.col - range.start.col + 1, cells: [] }
+    for row in range.start.row..=range.end.row {
+        for col in range.start.col..=range.end.col {
+            let style = s.book.sheets[sheet.to_u64()].effective_style(row, col)
+            copied.cells.push(CopiedLook { look: s.book.styles.look(.Some(style ?? 0)), source: .Some(source_of(s.book.styles, style)) })
+        }
+    }
+    copied
+}
+
+/// What a cell becomes when it is given a value, whatever that would mean if it was typed.
+pub fn Session.valued_cell(mut s: Session, sheet: u32, at: bloodsheet.model.CellRef, content: Content) -> NewCell fails { BadEdit } {
+    let is_emptied = content is .Empty && s.header_at(sheet, at) is .None
+    let new = s.given_cell(sheet, at, content, .None, s.kept_style(sheet, at, is_emptied))?
+    if new is .Filled { cell } && cell.is_blank() && s.book.sheets[sheet.to_u64()].cell(at.row, at.col) is .None { return .Kept }
+    new
+}
+
+/// What a cell becomes when it is given a formula. One that comes from another cell is taken as
+/// it is.
+pub fn Session.formula_cell(mut s: Session, sheet: u32, at: bloodsheet.model.CellRef, formula: str, is_copied: bool) -> NewCell fails { BadEdit } {
+    if s.header_at(sheet, at) is .Some(_) { fail BadEdit { reason: HEADER_FORMULA } }
+    let id = if is_copied { s.kept_formula(sheet, at, formula) ?? s.add_formula(formula) } else { s.introduced_formula(sheet, at, formula)? }
+    .Filled { cell: bloodsheet.model.Cell { col: at.col, style: s.kept_style(sheet, at, false), formula: .Some(id) } }
+}
+
+/// Whether typing `text` into a cell is meant to give a formula, but can't.
+pub fn Session.is_broken_formula(s: Session, sheet: u32, at: bloodsheet.model.CellRef, text: str) -> bool {
+    let style = s.book.sheets[sheet.to_u64()].effective_style(at.row, at.col)
+    if read_typed(text, typing_code(s.book.styles, style), s.book.date_system, .None) is .Formula { text: formula } { !bloodsheet.calc.is_formula(formula) } else { false }
+}
+
+pub fn Session.is_header(s: Session, sheet: u32, at: bloodsheet.model.CellRef) -> bool { s.header_at(sheet, at) is .Some(_) }
+
+/// Whether protection keeps people from typing into a cell.
+pub fn Session.is_closed(s: Session, sheet: u32, at: bloodsheet.model.CellRef) -> bool { s.book.sheets[sheet.to_u64()].facts.is_protected() && s.is_locked(sheet, at) }

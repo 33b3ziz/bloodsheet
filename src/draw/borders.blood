@@ -1,0 +1,91 @@
+/// The borders of cells.
+namespace bloodsheet.draw
+
+/// Two ends this close to each other are one.
+const SNAP: f32 = 0.5
+
+fn is_between(value: f32, from: f32, to: f32) -> bool { value >= from && value <= to }
+
+/// Draws the borders of a cell. Where the cell below or to the right has one of its own, that
+/// one is drawn instead.
+fn Frame.borders(mut f: Frame, book: bloodsheet.model.Workbook, at: bloodsheet.model.CellRef, look: u32, merge: Option<u64>, room: CellBox) {
+    let own = f.looks.list[look.to_u64()]
+    if !own.has_border() { return }
+    let (top, left, bottom, right) = (own.top, own.left, own.bottom, own.right)
+    let clip = room.clip
+    let clip_right = clip.x + clip.w
+    let clip_bottom = clip.y + clip.h
+    if top is .Some(stroke) && is_between(room.y, clip.y, clip_bottom) { f.canvas.line((clip.x, room.y), (clip_right, room.y), stroke) }
+    if left is .Some(stroke) && is_between(room.x, clip.x, clip_right) { f.canvas.line((room.x, clip.y), (room.x, clip_bottom), stroke) }
+    let end = if merge is .Some(index) { f.merges.ranges[index].end } else { at }
+    let first = at
+    let x = room.x + room.w
+    let y = room.y + room.h
+    if merge is .Some(index) && f.scrolled.get_cloned(index) is .Some(scrolled) {
+        first = scrolled.first
+        if (x - clip_right).abs() <= SNAP { x = clip_right }
+        if (y - clip_bottom).abs() <= SNAP { y = clip_bottom }
+    }
+    if bottom is .Some(stroke) && is_between(y, clip.y, clip_bottom) && !f.has_top_border(book, bloodsheet.model.CellRef { row: end.row + 1, col: first.col }) { f.canvas.line((clip.x, y), (clip_right, y), stroke) }
+    if right is .Some(stroke) && is_between(x, clip.x, clip_right) && !f.has_left_border(book, bloodsheet.model.CellRef { row: first.row, col: end.col + 1 }) { f.canvas.line((x, clip.y), (x, clip_bottom), stroke) }
+}
+
+/// The look of a cell that is drawn, or of the merged range it is in.
+fn Frame.drawn_look(mut f: Frame, book: bloodsheet.model.Workbook, at: bloodsheet.model.CellRef) -> Option<u32> {
+    if at.row >= bloodsheet.model.MAX_ROWS || at.col >= bloodsheet.model.MAX_COLS { return .None }
+    let merge = f.merge_at(at)
+    let _ = f.room_in_view(at, merge)?
+    .Some(f.look_at(book, if merge is .Some(index) { f.merges.ranges[index].start } else { at }))
+}
+
+fn Frame.has_top_border(mut f: Frame, book: bloodsheet.model.Workbook, at: bloodsheet.model.CellRef) -> bool { if f.drawn_look(book, at) is .Some(look) { f.looks.list[look.to_u64()].top is .Some(_) } else { false } }
+
+fn Frame.has_left_border(mut f: Frame, book: bloodsheet.model.Workbook, at: bloodsheet.model.CellRef) -> bool { if f.drawn_look(book, at) is .Some(look) { f.looks.list[look.to_u64()].left is .Some(_) } else { false } }
+
+/// Draws the borders of cells that aren't there, and those that cells outside the window share
+/// with cells in it.
+fn Frame.inherited_borders(mut f: Frame, book: bloodsheet.model.Workbook) {
+    let sheet = book.sheets[f.sheet]
+    // A style that names borders counts, even if none of them can be seen.
+    let has_usual = book.styles.own_style(.Some(0)).border is .Some(id) && id.to_u64() < book.styles.borders.len()
+    if sheet.row_styles.len() == 0 && sheet.col_styles.len() == 0 && !has_usual { return }
+    for i in 0..f.rows.tracks.len() {
+        let row = f.rows.tracks[i].index
+        let is_first_row = row > 0 && (i == 0 || f.rows.tracks[i - 1].index + 1 != row)
+        for j in 0..f.cols.tracks.len() {
+            let col = f.cols.tracks[j].index
+            let is_first_col = col > 0 && (j == 0 || f.cols.tracks[j - 1].index + 1 != col)
+            let seen = f.seen[i * f.cols.tracks.len() + j]
+            if seen.is_there && !is_first_row && !is_first_col { continue }
+            let at = bloodsheet.model.CellRef { row, col }
+            let merge = f.merge_at(at)
+            if merge is .Some(index) && f.merges.ranges[index].start != at { continue }
+            let .Some(room) = f.room_at(at, merge) else { continue }
+            if !seen.is_there { f.borders(book, at, seen.look, merge, room) }
+            if is_first_row { f.border_from_above(book, at, seen.look, room) }
+            if is_first_col { f.border_from_left(book, at, seen.look, room) }
+        }
+    }
+    for i in 0..f.merges.ranges.len() {
+        let at = f.merges.ranges[i].start
+        if f.is_in_window(at) || sheet.cell(at.row, at.col) is .Some(_) { continue }
+        let .Some(room) = f.room_at(at, .Some(i)) else { continue }
+        f.borders(book, at, f.look_at(book, at), .Some(i), room)
+    }
+}
+
+/// The bottom border of the cell above, which isn't in the window.
+fn Frame.border_from_above(mut f: Frame, book: bloodsheet.model.Workbook, at: bloodsheet.model.CellRef, look: u32, room: CellBox) {
+    let clip = room.clip
+    if f.looks.list[look.to_u64()].top is .Some(_) || !is_between(room.y, clip.y, clip.y + clip.h) { return }
+    let above = f.look_at(book, bloodsheet.model.CellRef { row: at.row - 1, col: at.col })
+    if f.looks.list[above.to_u64()].bottom is .Some(stroke) { f.canvas.line((clip.x, room.y), (clip.x + clip.w, room.y), stroke) }
+}
+
+/// The right border of the cell to the left, which isn't in the window.
+fn Frame.border_from_left(mut f: Frame, book: bloodsheet.model.Workbook, at: bloodsheet.model.CellRef, look: u32, room: CellBox) {
+    let clip = room.clip
+    if f.looks.list[look.to_u64()].left is .Some(_) || !is_between(room.x, clip.x, clip.x + clip.w) { return }
+    let before = f.look_at(book, bloodsheet.model.CellRef { row: at.row, col: at.col - 1 })
+    if f.looks.list[before.to_u64()].right is .Some(stroke) { f.canvas.line((room.x, clip.y), (room.x, clip.y + clip.h), stroke) }
+}

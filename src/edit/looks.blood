@@ -1,0 +1,300 @@
+/// Changes how cells look. A changed look is a new style: cells share styles, so none is ever
+/// changed in place.
+namespace bloodsheet.edit
+
+@derive(Copy, Eq)
+pub enum Property {
+    Bold
+    Italic
+    Underline
+    Strikethrough
+    FontFamily
+    FontSize
+    TextColor
+    FillColor
+    Borders
+    HorizontalAlignment
+    VerticalAlignment
+    TextWrapping
+}
+
+@derive(Copy, Eq)
+pub enum Wrapping {
+    Overflow
+    Wrap
+    Clip
+}
+
+/// Which borders of a range are drawn.
+@derive(Copy, Eq)
+pub enum BorderChoice {
+    All
+    Inner
+    Horizontal
+    Vertical
+    Outer
+    Left
+    Top
+    Right
+    Bottom
+    None
+}
+
+@derive(Copy)
+pub struct BorderPatch {
+    /// Without one, the borders there are only change how they look.
+    pub choice: Option<BorderChoice> = .None
+    pub style: Option<bloodsheet.model.LineStyle> = .None
+    pub color: Option<u32> = .None
+}
+
+/// Changes to how cells look. What isn't mentioned stays.
+pub struct LookPatch {
+    pub clear: Vec<Property> = []
+    pub is_bold: Option<bool> = .None
+    pub is_italic: Option<bool> = .None
+    pub is_underlined: Option<bool> = .None
+    pub is_struck: Option<bool> = .None
+    pub font: Option<str> = .None
+    pub points: Option<f64> = .None
+    pub text_color: Option<u32> = .None
+    pub fill: Option<u32> = .None
+    pub border: Option<BorderPatch> = .None
+    pub across: Option<bloodsheet.model.Across> = .None
+    pub down: Option<bloodsheet.model.Down> = .None
+    pub wrapping: Option<Wrapping> = .None
+}
+
+/// A way of showing numbers to change to.
+@derive(Eq, bind.Pack)
+pub enum FormatChoice {
+    Builtin { id: u32 }
+    Own { code: str }
+    MoreDecimals
+    FewerDecimals
+}
+
+const SMALLEST_FONT: f64 = 1.0
+const LARGEST_FONT: f64 = 400.0
+
+fn LookPatch.check(patch: LookPatch) fails { BadEdit } {
+    if patch.font is .Some(name) && name.trim().len() == 0 { fail BadEdit { reason: "font family must not be empty" } }
+    if patch.points is .Some(points) && !(points >= SMALLEST_FONT && points <= LARGEST_FONT) { fail BadEdit { reason: "font size must be between 1 and 400" } }
+}
+
+fn clear_part(mut look: bloodsheet.model.Look, property: Property) {
+    match property {
+        .Bold => { look.font.is_bold = false }
+        .Italic => { look.font.is_italic = false }
+        .Underline => { look.font.underline = .None }
+        .Strikethrough => { look.font.is_struck = false }
+        .FontFamily => { look.font.name = .None }
+        .FontSize => { look.font.points = .None }
+        .TextColor => { look.font.color = .None }
+        .FillColor => { look.fill = .None }
+        .Borders => { look.border = bloodsheet.model.Border {} }
+        .HorizontalAlignment => { look.alignment.across = .None }
+        .VerticalAlignment => { look.alignment.down = .None }
+        .TextWrapping => { look.alignment.is_wrapped = false; look.alignment.is_shrunk = false }
+    }
+}
+
+/// Changes the look of the cell at `at`, one of those in `range`.
+fn change_look(mut look: bloodsheet.model.Look, patch: LookPatch, range: bloodsheet.model.CellRange, at: bloodsheet.model.CellRef) {
+    for property in patch.clear { clear_part(mut look, property) }
+    if patch.is_bold is .Some(is_on) { look.font.is_bold = is_on }
+    if patch.is_italic is .Some(is_on) { look.font.is_italic = is_on }
+    if patch.is_underlined is .Some(is_on) { look.font.underline = if is_on { .Single } else { .None } }
+    if patch.is_struck is .Some(is_on) { look.font.is_struck = is_on }
+    if patch.font is .Some(name) { look.font.name = .Some(name.clone()) }
+    if patch.points is .Some(points) { look.font.points = .Some(points) }
+    if patch.text_color is .Some(value) { look.font.color = .Some(.Rgb { value }) }
+    if patch.fill is .Some(value) { look.fill = .Solid { color: .Rgb { value } } }
+    if patch.across is .Some(across) { look.alignment.across = .Some(across) }
+    if patch.down is .Some(down) { look.alignment.down = .Some(down) }
+    if patch.wrapping is .Some(wrapping) {
+        look.alignment.is_wrapped = wrapping == .Wrap
+        look.alignment.is_shrunk = wrapping == .Clip
+    }
+    if patch.border is .Some(border) { change_border(mut look, border, range, at) }
+}
+
+fn restyled(line: Option<bloodsheet.model.Line>, patch: BorderPatch) -> Option<bloodsheet.model.Line> {
+    let own = line?
+    if patch.style is .Some(style) { own.style = style }
+    if patch.color is .Some(value) { own.color = .Some(.Rgb { value }) }
+    .Some(own)
+}
+
+fn change_border(mut look: bloodsheet.model.Look, patch: BorderPatch, range: bloodsheet.model.CellRange, at: bloodsheet.model.CellRef) {
+    let .Some(choice) = patch.choice else {
+        look.border.left = restyled(look.border.left, patch)
+        look.border.right = restyled(look.border.right, patch)
+        look.border.top = restyled(look.border.top, patch)
+        look.border.bottom = restyled(look.border.bottom, patch)
+        return
+    }
+    if choice == .None { look.border = bloodsheet.model.Border {}; return }
+    let color: Option<bloodsheet.model.Color> = if patch.color is .Some(value) { .Some(.Rgb { value }) } else { .None }
+    let line = bloodsheet.model.Line { style: patch.style ?? .Thin, color }
+    let crosses = choice == .Inner || choice == .Horizontal
+    let stands = choice == .Inner || choice == .Vertical
+    if draws(choice, .Top, crosses, at.row == range.start.row) { look.border.top = .Some(line) }
+    if draws(choice, .Bottom, crosses, at.row == range.end.row) { look.border.bottom = .Some(line) }
+    if draws(choice, .Left, stands, at.col == range.start.col) { look.border.left = .Some(line) }
+    if draws(choice, .Right, stands, at.col == range.end.col) { look.border.right = .Some(line) }
+}
+
+/// Whether a side of a cell gets a line. `is_inner` is for choices that draw between cells.
+priv fn draws(choice: BorderChoice, side: BorderChoice, is_inner: bool, is_edge: bool) -> bool { choice == .All || (is_inner && !is_edge) || ((choice == .Outer || choice == side) && is_edge) }
+
+/// Where `item` is in a list, after adding it if it isn't there.
+fn place_in<T: std.Eq + std.Copy>(mut list: Vec<T>, item: T) -> u32 {
+    for i in 0..list.len() { if list[i] == item { return i.to_u32() } }
+    list.push(item)
+    list.len().to_u32() - 1
+}
+
+fn font_place(mut fonts: Vec<bloodsheet.model.Font>, move font: bloodsheet.model.Font) -> u32 {
+    for i in 0..fonts.len() { if fonts[i] == font { return i.to_u32() } }
+    fonts.push(font)
+    fonts.len().to_u32() - 1
+}
+
+fn border_place(mut borders: Vec<bloodsheet.model.Border>, move border: bloodsheet.model.Border) -> u32 {
+    for i in 0..borders.len() { if borders[i] == border { return i.to_u32() } }
+    borders.push(border)
+    borders.len().to_u32() - 1
+}
+
+/// Every style part has to start with a plain style, and with the two fills Excel keeps to
+/// itself.
+fn add_first_styles(mut styles: bloodsheet.model.Styles) {
+    if styles.fonts.len() == 0 { styles.fonts.push(bloodsheet.model.Font {}) }
+    if styles.fills.len() == 0 { styles.fills.push(.None) }
+    if styles.fills.len() == 1 { styles.fills.push(.Patterned { pattern: .Gray125, front: .None, back: .None }) }
+    if styles.borders.len() == 0 { styles.borders.push(bloodsheet.model.Border {}) }
+    if styles.cells.len() == 0 { styles.cells.push(bloodsheet.model.CellStyle {}) }
+}
+
+/// The parts of a look as the workbook keeps them, after adding those it lacks.
+fn style_of(mut styles: bloodsheet.model.Styles, look: bloodsheet.model.Look) -> bloodsheet.model.CellStyle {
+    add_first_styles(mut styles)
+    let own = bloodsheet.model.CellStyle { protection: look.protection, parent: look.parent, has_quote_prefix: look.has_quote_prefix, has_pivot_button: look.has_pivot_button }
+    let id = match look.number {
+        .Builtin { id: known } => builtin_place(mut styles, known)
+        .Own { code } => format_place(mut styles, code)
+    }
+    if id != bloodsheet.model.GENERAL { own.format = .Some(id) }
+    if look.font != (bloodsheet.model.Font {}) { own.font = .Some(font_place(mut styles.fonts, look.font.clone())) }
+    if look.fill != .None { own.fill = .Some(place_in(mut styles.fills, look.fill)) }
+    if look.border != (bloodsheet.model.Border {}) { own.border = .Some(border_place(mut styles.borders, look.border.clone())) }
+    if look.alignment != (bloodsheet.model.Alignment {}) { own.alignment = .Some(look.alignment) }
+    own
+}
+
+/// Any style that looks like `look`.
+fn style_like(mut styles: bloodsheet.model.Styles, look: bloodsheet.model.Look) -> u32 {
+    let own = style_of(mut styles, look)
+    for i in 0..styles.cells.len() { if styles.cells[i] == own { return i.to_u32() } }
+    styles.add(own, .Made)
+}
+
+/// The style that cells with the style `from` get when they come to look like `look`.
+fn derived_style(mut styles: bloodsheet.model.Styles, from: u32, look: bloodsheet.model.Look) -> u32 {
+    let own = style_of(mut styles, look)
+    let source = bloodsheet.model.StyleSource.Derived { from: if styles.source(from) is .Derived { from: first } { first } else { from } }
+    for i in 0..styles.sources.len() { if styles.sources[i] == source && styles.cells[i] == own { return i.to_u32() } }
+    styles.add(own, source)
+}
+
+fn is_plain(styles: bloodsheet.model.Styles, style: u32) -> bool { styles.look(.Some(style)) == (bloodsheet.model.Look {}) }
+
+/// The style of a cell that is to look plain where its row or column has the style `inherited`.
+fn plain_style(mut styles: bloodsheet.model.Styles, inherited: Option<u32>) -> Option<u32> {
+    if is_plain(styles, 0) { return pinned(inherited) }
+    for i in 0..styles.sources.len() { if styles.sources[i] == .Made && is_plain(styles, i.to_u32()) { return .Some(i.to_u32()) } }
+    // What the file has may only look plain because we don't know all it says.
+    styles.fonts.push(bloodsheet.model.Font {})
+    styles.fills.push(.None)
+    styles.borders.push(bloodsheet.model.Border {})
+    .Some(styles.add(bloodsheet.model.CellStyle { font: last_place(styles.fonts), fill: last_place(styles.fills), border: last_place(styles.borders) }, .Made))
+}
+
+fn last_place<T>(list: Vec<T>) -> Option<u32> { .Some(list.len().to_u32() - 1) }
+
+/// Cells without a style take that of their row or column, unless they are given the first one.
+fn pinned(inherited: Option<u32>) -> Option<u32> { if (inherited ?? 0) != 0 { .Some(0) } else { .None } }
+
+
+/// The number of a format code, after adding it if the workbook doesn't have it.
+fn format_place(mut styles: bloodsheet.model.Styles, code: str) -> u32 {
+    for format in styles.formats { if format.id >= bloodsheet.model.FIRST_OWN_FORMAT && format.code == code && styles.own_code(format.id) == .Some(code.clone()) { return format.id } }
+    let next = bloodsheet.model.FIRST_OWN_FORMAT
+    while styles.has_format(next) { next += 1 }
+    styles.formats.push(bloodsheet.model.NumberFormat { id: next, code: code.clone() })
+    next
+}
+
+/// The number of a built-in format. Workbooks can use such a number for a code of their own.
+fn builtin_place(mut styles: bloodsheet.model.Styles, id: u32) -> u32 {
+    let own = styles.own_code(id) ?? return id
+    let usual = bloodsheet.format.builtin_code(id) ?? return bloodsheet.model.GENERAL
+    if own == usual { id } else { format_place(mut styles, usual) }
+}
+
+pub fn code_of(styles: bloodsheet.model.Styles, style: Option<u32>) -> str {
+    let id = styles.format_id(style)
+    styles.own_code(id) ?? bloodsheet.format.builtin_code(id) ?? "General"
+}
+
+/// The code that decides what typed text means. A format that nobody knows isn't the general one.
+fn typing_code(styles: bloodsheet.model.Styles, style: Option<u32>) -> str {
+    let id = styles.format_id(style)
+    styles.own_code(id) ?? bloodsheet.format.builtin_code(id) ?? ""
+}
+
+fn code_shown(number: bloodsheet.model.NumberLook) -> str {
+    match number {
+        .Builtin { id } => bloodsheet.format.builtin_code(id) ?? "General"
+        .Own { code } => code.clone()
+    }
+}
+
+fn chosen(number: bloodsheet.model.NumberLook, choice: FormatChoice) -> bloodsheet.model.NumberLook {
+    let code = code_shown(number)
+    match choice {
+        .Builtin { id } => .Builtin { id }
+        .Own { code: wanted } => .Own { code: wanted.clone() }
+        .MoreDecimals | .FewerDecimals => if shows_time(code) { number.clone() } else { .Own { code: with_decimals(code, choice is .MoreDecimals) } }
+    }
+}
+
+fn shows_time(code: str) -> bool {
+    let lower = std.text.ascii_lower_str(code)
+    lower.contains("y") || lower.contains("d") || lower.contains("h:") || lower.contains(":m") || lower.contains(":s")
+}
+
+fn is_place_mark(byte: u8) -> bool { byte == '0' || byte == '#' || byte == '?' }
+
+/// `code` with one more or one fewer decimal in its first section.
+fn with_decimals(code: str, is_more: bool) -> str {
+    if is_general(code) || code == "@" { return if is_more { "0.0" } else { "0" } }
+    let end = code.find(";") ?? code.len()
+    let dot = code[0..end].find(".") ?? end
+    if is_more {
+        let at = end
+        if dot < end {
+            at = dot + 1
+            while at < end && is_place_mark(code.byte(at)) { at += 1 }
+            return "${code[0..at]}0${code[at..]}"
+        }
+        while at > 0 && !is_place_mark(code.byte(at - 1)) { at -= 1 }
+        if at == 0 { at = end }
+        return "${code[0..at]}.0${code[at..]}"
+    }
+    let last = end
+    while last > dot + 1 && !is_place_mark(code.byte(last - 1)) { last -= 1 }
+    if dot == end || last <= dot + 1 { return code.clone() }
+    if last == dot + 2 { "${code[0..dot]}${code[last..]}" } else { "${code[0..last - 1]}${code[last..]}" }
+}

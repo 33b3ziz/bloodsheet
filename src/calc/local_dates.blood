@@ -1,0 +1,145 @@
+/// Dates the way people of a country type them.
+namespace bloodsheet.calc
+
+fn is_number_mark(byte: u8) -> bool { byte == '/' || byte == '-' || byte == ',' || byte == ' ' }
+
+/// A typed date and what may stand between its parts.
+struct TypedDate {
+    text: str
+    has_dots: bool
+    /// Whether a month is written as a word.
+    is_named: bool
+    order: str
+}
+
+fn TypedDate.of(text: str, dates: bloodsheet.format.DateWords) -> TypedDate {
+    let is_named = false
+    for letter in text.chars() { if std.text.is_alphabetic(letter) { is_named = true } }
+    let has_dots = text.contains(".") && dates.separator().trim() == "."
+    let own = if has_dots || is_named { std.text.strip_suffix(text, ".") ?? text } else { text }
+    TypedDate { text: own.clone(), has_dots, is_named, order: dates.order() }
+}
+
+fn TypedDate.is_mark(d: TypedDate, byte: u8) -> bool { is_number_mark(byte) || (d.has_dots && byte == '.') }
+
+fn TypedDate.first_mark(d: TypedDate, text: str) -> Option<u64> {
+    for i in 0..text.len() { if d.is_mark(text.byte(i)) { return .Some(i) } }
+    .None
+}
+
+fn TypedDate.last_mark(d: TypedDate, text: str) -> Option<u64> {
+    for i in 0..text.len() { if d.is_mark(text.byte(text.len() - 1 - i)) { return .Some(text.len() - 1 - i) } }
+    .None
+}
+
+fn TypedDate.without_last_marks(d: TypedDate, text: str) -> str {
+    let end = text.len()
+    while end > 0 && d.is_mark(text.byte(end - 1)) { end -= 1 }
+    text[0..end].clone()
+}
+
+fn TypedDate.without_first_marks(d: TypedDate, text: str) -> str {
+    let start: u64 = 0
+    while start < text.len() && d.is_mark(text.byte(start)) { start += 1 }
+    text[start..].clone()
+}
+
+/// What stands between letters and digits, with an empty text at an end where nothing does.
+fn gaps_in(text: str) -> Vec<str> {
+    let gaps: Vec<str> = [""]
+    let at: u64 = 0
+    while at < text.len() {
+        let letter = std.text.decode_char(text, at)
+        let last = gaps.len() - 1
+        if !std.text.is_alphanumeric(letter.c) { gaps[last] = "${gaps[last]}${text[at..at + letter.len]}" } else if last == 0 || gaps[last] != "" { gaps.push("") }
+        at += letter.len
+    }
+    gaps
+}
+
+/// Two marks next to each other are no date, unless one is the point of a shortened word.
+fn is_doubled(gap: str) -> bool {
+    let marks = ""
+    for i in 0..gap.len() { if is_number_mark(gap.byte(i)) && gap.byte(i) != ' ' || gap.byte(i) == '.' { marks.push(gap[i..i + 1]) } }
+    marks == ".." || (std.text.strip_prefix(marks, ".") ?? marks).len() > 1
+}
+
+/// Whether the parts of a date are held apart by one kind of mark all through, unlike `10-12.5`.
+fn has_one_mark(text: str, has_dots: bool) -> bool {
+    let first = ""
+    for gap in gaps_in(text) {
+        if gap == "" { continue }
+        let mark = gap.trim().clone()
+        if first == "" { first = mark } else if mark != first { return false }
+    }
+    first == "/" || first == "-" || (has_dots && first == ".")
+}
+
+fn local_date(text: str, dates: bloodsheet.format.DateWords) -> Option<Written> {
+    if !has_digit(text) { return .None }
+    let date = TypedDate.of(text, dates)
+    let gaps = gaps_in(date.text)
+    if gaps[0] != "" || gaps[gaps.len() - 1] != "" || (gaps.any { gap => is_doubled(gap) }) { return .None }
+    if !date.is_named && !has_one_mark(text, date.has_dots) { return .None }
+    let split = date.last_mark(date.text)?
+    let head = date.without_last_marks(date.text[0..split].clone())
+    let parts = date.parts(text, head, date.text[split + 1..].clone())?
+    let month = if date.is_named { local_month(parts.month, dates)? } else { small_number(parts.month)? }
+    let year: Option<i64> = if parts.year is .Some(own) { .Some(year_field(own)?) } else { .None }
+    .Some(Written { year, month, day: small_number(parts.day)? })
+}
+
+/// The parts of a date as they are written.
+struct DateParts {
+    year: Option<str> = .None
+    month: str
+    day: str
+}
+
+fn TypedDate.parts(d: TypedDate, whole: str, head: str, move last: str) -> Option<DateParts> {
+    let .Some(split) = d.first_mark(head) else { return d.two_parts(whole, head.clone(), last) }
+    let first = head[0..split].clone()
+    let second = d.without_first_marks(head[split + 1..].clone())
+    if first.len() == 4 && is_all_digits(first) { return .Some(DateParts { year: .Some(first), month: second, day: last }) }
+    if d.is_named && !is_all_digits(first) {
+        let before_day = d.last_mark(head)?
+        return .Some(DateParts { year: .Some(last), month: d.without_last_marks(head[0..before_day].clone()), day: head[before_day + 1..].clone() })
+    }
+    if d.is_named { return .Some(DateParts { year: .Some(last), month: second, day: first }) }
+    match d.order {
+        "dmy" => .Some(DateParts { year: .Some(last), month: second, day: first })
+        "mdy" => .Some(DateParts { year: .Some(last), month: first, day: second })
+        "ymd" => .Some(DateParts { year: .Some(first), month: second, day: last })
+        "ydm" => .Some(DateParts { year: .Some(first), month: last, day: second })
+        "myd" => .Some(DateParts { year: .Some(second), month: first, day: last })
+        "dym" => .Some(DateParts { year: .Some(second), month: last, day: first })
+        _ => .None
+    }
+}
+
+/// A date without a year.
+fn TypedDate.two_parts(d: TypedDate, whole: str, move first: str, move second: str) -> Option<DateParts> {
+    let is_date = whole.contains("/") || (d.has_dots && !d.is_named) || (d.is_named && is_all_digits(first) && (d.has_dots || whole.contains("-")))
+    if !is_date { return .None }
+    let is_day_first = if d.is_named { is_all_digits(first) } else { d.order.replace("y", "").starts_with("d") }
+    .Some(if is_day_first { DateParts { month: second, day: first } } else { DateParts { month: first, day: second } })
+}
+
+fn local_month(name: str, dates: bloodsheet.format.DateWords) -> Option<i64> {
+    let own = std.text.strip_suffix(name, ".") ?? name
+    let wanted = own.lower()
+    for names in [dates.months.clone(), dates.months_by_day.clone(), dates.short_months.clone()] {
+        let .Some(known) = names else { continue }
+        for i in 0..known.len() { if without_points(known[i]).lower() == wanted { return .Some(i.to_i64() + 1) } }
+    }
+    month_named(own)
+}
+
+fn without_points(name: str) -> str {
+    let end = name.len()
+    while end > 0 && name.byte(end - 1) == '.' { end -= 1 }
+    name[0..end].clone()
+}
+
+/// The same as `entered_date`, for people who write dates in the way of `dates`.
+pub fn entered_local_date(text: str, dates: bloodsheet.format.DateWords, system: bloodsheet.model.DateSystem, now: Option<f64>) -> Option<f64> { local_date(text, dates)?.day_number_in(system, now) }

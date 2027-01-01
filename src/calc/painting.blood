@@ -1,0 +1,283 @@
+/// Finds out what conditional formats do to cells.
+namespace bloodsheet.calc
+
+enum RuleTest {
+    Compares { operator: Operator }
+    LiesBetween { is_inside: bool }
+    Holds
+    /// Whether the value is among the largest or smallest.
+    IsExtreme { rank: u32, is_percent: bool, is_bottom: bool }
+    IsBeyondAverage { is_above: bool, takes_equal: bool, deviations: f64 }
+    IsRepeated { is_wanted: bool }
+    IsOnScale { points: Vec<bloodsheet.read.ScalePoint> }
+    /// Nobody can tell here. Cells such a rule covers aren't painted at all.
+    Unclear
+}
+
+/// What a rule has to know about all of its cells.
+enum RuleTotals {
+    Nothing
+    Limit { value: Option<f64> }
+    Counts { counts: ValueCounts }
+    Scale { points: Vec<(f64, u32)> }
+    /// It can't be told, and the rule is unclear.
+    Unknown
+}
+
+struct ValueCounts {
+    numbers: std.Map<u64, u32> = std.Map.new()
+    texts: std.Map<str, u32> = std.Map.new()
+    yes: u32 = 0
+    no: u32 = 0
+}
+
+struct Rule {
+    ranges: Vec<bloodsheet.model.CellRange>
+    /// The cell its formulas are written for.
+    first: bloodsheet.model.CellRef
+    kind: RuleTest
+    /// Broken ones are none.
+    formulas: Vec<Option<Template>>
+    change: bloodsheet.model.StyleChange
+    is_scale: bool
+    /// Whether it fills cells with a pattern this engine doesn't draw.
+    has_pattern: bool
+    stops: bool
+    priority: u32
+    totals: Option<RuleTotals> = .None
+}
+
+/// The conditional formats that were asked about since the workbook last changed.
+struct Painter {
+    sheets: std.Map<u32, Vec<Rule>> = std.Map.new()
+}
+
+/// Has to be called when anything in the workbook changed. Calculating does it as well.
+pub fn Engine.note_changes(mut e: Engine) { e.painter.sheets.clear() }
+
+/// What conditional formats change about the cells where `rows` and `cols` cross.
+pub fn Engine.painted(mut e: Engine, mut book: bloodsheet.model.Workbook, sheet: u32, rows: Vec<bloodsheet.layout.Run>, cols: Vec<bloodsheet.layout.Run>, options: CalcOptions) -> std.BTreeMap<(u32, u32), bloodsheet.model.StyleChange> {
+    let painted: std.BTreeMap<(u32, u32), bloodsheet.model.StyleChange> = std.BTreeMap.new()
+    if book.sheets[sheet.to_u64()].conditional_formats.len() == 0 { return painted }
+    e.calc.book = std.mem.replace(mut book, bloodsheet.model.Workbook {})
+    e.get_ready(options)
+    let rules = if e.painter.sheets.remove(sheet) is .Some(known) { known } else { e.calc.rules_of(sheet) }
+    for run in rows { for row in run.first..=run.last { e.calc.paint_row(mut painted, mut rules, sheet, row, cols) } }
+    let _ = e.painter.sheets.put(sheet, rules)
+    e.calc.is_apart = false
+    book = std.mem.replace(mut e.calc.book, bloodsheet.model.Workbook {})
+    painted
+}
+
+fn Engine.get_ready(mut e: Engine, options: CalcOptions) {
+    if !e.is_current { e.connect() }
+    if e.painter.sheets.len() == 0 {
+        // Cells may have changed since the last formulas were worked out.
+        e.calc.memory = Memory {}
+        e.calc.forget_used()
+    }
+    if e.calc.now is .None { e.calc.now = options.now }
+    e.calc.is_apart = true
+    e.calc.all_reads_left = MOST_READS_IN_ALL
+}
+
+/// The rules of a sheet, the most important first.
+fn Calc.rules_of(mut c: Calc, sheet: u32) -> Vec<Rule> {
+    let rules: Vec<Rule> = []
+    for format in c.book.sheets[sheet.to_u64()].conditional_formats.clone() {
+        let ranges = known_ranges(format.ranges)
+        if ranges.len() == 0 { continue }
+        for rule in format.rules { if c.read_rule(sheet, rule, ranges) is .Some(own) { rules.push(own) } }
+    }
+    std.slice.sort_by(mut rules, { a, b => compare_counts(a.priority.to_u64(), b.priority.to_u64()) })
+    rules
+}
+
+fn known_ranges(text: str) -> Vec<bloodsheet.model.CellRange> {
+    let ranges: Vec<bloodsheet.model.CellRange> = []
+    for part in std.text.split_whitespace(text) { ranges.push(try { bloodsheet.model.CellRange.parse(part)? } catch { bloodsheet.model.BadAddress => continue }) }
+    ranges
+}
+
+fn have_overlaps(ranges: Vec<bloodsheet.model.CellRange>) -> bool {
+    for i in 1..ranges.len() { for j in 0..i { if ranges[i].overlaps(ranges[j]) { return true } } }
+    false
+}
+
+/// Nothing for rules that never paint anything.
+fn Calc.read_rule(mut c: Calc, sheet: u32, rule: bloodsheet.model.ConditionalRule, ranges: Vec<bloodsheet.model.CellRange>) -> Option<Rule> {
+    let facts = bloodsheet.read.RuleFacts.of(rule.source)
+    let is_scale = rule.kind == "colorScale"
+    if rule.kind == "dataBar" || rule.kind == "iconSet" || (is_scale && facts.scale is .None) { return .None }
+    let kind = test_of(rule, facts)
+    if kind is .Unclear && !facts.stops && rule.change is .None { return .None }
+    let used: u64 = match kind {
+        .Compares { .. } | .LiesBetween { .. } => rule.formulas.len()
+        .Holds => 1
+        .IsExtreme { .. } | .IsBeyondAverage { .. } | .IsRepeated { .. } | .IsOnScale { .. } | .Unclear => 0
+    }
+    let first = ranges[0].start
+    let is_random = false
+    let formulas: Vec<Option<Template>> = []
+    for i in 0..std.num.min(used, rule.formulas.len()) {
+        let source = rule.formulas[i]
+        let root = c.script.read(std.text.strip_prefix(source, "=") ?? source)
+        if root is .Some(own) && c.draws_lots(sheet, first, own) { is_random = true }
+        formulas.push(if root is .Some(own) { .Some(c.script.template(own)) } else { .None })
+    }
+    let reads_all = kind is .IsExtreme { .. } || kind is .IsBeyondAverage { .. } || kind is .IsRepeated { .. } || kind is .IsOnScale { .. }
+    if is_random || (reads_all && have_overlaps(ranges)) { kind = .Unclear }
+    let change = bloodsheet.model.StyleChange {}
+    if rule.change is .Some(id) && id.to_u64() < c.book.styles.changes.len() { change = c.book.styles.changes[id.to_u64()] }
+    let has_pattern = rule.change is .Some(id) && c.book.styles.patterned_changes.contains(id)
+    if has_pattern { change.fill = .None }
+    .Some(Rule { ranges: ranges.clone(), first, kind, formulas, change, is_scale, has_pattern, stops: facts.stops && !is_scale, priority: rule.priority })
+}
+
+/// Whether a formula comes out differently each time.
+fn Calc.draws_lots(mut c: Calc, sheet: u32, at: bloodsheet.model.CellRef, root: u32) -> bool {
+    c.restart(sheet, at)
+    let reached = Reached {}
+    c.reach(mut reached, root)
+    reached.is_random
+}
+
+fn test_of(rule: bloodsheet.model.ConditionalRule, facts: bloodsheet.read.RuleFacts) -> RuleTest {
+    match rule.kind.clone() {
+        "cellIs" => comparison_named(rule.operator ?? "")
+        "expression" | "containsText" | "notContainsText" | "beginsWith" | "endsWith" | "containsBlanks" | "notContainsBlanks" | "containsErrors" | "notContainsErrors" => .Holds
+        "top10" => if facts.rank is .Some(rank) { .IsExtreme { rank, is_percent: facts.is_percent, is_bottom: facts.is_bottom } } else { .Unclear }
+        "aboveAverage" => .IsBeyondAverage { is_above: facts.is_above, takes_equal: facts.takes_equal, deviations: facts.deviations }
+        "duplicateValues" => .IsRepeated { is_wanted: true }
+        "uniqueValues" => .IsRepeated { is_wanted: false }
+        "colorScale" => .IsOnScale { points: facts.scale.clone() ?? [] }
+        _ => .Unclear
+    }
+}
+
+fn comparison_named(name: str) -> RuleTest {
+    match name {
+        "lessThan" => .Compares { operator: .Less }
+        "lessThanOrEqual" => .Compares { operator: .AtMost }
+        "equal" => .Compares { operator: .Equal }
+        "notEqual" => .Compares { operator: .Different }
+        "greaterThanOrEqual" => .Compares { operator: .AtLeast }
+        "greaterThan" => .Compares { operator: .More }
+        "between" => .LiesBetween { is_inside: true }
+        "notBetween" => .LiesBetween { is_inside: false }
+        _ => .Unclear
+    }
+}
+
+fn Rule.covers(rule: Rule, at: bloodsheet.model.CellRef) -> bool {
+    for range in rule.ranges { if range.contains(at) { return true } }
+    false
+}
+
+fn Rule.reaches_row(rule: Rule, row: u32) -> bool {
+    for range in rule.ranges { if range.start.row <= row && row <= range.end.row { return true } }
+    false
+}
+
+fn Calc.paint_row(mut c: Calc, mut painted: std.BTreeMap<(u32, u32), bloodsheet.model.StyleChange>, mut rules: Vec<Rule>, sheet: u32, row: u32, cols: Vec<bloodsheet.layout.Run>) {
+    let near: Vec<u64> = [i for i in 0..rules.len() if rules[i].reaches_row(row)]
+    if near.len() == 0 { return }
+    for run in cols {
+        for col in run.first..=run.last {
+            let at = bloodsheet.model.CellRef { row, col }
+            if c.paint_cell(mut rules, near, sheet, at) is .Some(change) { painted.insert((row, col), change) }
+        }
+    }
+}
+
+/// Whether a value is a text with parts that have fonts of their own.
+fn Calc.has_runs(c: Calc, value: bloodsheet.model.Value) -> bool { value is .Text { id } && c.book.rich_texts.get_view(id) is .Some(runs) && runs.len() > 0 }
+
+/// The changes of all rules a cell meets. What an earlier one changes stays.
+fn Calc.paint_cell(mut c: Calc, mut rules: Vec<Rule>, near: Vec<u64>, sheet: u32, at: bloodsheet.model.CellRef) -> Option<bloodsheet.model.StyleChange> {
+    let value = c.held_value(sheet, at.row, at.col)
+    let merged = bloodsheet.model.StyleChange {}
+    // Behind a pattern nothing of what later rules fill can be seen.
+    let is_covered = false
+    for i in near {
+        if !rules[i].covers(at) { continue }
+        if rules[i].is_scale && (is_covered || !(value is .Number { .. }) || merged.fill is .Some(_)) { continue }
+        c.know_totals(mut rules[i], sheet)
+        let is_unclear = rules[i].kind is .Unclear || (rules[i].totals is .Some(totals) && totals is .Unknown)
+        let met: Option<bloodsheet.model.StyleChange> = if is_unclear { .None } else { try { c.met_change(rules[i], sheet, at, value)? } catch { Wrong { .. } => { is_unclear = true; .None } } }
+        if is_unclear {
+            if !rules[i].is_scale { return .None }
+            is_covered = true
+            continue
+        }
+        let .Some(own) = met else { continue }
+        let change = own
+        if is_covered { change.fill = .None }
+        merged = merged.over(change)
+        if rules[i].has_pattern && merged.fill is .None { is_covered = true }
+        if rules[i].stops { break }
+    }
+    if c.has_runs(value) { merged = bloodsheet.model.StyleChange { fill: merged.fill } }
+    if merged == (bloodsheet.model.StyleChange {}) { .None } else { .Some(merged) }
+}
+
+/// Fails if it can't be told whether the rule holds.
+fn Calc.met_change(mut c: Calc, rule: Rule, sheet: u32, at: bloodsheet.model.CellRef, value: bloodsheet.model.Value) -> Option<bloodsheet.model.StyleChange> fails { Wrong } {
+    if rule.kind is .IsOnScale { .. } {
+        if value is .Number { value: number } && rule.totals is .Some(totals) && totals is .Scale { points } && points.len() > 0 { return .Some(bloodsheet.model.StyleChange { fill: .Some(scale_color(points, number)) }) }
+        return .None
+    }
+    c.restart(sheet, at)
+    let is_met = c.meets_rule(rule, at, value)?
+    if c.spent_errors > 0 || c.unsupported > 0 || c.missing.len() > 0 { fail Wrong { kind: .Value } }
+    if is_met { .Some(rule.change) } else { .None }
+}
+
+fn Calc.meets_rule(mut c: Calc, rule: Rule, at: bloodsheet.model.CellRef, value: bloodsheet.model.Value) -> bool fails { Wrong } {
+    match rule.kind {
+        .Compares { operator } => {
+            if is_wrong(value) { return false }
+            let other = c.rule_value(rule, 0, at)?
+            c.combined(operator, value, other) == flag(true)
+        }
+        .LiesBetween { is_inside } => {
+            if is_wrong(value) { return false }
+            let low = right(c.rule_value(rule, 0, at)?)?
+            let high = right(c.rule_value(rule, 1, at)?)?
+            let is_between = (c.is_at_least(value, low) && c.is_at_least(high, value)) || (c.is_at_least(value, high) && c.is_at_least(low, value))
+            is_between == is_inside
+        }
+        .Holds => match c.rule_value(rule, 0, at)? {
+            .Bool { value: is_true } => is_true
+            .Number { value: number } => number != 0.0
+            .Empty | .Text { .. } | .Error { .. } => false
+        }
+        .IsExtreme { is_bottom, .. } => {
+            let .Number { value: number } = value else { return false }
+            let limit = rule.limit() ?? return false
+            if is_bottom { number <= limit } else { number >= limit }
+        }
+        .IsBeyondAverage { is_above, takes_equal, .. } => {
+            let .Number { value: number } = value else { return false }
+            let limit = rule.limit() ?? return false
+            if number == limit { takes_equal } else if is_above { number > limit } else { number < limit }
+        }
+        .IsRepeated { is_wanted } => {
+            let times = if rule.totals is .Some(totals) && totals is .Counts { counts } { c.times_of(counts, value) } else { 0 }
+            if is_wanted { times > 1 } else { times == 1 }
+        }
+        .IsOnScale { .. } | .Unclear => false
+    }
+}
+
+fn Rule.limit(rule: Rule) -> Option<f64> { if rule.totals is .Some(totals) && totals is .Limit { value } { value } else { .None } }
+
+fn Calc.is_at_least(mut c: Calc, a: bloodsheet.model.Value, b: bloodsheet.model.Value) -> bool { c.combined(.AtLeast, a, b) == flag(true) }
+
+/// What formula `i` of a rule comes to for the cell `at`.
+fn Calc.rule_value(mut c: Calc, rule: Rule, i: u64, at: bloodsheet.model.CellRef) -> bloodsheet.model.Value fails { Wrong } {
+    if i >= rule.formulas.len() { fail Wrong { kind: .Value } }
+    let .Some(template) = rule.formulas[i] else { fail Wrong { kind: .Value } }
+    c.script.move_template(template, at.row.to_i64() - rule.first.row.to_i64(), at.col.to_i64() - rule.first.col.to_i64())
+    c.evaluate(template.root)
+}

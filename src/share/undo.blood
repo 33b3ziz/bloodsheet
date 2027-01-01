@@ -1,0 +1,216 @@
+/// Taking back what this client changed, while others go on changing things.
+namespace bloodsheet.share
+
+/// What one change made and removed.
+@derive(Eq)
+pub struct Step { made: Ranges, removed: Ranges }
+
+pub fn Doc.undo_depth(d: Doc) -> u64 { d.undo_steps.len() }
+
+pub fn Doc.redo_depth(d: Doc) -> u64 { d.redo_steps.len() }
+
+/// Lets changes in the outermost lists and maps with these names be taken back.
+pub fn Doc.track(mut d: Doc, roots: Vec<u32>) { d.undoable = roots.clone() }
+
+/// Whether an undoable list or map holds this one, at any depth.
+fn Doc.is_undoable(d: Doc, shared: u32) -> bool {
+    let at = shared
+    while at != NONE {
+        if d.undoable.contains(at) { return true }
+        let holder = d.shared[at.to_u64()].block
+        at = if holder == NONE { NONE } else { d.block(holder).parent }
+    }
+    false
+}
+
+fn Doc.note_step(mut d: Doc, change: Change, history: History) {
+    if history == .Untracked || !change.touched.any({ touch => d.is_undoable(touch.shared) }) { return }
+    if history == .Tracked { d.drop_redo() }
+    d.keep(change.removed, .Needed)
+    let step = Step { made: change.made.clone(), removed: change.removed.clone() }
+    if history == .Undoing { d.redo_steps.push(step) } else { d.undo_steps.push(step) }
+}
+
+@derive(Copy, Eq)
+enum Use {
+    Needed
+    Over
+}
+
+fn Doc.drop_redo(mut d: Doc) {
+    let steps = std.mem.take(mut d.redo_steps)
+    for step in steps { d.keep(step.removed, .Over) }
+}
+
+/// Says whether undo needs the content of what was removed.
+fn Doc.keep(mut d: Doc, removed: Ranges, use: Use) {
+    for at in d.blocks_in(removed) { if d.is_undoable(d.block(at).parent) { d.keep_block(at, use == .Needed) } }
+}
+
+/// Also marks everything the block is in, up to what is marked already.
+fn Doc.keep_block(mut d: Doc, at: u32, is_kept: bool) {
+    let next = at
+    while next != NONE && d.block(next).is_kept != is_kept {
+        d.blocks[next.to_u64()].is_kept = is_kept
+        next = d.shared[d.block(next).parent.to_u64()].block
+    }
+}
+
+/// All blocks with something in `ranges`, those of small client numbers first.
+fn Doc.blocks_in(d: Doc, ranges: Ranges) -> Vec<u32> {
+    let found: Vec<u32> = []
+    for entry in d.known() {
+        let peer = (d.peer_of.get_cloned(entry.client) ?? continue).to_u64()
+        if peer >= ranges.by_peer.len() { continue }
+        for span in ranges.by_peer[peer] {
+            let place = d.place(Id { peer: peer.to_u32(), clock: span.start }) ?? continue
+            while place < d.peers[peer].blocks.len() {
+                let at = d.peers[peer].blocks[place]
+                if d.block(at).id.clock >= span.end { break }
+                if d.block(at).is_item() { found.push(at) }
+                place += 1
+            }
+        }
+    }
+    found
+}
+
+/// Cuts blocks so that `ranges` has only whole ones.
+fn Doc.cut_at(mut d: Doc, ranges: Ranges) {
+    for peer in 0..ranges.by_peer.len() {
+        for span in ranges.by_peer[peer] {
+            let _ = d.item_from(Id { peer: peer.to_u32(), clock: span.start })
+            let _ = d.item_up_to(Id { peer: peer.to_u32(), clock: span.end - 1 })
+        }
+    }
+}
+
+/// Which way to go through what was done.
+@derive(Copy, Eq)
+pub enum Direction {
+    Back
+    Forward
+}
+
+/// What a redone item is not to be put next to: whatever was deleted by the steps at hand.
+struct Leaving { again: Set<u32>, made: Ranges }
+
+/// Takes back the last step that still has an effect, or does it again. Gives what was touched, or
+/// nothing if there was no such step.
+pub fn Doc.step(mut d: Doc, direction: Direction) -> Option<Vec<Touch>> {
+    while true {
+        let step = if direction == .Back { d.undo_steps.pop() ?? break } else { d.redo_steps.pop() ?? break }
+        d.begin()
+        let has_effect = d.reverse(step)
+        let touched = d.commit(if direction == .Back { .Undoing } else { .Redoing })
+        if has_effect { return .Some(touched) }
+    }
+    .None
+}
+
+/// Deletes what a step made and brings back what it removed.
+fn Doc.reverse(mut d: Doc, step: Step) -> bool {
+    let gone = d.still_made(step.made)
+    d.cut_at(step.removed)
+    let again: Set<u32> = Set.new()
+    for at in d.blocks_in(step.removed) { if d.is_undoable(d.block(at).parent) && !step.made.holds(d.block(at).id) { again.insert(at) } }
+    let has_effect = gone.len() > 0
+    let leaving = Leaving { again: again.clone(), made: step.made.clone() }
+    for at in again.items() { if d.restore(at, leaving) != NONE { has_effect = true } }
+    for i in 0..gone.len() { d.remove(gone[gone.len() - 1 - i]) }
+    has_effect
+}
+
+/// What is left of what a step made, or of what was restored for it later.
+fn Doc.still_made(mut d: Doc, made: Ranges) -> Vec<u32> {
+    d.cut_at(made)
+    let left: Vec<u32> = []
+    for at in d.blocks_in(made) {
+        let last = d.follow(at)
+        if last != NONE && !d.block(last).is_deleted && d.is_undoable(d.block(last).parent) { left.push(last) }
+    }
+    left
+}
+
+/// The block that stands for this one after undoing and redoing.
+fn Doc.follow(mut d: Doc, at: u32) -> u32 {
+    let last = at
+    while last != NONE && d.block(last).redone.peer != NONE { last = d.item_from(d.block(last).redone) }
+    last
+}
+
+/// Makes a copy of a deleted block, where it was. Gives `NONE` if that is impossible.
+fn Doc.restore(mut d: Doc, at: u32, leaving: Leaving) -> u32 {
+    let block = d.block(at)
+    if block.redone.peer != NONE { return d.item_from(block.redone) }
+    let parent = d.restored_parent(block, leaving)
+    if parent == NONE { return NONE }
+    let left: u32 = NONE
+    let right: u32 = NONE
+    if block.slot != NONE {
+        let place = d.place_in_map(at, parent, leaving)
+        left = place ?? return NONE
+    } else {
+        left = d.near_in(block.left, parent, .Back)
+        right = d.near_in(at, parent, .Forward)
+    }
+    let slot = if block.slot == NONE { NONE } else { d.slot_or_new(parent, d.key(block.slot)) }
+    let again = Block { id: d.next_id(), left, right, origin: d.last_id_of(left), right_origin: d.first_id_of(right), parent, slot, redone: Id {}, is_deleted: false, is_kept: true, ..block }
+    if block.kind == .Shared { again.at = d.add_shared(d.shared[block.at.to_u64()].kind) }
+    d.blocks[at.to_u64()].redone = again.id
+    d.integrate(again)
+}
+
+/// The list or map the restored block goes to, which may have to be restored first.
+fn Doc.restored_parent(mut d: Doc, block: Block, leaving: Leaving) -> u32 {
+    let holder = d.shared[block.parent.to_u64()].block
+    if holder == NONE || !d.block(holder).is_deleted { return block.parent }
+    if d.block(holder).redone.peer == NONE && (!leaving.again.contains(holder) || d.restore(holder, leaving) == NONE) { return NONE }
+    let last = d.follow(holder)
+    if last == NONE || d.block(last).kind != .Shared { return NONE }
+    d.block(last).at
+}
+
+fn Doc.is_leaving(d: Doc, id: Id, leaving: Leaving) -> bool {
+    if leaving.made.holds(id) { return true }
+    for step in d.undo_steps { if step.removed.holds(id) { return true } }
+    for step in d.redo_steps { if step.removed.holds(id) { return true } }
+    false
+}
+
+/// What the restored block follows in a map, unless someone else has set the key since.
+fn Doc.place_in_map(mut d: Doc, at: u32, parent: u32, leaving: Leaving) -> Option<u32> {
+    let block = d.block(at)
+    if block.right == NONE {
+        let slot = d.slot(parent, d.key(block.slot))
+        return .Some(if slot == NONE { NONE } else { d.slots[slot.to_u64()].head })
+    }
+    let left = at
+    while left != NONE && d.block(left).right != NONE {
+        let next = d.block(left).right
+        if d.block(next).redone.peer == NONE && !d.is_leaving(d.block(next).id, leaving) { return .None }
+        left = next
+        while left != NONE && d.block(left).redone.peer != NONE {
+            left = d.item_from(d.block(left).redone)
+            if left != NONE { d.change.loose.push(d.block(left).id) }
+        }
+    }
+    .Some(left)
+}
+
+/// The nearest block that is in `parent` itself, or stands for one there, starting at `from`.
+fn Doc.near_in(mut d: Doc, from: u32, parent: u32, direction: Direction) -> u32 {
+    let at = from
+    while at != NONE {
+        let trace = at
+        while trace != NONE && d.block(trace).parent != parent {
+            trace = if d.block(trace).redone.peer == NONE { NONE } else { d.item_from(d.block(trace).redone) }
+        }
+        if trace != NONE { return trace }
+        at = if direction == .Back { d.block(at).left } else { d.block(at).right }
+    }
+    NONE
+}
+
+/// The last step that can be taken back, without what else it did.
+pub fn Doc.last_step(d: Doc) -> Option<Step> { if d.undo_steps.len() == 0 { .None } else { .Some(d.undo_steps[d.undo_steps.len() - 1].clone()) } }

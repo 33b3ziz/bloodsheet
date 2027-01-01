@@ -1,0 +1,214 @@
+/// The cells of a sheet in an export.
+namespace bloodsheet.export
+
+/// Formulas of a sheet the file has no result for, and what moved since it was read.
+struct Results {
+    uncached: std.Set<(u32, u32)>
+    trail: bloodsheet.write.Trail
+    /// Whether the sheet is in the file at all.
+    is_known: bool
+}
+
+fn Results.of(book: bloodsheet.model.Workbook, sheet: bloodsheet.model.Sheet) -> Results {
+    let results = Results { uncached: std.Set.new(), trail: bloodsheet.write.trail_of(book.moves, sheet.origin), is_known: sheet.origin is .Some(_) }
+    if sheet.origin is .Some(origin) && book.uncached.get_view(origin) is .Some(places) { for own in places { let _ = results.uncached.insert(own) } }
+    results
+}
+
+/// Whether the file has no result for the formula at a place. None if nobody can tell.
+fn Results.is_missing(results: Results, at: bloodsheet.model.CellRef, is_blank: bool) -> Option<bool> {
+    if !results.is_known { return if is_blank { .None } else { .Some(false) } }
+    if results.uncached.len() == 0 { return .Some(false) }
+    .Some(results.uncached.contains((results.trail.index_in_file(at.row, true)?, results.trail.index_in_file(at.col, false)?)))
+}
+
+/// Finds the merged range a cell is in, for cells that are asked about row by row.
+struct MergeSweep {
+    /// Those still to come, by their first row.
+    ranges: Vec<bloodsheet.model.CellRange>
+    next: u64 = 0
+    /// Those in the row asked about last, by their first column.
+    active: Vec<bloodsheet.model.CellRange> = []
+    row: Option<u32> = .None
+}
+
+fn MergeSweep.of(merges: Vec<ExportedMerge>) -> MergeSweep {
+    let ranges: Vec<bloodsheet.model.CellRange> = [merge.range for merge in merges]
+    std.slice.sort_by(mut ranges, { a, b => if a.start.row != b.start.row { a.start.row.cmp(b.start.row) } else { a.start.col.cmp(b.start.col) } })
+    MergeSweep { ranges }
+}
+
+fn MergeSweep.go_to(mut sweep: MergeSweep, row: u32) {
+    if sweep.row == .Some(row) { return }
+    sweep.row = .Some(row)
+    if sweep.active.len() > 0 { sweep.active = [range for range in sweep.active if range.end.row >= row] }
+    let had = sweep.next
+    while sweep.next < sweep.ranges.len() && sweep.ranges[sweep.next].start.row <= row {
+        if sweep.ranges[sweep.next].end.row >= row { sweep.active.push(sweep.ranges[sweep.next]) }
+        sweep.next += 1
+    }
+    if sweep.next > had { std.slice.sort_by(mut sweep.active, { a, b => a.start.col.cmp(b.start.col) }) }
+}
+
+fn MergeSweep.at(mut sweep: MergeSweep, at: bloodsheet.model.CellRef) -> Option<bloodsheet.model.CellRange> {
+    sweep.go_to(at.row)
+    let low: u64 = 0
+    let high = sweep.active.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if sweep.active[middle].start.col <= at.col { low = middle + 1 } else { high = middle }
+    }
+    if low > 0 && sweep.active[low - 1].contains(at) { .Some(sweep.active[low - 1]) } else { .None }
+}
+
+/// What is needed for each cell of a sheet.
+struct CellLister {
+    index: u32
+    identity: SheetIdentity
+    results: Results
+    merges: MergeSweep
+    said: Said = Said {}
+    last: Option<bloodsheet.model.CellRef> = .None
+    has_runs: bool
+}
+
+fn Walk.lister(walk: Walk, book: bloodsheet.model.Workbook, sheet: u32) -> CellLister {
+    CellLister {
+        index: sheet, identity: walk.identity(), results: Results.of(book, book.sheets[sheet.to_u64()]), merges: MergeSweep.of(walk.content.sheets[walk.place()].merges)
+        has_runs: book.rich_texts.len() + book.odd_texts.len() > 0
+    }
+}
+
+/// Exports every cell in `range` that isn't left out.
+fn Walk.list_cells(mut walk: Walk, book: bloodsheet.model.Workbook, index: u32, range: bloodsheet.model.CellRange) fails { Stopped } {
+    let sheet = book.sheets[index.to_u64()]
+    let lister = walk.lister(book, index)
+    let hides_cols = !walk.content.included.hidden_cols && bloodsheet.layout.hidden_cols(sheet).len() > 0
+    for i in sheet.first_row_from(range.start.row)..sheet.rows.len() {
+        let row = sheet.rows[i]
+        if row.row > range.end.row { return }
+        if !walk.content.included.hidden_rows && sheet.hides_row(row.row) { continue }
+        for k in row.first_cell_from(range.start.col)..row.cells.len() {
+            let cell = row.cells[k]
+            if cell.col > range.end.col { break }
+            if cell.is_blank() || (hides_cols && sheet.hides_col(cell.col)) { continue }
+            walk.list_cell(book, mut lister, row.row, cell)?
+        }
+    }
+}
+
+/// Exports the cells Markdown is going to show.
+fn Walk.list_shown_cells(mut walk: Walk, book: bloodsheet.model.Workbook, index: u32, window: Window) fails { Stopped } {
+    let sheet = book.sheets[index.to_u64()]
+    let lister = walk.lister(book, index)
+    let cols = window.col_list()
+    for row in window.row_list() {
+        for col in cols {
+            walk.visits += 1
+            if walk.visits > MOST_VISITS { fail Stopped { limit: .Visits, after: lister.last } }
+            let cell = sheet.cell(row, col) ?? continue
+            if !cell.is_blank() { walk.list_cell(book, mut lister, row, cell)? }
+        }
+    }
+}
+
+fn Walk.list_cell(mut walk: Walk, book: bloodsheet.model.Workbook, mut lister: CellLister, row: u32, cell: bloodsheet.model.Cell) fails { Stopped } {
+    let at = bloodsheet.model.CellRef { row, col: cell.col }
+    walk.visits += 1
+    if walk.visits > MOST_VISITS { fail Stopped { limit: .Visits, after: lister.last } }
+    if walk.cells == walk.most_cells { fail Stopped { limit: .Cells, after: lister.last } }
+    let format = book.styles.format_id(cell.style)
+    let shown = walk.display.shown(book, cell.value, format)
+    let own = ExportedCell {
+        at, value: exported_value(book, cell.value), format: bloodsheet.format.code_of(book.styles, format), merge: lister.merges.at(at)
+        formula: if cell.formula is .Some(id) { .Some(bloodsheet.formula.shown_formula(book.formulas[id.to_u64()], walk.shadowed, .Some(lister.index))) } else { .None }
+        text: symbols_shown(book, cell, shown, lister.has_runs) ?? shown.text
+        result: if cell.formula is .Some(_) { .Some(walk.result_of(book, lister, at, cell)?) } else { .None }
+    }
+    let said = lister.said
+    let notes = walk.notes_on(book, lister.identity, own, cell, format, mut said)
+    if walk.content.notes.len() + notes.len() > MOST_NOTES { fail Stopped { limit: .Notes, after: lister.last } }
+    let cost: u64 = 0
+    for note in notes {
+        write_note(mut walk.scratch, note)
+        cost += walk.scratch.measured() + 1
+    }
+    write_cell(mut walk.scratch, lister.identity, own)
+    cost += walk.scratch.measured() + 1
+    if walk.used + cost > walk.most { fail Stopped { limit: .Bytes, after: lister.last } }
+    walk.used += cost
+    walk.content.notes.append_move(notes)
+    lister.said = said
+    lister.last = .Some(at)
+    walk.cells += 1
+    walk.content.sheets[walk.place()].cells.push(own)
+}
+
+fn exported_value(book: bloodsheet.model.Workbook, value: bloodsheet.model.Value) -> ExportedValue {
+    match value {
+        .Empty => .Empty
+        .Number { value: number } => if number.is_finite() { .Number { value: number } } else { .Unavailable { reason: "non-finite number" } }
+        .Text { id } => .Text { text: book.texts[id.to_u64()].clone() }
+        .Bool { value: is_true } => .Bool { value: is_true }
+        .Error { kind } => .Error { kind }
+    }
+}
+
+fn Walk.result_of(mut walk: Walk, book: bloodsheet.model.Workbook, lister: CellLister, at: bloodsheet.model.CellRef, cell: bloodsheet.model.Cell) -> FormulaResult fails { Stopped } {
+    let key = (lister.index, at.row, at.col)
+    if walk.circles.contains(key) { return .Cycle }
+    if walk.limited.contains(key) { return .Limited }
+    let is_blank = cell.value is .Empty
+    if is_blank {
+        for (_, range) in book.sheets[lister.index.to_u64()].arrays.entries_cloned() {
+            walk.visits += 1
+            if walk.visits > MOST_VISITS { fail Stopped { limit: .Visits, after: lister.last } }
+            if range.contains(at) { return .Uncertain }
+        }
+    }
+    let missing = lister.results.is_missing(at, is_blank)
+    if missing == .Some(false) && !is_blank { return .Unverified }
+    if missing is .Some(_) && !walk.is_edited { .Missing } else { .Uncertain }
+}
+
+/// What there is to say about a cell that hasn't been said about its sheet yet.
+fn Walk.notes_on(mut walk: Walk, book: bloodsheet.model.Workbook, sheet: SheetIdentity, own: ExportedCell, cell: bloodsheet.model.Cell, format: u32, mut said: Said) -> Vec<Note> {
+    let notes: Vec<Note> = []
+    let tell = CellNotes { sheet: sheet.clone(), at: own.at }
+    if own.result is .Some(result) {
+        if !said.formula {
+            said.formula = true
+            notes.push(tell.note(.FormulaCacheUnverified, .Info, "Formula results on this sheet are the stored values; the export does not recalculate or verify them."))
+        }
+        let is_missing = result == .Missing || result == .Uncertain
+        if is_missing && !said.missing {
+            said.missing = true
+            notes.push(tell.note(.FormulaResultMissing, .Warning, "This formula has no stored result, or none that can be confirmed; its value is what the engine holds, not a result the file stored. Each cell's formulaResult says which formulas this applies to."))
+        }
+        if !is_missing && result != .Unverified && !said.failure {
+            said.failure = true
+            notes.push(tell.note(.CalculationFailure, .Warning, "The last calculation left this formula in a circular reference or at an evaluation limit; each cell's formulaResult says which."))
+        }
+    }
+    if own.value is .Unavailable { .. } && !said.unavailable {
+        said.unavailable = true
+        notes.push(tell.note(.ValueUnavailable, .Warning, "This cell holds a value JSON cannot carry."))
+    }
+    if !said.approximate && walk.display.is_approximate(book.styles, cell.value, format) {
+        said.approximate = true
+        notes.push(tell.note(.FormattingApproximate, .Info, "The number format ${bloodsheet.model.quoted(own.format)} is only approximated, so displayText falls back to General here and wherever this sheet uses it."))
+    }
+    if !said.rich && cell.value is .Text { id } && (book.rich_texts.contains(id) || book.odd_texts.contains(id)) {
+        said.rich = true
+        notes.push(tell.note(.RichTextOmitted, .Info, "Text formatting runs inside cells on this sheet are not exported; the text is."))
+    }
+    notes
+}
+
+/// Makes notes about one cell.
+struct CellNotes {
+    sheet: SheetIdentity
+    at: bloodsheet.model.CellRef
+}
+
+fn CellNotes.note(tell: CellNotes, code: NoteCode, severity: Severity, move message: str) -> Note { Note { code, severity, anchor: .Some(.Cell { sheet: tell.sheet.clone(), a1: tell.at.a1() }), message } }

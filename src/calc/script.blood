@@ -1,0 +1,155 @@
+/// Formulas taken apart. All formulas of a workbook share one list of nodes, which name each
+/// other by their places in it.
+namespace bloodsheet.calc
+
+@derive(Copy, Eq, Show)
+pub enum Operator {
+    Add
+    Subtract
+    Multiply
+    Divide
+    Raise
+    Join
+    Equal
+    Different
+    Less
+    AtMost
+    More
+    AtLeast
+}
+
+@derive(Copy, Eq, Show)
+pub enum Band {
+    All
+    Headers
+    Data
+    Totals
+    ThisRow
+}
+
+/// The part of a table a formula names, like `[[#Headers],[Price]:[Tax]]`.
+pub struct TablePart {
+    bands: Vec<Band> = []
+    first_column: Option<str> = .None
+    last_column: Option<str> = .None
+}
+
+@derive(Copy)
+pub enum Node {
+    Number { value: f64 }
+    /// Texts, and the names of sheets and functions, are places among the script's words.
+    Text { word: u32 }
+    Bool { value: bool }
+    Error { kind: bloodsheet.model.ErrorKind }
+    /// An argument left out between commas.
+    Omitted
+    /// A cell or a range. Whole columns and rows reach the sheet's end.
+    Range { sheet: Option<u32>, range: bloodsheet.model.CellRange, is_cell: bool }
+    Table { name: u32, part: u32 }
+    Name { sheet: Option<u32>, name: u32 }
+    Negative { of: u32 }
+    Positive { of: u32 }
+    Percent { of: u32 }
+    Pair { operator: Operator, left: u32, right: u32 }
+    /// `start:end` where either side is worked out first.
+    Span { start: u32, end: u32 }
+    Constant { cols: u32, items: Args }
+    Call { name: u32, function: Func, args: Args }
+}
+
+/// Some nodes in a row in the script's list of arguments.
+@derive(Copy)
+pub struct Args {
+    first: u32
+    count: u32
+}
+
+/// Places from here on name values put in the place of arguments, not nodes.
+const FIRST_GIVEN: u32 = 0x8000_0000
+
+const NO_ARGS: Args = Args { first: 0, count: 0 }
+
+pub struct Script {
+    nodes: Vec<Node> = []
+    args: Vec<u32> = []
+    words: Vec<str> = []
+    word_places: std.Map<str, u32> = std.Map.new()
+    parts: Vec<TablePart> = []
+    /// The first node of each formula read so far. Broken ones have none.
+    formulas: std.Map<str, Option<u32>> = std.Map.new()
+    functions: std.Map<str, Func> = function_places()
+    /// The workbook's sheets and defined names in small letters.
+    sheets: std.Map<str, bool> = std.Map.new()
+    names: std.Map<str, bool> = std.Map.new()
+}
+
+fn function_places() -> std.Map<str, Func> {
+    let places: std.Map<str, Func> = std.Map.new()
+    for (name, function) in FUNCTION_NAMES { let _ = places.put(name.clone(), function) }
+    places
+}
+
+fn Script.word(mut script: Script, text: str) -> u32 {
+    if script.word_places.lookup_str(text) is .Some(place) { return place }
+    let place = script.words.len().to_u32()
+    script.words.push(text.clone())
+    let _ = script.word_places.put(text.clone(), place)
+    place
+}
+
+fn Script.add(mut script: Script, node: Node) -> u32 {
+    script.nodes.push(node)
+    script.nodes.len().to_u32() - 1
+}
+
+fn Script.add_args(mut script: Script, items: Vec<u32>) -> Args {
+    let first = script.args.len().to_u32()
+    for item in items { script.args.push(item) }
+    Args { first, count: items.len().to_u32() }
+}
+
+/// `name` in capitals without the marks files put before newer functions.
+fn bare_function(name: str) -> str { std.text.ascii_upper_str(spelled_function(name)) }
+
+/// The same as it was written.
+fn spelled_function(name: str) -> str {
+    let upper = std.text.ascii_upper_str(name)
+    let start: u64 = 0
+    for prefix in ["_XLFN.", "_XLWS."] {
+        if !std.bytes.starts_with(upper[start..], prefix) { break }
+        start += prefix.len()
+    }
+    name[start..].clone()
+}
+
+fn Script.function(script: Script, name: str) -> Func { script.functions.lookup_str(bare_function(name)) ?? .Unknown }
+
+/// The first node of `formula`, unless it is broken or uses something this engine can't.
+fn Script.read(mut script: Script, formula: str) -> Option<u32> {
+    if script.formulas.lookup_str(formula) is .Some(known) { return known }
+    let root: Option<u32> = try {
+        let tokens = read_tokens(mut script, formula)?
+        .Some(read_tree(mut script, tokens)?)
+    } catch { BadFormula => .None }
+    let _ = script.formulas.put(formula.clone(), root)
+    root
+}
+
+/// How many nodes there are under `place`, itself included.
+fn Script.size(script: Script, place: u32) -> u64 {
+    if place >= FIRST_GIVEN { return 1 }
+    match script.nodes[place.to_u64()] {
+        .Negative { of } | .Positive { of } | .Percent { of } => 1 + script.size(of)
+        .Pair { left, right, .. } => 1 + script.size(left) + script.size(right)
+        .Span { start, end } => 1 + script.size(start) + script.size(end)
+        .Constant { items, .. } => script.args_size(items)
+        .Call { args, .. } => script.args_size(args)
+        .Number { .. } | .Text { .. } | .Bool { .. } | .Error { .. } | .Omitted | .Range { .. } | .Table { .. } | .Name { .. } => 1
+    }
+}
+
+fn Script.args_size(script: Script, args: Args) -> u64 {
+    let total: u64 = 1
+    for i in args.first..args.first + args.count { total += script.size(script.args[i.to_u64()]) }
+    total
+}

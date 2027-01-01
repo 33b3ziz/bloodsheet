@@ -1,0 +1,103 @@
+/// Finds the rows of a sheet's part without going through every cell.
+///
+/// Most rows of a large sheet are copied as they are when it is saved. This only works for files
+/// in the plain form that spreadsheet programs write. Others are read tag by tag.
+namespace bloodsheet.write
+
+const ROWS_OPEN: str = "<sheetData>"
+const ROWS_CLOSE: str = "</sheetData>"
+const ROW_OPEN: str = "<row"
+const ROW_CLOSE: str = "</row>"
+const SHARED_FORMULA: str = " si="
+/// What makes a part more than plain tags and text: comments, unread text and alternatives.
+const ODD_MARKS: [str; 2] = ["<!", "AlternateContent"]
+const INSTRUCTION: str = "<?"
+
+/// Where the first `wanted` from `start` to before `end` is.
+fn place_of(part: [u8], start: u64, end: u64, wanted: str) -> Option<u64> {
+    let at = std.bytes.find(part, start, end, wanted)
+    if at < end { .Some(at) } else { .None }
+}
+
+/// Where what is between `<sheetData>` and its end is, if it is only rows as far as can be told.
+fn rows_span(part: [u8]) -> Option<(u64, u64)> {
+    for mark in ODD_MARKS { if place_of(part, 0, part.len(), mark) is .Some(_) { return .None } }
+    let start = place_of(part, 0, part.len(), ROWS_OPEN)? + ROWS_OPEN.len()
+    let end = place_of(part, start, part.len(), ROWS_CLOSE)?
+    if place_of(part, start, end, INSTRUCTION) is .Some(_) { .None } else { .Some((start, end)) }
+}
+
+/// The rows of a sheet. Cells are only found for those that share formulas.
+fn plain_rows(part: [u8]) -> Option<SourceRows> {
+    let (start, end) = rows_span(part)?
+    let source = SourceRows {}
+    let shared = place_of(part, start, end, SHARED_FORMULA) ?? end
+    let at = start
+    loop {
+        while at < end && is_blank(part[at]) { at += 1 }
+        if at == end { return .Some(source) }
+        let inner = tag_end(part, at, end)?
+        let row = plain_row(part, at, inner, source.rows)?
+        if !row.is_empty { row.end = place_of(part, inner, end, ROW_CLOSE)? + ROW_CLOSE.len() }
+        at = row.end
+        if source.rows.len() > 0 && source.rows[source.rows.len() - 1].row >= row.row { source.is_plain = false }
+        if shared < row.end {
+            row = row.with_cells(part)?
+            shared = place_of(part, row.end, end, SHARED_FORMULA) ?? end
+        }
+        source.rows.push(row)
+    }
+}
+
+
+/// Where the tag of a row that starts at `at` ends.
+fn tag_end(part: [u8], at: u64, end: u64) -> Option<u64> {
+    let name_end = at + ROW_OPEN.len()
+    if name_end >= end || !std.bytes.starts_with(part[at..end], ROW_OPEN) || !(is_blank(part[name_end]) || part[name_end] == '>') { return .None }
+    let close = std.bytes.find_byte(part, name_end, end, '>')
+    if close == end { return .None }
+    // A value may have such a sign in it.
+    let quotes: u64 = 0
+    for letter in part[name_end..close] {
+        if letter == '\'' { return .None }
+        if letter == '"' { quotes += 1 }
+    }
+    if quotes % 2 == 0 { .Some(close + 1) } else { .None }
+}
+
+fn plain_row(part: [u8], start: u64, inner: u64, before: Vec<SourceRow>) -> Option<SourceRow> {
+    let is_empty = part[inner - 2] == '/'
+    let following: u32 = if before.len() > 0 { before[before.len() - 1].row + 1 } else { 0 }
+    let own = SourceRow { row: following, start, inner, end: inner, is_empty, has_address: false, has_cells: is_empty }
+    let .Some(at) = place_of(part, start, inner, " r=\"") else { return .Some(own) }
+    let digits = at + 4
+    let number = bloodsheet.read.whole_number(part[digits..std.bytes.find_byte(part, digits, inner, '"')])?
+    if number == 0 { return .None }
+    own.row = number - 1
+    own.has_address = true
+    .Some(own)
+}
+
+/// The row with its cells found. None if they can't be read by themselves.
+fn SourceRow.with_cells(row: SourceRow, part: [u8]) -> Option<SourceRow> {
+    if row.has_cells { return .Some(row.clone()) }
+    let alone = SourceRows {}
+    let r = bloodsheet.read.Reader.over(part[row.start..row.end])
+    try { alone.gather(mut r, 0)? } catch { bloodsheet.read.BadWorkbook { reason: _ } => return .None }
+    let found = alone.rows.pop() ?? return .None
+    found.row = row.row
+    found.moved_by(row.start)
+    .Some(found)
+}
+
+fn SourceRow.moved_by(mut row: SourceRow, start: u64) {
+    row.start += start
+    row.inner += start
+    row.end += start
+    for cell in mut row.cells {
+        cell.start += start
+        cell.inner += start
+        cell.end += start
+        if cell.formula is .Some(own) { cell.formula = .Some((own.0 + start, own.1 + start)) }
+    }
+}

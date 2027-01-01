@@ -1,0 +1,119 @@
+/// Which scripts a text is written in, apart from those that every font has.
+namespace bloodsheet.preflight
+
+struct ScriptRange { first: u32, last: u32, name: str }
+
+const HAN: str = "han"
+const KANA: str = "cjk-jp"
+const HANGUL: str = "cjk-kr"
+const HAN_ALONE: str = "cjk-sc"
+const ARABIC: str = "arabic"
+const HEBREW: str = "hebrew"
+
+const LEADING_ORDER: [str; 5] = [KANA, HANGUL, HAN_ALONE, ARABIC, HEBREW]
+
+/// The East Asian scripts, Arabic and Hebrew, which are listed before all others.
+const LEADING_SCRIPTS: [ScriptRange; 23] = [
+    ScriptRange { first: 0x0590, last: 0x05ff, name: HEBREW }
+    ScriptRange { first: 0x0600, last: 0x06ff, name: ARABIC }
+    ScriptRange { first: 0x0750, last: 0x077f, name: ARABIC }
+    ScriptRange { first: 0x0870, last: 0x08ff, name: ARABIC }
+    ScriptRange { first: 0x1100, last: 0x11ff, name: HANGUL }
+    ScriptRange { first: 0x3000, last: 0x303f, name: HAN }
+    ScriptRange { first: 0x3040, last: 0x30ff, name: KANA }
+    ScriptRange { first: 0x3130, last: 0x318f, name: HANGUL }
+    ScriptRange { first: 0x31f0, last: 0x31ff, name: KANA }
+    ScriptRange { first: 0x3400, last: 0x4dbf, name: HAN }
+    ScriptRange { first: 0x4e00, last: 0x9fff, name: HAN }
+    ScriptRange { first: 0xa960, last: 0xa97f, name: HANGUL }
+    ScriptRange { first: 0xac00, last: 0xd7ff, name: HANGUL }
+    ScriptRange { first: 0xf900, last: 0xfaff, name: HAN }
+    ScriptRange { first: 0xfb1d, last: 0xfb4f, name: HEBREW }
+    ScriptRange { first: 0xfb50, last: 0xfdff, name: ARABIC }
+    ScriptRange { first: 0xfe30, last: 0xfe4f, name: HAN }
+    ScriptRange { first: 0xfe70, last: 0xfeff, name: ARABIC }
+    ScriptRange { first: 0xff00, last: 0xff65, name: HAN }
+    ScriptRange { first: 0xff66, last: 0xff9f, name: KANA }
+    ScriptRange { first: 0xffa0, last: 0xffdc, name: HANGUL }
+    ScriptRange { first: 0x20000, last: 0x2ffff, name: HAN }
+    ScriptRange { first: 0x30000, last: 0x3ffff, name: HAN }
+]
+
+/// In order, like those above.
+const OTHER_SCRIPTS: [ScriptRange; 40] = [
+    ScriptRange { first: 0x0530, last: 0x058f, name: "armenian" }
+    ScriptRange { first: 0x0700, last: 0x074f, name: "syriac" }
+    ScriptRange { first: 0x0780, last: 0x07bf, name: "thaana" }
+    ScriptRange { first: 0x0860, last: 0x086f, name: "syriac" }
+    ScriptRange { first: 0x0900, last: 0x097f, name: "devanagari" }
+    ScriptRange { first: 0x0980, last: 0x09ff, name: "bengali" }
+    ScriptRange { first: 0x0a00, last: 0x0a7f, name: "gurmukhi" }
+    ScriptRange { first: 0x0a80, last: 0x0aff, name: "gujarati" }
+    ScriptRange { first: 0x0b00, last: 0x0b7f, name: "oriya" }
+    ScriptRange { first: 0x0b80, last: 0x0bff, name: "tamil" }
+    ScriptRange { first: 0x0c00, last: 0x0c7f, name: "telugu" }
+    ScriptRange { first: 0x0c80, last: 0x0cff, name: "kannada" }
+    ScriptRange { first: 0x0d00, last: 0x0d7f, name: "malayalam" }
+    ScriptRange { first: 0x0d80, last: 0x0dff, name: "sinhala" }
+    ScriptRange { first: 0x0e00, last: 0x0e7f, name: "thai" }
+    ScriptRange { first: 0x0e80, last: 0x0eff, name: "lao" }
+    ScriptRange { first: 0x0f00, last: 0x0fff, name: "tibetan" }
+    ScriptRange { first: 0x1000, last: 0x109f, name: "myanmar" }
+    ScriptRange { first: 0x10a0, last: 0x10ff, name: "georgian" }
+    ScriptRange { first: 0x1200, last: 0x139f, name: "ethiopic" }
+    ScriptRange { first: 0x13a0, last: 0x13ff, name: "cherokee" }
+    ScriptRange { first: 0x1780, last: 0x17ff, name: "khmer" }
+    ScriptRange { first: 0x1800, last: 0x18af, name: "mongolian" }
+    ScriptRange { first: 0x19e0, last: 0x19ff, name: "khmer" }
+    ScriptRange { first: 0x1c90, last: 0x1cbf, name: "georgian" }
+    ScriptRange { first: 0x2d00, last: 0x2d2f, name: "georgian" }
+    ScriptRange { first: 0x2d30, last: 0x2d7f, name: "tifinagh" }
+    ScriptRange { first: 0x2d80, last: 0x2ddf, name: "ethiopic" }
+    ScriptRange { first: 0xa8e0, last: 0xa8ff, name: "devanagari" }
+    ScriptRange { first: 0xa9e0, last: 0xa9ff, name: "myanmar" }
+    ScriptRange { first: 0xaa60, last: 0xaa7f, name: "myanmar" }
+    ScriptRange { first: 0xab00, last: 0xab2f, name: "ethiopic" }
+    ScriptRange { first: 0xab70, last: 0xabbf, name: "cherokee" }
+    ScriptRange { first: 0xfb13, last: 0xfb17, name: "armenian" }
+    ScriptRange { first: 0x111e0, last: 0x111ff, name: "sinhala" }
+    ScriptRange { first: 0x11660, last: 0x1167f, name: "mongolian" }
+    ScriptRange { first: 0x116d0, last: 0x116ff, name: "myanmar" }
+    ScriptRange { first: 0x11b00, last: 0x11b5f, name: "devanagari" }
+    ScriptRange { first: 0x11fc0, last: 0x11fff, name: "tamil" }
+    ScriptRange { first: 0x1e7e0, last: 0x1e7ff, name: "ethiopic" }
+]
+
+/// No script that is listed starts earlier.
+const FIRST_LISTED: u32 = 0x0530
+
+/// The scripts of texts that belong together. Han characters are taken for Chinese ones unless
+/// there is Japanese or Korean next to them.
+fn scripts_of(texts: Vec<str>) -> Vec<str> {
+    let leading: Vec<str> = []
+    let others: Vec<str> = []
+    for text in texts {
+        for letter in text.chars() {
+            let point: u32 = letter
+            if point < FIRST_LISTED { continue }
+            note_script(LEADING_SCRIPTS, point, mut leading)
+            note_script(OTHER_SCRIPTS, point, mut others)
+        }
+    }
+    let is_chinese = leading.contains(HAN) && !leading.contains(KANA) && !leading.contains(HANGUL)
+    if is_chinese { leading.push(HAN_ALONE.clone()) }
+    let scripts: Vec<str> = []
+    for i in 0..LEADING_ORDER.len() { if leading.contains(LEADING_ORDER[i]) { scripts.push(LEADING_ORDER[i].clone()) } }
+    scripts.append_move(others)
+    scripts
+}
+
+fn note_script(ranges: [ScriptRange], point: u32, mut scripts: Vec<str>) {
+    for i in 0..ranges.len() {
+        let range = ranges[i]
+        if point < range.first { return }
+        if point <= range.last {
+            if !scripts.contains(range.name) { scripts.push(range.name.clone()) }
+            return
+        }
+    }
+}

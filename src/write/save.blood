@@ -1,0 +1,418 @@
+/// Saves a workbook into the file it was read from. Parts nothing changed about are copied with
+/// not a byte different.
+namespace bloodsheet.write
+
+const TYPES_PART: str = "[Content_Types].xml"
+const SHEET_TYPE: str = "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"
+const STYLE_TYPE: str = "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"
+const TABLE_TYPE: str = "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"
+const EMPTY_SHEET: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData/></worksheet>"
+const EMPTY_RELATIONS: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>"
+
+/// What is different about the parts of a package.
+struct Changes {
+    /// New content for parts, by name. Those the package doesn't have are added.
+    written: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new()
+    removed: Vec<str> = []
+    /// The type of every added part.
+    types: Vec<(str, str)> = []
+}
+
+/// `book` as a file, made from `source`, which is the file it was read from.
+pub fn save_workbook(source: [u8], book: bloodsheet.model.Workbook) -> Vec<u8> fails { bloodsheet.read.BadWorkbook, CantSave } {
+    let package = bloodsheet.read.Package.open(source)?
+    let before = bloodsheet.read.read_workbook(source)?
+    let paths = package.sheet_paths()?
+    let changes = Changes {}
+    let book_relations = package.relations(bloodsheet.read.WORKBOOK_PART)?
+    let added: Vec<NewRelation> = []
+    let ids: Vec<Option<str>> = []
+    let used = paths.clone()
+    for i in 0..book.sheets.len() {
+        if book.sheets[i].origin is .Some(origin) {
+            ids.push(.None)
+            changes.write_sheet(package, paths[origin.to_u64()], before, book, SheetPair { before: origin.to_u64(), after: i })?
+        } else { ids.push(.Some(changes.write_new_sheet(package, book, i, book_relations, mut added, mut used)?)) }
+    }
+    changes.write_tables(package, paths, book)?
+    let charts = changes.write_charts(package, before, book)?
+    changes.follow_sources(package, book.moves, charts)?
+    changes.write_headers(package, before, book)?
+    changes.write_styles(package, before, book, book_relations, mut added)?
+    let plan = changes.select_tabs(package, paths, used, before, book)?
+    if package.find(bloodsheet.read.WORKBOOK_PART) is .Some(at) && workbook_part(package.bytes(at)?, before, book, ids, plan)? is .Some(part) { changes.written.insert(package.name(at), part) }
+    let dropped = changes.drop_unused(package, paths, before, book, book_relations)?
+    if added.len() > 0 || dropped.len() > 0 { changes.write_relations(package, bloodsheet.read.WORKBOOK_PART, added, dropped)? }
+    if changes.written.len() == 0 && changes.removed.len() == 0 { return source.to_vec() }
+    changes.write_types(package)?
+    changes.applied(package)?
+}
+
+/// Has the sheets say whether their tabs are selected, if another one is open now. `used` are
+/// `paths` with those of the new sheets behind them.
+fn Changes.select_tabs(mut changes: Changes, package: bloodsheet.read.Package, paths: Vec<str>, used: Vec<str>, before: bloodsheet.model.Workbook, book: bloodsheet.model.Workbook) -> Option<ViewPlan> fails { bloodsheet.read.BadWorkbook } {
+    let .Some(place) = package.find(bloodsheet.read.WORKBOOK_PART) else { return .None }
+    let .Some(plan) = view_plan(Outline.of(package.bytes(place)?)?, before, book)? else { return .None }
+    let next_new = paths.len()
+    for i in 0..book.sheets.len() {
+        let path = if book.sheets[i].origin is .Some(origin) { paths[origin.to_u64()].clone() } else { used[next_new].clone() }
+        if book.sheets[i].origin is .None { next_new += 1 }
+        let name = if package.find(path) is .Some(at) { package.name(at) } else { path }
+        let part = changes.written.get_cloned(name) ?? if package.find(path) is .Some(at) { package.bytes(at)? } else { continue }
+        if plan.select(part, i)? is .Some(new) { changes.written.insert(name, new) }
+    }
+    .Some(plan)
+}
+
+fn Changes.write_sheet(mut changes: Changes, package: bloodsheet.read.Package, path: str, before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook, pair: SheetPair) fails { bloodsheet.read.BadWorkbook } {
+    let .Some(at) = package.find(path) else { return }
+    let added: Vec<NewRelation> = []
+    let trail = trail_of(after.moves, .Some(pair.before.to_u32()))
+    let relations = package.relations(path)?
+    if sheet_part(package.bytes(at)?, before, after, pair, trail, relations, mut added)? is .Some(part) { changes.written.insert(package.name(at), part) }
+    if added.len() > 0 { changes.write_relations(package, path, added, [])? }
+    changes.write_drawings(package, path, relations, trail, before.sheets[pair.before], after.sheets[pair.after])?
+    if trail.moves.len() > 0 { changes.follow_related(package, path, relations, trail)? }
+}
+
+/// Has the parts that belong to a sheet follow where its cells went.
+fn Changes.follow_related(mut changes: Changes, package: bloodsheet.read.Package, path: str, relations: std.BTreeMap<str, bloodsheet.read.Relation>, trail: Trail) fails { bloodsheet.read.BadWorkbook } {
+    for (_, relation) in relations.entries_cloned() {
+        if relation.is_external { continue }
+        let .Some(at) = package.find(bloodsheet.read.resolved(bloodsheet.read.folder_of(path), relation.target)) else { continue }
+        let is_text = relation.is_kind("comments") || relation.is_kind("threadedComment") || relation.is_kind("table") || relation.is_kind("pivotTable")
+        let new: Option<Vec<u8>> = if is_text { followed_part(package.bytes(at)?.view_of(), trail)? }
+            else if relation.is_kind("vmlDrawing") { followed_notes(package.bytes(at)?.view_of(), trail)? }
+            else { .None }
+        if new is .Some(part) { changes.written.insert(package.name(at), part) }
+    }
+}
+
+/// Has tables call their columns what is in their headers.
+fn Changes.write_headers(mut changes: Changes, package: bloodsheet.read.Package, before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook) fails { bloodsheet.read.BadWorkbook } {
+    for table in after.tables {
+        let .Some(path) = table.part else { continue }
+        for old in before.tables {
+            if old.part != table.part || old.columns == table.columns { continue }
+            let .Some(at) = package.find(path) else { continue }
+            let part = if changes.written.get_cloned(path) is .Some(own) { own } else { package.bytes(at)? }
+            changes.written.insert(path.clone(), renamed_columns(part, table.columns)?)
+        }
+    }
+}
+
+fn renamed_columns(part: Vec<u8>, names: Vec<str>) -> Vec<u8> fails { bloodsheet.read.BadWorkbook } {
+    let r = bloodsheet.read.Reader.over(part.view_of())
+    let c = Copier {}
+    let column: u64 = 0
+    loop {
+        let event = r.next()?
+        if event == .Done { return c.finish(part.view_of()) ?? part.clone() }
+        if event != .Open || !r.is("tableColumn") || column >= names.len() { continue }
+        let (start, end) = r.span()
+        if r.attribute_or("name", "")? != with_x_escapes(names[column]) { c.replace(part.view_of(), start, end, patched_tag(part[start..end], [Patch { name: "name", value: .Some(with_x_escapes(names[column])) }]).view_of()) }
+        column += 1
+    }
+}
+
+/// The largest number any table in the package has.
+fn last_table_id(package: bloodsheet.read.Package) -> u32 fails { bloodsheet.read.BadWorkbook } {
+    let largest: u32 = 0
+    let entries = package.archive.entries()
+    for i in 0..entries.len() {
+        if !std.text.ascii_lower_str(entries[i].path).starts_with("xl/tables/") || !entries[i].path.ends_with(".xml") { continue }
+        let r = bloodsheet.read.Reader.over(package.bytes(i)?.view_of())
+        if r.next()? == .Open && r.is("table") { largest = std.num.max(largest, r.whole("id") ?? 0) }
+    }
+    largest
+}
+
+/// Adds a part for every table that was made here.
+fn Changes.write_tables(mut changes: Changes, package: bloodsheet.read.Package, paths: Vec<str>, book: bloodsheet.model.Workbook) fails { bloodsheet.read.BadWorkbook } {
+    let id: u32 = 0
+    let number: u64 = 0
+    for table in book.tables {
+        if table.part is .Some(_) { continue }
+        id = if id == 0 { last_table_id(package)? + 1 } else { id + 1 }
+        number += 1
+        while package.find("xl/tables/table$number.xml") is .Some(_) || changes.written.contains("xl/tables/table$number.xml") { number += 1 }
+        let path = "xl/tables/table$number.xml"
+        changes.written.insert(path.clone(), table_part(table, id))
+        changes.types.push((path.clone(), TABLE_TYPE))
+        let .Some(sheet) = changes.path_of_sheet(book, table.sheet.to_u64(), paths) else { continue }
+        changes.link_table(package, sheet, path)?
+    }
+}
+
+/// Where a sheet is saved, also one that is new.
+fn Changes.path_of_sheet(changes: Changes, book: bloodsheet.model.Workbook, sheet: u64, paths: Vec<str>) -> Option<str> {
+    if book.sheets[sheet].origin is .Some(origin) { return .Some(paths[origin.to_u64()].clone()) }
+    let place: u64 = 0
+    for i in 0..sheet { if book.sheets[i].origin is .None { place += 1 } }
+    let added: Vec<str> = [own.0.clone() for own in changes.types if own.1 == SHEET_TYPE]
+    if place < added.len() { .Some(added[place].clone()) } else { .None }
+}
+
+fn Changes.link_table(mut changes: Changes, package: bloodsheet.read.Package, sheet: str, path: str) fails { bloodsheet.read.BadWorkbook } {
+    let place = package.find(sheet)
+    let name = if place is .Some(at) { package.name(at) } else { sheet.clone() }
+    let part = if changes.written.get_cloned(name) is .Some(known) { known } else if place is .Some(at) { package.bytes(at)? } else { return }
+    let outline = Outline.of(part)?
+    let old: Vec<u8> = []
+    let count: u64 = 1
+    if outline.child("tableParts") is .Some(at) {
+        let list = Outline.of(outline.source(at).to_vec())?
+        for i in 0..list.children.len() { old.push_bytes(list.source(i)); count += 1 }
+    }
+    let id = "rIdTable$path".replace("/", "_").replace(".", "_")
+    let m = Markup { prefix: outline.prefix.clone() }
+    m.open("tableParts")
+    m.attribute("count", "$count")
+    m.inside()
+    m.raw(old.view_of())
+    m.open("tablePart")
+    m.attribute("xmlns:r", RELATION_NAMES)
+    m.attribute("r:id", id)
+    m.end()
+    m.close("tableParts")
+    changes.written.insert(name.clone(), outline.with([Replacement { name: "tableParts", content: m.finish() }], SHEET_ORDER))
+    changes.write_relations(package, name, [NewRelation { id, kind: "$RELATION_NAMES/table", target: "/$path", is_external: false }], [])?
+}
+
+fn table_part(table: bloodsheet.model.Table, id: u32) -> Vec<u8> {
+    let m = Markup {}
+    m.raw("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n")
+    m.open("table")
+    m.attribute("xmlns", MAIN_NAMES)
+    m.attribute("id", "$id")
+    m.attribute("name", table.name)
+    m.attribute("displayName", table.name)
+    m.attribute("ref", table.range.a1())
+    if table.header_rows == 0 { m.attribute("headerRowCount", "0") }
+    if table.total_rows == 0 { m.attribute("totalsRowShown", "0") } else { m.attribute("totalsRowCount", "1") }
+    m.inside()
+    if table.header_rows > 0 {
+        let range = table.range
+        range.end.row -= table.total_rows
+        m.open("autoFilter")
+        m.attribute("ref", range.a1())
+        m.end()
+    }
+    m.open("tableColumns")
+    m.attribute("count", "${table.columns.len()}")
+    m.inside()
+    for i in 0..table.columns.len() {
+        m.open("tableColumn")
+        m.attribute("id", "${i + 1}")
+        m.attribute("name", with_x_escapes(table.columns[i]))
+        m.end()
+    }
+    m.close("tableColumns")
+    m.open("tableStyleInfo")
+    m.attribute_if("name", table.style)
+    m.attribute("showFirstColumn", "0")
+    m.attribute("showLastColumn", "0")
+    m.attribute("showRowStripes", "1")
+    m.attribute("showColumnStripes", "0")
+    m.end()
+    m.close("table")
+    m.finish()
+}
+
+/// Charts and pivot tables name the sheets they take their data from. The parts in `done` are
+/// written already.
+fn Changes.follow_sources(mut changes: Changes, package: bloodsheet.read.Package, moves: Vec<bloodsheet.model.MoveRecord>, done: Vec<str>) fails { bloodsheet.read.BadWorkbook } {
+    if moves.len() == 0 { return }
+    let trail = trail_of(moves, .None)
+    let entries = package.archive.entries()
+    for i in 0..entries.len() {
+        let name = std.text.ascii_lower_str(entries[i].path)
+        let is_source = name.starts_with("xl/charts/") || name.starts_with("xl/chartex/") || name.starts_with("xl/pivotcache/pivotcachedefinition")
+        if !is_source || !name.ends_with(".xml") || done.contains(package.name(i)) { continue }
+        if followed_part(package.bytes(i)?.view_of(), trail)? is .Some(part) { changes.written.insert(package.name(i), part) }
+    }
+}
+
+/// Adds a part for a sheet the file doesn't have, and tells the relation that leads to it.
+fn Changes.write_new_sheet(mut changes: Changes, package: bloodsheet.read.Package, book: bloodsheet.model.Workbook, index: u64, taken: std.BTreeMap<str, bloodsheet.read.Relation>, mut added: Vec<NewRelation>, mut used: Vec<str>) -> str fails { bloodsheet.read.BadWorkbook } {
+    let number = used.len() + 1
+    while package.find("xl/worksheets/sheet$number.xml") is .Some(_) || used.contains("xl/worksheets/sheet$number.xml") { number += 1 }
+    let path = "xl/worksheets/sheet$number.xml"
+    used.push(path.clone())
+    let blank = bloodsheet.model.Workbook { sheets: [bloodsheet.model.Sheet { name: "" }] }
+    let links: Vec<NewRelation> = []
+    let part = std.bytes.of_str(EMPTY_SHEET)
+    if sheet_part(part.clone(), blank, book, SheetPair { before: 0, after: index }, trail_of([], .None), std.BTreeMap.new(), mut links)? is .Some(filled) { part = filled }
+    changes.written.insert(path.clone(), part)
+    changes.types.push((path.clone(), SHEET_TYPE))
+    if links.len() > 0 { changes.write_relations(package, path, links, [])? }
+    let id = free_id(taken, added)
+    added.push(NewRelation { id: id.clone(), kind: "$RELATION_NAMES/worksheet", target: "worksheets/sheet$number.xml", is_external: false })
+    id
+}
+
+fn Changes.write_styles(mut changes: Changes, package: bloodsheet.read.Package, before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook, taken: std.BTreeMap<str, bloodsheet.read.Relation>, mut added: Vec<NewRelation>) fails { bloodsheet.read.BadWorkbook } {
+    let path = "xl/styles.xml"
+    let has_relation = false
+    for (_, relation) in taken.entries_cloned() { if relation.is_kind("styles") { path = bloodsheet.read.resolved("xl", relation.target); has_relation = true } }
+    let place = package.find(path)
+    let part: Vec<u8> = if place is .Some(at) { package.bytes(at)? } else { [] }
+    let .Some(longer) = style_part(part, before.styles, after.styles)? else { return }
+    if place is .Some(at) { changes.written.insert(package.name(at), longer); return }
+    changes.written.insert(path.clone(), longer)
+    changes.types.push((path.clone(), STYLE_TYPE))
+    if !has_relation { added.push(NewRelation { id: free_id(taken, added), kind: "$RELATION_NAMES/styles", target: "styles.xml", is_external: false }) }
+}
+
+/// Takes out the parts of sheets that are gone and the order of calculation, which Excel works
+/// out anew but takes for damaged when it names cells without a formula. Gives the relations
+/// that led to them.
+fn Changes.drop_unused(mut changes: Changes, package: bloodsheet.read.Package, paths: Vec<str>, before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook, relations: std.BTreeMap<str, bloodsheet.read.Relation>) -> Vec<str> fails { bloodsheet.read.BadWorkbook } {
+    let gone_paths: Vec<str> = []
+    for i in 0..paths.len() {
+        let is_there = false
+        for sheet in after.sheets { if sheet.origin == .Some(i.to_u32()) { is_there = true } }
+        if !is_there { gone_paths.push(paths[i].clone()) }
+    }
+    let drops_order = has_other_formulas(before, after)
+    let dropped: Vec<str> = []
+    for (id, relation) in relations.entries_cloned() {
+        if relation.is_external { continue }
+        let path = bloodsheet.read.resolved("xl", relation.target)
+        if !(relation.is_kind("calcChain") && drops_order) && !gone_paths.contains(path) { continue }
+        dropped.push(id.clone())
+        changes.remove(package, path)
+    }
+    if gone_paths.len() > 0 {
+        // What only those sheets had, such as their drawings, goes with them.
+        let kept = reached_parts(package, gone_paths)?
+        for path in reached_parts(package, [])? { if !kept.contains(path) { changes.remove(package, path) } }
+    }
+    dropped
+}
+
+fn Changes.remove(mut changes: Changes, package: bloodsheet.read.Package, path: str) {
+    for own in [path.clone(), bloodsheet.read.relations_path(path)] {
+        let .Some(at) = package.find(own) else { continue }
+        let name = package.name(at)
+        if !changes.removed.contains(name) { changes.removed.push(name.clone()) }
+        let _ = changes.written.remove(name)
+    }
+}
+
+/// Every part something leads to, without going through the parts in `without`.
+fn reached_parts(package: bloodsheet.read.Package, without: Vec<str>) -> Vec<str> fails { bloodsheet.read.BadWorkbook } {
+    let reached: Vec<str> = [""]
+    let known: std.Map<str, bool> = std.Map.new()
+    let at: u64 = 0
+    while at < reached.len() {
+        let folder = bloodsheet.read.folder_of(reached[at])
+        for (_, relation) in package.relations(reached[at])?.entries_cloned() {
+            if relation.is_external { continue }
+            let path = bloodsheet.read.resolved(folder, relation.target)
+            if without.contains(path) || known.contains_str(path) || package.find(path) is .None { continue }
+            let _ = known.put(path.clone(), true)
+            reached.push(path)
+        }
+        at += 1
+    }
+    let _ = bloodsheet.model.take_out(mut reached, 0)
+    reached
+}
+
+/// Whether other cells have a formula than before.
+fn has_other_formulas(before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook) -> bool {
+    if !has_same_sheets(before, after) { return true }
+    for i in 0..after.sheets.len() { if formula_places(before.sheets[i]) != formula_places(after.sheets[i]) { return true } }
+    false
+}
+
+fn formula_places(sheet: bloodsheet.model.Sheet) -> Vec<(u32, u32)> {
+    let places: Vec<(u32, u32)> = []
+    for row in sheet.rows { for cell in row.cells { if cell.formula is .Some(_) { places.push((row.row, cell.col)) } } }
+    places
+}
+
+/// Changes what the part at `path` refers to.
+fn Changes.write_relations(mut changes: Changes, package: bloodsheet.read.Package, path: str, added: Vec<NewRelation>, dropped: Vec<str>) fails { bloodsheet.read.BadWorkbook } {
+    let own = bloodsheet.read.relations_path(path)
+    let place = package.find(own)
+    let name = if place is .Some(at) { package.name(at) } else { own.clone() }
+    // Links and tables of a sheet both add to these.
+    let part = if changes.written.get_cloned(name) is .Some(known) { known } else if place is .Some(at) { package.bytes(at)? } else { std.bytes.of_str(EMPTY_RELATIONS) }
+    let outline = Outline.of(part)?
+    let m = Markup { prefix: outline.prefix.clone() }
+    let r = bloodsheet.read.Reader.over(outline.part.view_of())
+    loop {
+        let event = r.next()?
+        if event == .Done { break }
+        if event != .Open || r.depth != 2 || dropped.contains(r.attribute_or("Id", "")?) { continue }
+        let (start, end) = r.span()
+        m.raw(outline.part[start..end])
+        if !r.is_empty_tag { m.close("Relationship") }
+    }
+    for relation in added {
+        m.open("Relationship")
+        m.attribute("Id", relation.id)
+        m.attribute("Type", relation.kind)
+        m.attribute("Target", relation.target)
+        if relation.is_external { m.attribute("TargetMode", "External") }
+        m.end()
+    }
+    changes.written.insert(name, outline.filled(m.finish()))
+}
+
+/// The part with nothing but `content` in its root.
+fn Outline.filled(outline: Outline, content: Vec<u8>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(outline.part.len() + content.len())
+    let root = outline.part[0..outline.root_end]
+    if outline.is_root_empty { out.push_bytes(root[0..root.len() - 2]); out.push_byte('>') } else { out.push_bytes(root) }
+    out.push_bytes(content.view_of())
+    if outline.is_root_empty { out.push_bytes("</"); out.push_bytes(root_name(root)); out.push_byte('>') } else { out.push_bytes(outline.part[outline.root_close..]) }
+    std.bytes.Bytes.into_vec(out)
+}
+
+/// Tells the types of added parts and forgets those of removed ones.
+fn Changes.write_types(mut changes: Changes, package: bloodsheet.read.Package) fails { bloodsheet.read.BadWorkbook } {
+    if changes.types.len() == 0 && changes.removed.len() == 0 { return }
+    let .Some(place) = package.find(TYPES_PART) else { return }
+    let outline = Outline.of(package.bytes(place)?)?
+    let m = Markup { prefix: outline.prefix.clone() }
+    let r = bloodsheet.read.Reader.over(outline.part.view_of())
+    loop {
+        let event = r.next()?
+        if event == .Done { break }
+        if event != .Open || r.depth != 2 { continue }
+        let name = r.attribute_or("PartName", "")?
+        let is_removed = false
+        for own in changes.removed { if "/${std.text.ascii_lower_str(own)}" == std.text.ascii_lower_str(name) { is_removed = true } }
+        if is_removed { continue }
+        let (start, end) = r.span()
+        m.raw(outline.part[start..end])
+        if !r.is_empty_tag { m.close(std.text.from_utf8_lossy(r.name())) }
+    }
+    for (path, kind) in changes.types {
+        m.open("Override")
+        m.attribute("PartName", "/$path")
+        m.attribute("ContentType", kind)
+        m.end()
+    }
+    changes.written.insert(package.name(place), outline.filled(m.finish()))
+}
+
+/// The package with the changes made to it, its parts in the same order as before.
+fn Changes.applied(changes: Changes, package: bloodsheet.read.Package) -> Vec<u8> fails { CantSave } {
+    let archive = zip.Archive.new()
+    let known: Vec<str> = []
+    try {
+        for entry in package.archive.entries() {
+            if changes.removed.contains(entry.path) { continue }
+            if changes.written.get_view(entry.path) is .Some(part) {
+                archive.put(entry.path, part.view_of(), .Deflated)?
+                known.push(entry.path.clone())
+            } else { archive.put_entry(entry.clone())? }
+        }
+        for (path, part) in changes.written.entries_cloned() { if !known.contains(path) { archive.put(path, part.view_of(), .Deflated)? } }
+    } catch { error => { fail CantSave { reason: "The file can't be put together: $error" } } }
+    archive.to_bytes()
+}

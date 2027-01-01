@@ -1,0 +1,62 @@
+/// Documents that earlier releases of the original wrote about a workbook.
+namespace bloodsheet.live
+
+const OLD_STARTER: u64 = 99
+const OLD_EDITOR: u64 = 7
+const OLD_CELL: str = "20:6"
+
+/// What a release that laid documents out like `layout` says has said about `file`, with one more
+/// cell typed in.
+fn old_document(file: [u8], layout: u32) -> Vec<u8> fails { bloodsheet.read.BadWorkbook } {
+    let book = bloodsheet.read.read_workbook(file)?
+    let reading = Reading {}
+    let ways = recipes(reading, layout, Defaults.of(book))
+    let start = fingerprint_by(ways[0], book, styles_by(reading, book.styles))
+    let doc = seeded(book, Fingerprint { client: OLD_STARTER, text: start.text })
+    doc.client = OLD_EDITOR
+    doc.begin()
+    let (about, sheets) = (doc.root_or_new(ABOUT, .Map), doc.root_or_new(SHEETS, .Map))
+    doc.set(about, LAYOUT, .Number(layout.to_f64()))
+    for key in doc.keys(sheets) {
+        let map = doc.nested(sheets, key) ?? continue
+        if layout < CHARTS_LAYOUT { doc.unset(map, CHARTS) }
+        if layout < LINKS_LAYOUT { doc.unset(map, LINKS) }
+        if layout < PANES_LAYOUT { doc.unset(map, FROZEN) }
+        let contents = doc.nested(map, CONTENTS) ?? continue
+        doc.set(contents, OLD_CELL, .List([.Whole(0), .List([.Whole(2), .Text("from long ago")])]))
+    }
+    let _ = doc.commit(.Untracked)
+    doc.write()
+}
+
+test "documents of all earlier layouts still open, also for the next person" {
+    for layout in OLDEST_LAYOUT..=CHARTS_LAYOUT {
+        let ann = bloodsheet.shared_copy_for(11)?
+        let ben = bloodsheet.shared_copy_for(22)?
+        assert ann.apply_update(old_document(ann.session.source.view_of(), layout)?.view_of(), bloodsheet.SOME_MOMENT)?.contains("\"applied\":true")
+        assert bloodsheet.shown_in(mut ann, 20)?.contains("from long ago")
+        assert ann.session.book.sheets[0].charts.len() == ben.session.book.sheets[0].charts.len()
+        let _ = bloodsheet.type_into(mut ann, 21, "since then")?
+        let _ = ben.apply_update(ann.share("encodeStateAsUpdate", [])?.view_of(), bloodsheet.SOME_MOMENT)?
+        assert bloodsheet.shown_in(mut ben, 20)?.contains("from long ago")
+        assert bloodsheet.shown_in(mut ben, 21)?.contains("since then")
+    }
+}
+
+test "an earlier document doesn't replace what someone has done" {
+    let ann = bloodsheet.shared_copy_for(11)?
+    let old = old_document(ann.session.source.view_of(), CHARTS_LAYOUT)?
+    let _ = bloodsheet.type_into(mut ann, 20, "mine")?
+    let is_refused = try { let _ = ann.apply_update(old.view_of(), bloodsheet.SOME_MOMENT)?; false } catch { bloodsheet.api.BadRequest { .. } => true }
+    assert is_refused
+    assert bloodsheet.shown_in(mut ann, 20)?.contains("mine")
+}
+
+test "an earlier document about another file is refused" {
+    let ann = bloodsheet.shared_copy_for(11)?
+    let book = bloodsheet.read.read_workbook(ann.session.source.view_of())?
+    book.sheets[0].name = "Elsewhere"
+    let doc = seeded(book, Fingerprint { client: OLD_STARTER, text: fingerprint_by(recipes(Reading {}, CHARTS_LAYOUT, Defaults.of(book))[0], book, book.styles).text })
+    let reason = try { let _ = ann.apply_update(doc.write().view_of(), bloodsheet.SOME_MOMENT)?; "" } catch { bloodsheet.api.BadRequest { reason } => reason }
+    assert reason.contains("fingerprint does not match")
+}

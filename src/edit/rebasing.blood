@@ -1,0 +1,132 @@
+/// Has proposals follow the changes that move cells and sheets around.
+namespace bloodsheet.edit
+
+/// A change that moves cells or sheets, and what they were called before it.
+@derive(bind.Pack)
+struct Turn {
+    kind: TurnKind
+    sheets: Vec<str>
+}
+
+@derive(bind.Pack)
+enum TurnKind {
+    Shift { sheet: u32, shift: bloodsheet.model.Shift }
+    Add { index: u32, name: str }
+    Remove { index: u32 }
+    Move { from: u32, to: u32 }
+    Rename { sheet: u32, name: str }
+}
+
+/// What `edit` means for proposals. None if they stay as they are.
+fn Session.turn_of(s: Session, edit: Edit) -> Option<Turn> {
+    let kind: TurnKind = match edit {
+        .ShiftCells { sheet, shift } => .Shift { sheet, shift }
+        .AddSheet { index, name } => .Add { index, name: name.clone() }
+        .RemoveSheet { index } => .Remove { index }
+        .MoveSheet { from, to } => .Move { from, to }
+        .RenameSheet { sheet, name } => .Rename { sheet, name: name.clone() }
+        _ => return .None
+    }
+    .Some(Turn { kind, sheets: [sheet.name.clone() for sheet in s.book.sheets] })
+}
+
+/// The change that takes this one back.
+fn Turn.inverse(turn: Turn) -> Turn {
+    let sheets = turn.sheets.clone()
+    match turn.kind {
+        .Shift { sheet, shift } => Turn { kind: .Shift { sheet, shift: bloodsheet.model.Shift { is_insert: !shift.is_insert, ..shift } }, sheets }
+        .Add { index, name } => {
+            sheets.insert(index.to_u64(), name.clone()) ?? ()
+            Turn { kind: .Remove { index }, sheets }
+        }
+        .Remove { index } => {
+            let name = sheets.remove(index.to_u64()) ?? ""
+            Turn { kind: .Add { index, name }, sheets }
+        }
+        .Move { from, to } => {
+            let name = sheets.remove(from.to_u64()) ?? ""
+            sheets.insert(to.to_u64(), name) ?? ()
+            Turn { kind: .Move { from: to, to: from }, sheets }
+        }
+        .Rename { sheet, name } => {
+            let old = std.mem.replace(mut sheets[sheet.to_u64()], name.clone())
+            Turn { kind: .Rename { sheet, name: old }, sheets }
+        }
+    }
+}
+
+/// Where a cell is afterwards. None if it is gone.
+fn Turn.moved(turn: Turn, place: bloodsheet.calc.CellPlace) -> Option<bloodsheet.calc.CellPlace> {
+    match turn.kind {
+        .Shift { sheet, shift } => {
+            if place.sheet != sheet { return .Some(place) }
+            let at = shift.cell(bloodsheet.model.CellRef { row: place.row, col: place.col })?
+            .Some(bloodsheet.calc.CellPlace { row: at.row, col: at.col, ..place })
+        }
+        .Add { index, .. } => .Some(bloodsheet.calc.CellPlace { sheet: if place.sheet >= index { place.sheet + 1 } else { place.sheet }, ..place })
+        .Remove { index } => if place.sheet == index { .None } else { .Some(bloodsheet.calc.CellPlace { sheet: if place.sheet > index { place.sheet - 1 } else { place.sheet }, ..place }) }
+        .Move { from, to } => .Some(bloodsheet.calc.CellPlace { sheet: moved_place(place.sheet, from, to), ..place })
+        .Rename { .. } => .Some(place)
+    }
+}
+
+/// The change for a formula. None if it leaves all formulas as they are.
+fn Turn.for_formulas(turn: Turn) -> Option<bloodsheet.model.Move> {
+    match turn.kind {
+        .Shift { sheet, shift } => .Some(.Shifted { sheet: turn.sheets[sheet.to_u64()].clone(), origin: .None, shift })
+        .Rename { sheet, name } => .Some(.Renamed { from: turn.sheets[sheet.to_u64()].clone(), to: name.clone() })
+        _ => .None
+    }
+}
+
+/// `formula`, which is on `sheet`, after a change. None if it can't follow it.
+fn Turn.followed_by(turn: Turn, formula: str, sheet: u32) -> Option<str> {
+    let .Some(change) = turn.for_formulas() else { return .Some(formula.clone()) }
+    if turn.kind is .Shift { .. } && (!bloodsheet.calc.is_formula(formula) || bloodsheet.calc.refers_to_table(formula)) { return .None }
+    .Some(bloodsheet.formula.followed(formula, change, .Some(turn.sheets[sheet.to_u64()].clone()), turn.sheets) ?? formula.clone())
+}
+
+/// Has every proposal follow `turn`, apart from those in `kept`, which are put back as they were
+/// then.
+fn Session.turn_proposals(mut s: Session, turn: Turn, kept: Vec<Proposal>) {
+    for i in 0..s.proposals.len() {
+        let is_kept = false
+        for old in kept { if old.id == s.proposals[i].id { s.proposals[i] = old.clone(); is_kept = true } }
+        if !is_kept { s.turn_proposal(i, turn) }
+    }
+}
+
+fn Session.turn_proposal(mut s: Session, index: u64, turn: Turn) {
+    let proposal = s.proposals[index].clone()
+    for i in 0..proposal.edits.len() { if !proposal.edits[i].is_lost { s.turn_edit(mut proposal.edits[i], turn) } }
+    let ghosts: Vec<Ghost> = []
+    for ghost in proposal.ghosts { if turn.moved(ghost.place) is .Some(place) { ghosts.push(Ghost { place, ..ghost.clone() }) } }
+    std.slice.sort_by(mut ghosts, { a, b => (a.place.sheet, a.place.row, a.place.col).cmp((b.place.sheet, b.place.row, b.place.col)) })
+    proposal.ghosts = ghosts
+    s.proposals[index] = proposal
+}
+
+/// Whether the text is a formula in the cell it is for.
+fn Session.is_formula_typed(s: Session, wanted: Suggestion) -> bool {
+    if !wanted.text.starts_with("=") || wanted.sheet.to_u64() >= s.book.sheets.len() { return false }
+    let looks = s.book.sheets[wanted.sheet.to_u64()].effective_style(wanted.at.row, wanted.at.col)
+    read_typed(wanted.text, typing_code(s.book.styles, looks), s.book.date_system, .None) is .Formula { text } && bloodsheet.calc.is_formula(text)
+}
+
+fn Session.turn_edit(mut s: Session, mut edit: ProposedEdit, turn: Turn) {
+    let sheet = edit.wanted.sheet
+    if s.is_formula_typed(edit.wanted) {
+        let source = edit.wanted.text[1..].clone()
+        if turn.followed_by(source, sheet) is .Some(formula) { edit.wanted.text = "=$formula" } else { edit.is_lost = true }
+    }
+    if edit.before is .Some(cell) && cell.formula is .Some(id) {
+        let old = s.book.formulas[id.to_u64()].clone()
+        if turn.followed_by(old, sheet) is .Some(formula) {
+            if formula != old { edit.before = .Some(bloodsheet.model.Cell { formula: .Some(s.add_formula(formula)), ..cell }) }
+        } else { edit.is_lost = true }
+    }
+    if turn.moved(edit.wanted.place()) is .Some(place) {
+        edit.wanted.sheet = place.sheet
+        edit.wanted.at = bloodsheet.model.CellRef { row: place.row, col: place.col }
+    } else { edit.is_lost = true }
+}

@@ -1,0 +1,111 @@
+/// Charts as they are written: with references that followed the cells, and with caches that are
+/// up to date.
+namespace bloodsheet.chart
+
+/// A chart as it is now. `sheet` is where it is. None if the file has no description of it, or
+/// one that doesn't fit what is known about it.
+pub fn current_text(chart: bloodsheet.model.Chart, book: bloodsheet.model.Workbook, sheet: u64) -> Option<str> {
+    let base = if chart.source is .Some(own) { own.clone() } else { std.text.from_utf8_lossy(book.chart_sources.get_cloned(chart.part)?.xml.view_of()) }
+    let tree = tree_of(base)?
+    let sites = bloodsheet.read.reference_sites(tree)
+    if sites.len() != chart.references.len() { return .None }
+    let maker = CacheMaker { use: .Saving, room: MOST_SAVED }
+    let splices: Vec<bloodsheet.read.Splice> = []
+    for i in 0..sites.len() {
+        let formula = chart.references[i].formula
+        if sites[i].formula == formula || !bloodsheet.write.is_xml_text(formula) { continue }
+        if sites[i].span is .Some((start, end)) { splices.push(bloodsheet.read.Splice { start, end, content: bloodsheet.write.plain_markup(formula) }) }
+        let .Some(cache) = sites[i].cache else { continue }
+        let .Some((start, end)) = cache.span else { continue }
+        let .Some(cells) = maker.cells(formula, book, sheet) else { continue }
+        if maker.content(cache, cells, CacheOrder { keeps_known: false }, book) is .Some(content) { splices.push(bloodsheet.read.Splice { start, end, content }) }
+    }
+    .Some(if splices.len() == 0 { base } else { tree.spliced(in_order(splices)) })
+}
+
+/// Which references a chart has.
+pub fn references_in(text: str) -> Option<Vec<bloodsheet.model.ChartReference>> { .Some(bloodsheet.read.references_of(bloodsheet.read.reference_sites(tree_of(text)?))) }
+
+/// A chart as a sheet had it before the workbook was changed.
+pub struct ChartBefore {
+    pub references: Vec<bloodsheet.model.ChartReference>
+    /// Where it was. None if the sheet is new.
+    pub sheet: Option<u64>
+    /// Whether the chart itself was changed since.
+    pub is_edited: bool
+}
+
+struct SavedRefresh {
+    refresh: Refresh = Refresh { maker: CacheMaker { use: .Saving, room: MOST_REFRESHED } }
+    /// Reads the cells as they were.
+    old: CacheMaker = CacheMaker { use: .Saving, room: MOST_REFRESHED }
+    /// Per reference: its cells, whether they are different from before, and a new number format.
+    cells: Vec<Option<Vec<ReferredCell>>> = []
+    is_changed: Vec<bool> = []
+    formats: Vec<Option<u32>> = []
+}
+
+/// The text of a chart with caches made anew for every series that something changed about.
+/// `was` is the workbook the chart was read with.
+pub fn saved_text(text: str, before: ChartBefore, book: bloodsheet.model.Workbook, was: bloodsheet.model.Workbook, sheet: u64) -> Option<str> {
+    let own = Refreshable.of(text)?
+    if own.sites.len() != before.references.len() { return .None }
+    let saved = SavedRefresh {}
+    let changed_series: std.Map<u64, bool> = std.Map.new()
+    for i in 0..own.sites.len() {
+        saved.compare(own.sites[i].formula, before.references[i].formula, before, book, was, sheet)
+        if saved.is_changed[i] && own.sites[i].series is .Some(series) { let _ = changed_series.put(series, true) }
+    }
+    for i in 0..own.sites.len() {
+        let is_along = own.sites[i].series is .Some(series) && changed_series.contains(series)
+        let .Some(cache) = own.sites[i].cache else { continue }
+        if cache.is_made || (!saved.is_changed[i] && !is_along) { continue }
+        let markup: Option<str> = if saved.cells[i] is .Some(cells) { saved.refresh.maker.content(cache, cells, CacheOrder { keeps_known: !before.is_edited, format: saved.formats[i] }, book) } else { .None }
+        saved.refresh.put(own.sites[i], cache, markup)
+    }
+    let splices = saved.refresh.kept()
+    if splices.len() == 0 { .None } else { .Some(own.tree.spliced(splices)) }
+}
+
+fn SavedRefresh.compare(mut saved: SavedRefresh, formula: str, old_formula: str, before: ChartBefore, book: bloodsheet.model.Workbook, was: bloodsheet.model.Workbook, sheet: u64) {
+    let now = saved.refresh.maker.cells(formula, book, sheet)
+    // A new sheet has nothing that was there before, but its references can lead to other sheets.
+    let old = saved.old.cells(old_formula, was, before.sheet ?? was.sheets.len())
+    let format: Option<u32> = .None
+    let is_same = now is .None && old is .None
+    if now is .Some(cells) && old is .Some(old_cells) {
+        is_same = are_same_cells(cells, book, old_cells, was)
+        for i in 0..std.num.min(cells.len(), old_cells.len()) {
+            if format is .None && cells[i].value is .Number { .. } && !has_same_format(cells[i], book, old_cells[i], was) { format = .Some(cells[i].format) }
+        }
+    }
+    saved.is_changed.push(before.is_edited || formula != old_formula || !is_same)
+    saved.cells.push(now)
+    saved.formats.push(format)
+}
+
+fn are_same_cells(cells: Vec<ReferredCell>, book: bloodsheet.model.Workbook, old: Vec<ReferredCell>, was: bloodsheet.model.Workbook) -> bool {
+    if cells.len() != old.len() { return false }
+    for i in 0..cells.len() {
+        let is_same = if cells[i].value is .Text { id: x } && old[i].value is .Text { id: y } { book.texts[x.to_u64()] == was.texts[y.to_u64()] } else { cells[i].value == old[i].value }
+        if !is_same || !has_same_format(cells[i], book, old[i], was) { return false }
+    }
+    true
+}
+
+fn has_same_format(cell: ReferredCell, book: bloodsheet.model.Workbook, old: ReferredCell, was: bloodsheet.model.Workbook) -> bool { cell.format == old.format || bloodsheet.format.code_of(book.styles, cell.format) == bloodsheet.format.code_of(was.styles, old.format) }
+
+/// The text of a chart as it is drawn: as it is now, with the current values of its cells.
+pub fn drawn_text(chart: bloodsheet.model.Chart, book: bloodsheet.model.Workbook, sheet: u64) -> Option<str> {
+    let text = current_text(chart, book, sheet)?
+    if chart.source is .None { return .Some(refreshed_text(text, book, sheet) ?? text) }
+    if comes_without_caches(text) { return .Some(refreshed_text(text, book, sheet) ?? text) }
+    let before = ChartBefore { references: chart.references.clone(), sheet: .Some(sheet), is_edited: true }
+    .Some(saved_text(text, before, book, book, sheet) ?? text)
+}
+
+fn comes_without_caches(text: str) -> bool {
+    let .Some(own) = Refreshable.of(text) else { return false }
+    for site in own.sites { if site.cache is .Some(cache) && cache.is_made { return true } }
+    false
+}

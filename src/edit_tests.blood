@@ -1,0 +1,320 @@
+/// Changing workbooks and saving them. `parity/edits.mjs` compares this with another engine.
+namespace bloodsheet
+
+const TYPES: str = "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"xml\" ContentType=\"application/xml\"/></Types>"
+const BOOK: str = "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Data\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+const RELATIONS: str = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+const SHEET: str = "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\" spans=\"1:2\" thickBot=\"1\"><c r=\"A1\"><v>5</v></c><c r=\"B1\"><f>A1*2</f><v>10</v></c></row></sheetData><pageMargins left=\"1\" right=\"1\" top=\"1\" bottom=\"1\" header=\"0\" footer=\"0\"/><unknown note=\"kept\"/></worksheet>"
+
+/// A small file with 5 in A1 and `=A1*2` in B1.
+fn small_file() -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    archive.put("[Content_Types].xml", TYPES, .Stored)?
+    archive.put("xl/workbook.xml", BOOK, .Stored)?
+    archive.put("xl/_rels/workbook.xml.rels", RELATIONS, .Stored)?
+    archive.put("xl/worksheets/sheet1.xml", SHEET, .Stored)?
+    archive.to_bytes()
+}
+
+fn small_session() -> bloodsheet.edit.Session fails { zip.Error, bloodsheet.read.BadWorkbook } {
+    let file = small_file()?
+    let opened = bloodsheet.api.open_workbook(file.view_of(), bloodsheet.api.OpenOptions {})?
+    bloodsheet.edit.Session.start(opened, file, bloodsheet.calc.CalcOptions { now: .Some(45_292.0) })
+}
+
+fn entry(row: u32, col: u32, text: str) -> bloodsheet.edit.Entry { bloodsheet.edit.Entry { at: bloodsheet.model.CellRef { row, col }, text: text.clone() } }
+
+fn number_at(book: bloodsheet.model.Workbook, row: u32, col: u32) -> f64 {
+    if book.sheets[0].cell(row, col) is .Some(cell) && cell.value is .Number { value } { value } else { -1.0 }
+}
+
+test "formulas follow what is typed" {
+    let session = small_session()?
+    session.enter(0, [entry(0, 0, "7"), entry(1, 0, "=B1+1")], .Respected)?
+    assert number_at(session.book, 0, 1) == 14.0
+    assert number_at(session.book, 1, 0) == 15.0
+}
+
+test "typed text is understood the way people mean it" {
+    let session = small_session()?
+    session.enter(0, [entry(2, 0, "12.5%"), entry(3, 0, "(1,234)"), entry(4, 0, "3/4/2024"), entry(5, 0, "6:00 PM"), entry(6, 0, "'5")], .Respected)?
+    assert number_at(session.book, 2, 0) == 0.125
+    assert number_at(session.book, 3, 0) == -1234.0
+    assert number_at(session.book, 4, 0) == 45_355.0
+    assert number_at(session.book, 5, 0) == 0.75
+    assert number_at(session.book, 6, 0) == -1.0
+    assert bloodsheet.edit.code_of(session.book.styles, (session.book.sheets[0].cell(2, 0) ?? fail std.NotFound {}).style) == "0.00%"
+}
+
+test "changes are taken back and made again" {
+    let session = small_session()?
+    session.enter(0, [entry(0, 0, "7")], .Respected)?
+    assert session.undo()
+    assert number_at(session.book, 0, 1) == 10.0
+    assert session.redo()
+    assert number_at(session.book, 0, 1) == 14.0
+    assert !session.redo()
+}
+
+test "typing what is there already is no change" {
+    let session = small_session()?
+    session.enter(0, [entry(0, 0, "5"), entry(0, 1, "=A1*2")], .Respected)?
+    assert !session.can_undo()
+}
+
+test "a change that can't be made leaves everything as it was" {
+    let session = small_session()?
+    let is_refused = try {
+        session.apply([.SetColumnWidth { sheet: 0, col: 0, width: .Some(20.0) }, .SetColumnWidth { sheet: 0, col: 0, width: .Some(999.0) }])?
+        false
+    } catch { bloodsheet.edit.BadEdit { .. } => true }
+    assert is_refused
+    assert session.book.sheets[0].col_widths.len() == 0
+    assert !session.can_undo()
+}
+
+test "a workbook nothing changed about is saved byte for byte" {
+    assert small_session()?.save()? == small_file()?
+}
+
+test "saving keeps what it doesn't know" {
+    let session = small_session()?
+    session.enter(0, [entry(0, 0, "7"), entry(4, 2, "a<b")], .Respected)?
+    let saved = session.save()?
+    let sheet = std.text.from_utf8_lossy(bloodsheet.read.Package.open(saved.view_of())?.bytes(3)?.view_of())
+    assert sheet.contains("<unknown note=\"kept\"/>")
+    assert sheet.contains("thickBot=\"1\"")
+    let again = bloodsheet.read.read_workbook(saved.view_of())?
+    assert number_at(again, 0, 0) == 7.0
+    assert number_at(again, 0, 1) == 14.0
+    let .Some(cell) = again.sheets[0].cell(4, 2) else { fail std.NotFound {} }
+    assert cell.value is .Text { id } && again.texts[id.to_u64()] == "a<b"
+}
+
+test "new sheets come with everything a file needs for them" {
+    let session = small_session()?
+    session.apply([.AddSheet { index: 1, name: "More" }])?
+    session.enter(1, [entry(0, 0, "=Data!B1")], .Respected)?
+    let again = bloodsheet.read.read_workbook(session.save()?.view_of())?
+    assert again.sheets.len() == 2
+    assert again.sheets[1].name == "More"
+    assert (again.sheets[1].cell(0, 0) ?? fail std.NotFound {}).value == .Number { value: 10.0 }
+}
+
+const THREE_SHEETS: [str; 3] = ["Data", "My Sheet", "Last"]
+
+fn followed_on_data(formula: str, change: bloodsheet.model.Move) -> str {
+    let sheets: Vec<str> = [name.clone() for name in THREE_SHEETS]
+    bloodsheet.formula.followed(formula, change, .Some("Data"), sheets) ?? "unchanged"
+}
+
+fn rows_moved(is_insert: bool, at: u32, count: u32) -> bloodsheet.model.Move {
+    .Shifted { sheet: "Data", origin: .Some(0), shift: bloodsheet.model.Shift { is_row: true, is_insert, at, count } }
+}
+
+test "references follow new rows" {
+    let change = rows_moved(true, 2, 2)
+    assert followed_on_data("A2+A3+$$B$$9", change) == "A2+A5+$$B$$11"
+    assert followed_on_data("SUM( A1:A3 )&\"A3\"", change) == "SUM( A1:A5 )&\"A3\""
+    assert followed_on_data("'My Sheet'!A3", change) == "unchanged"
+    assert followed_on_data("A:A+3:4", change) == "A:A+5:6"
+    assert followed_on_data("LOG10(A3)+x.A3", change) == "LOG10(A5)+x.A3"
+}
+
+test "references to deleted rows break or shrink" {
+    let change = rows_moved(false, 2, 2)
+    assert followed_on_data("A3", change) == "#REF!"
+    assert followed_on_data("Data!A3#+@A4", change) == "#REF!+#REF!"
+    assert followed_on_data("SUM(A1:A9)", change) == "SUM(A1:A7)"
+    assert followed_on_data("SUM(A3:A9)", change) == "SUM(A3:A7)"
+    assert followed_on_data("SUM(A3:A4)", change) == "SUM(#REF!)"
+}
+
+test "references follow a sheet's new name, or break when it goes" {
+    let renamed: bloodsheet.model.Move = .Renamed { from: "My Sheet", to: "It's" }
+    assert followed_on_data("'My Sheet'!A1+SUM(Data:'My Sheet'!B2)", renamed) == "'It''s'!A1+SUM('Data:It''s'!B2)"
+    let removed: bloodsheet.model.Move = .Removed { sheet: "Last", tables: ["Sales"] }
+    assert followed_on_data("Last!A1:B2+SUM(Data:Last!A1)+Sales[x]", removed) == "#REF!+SUM('Data:My Sheet'!A1)+#REF!"
+}
+
+test "references follow a table's column" {
+    let change: bloodsheet.model.Move = .ColumnRenamed { table: "Sales", from: "Net Price", to: "Net", is_local: true }
+    assert followed_on_data("Sales[Net Price]+Sales[[#Totals],[net price]]+[@[Net Price]]+Other[Net Price]", change) == "Sales[Net]+Sales[[#Totals],[Net]]+[@[Net]]+Other[Net Price]"
+}
+
+const RULES: str = "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\"><v>5</v></c></row><row r=\"6\"><c r=\"A6\" cm=\"1\"><v>6</v></c></row></sheetData><conditionalFormatting sqref=\"A2:A8 C3\"><cfRule type=\"expression\" priority=\"1\"><formula>A2&gt;$$A$$6</formula></cfRule></conditionalFormatting><rowBreaks count=\"1\"><brk id=\"5\"/></rowBreaks></worksheet>"
+
+test "what a sheet says about its cells follows them" {
+    let archive = zip.Archive.new()
+    archive.put("[Content_Types].xml", TYPES, .Stored)?
+    archive.put("xl/workbook.xml", BOOK, .Stored)?
+    archive.put("xl/_rels/workbook.xml.rels", RELATIONS, .Stored)?
+    archive.put("xl/worksheets/sheet1.xml", RULES, .Stored)?
+    let file = archive.to_bytes()
+    let session = bloodsheet.edit.Session.start(bloodsheet.api.open_workbook(file.view_of(), bloodsheet.api.OpenOptions {})?, file, bloodsheet.calc.CalcOptions {})
+    session.apply([.ShiftCells { sheet: 0, shift: bloodsheet.model.Shift { is_row: true, is_insert: true, at: 2, count: 3 } }])?
+    let sheet = std.text.from_utf8_lossy(bloodsheet.read.Package.open(session.save()?.view_of())?.bytes(3)?.view_of())
+    assert sheet.contains("<c r=\"A9\" cm=\"1\"><v>6</v></c>")
+    assert sheet.contains("sqref=\"A2:A11 C6\"")
+    assert sheet.contains("<formula>A2&gt;$$A$$9</formula>")
+    assert sheet.contains("<brk id=\"8\"/>")
+}
+
+test "taking back a deletion brings everything back" {
+    let session = small_session()?
+    session.apply([.ShiftCells { sheet: 0, shift: bloodsheet.model.Shift { is_row: false, is_insert: false, at: 0, count: 1 } }])?
+    assert session.book.sheets[0].rows[0].cells.len() == 1
+    assert session.undo()
+    assert number_at(session.book, 0, 1) == 10.0
+    assert session.save()? == small_file()?
+}
+
+fn cells_from(start: (u32, u32), end: (u32, u32)) -> bloodsheet.model.CellRange {
+    bloodsheet.model.CellRange { start: bloodsheet.model.CellRef { row: start.0, col: start.1 }, end: bloodsheet.model.CellRef { row: end.0, col: end.1 } }
+}
+
+test "filling repeats cells and moves their formulas along" {
+    let session = small_session()?
+    session.apply([.Fill { sheet: 0, source: cells_from((0, 0), (0, 1)), target: cells_from((0, 0), (3, 1)) }])?
+    assert number_at(session.book, 3, 0) == 5.0
+    session.enter(0, [entry(3, 0, "8")], .Respected)?
+    assert number_at(session.book, 3, 1) == 16.0
+}
+
+test "references follow cells that are moved" {
+    let session = small_session()?
+    session.apply([.MoveCells { sheet: 0, source: cells_from((0, 0), (0, 0)), target: bloodsheet.model.CellRef { row: 4, col: 4 } }])?
+    assert number_at(session.book, 4, 4) == 5.0
+    assert number_at(session.book, 0, 1) == 10.0
+    session.enter(0, [entry(4, 4, "6")], .Respected)?
+    assert number_at(session.book, 0, 1) == 12.0
+}
+
+test "new tables, filters and rules are there after saving" {
+    let session = small_session()?
+    session.enter(0, [entry(2, 0, "Name"), entry(3, 0, "a"), entry(2, 1, "name"), entry(3, 1, "1")], .Respected)?
+    let table = bloodsheet.edit.NewTable { range: cells_from((2, 0), (3, 1)), name: "People", style: .Some("TableStyleMedium2"), has_header: true, has_totals: false }
+    let rule = bloodsheet.edit.NewRule { range: cells_from((0, 0), (9, 0)), kind: "cellIs", operator: .Some("greaterThan"), formulas: ["=3"], look: bloodsheet.edit.RuleLook { fill: .Some(0xff0000) } }
+    session.apply([.AddTable { sheet: 0, table }, .AddRule { sheet: 0, rule }, .SetFilter { sheet: 0, range: .Some(cells_from((6, 0), (8, 1))) }])?
+    let again = bloodsheet.read.read_workbook(session.save()?.view_of())?
+    assert again.tables.len() == 1
+    assert again.tables[0].columns == ["Name", "name2"]
+    assert again.sheets[0].conditional_formats[0].rules[0].formulas == ["3"]
+    assert again.styles.changes[0].fill == .Some(0xff0000)
+    let .Some(filter) = again.sheets[0].auto_filter else { fail std.NotFound {} }
+    assert filter.range.a1() == "A7:B9"
+    assert again.names[0].formula == "'Data'!$$A$$7:$$B$$9"
+}
+
+test "a table's header names its column everywhere" {
+    let session = small_session()?
+    session.enter(0, [entry(2, 0, "Price"), entry(3, 0, "4")], .Respected)?
+    let table = bloodsheet.edit.NewTable { range: cells_from((2, 0), (3, 0)), name: "Sales", style: .None, has_header: true, has_totals: false }
+    session.apply([.AddTable { sheet: 0, table }])?
+    session.enter(0, [entry(5, 0, "=SUM(Sales[Price])")], .Respected)?
+    session.enter(0, [entry(2, 0, "Net")], .Respected)?
+    assert number_at(session.book, 5, 0) == 4.0
+    let again = bloodsheet.read.read_workbook(session.save()?.view_of())?
+    assert again.tables[0].columns == ["Net"]
+}
+
+test "array formulas keep what they fill when a look is taken back" {
+    let session = small_session()?
+    session.enter(0, [entry(7, 2, "1")], .Respected)?
+    session.book.sheets[0].arrays.insert((0, 1), cells_from((0, 1), (0, 1)))
+    session.book.formulas[0] = "1:1"
+    session.apply([.SetColumnWidth { sheet: 0, col: 5, width: .Some(9.0) }])?
+    session.apply([.SetColumnWidth { sheet: 0, col: 5, width: .Some(8.0) }])?
+    let filled = session.book.sheets[0].arrays.get_cloned((0, 1))
+    assert session.undo()
+    assert filled is .Some(_)
+    let .Some(cell) = session.book.sheets[0].cell(0, 1) else { fail std.NotFound {} }
+    assert cell.value != .Error { kind: .Spill }
+}
+
+test "a protected sheet can only be changed where it isn't locked" {
+    let session = small_session()?
+    session.book.sheets[0].facts.allowed = .Some([])
+    let is_refused = try { session.enter(0, [entry(0, 0, "7")], .Respected)?; false } catch { bloodsheet.edit.BadEdit { reason } => reason == "A1 is locked on protected sheet \"Data\"" }
+    assert is_refused
+    session.enter(0, [entry(0, 0, "7")], .Ignored)?
+    assert number_at(session.book, 0, 1) == 14.0
+}
+
+test "repeating a formula counts as a change when its value is another cell's" {
+    let session = small_session()?
+    session.enter(0, [entry(1, 0, "8"), entry(1, 1, "=A2*2")], .Respected)?
+    let source = bloodsheet.model.CellRange.parse("B1")?
+    let changes = session.changes
+    session.apply([.Fill { sheet: 0, source, target: bloodsheet.model.CellRange.parse("B1:B2")? }])?
+    assert session.changes == changes + 1
+    assert number_at(session.book, 1, 1) == 16.0
+}
+
+test "taking back a change of cells leaves the sheet that is looked at" {
+    let session = small_session()?
+    session.apply([.AddSheet { index: 1, name: "More" }])?
+    session.apply([.ShiftCells { sheet: 0, shift: bloodsheet.model.Shift { is_row: true, at: 0, count: 1, is_insert: true } }])?
+    session.book.active_sheet = 1
+    assert session.undo()
+    assert session.book.active_sheet == 1
+}
+
+test "a removed sheet is looked at again once it is back" {
+    let session = small_session()?
+    session.apply([.AddSheet { index: 1, name: "More" }])?
+    session.book.active_sheet = 1
+    session.apply([.RemoveSheet { index: 1 }])?
+    assert session.book.active_sheet == 0
+    assert session.undo()
+    assert session.book.active_sheet == 1
+    assert session.redo()
+    assert session.book.active_sheet == 0
+}
+
+test "characters no file can hold are written as calls" {
+    assert bloodsheet.formula.storable_formula("\"a\u{1}b\"")? == "(\"a\"&CHAR(1)&\"b\")"
+}
+
+test "copied looks cover a range, and cells keep what the copy doesn't say" {
+    let session = small_session()?
+    session.apply([.ChangeLook { sheet: 0, range: bloodsheet.model.CellRange.parse("B1")?, patch: bloodsheet.edit.LookPatch { is_bold: .Some(true) } }])?
+    let bold = session.book.styles.look(session.book.sheets[0].effective_style(0, 1))
+    let plain = bloodsheet.edit.CopiedLook { look: bloodsheet.model.Look {} }
+    let looks = bloodsheet.edit.CopiedLooks { rows: 1, cols: 2, cells: [bloodsheet.edit.CopiedLook { look: bold }, plain] }
+    session.apply([.CopyLooks { sheet: 0, range: bloodsheet.model.CellRange.parse("D4:G5")?, looks }])?
+    let columns: Vec<u32> = [3, 4, 5, 6]
+    let expected: Vec<bool> = [true, false, true, false]
+    let found: Vec<bool> = [session.book.styles.look(session.book.sheets[0].effective_style(4, col)).font.is_bold for col in columns]
+    assert found == expected
+}
+
+fn part_of(file: Vec<u8>, name: str) -> str fails { bloodsheet.read.BadWorkbook } {
+    let package = bloodsheet.read.Package.open(file.view_of())?
+    std.text.from_utf8_lossy(package.bytes(package.find(name) ?? return "")?.view_of())
+}
+
+test "the sheet that is open is the only one selected after saving" {
+    let session = small_session()?
+    session.apply([.AddSheet { index: 1, name: "Second" }])?
+    session.book.active_sheet = 1
+    let file = session.save()?
+    assert part_of(file, "xl/workbook.xml")?.contains("activeTab=\"1\"")
+    assert part_of(file, "xl/worksheets/sheet2.xml")?.contains("tabSelected=\"1\"")
+    assert !part_of(file, "xl/worksheets/sheet1.xml")?.contains("tabSelected=\"1\"")
+}
+
+test "the first tab that shows stays the first when sheets move" {
+    let session = small_session()?
+    session.apply([.AddSheet { index: 0, name: "Before" }])?
+    assert part_of(session.save()?, "xl/workbook.xml")?.contains("firstSheet=\"1\"")
+}
+
+test "a new name for a sheet can't make what uses it too long" {
+    let session = small_session()?
+    let long = "x".repeat(32_750)
+    session.apply([.SetName { name: "Near", formula: "Data!A1&\"$long\"", sheet: .None, is_hidden: .None }])?
+    let is_refused = try { session.apply([.RenameSheet { sheet: 0, name: "A name for data that is longer" }])?; false } catch { bloodsheet.edit.BadEdit { .. } => true }
+    assert is_refused
+    assert session.book.sheets[0].name == "Data"
+}

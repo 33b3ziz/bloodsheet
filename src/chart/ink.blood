@@ -1,0 +1,254 @@
+/// Colors in charts, which can be see-through and are often made out of others.
+namespace bloodsheet.chart
+
+@derive(Copy, Eq)
+pub struct Ink {
+    pub rgb: u32
+    /// How solid it is, up to 255. None when nothing is said about it.
+    pub alpha: Option<u8> = .None
+}
+
+const CAPITAL_DIGITS: str = "0123456789ABCDEF"
+
+/// `#RRGGBB` or `#RRGGBBAA`.
+pub fn Ink.text(ink: Ink) -> str {
+    let text = std.text.ascii_upper_str(bloodsheet.model.color_text(ink.rgb))
+    if ink.alpha is .Some(alpha) {
+        let high = (alpha >> 4).to_u64()
+        let low = (alpha & 15).to_u64()
+        text.push(CAPITAL_DIGITS[high..high + 1])
+        text.push(CAPITAL_DIGITS[low..low + 1])
+    }
+    text
+}
+
+const FULL: u32 = 255
+const BLACK: u32 = 0
+const WHITE: u32 = 0xffffff
+
+fn Ink.part(ink: Ink, place: u32) -> u32 { (ink.rgb >> (8 * place)) & FULL }
+
+/// The color between two, as long as both are solid.
+fn blended(first: Ink, second: Ink) -> Option<Ink> {
+    if first.alpha is .Some(_) || second.alpha is .Some(_) { return .None }
+    let rgb: u32 = 0
+    for place in 0..3 { rgb = rgb | (((first.part(place.to_u32()) + second.part(place.to_u32())) / 2) << (8 * place.to_u32())) }
+    .Some(Ink { rgb })
+}
+
+/// The mean of the colors of a gradient. The more solid a color is, the more it counts.
+fn mean_ink(inks: Vec<Ink>) -> Ink {
+    let count = inks.len().to_u32()
+    let weight: u32 = 0
+    for ink in inks { weight += solidity(ink) }
+    let rgb: u32 = 0
+    for i in 0..3 {
+        let place = i.to_u32()
+        let sum: u32 = 0
+        for ink in inks { sum += ink.part(place) * (if weight == 0 { 1 } else { solidity(ink) }) }
+        rgb = rgb | ((sum / (if weight == 0 { count } else { weight })) << (8 * place))
+    }
+    let alpha = weight / count
+    Ink { rgb, alpha: if alpha == FULL { .None } else { .Some(alpha.to_u8()) } }
+}
+
+fn solidity(ink: Ink) -> u32 { if ink.alpha is .Some(alpha) { alpha.to_u32() } else { FULL } }
+
+const SHADE: f64 = 0.7
+
+/// The color of a side that is turned away from the light.
+fn Ink.shaded(ink: Ink) -> Ink {
+    let rgb: u32 = 0
+    for i in 0..3 { rgb = rgb | ((ink.part(i.to_u32()).to_f64() * SHADE).to_u32() << (8 * i.to_u32())) }
+    Ink { rgb, alpha: ink.alpha }
+}
+
+/// The colors series and points get by themselves.
+const SERIES_COLORS: [u32; 8] = [0x4472c4, 0xed7d31, 0xa5a5a5, 0xffc000, 0x5b9bd5, 0x70ad47, 0x264478, 0x9e480e]
+
+fn series_ink(index: u64) -> Ink { Ink { rgb: SERIES_COLORS[index % SERIES_COLORS.len()] } }
+
+/// The colors of a theme by the names files give them.
+const SLOT_NAMES: [str; 12] = ["dk1", "lt1", "dk2", "lt2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink"]
+
+fn slot_color(theme: [u32; 12], name: str) -> u32 {
+    let slot = match name { "tx1" | "text1" => "dk1", "bg1" | "background1" => "lt1", "tx2" | "text2" => "dk2", "bg2" | "background2" => "lt2", _ => name }
+    for i in 0..SLOT_NAMES.len() { if SLOT_NAMES[i] == slot { return theme[i] } }
+    BLACK
+}
+
+fn preset_color(name: str) -> Option<u32> {
+    match name {
+        "black" => .Some(BLACK)
+        "white" => .Some(WHITE)
+        "red" => .Some(0xff0000)
+        "green" => .Some(0x008000)
+        "blue" => .Some(0x0000ff)
+        "yellow" => .Some(0xffff00)
+        "cyan" => .Some(0x00ffff)
+        "magenta" => .Some(0xff00ff)
+        _ => .None
+    }
+}
+
+/// Reads six digits.
+fn plain_rgb(text: str) -> Option<u32> {
+    let digits = if text.starts_with("#") { text[1..].clone() } else { text.clone() }
+    if digits.len() != 6 { return .None }
+    // Other readers take a sign for the first digit.
+    if digits.starts_with("+") { return bloodsheet.model.parse_rgb("0${digits[1..]}") }
+    if digits.trim().len() != digits.len() { .None } else { bloodsheet.model.parse_rgb(digits) }
+}
+
+/// The first color in an element, such as a solid fill.
+fn ChartReader.ink_in(r: ChartReader, at: u64) -> Option<Ink> {
+    for child in r.tree.children(at) {
+        let name = r.tree.elements[child].name
+        if name == "srgbClr" || name == "schemeClr" || name == "sysClr" || name == "prstClr" { return r.ink_of(child) }
+    }
+    .None
+}
+
+fn ChartReader.ink_of(r: ChartReader, at: u64) -> Option<Ink> {
+    let value = r.tree.attribute(at, "val")
+    let base: u32 = match r.tree.elements[at].name {
+        "srgbClr" => plain_rgb(value?)?
+        "schemeClr" => { let name = value?; if name == "" { return .None }; slot_color(r.theme, name) }
+        "sysClr" => if r.tree.attribute(at, "lastClr") is .Some(last) { plain_rgb(last)? } else { match value? { "windowText" => BLACK, "window" => WHITE, _ => return .None } }
+        _ => preset_color(value?)?
+    }
+    let tone = Channels.of(base)
+    let alpha: f64 = 1.0
+    let is_changed = false
+    for child in r.tree.children(at) {
+        let name = r.tree.elements[child].name
+        if !is_transform(name) { continue }
+        let amount: f64 = if has_amount(name) { transform_amount(name, r.tree.attribute(child, "val")) ?? continue } else { 0.0 }
+        is_changed = true
+        match name {
+            "alpha" => { alpha = unit(amount) }
+            "alphaMod" => { alpha = unit(alpha * amount) }
+            "alphaOff" => { alpha = unit(alpha + amount) }
+            _ => { tone = tone.transformed(name, amount) }
+        }
+    }
+    let rgb = if is_changed { tone.color() } else { base }
+    .Some(Ink { rgb, alpha: if alpha < 1.0 { .Some((alpha * FULL.to_f64()).round().to_u8()) } else { .None } })
+}
+
+fn has_amount(name: str) -> bool { !(name == "comp" || name == "inv" || name == "gray" || name == "gamma" || name == "invGamma") }
+
+fn is_transform(name: str) -> bool {
+    match name {
+        "tint" | "shade" | "comp" | "inv" | "gray" | "gamma" | "invGamma" => true
+        "hue" | "hueMod" | "hueOff" | "sat" | "satMod" | "satOff" | "lum" | "lumMod" | "lumOff" => true
+        "red" | "redMod" | "redOff" | "green" | "greenMod" | "greenOff" | "blue" | "blueMod" | "blueOff" => true
+        "alpha" | "alphaMod" | "alphaOff" => true
+        _ => false
+    }
+}
+
+/// A whole turn, and a whole, as files count them.
+const FULL_TURN: f64 = 21_600_000.0
+const WHOLE: f64 = 100_000.0
+const MOST_PARTS: f64 = 10.0
+
+fn transform_amount(name: str, text: Option<str>) -> Option<f64> {
+    let raw = text?.trim()
+    let amount: f64 = if name == "hue" || name == "hueOff" { bloodsheet.read.any_number(raw)? / FULL_TURN } else if raw.ends_with("%") { bloodsheet.read.any_number(raw[0..raw.len() - 1])? / 100.0 } else { bloodsheet.read.any_number(raw)? / WHOLE }
+    if !amount.is_finite() { return .None }
+    let is_fine = match name {
+        "tint" | "shade" => amount >= 0.0 && amount <= 1.0
+        "lumMod" | "satMod" | "alpha" => amount >= 0.0 && amount <= MOST_PARTS
+        "lumOff" => amount >= -MOST_PARTS && amount <= MOST_PARTS
+        _ => true
+    }
+    if is_fine { .Some(amount) } else { .None }
+}
+
+/// Red, green and blue from 0 to 1.
+@derive(Copy)
+struct Channels {
+    red: f64
+    green: f64
+    blue: f64
+}
+
+fn unit(value: f64) -> f64 { std.f64.clamp(value, 0.0, 1.0) }
+
+fn Channels.of(rgb: u32) -> Channels {
+    let ink = Ink { rgb }
+    Channels { red: ink.part(2).to_f64() / 255.0, green: ink.part(1).to_f64() / 255.0, blue: ink.part(0).to_f64() / 255.0 }
+}
+
+fn Channels.color(c: Channels) -> u32 { ((c.red * 255.0).round().to_u32() << 16) | ((c.green * 255.0).round().to_u32() << 8) | (c.blue * 255.0).round().to_u32() }
+
+fn Channels.each(c: Channels, change: (f64) -> f64) -> Channels { Channels { red: change(c.red), green: change(c.green), blue: change(c.blue) } }
+
+/// The amount of light behind a channel, and the other way around.
+fn light_of(value: f64) -> f64 { if value <= 0.04045 { value / 12.92 } else { bloodsheet.maths.pow((value + 0.055) / 1.055, 2.4) } }
+fn channel_of(light: f64) -> f64 { if light <= 0.0031308 { light * 12.92 } else { 1.055 * bloodsheet.maths.pow(light, 1.0 / 2.4) - 0.055 } }
+
+fn Channels.transformed(c: Channels, name: str, amount: f64) -> Channels {
+    let changed = match name {
+        "tint" => c.each({ value => channel_of(unit(light_of(value) * amount + (1.0 - amount))) })
+        "shade" => c.each({ value => channel_of(unit(light_of(value) * amount)) })
+        "inv" => c.each({ value => channel_of(1.0 - light_of(value)) })
+        "gamma" => c.each({ value => channel_of(value) })
+        "invGamma" => c.each({ value => light_of(value) })
+        "gray" => {
+            let gray = channel_of(0.2126 * light_of(c.red) + 0.7152 * light_of(c.green) + 0.0722 * light_of(c.blue))
+            Channels { red: gray, green: gray, blue: gray }
+        }
+        "red" | "redMod" | "redOff" => Channels { red: changed_light(c.red, name, amount), ..c }
+        "green" | "greenMod" | "greenOff" => Channels { green: changed_light(c.green, name, amount), ..c }
+        "blue" | "blueMod" | "blueOff" => Channels { blue: changed_light(c.blue, name, amount), ..c }
+        _ => c.hue_changed(name, amount)
+    }
+    changed.each({ value => unit(value) })
+}
+
+fn changed_light(value: f64, name: str, amount: f64) -> f64 { channel_of(unit(changed_by(light_of(value), name, amount))) }
+
+/// What `Mod` multiplies, `Off` adds and a name without either replaces.
+fn changed_by(value: f64, name: str, amount: f64) -> f64 { if name.ends_with("Mod") { value * amount } else if name.ends_with("Off") { value + amount } else { amount } }
+
+const DEGREES: f64 = 360.0
+
+fn Channels.hue_changed(c: Channels, name: str, amount: f64) -> Channels {
+    let (hue, saturation, lightness) = c.wheel()
+    if name == "comp" { return of_wheel(hue + DEGREES / 2.0, saturation, lightness) }
+    if name.starts_with("hue") { hue = changed_by(hue, name, if name == "hueMod" { amount } else { amount * DEGREES }) }
+    if name.starts_with("sat") { saturation = changed_by(saturation, name, amount) }
+    if name.starts_with("lum") { lightness = changed_by(lightness, name, amount) }
+    of_wheel(std.f64.rem_euclid(hue, DEGREES), unit(saturation), unit(lightness))
+}
+
+const TINY_SPREAD: f64 = 2.220446049250313e-16
+
+/// The hue in degrees, the saturation and the lightness.
+fn Channels.wheel(c: Channels) -> (f64, f64, f64) {
+    let most = std.f64.max(std.f64.max(c.red, c.green), c.blue)
+    let least = std.f64.min(std.f64.min(c.red, c.green), c.blue)
+    let lightness = (most + least) / 2.0
+    let spread = most - least
+    if spread <= TINY_SPREAD { return (0.0, 0.0, lightness) }
+    let sixth = if most == c.red { std.f64.rem_euclid((c.green - c.blue) / spread, 6.0) } else if most == c.green { (c.blue - c.red) / spread + 2.0 } else { (c.red - c.green) / spread + 4.0 }
+    (sixth * 60.0, unit(spread / (1.0 - (2.0 * lightness - 1.0).abs())), lightness)
+}
+
+fn of_wheel(hue: f64, saturation: f64, lightness: f64) -> Channels {
+    let chroma = (1.0 - (2.0 * lightness - 1.0).abs()) * saturation
+    let sector = std.f64.rem_euclid(hue, DEGREES) / 60.0
+    let second = chroma * (1.0 - (std.f64.rem_euclid(sector, 2.0) - 1.0).abs())
+    let (red, green, blue): (f64, f64, f64) = match sector.to_u32() {
+        0 => (chroma, second, 0.0)
+        1 => (second, chroma, 0.0)
+        2 => (0.0, chroma, second)
+        3 => (0.0, second, chroma)
+        4 => (second, 0.0, chroma)
+        _ => (chroma, 0.0, second)
+    }
+    let base = lightness - chroma / 2.0
+    Channels { red: unit(red + base), green: unit(green + base), blue: unit(blue + base) }
+}

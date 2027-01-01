@@ -1,0 +1,59 @@
+/// Finds out how a document differs from another one that didn't grow from the same start.
+namespace bloodsheet.live
+
+/// What of a sheet has to be the same in all documents about a file.
+const TOLD_ONCE: [str; 3] = [NAME, LINKS, RULES]
+
+/// Reads all that is different from `before`, which is another document about the same file.
+pub fn Replica.hear_all(mut r: Replica, before: Replica, mut styles: bloodsheet.model.Styles) -> Arrived fails { BadShare } {
+    r.note_styles(styles)
+    r.learn_looks(r.doc.keys(r.root(LOOKS)), mut styles)?
+    if !is_same_stored(r.doc.get(r.root(ABOUT), GENERATION), before.doc.get(before.root(ABOUT), GENERATION)) { fail structure_changed() }
+    let arrived = Arrived { from: r.follow_order(before, std.BTreeMap.new(), true)?, has_names: true }
+    let _ = r.part_places(arrived.from)?
+    let cells: std.BTreeMap<(u32, u32, u32), ReachedCell> = std.BTreeMap.new()
+    for i in 0..r.keys.len() {
+        let sheet = i.to_u32()
+        if arrived.from[i] is .None { r.read_sheet(sheet, mut arrived, mut cells)?; continue }
+        let key = r.keys[i].clone()
+        r.check_told_once(before, key)?
+        let (own, other) = (r.map_of(key), before.map_of(key))
+        for cell in r.unlike_keys(before, own, other, CONTENTS) { note_cell(mut cells, sheet, cell, .Contents)? }
+        for cell in r.unlike_keys(before, own, other, STYLES) { note_cell(mut cells, sheet, cell, .Styles)? }
+        for axis in [Axis.Cols, Axis.Rows] {
+            let map = r.part(sheet, axis.map_name())
+            for at in r.unlike_keys(before, own, other, axis.map_name()) { arrived.sizes.push(r.arrived_size(sheet, axis, map, at)?) }
+        }
+        arrived.parts.push(ReachedParts { sheet, pane: true, merges: true, links: true, rules: true, filter: true, charts: true })
+    }
+    for own in cells.keys_cloned() { arrived.cells.push(r.arrived_cell(cells.get_cloned(own) ?? continue)?) }
+    arrived
+}
+
+fn note_cell(mut cells: std.BTreeMap<(u32, u32, u32), ReachedCell>, sheet: u32, key: str, part: Part) fails { BadShare } {
+    let (row, col) = cell_in(key)?
+    let own = cells.get_cloned((sheet, row, col)) ?? ReachedCell { sheet, row, col, has_content: false, has_style: false }
+    if part is .Contents { own.has_content = true } else { own.has_style = true }
+    cells.insert((sheet, row, col), own)
+}
+
+/// The keys of a map within the maps of a sheet for which two documents say different things.
+fn Replica.unlike_keys(r: Replica, before: Replica, sheet: u32, other_sheet: u32, name: str) -> Vec<str> {
+    let map = r.doc.nested(sheet, name) ?? return []
+    let other = before.doc.nested(other_sheet, name) ?? return []
+    let keys = [key.clone() for key in r.doc.keys(map) if !is_same_stored(r.doc.get(map, key), before.doc.get(other, key))]
+    for key in before.doc.keys(other) { if r.doc.get(map, key) is .Nothing { keys.push(key.clone()) } }
+    keys
+}
+
+fn Replica.check_told_once(r: Replica, before: Replica, key: str) fails { BadShare } {
+    let (own, other) = (r.map_of(key), before.map_of(key))
+    for part in r.doc.keys(own) { let scratch = ReachedParts { sheet: 0 }; note_known_part(mut scratch, part, key)? }
+    for name in TOLD_ONCE {
+        let (now, then) = (r.doc.get(own, name), before.doc.get(other, name))
+        // The file itself says what a document doesn't.
+        let is_silent = name == RULES && (now is .Nothing || (then is .Nothing && is_same_value(now, .Value(.Text("[]")))))
+        if !is_silent && !is_same_stored(now, then) { fail structure_changed() }
+    }
+    if r.first_merges(key)? != before.first_merges(key)? { fail structure_changed() }
+}

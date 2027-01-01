@@ -1,0 +1,229 @@
+/// Merged ranges and links of a shared sheet. What the file had stays as it is, and beside it there
+/// is one entry for each range that is different.
+namespace bloodsheet.live
+
+const MERGE_KEY: str = "merge:"
+const LINK_KEY: str = "hyperlink:"
+/// More entries of one kind aren't taken for a sheet.
+const MOST_ENTRIES: u64 = 4_096
+const TOO_MANY_MERGES: str = "too many sheet merge edits"
+const TOO_MANY_LINKS: str = "too many sheet hyperlink edits"
+const LONGEST_RANGE_KEY: u64 = 64
+
+fn is_anchored(range: bloodsheet.model.CellRange) -> bool { range.start.is_row_fixed || range.start.is_col_fixed || range.end.is_row_fixed || range.end.is_col_fixed }
+
+/// The range an entry is about.
+fn range_in(key: str, prefix: str, what: str) -> bloodsheet.model.CellRange fails { BadShare } {
+    if key.len() > LONGEST_RANGE_KEY { fail bad_state("$what edit key is too long") }
+    let text = key[prefix.len()..].clone()
+    let range = try { bloodsheet.model.CellRange.parse(text)? } catch { bloodsheet.model.BadAddress { .. } => { fail bad_state("invalid $what edit key $key") } }
+    if range.a1() != text || is_anchored(range) { fail bad_state("noncanonical or out of bounds $what edit $key") }
+    range
+}
+
+fn meets(ranges: Vec<bloodsheet.model.CellRange>, range: bloodsheet.model.CellRange) -> bool {
+    for own in ranges { if own.overlaps(range) { return true } }
+    false
+}
+
+/// Whether some of `ranges` share cells.
+fn have_overlap(ranges: Vec<bloodsheet.model.CellRange>) -> bool {
+    let sorted = ranges.clone()
+    sorted.sort_by({ a, b => a.start.row.cmp(b.start.row) })
+    // Those that reach the row that is looked at.
+    let open: Vec<bloodsheet.model.CellRange> = []
+    for range in sorted {
+        open = [own for own in open if own.end.row >= range.start.row]
+        if meets(open, range) { return true }
+        open.push(range)
+    }
+    false
+}
+
+fn whole_in(value: bloodsheet.share.Any, what: str) -> u32 fails { BadShare } {
+    if value is .Number(number) && number >= 0.0 && number <= 4_294_967_295.0 && number.floor() == number { return number.to_u32() }
+    if value is .Whole(number) && number >= 0 && number <= 4_294_967_295 { return number.to_u32() }
+    fail bad_state("$what is not a u32")
+}
+
+fn flag_in(value: bloodsheet.share.Any, what: str) -> bool fails { BadShare } { if value is .Flag(is_on) { is_on } else { fail bad_state("$what is not a boolean") } }
+
+const RANGE_FIELDS: u64 = 8
+
+fn merges_in(value: bloodsheet.share.Any) -> Vec<bloodsheet.model.CellRange> fails { BadShare } {
+    let .List(items) = value else { fail bad_state("sheet merges are not an array") }
+    let merges: Vec<bloodsheet.model.CellRange> = []
+    for item in items {
+        let .List(own) = item else { fail bad_state("merge entry is not an array") }
+        if own.len() != RANGE_FIELDS { fail bad_state("merge entry must contain eight values") }
+        let start = bloodsheet.model.CellRef { row: whole_in(own[0], "merge start row")?, col: whole_in(own[1], "merge start column")?, is_row_fixed: flag_in(own[2], "merge start absolute row")?, is_col_fixed: flag_in(own[3], "merge start absolute column")? }
+        let end = bloodsheet.model.CellRef { row: whole_in(own[4], "merge end row")?, col: whole_in(own[5], "merge end column")?, is_row_fixed: flag_in(own[6], "merge end absolute row")?, is_col_fixed: flag_in(own[7], "merge end absolute column")? }
+        if start.row > end.row || start.col > end.col || end.row >= bloodsheet.model.MAX_ROWS || end.col >= bloodsheet.model.MAX_COLS { fail bad_state("merge baseline is out of bounds") }
+        merges.push(bloodsheet.model.CellRange { start, end })
+    }
+    merges
+}
+
+/// The merged ranges a sheet started with.
+fn Replica.first_merges(r: Replica, key: str) -> Vec<bloodsheet.model.CellRange> fails { BadShare } {
+    if r.doc.get(r.map_of(key), MERGES) is .Value(value) { return merges_in(value)? }
+    fail bad_state("sheet is missing merges")
+}
+
+/// The merged ranges of a sheet. Where two share cells, the one that comes first stays.
+pub fn Replica.merges(r: Replica, key: str) -> Vec<bloodsheet.model.CellRange> fails { BadShare } {
+    let first = r.first_merges(key)?
+    let map = r.map_of(key)
+    let entries = r.keys_with(map, MERGE_KEY)
+    if entries.len() == 0 { return first }
+    if entries.len() > MOST_ENTRIES { fail bad_state(TOO_MANY_MERGES) }
+    let undone: std.Set<str> = std.Set.new()
+    let added: Vec<bloodsheet.model.CellRange> = []
+    for entry in entries {
+        let range = range_in(entry, MERGE_KEY, "merge")?
+        if range.start == range.end { fail bad_state("noncanonical or out of bounds merge edit $entry") }
+        let .Value(.Flag(is_merged)) = r.doc.get(map, entry) else { fail bad_state("merge edit $entry is not a boolean") }
+        if is_merged { added.push(range) } else { undone.insert(range.a1()) }
+    }
+    let merges: Vec<bloodsheet.model.CellRange> = [range for range in first if !undone.contains(range.a1())]
+    for range in added { if !meets(merges, range) { merges.push(range) } }
+    merges
+}
+
+/// Tells the document which ranges are merged now.
+fn Replica.write_merges(mut r: Replica, key: str, merges: Vec<bloodsheet.model.CellRange>) fails { BadShare } {
+    let map = r.map_of(key)
+    if r.sharing == .Alone {
+        r.doc.set_new(map, MERGES, shared_merges(merges))
+        r.unset_all(map, MERGE_KEY)
+        return
+    }
+    let first: std.Set<str> = std.Set.new()
+    for range in r.first_merges(key)? { first.insert(range.a1()) }
+    let now: std.Set<str> = std.Set.new()
+    for range in merges { now.insert(range.a1()) }
+    for own in r.concerned(map, MERGE_KEY, [r.first_merges(key)?, merges.clone()]) {
+        let entry = "$MERGE_KEY$own"
+        if first.contains(own) == now.contains(own) { r.doc.unset(map, entry) } else { r.doc.set_new(map, entry, .Flag(now.contains(own))) }
+    }
+}
+
+/// Makes sure that this many changes to merged cells can be told.
+fn Replica.check_merges(r: Replica, key: str, merges: Vec<bloodsheet.model.CellRange>) fails { BadShare } {
+    let first: std.Set<str> = std.Set.new()
+    for range in r.first_merges(key)? { first.insert(range.a1()) }
+    let kept: u64 = 0
+    for range in merges { if first.contains(range.a1()) { kept += 1 } }
+    if first.len() + merges.len() - 2 * kept > MOST_ENTRIES { fail bad_state(TOO_MANY_MERGES) }
+}
+
+/// All ranges that have an entry or are in one of `lists`, in order.
+fn Replica.concerned(r: Replica, map: u32, prefix: str, lists: Vec<Vec<bloodsheet.model.CellRange>>) -> Vec<str> {
+    let all: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for key in r.keys_with(map, prefix) { all.insert(key[prefix.len()..].clone(), true) }
+    for list in lists { for range in list { all.insert(range.a1(), true) } }
+    all.keys_cloned()
+}
+
+fn Replica.unset_all(mut r: Replica, map: u32, prefix: str) { for key in r.keys_with(map, prefix) { r.doc.unset(map, key) } }
+
+/// Reads links and makes sure that they are written the way everyone writes them.
+fn links_in(json: str) -> Vec<bloodsheet.model.Hyperlink> fails { BadShare } {
+    let links = try { bloodsheet.api.read_shared_links(json)? } catch { bloodsheet.api.BadRequest { reason, .. } => { fail bad_state("sheet hyperlinks are invalid: $reason") } }
+    if links_json(links) != json { fail bad_state("sheet hyperlinks are not canonical JSON") }
+    for link in links {
+        if link.range.end.row >= bloodsheet.model.MAX_ROWS || link.range.end.col >= bloodsheet.model.MAX_COLS { fail bad_state("sheet hyperlink range is out of bounds") }
+        if (link.target ?? "") == "" && (link.location ?? "") == "" { fail bad_state("sheet hyperlink has no destination") }
+    }
+    links
+}
+
+/// The links a sheet started with.
+fn Replica.first_links(r: Replica, key: str) -> Vec<bloodsheet.model.Hyperlink> fails { BadShare } {
+    if base_place(key) is .Some(place) && place < r.base.len() { return r.base[place].hyperlinks.clone() }
+    links_in(r.text_at(r.map_of(key), LINKS) ?? fail bad_state("sheet is missing hyperlinks"))?
+}
+
+fn check_linkable(links: Vec<bloodsheet.model.Hyperlink>) fails { BadShare } {
+    for link in links { if is_anchored(link.range) { fail bad_state("cannot edit anchored imported hyperlinks") } }
+    if have_overlap([link.range for link in links]) { fail bad_state("cannot edit overlapping imported hyperlinks") }
+}
+
+fn Replica.link_entry(r: Replica, map: u32, entry: str) -> Option<bloodsheet.model.Hyperlink> fails { BadShare } {
+    let range = range_in(entry, LINK_KEY, "hyperlink")?
+    match r.doc.get(map, entry) {
+        .Value(.Flag(is_there)) => { if !is_there { return .None } }
+        .Value(.Text(json)) => {
+            let links = links_in("[$json]")?
+            if links.len() != 1 { fail bad_state("hyperlink edit $entry is not one link") }
+            let link = links[0].clone()
+            for field in [link.target.clone(), link.location.clone(), link.tooltip.clone(), link.display.clone()] { if field == .Some("") { fail bad_state("sheet hyperlink field must not be empty") } }
+            if link.range != range { fail bad_state("hyperlink edit $entry has a different range") }
+            return .Some(link)
+        }
+        _ => ()
+    }
+    fail bad_state("hyperlink edit $entry is not a link or removal")
+}
+
+pub fn Replica.links(r: Replica, key: str) -> Vec<bloodsheet.model.Hyperlink> fails { BadShare } {
+    let first = r.first_links(key)?
+    let map = r.map_of(key)
+    let entries = r.keys_with(map, LINK_KEY)
+    if entries.len() == 0 { return first }
+    if entries.len() > MOST_ENTRIES { fail bad_state(TOO_MANY_LINKS) }
+    check_linkable(first)?
+    let edits: std.BTreeMap<str, Option<bloodsheet.model.Hyperlink>> = std.BTreeMap.new()
+    for entry in entries { edits.insert(entry[LINK_KEY.len()..].clone(), r.link_entry(map, entry)?) }
+    let links: Vec<bloodsheet.model.Hyperlink> = []
+    for i in 0..first.len() {
+        let own = first[i].range.a1()
+        if !edits.contains(own) { links.push(first[i].clone()); continue }
+        if edits.remove(own) is .Some(.Some(edit)) { links.push(edit) }
+    }
+    let taken: Vec<bloodsheet.model.CellRange> = [link.range for link in links]
+    for own in edits.keys_cloned() {
+        let .Some(.Some(link)) = edits.remove(own) else { continue }
+        if meets(taken, link.range) { continue }
+        taken.push(link.range)
+        links.push(link)
+    }
+    links
+}
+
+/// Makes sure that links can be changed, and that this many changes can be told.
+fn Replica.check_links(r: Replica, key: str, links: Vec<bloodsheet.model.Hyperlink>) fails { BadShare } {
+    let known = r.first_links(key)?
+    check_linkable(known)?
+    let first = links_by_range(known)
+    let now = links_by_range(links)
+    let count: u64 = 0
+    for own in now.keys_cloned() { if first.get_cloned(own) != now.get_cloned(own) { count += 1 } }
+    for own in first.keys_cloned() { if !now.contains(own) { count += 1 } }
+    if count > MOST_ENTRIES { fail bad_state(TOO_MANY_LINKS) }
+}
+
+fn Replica.write_links(mut r: Replica, key: str, links: Vec<bloodsheet.model.Hyperlink>) fails { BadShare } {
+    let map = r.map_of(key)
+    if r.sharing == .Alone {
+        r.doc.set_new(map, LINKS, .Text(links_json(links)))
+        r.unset_all(map, LINK_KEY)
+        return
+    }
+    let known = r.first_links(key)?
+    let first = links_by_range(known)
+    let now = links_by_range(links)
+    for own in r.concerned(map, LINK_KEY, [[link.range for link in known], [link.range for link in links]]) {
+        let entry = "$LINK_KEY$own"
+        let before = first.get_cloned(own)
+        if before == now.get_cloned(own) { r.doc.unset(map, entry); continue }
+        let .Some(link) = now.get_cloned(own) else { r.doc.set_new(map, entry, .Flag(false)); continue }
+        r.doc.set_new(map, entry, .Text(link_json(link)))
+    }
+}
+
+fn links_by_range(links: Vec<bloodsheet.model.Hyperlink>) -> std.BTreeMap<str, bloodsheet.model.Hyperlink> {
+    let by_range: std.BTreeMap<str, bloodsheet.model.Hyperlink> = std.BTreeMap.new()
+    for link in links { by_range.insert(link.range.a1(), link.clone()) }
+    by_range
+}

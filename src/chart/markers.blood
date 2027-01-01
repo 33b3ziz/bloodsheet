@@ -1,0 +1,65 @@
+/// The marks at the points of lines, and other small shapes.
+namespace bloodsheet.chart
+
+const CIRCLE: f64 = 6.283185307179586
+const HALF_CIRCLE: f64 = 3.141592653589793
+const QUARTER_CIRCLE: f64 = 1.5707963267948966
+const EIGHTH_CIRCLE: f64 = 0.7853981633974483
+/// Circles are drawn with this many corners.
+const ROUND_CORNERS: u64 = 24
+
+fn outline_of(corners: Vec<(f64, f64)>) -> Vec<bloodsheet.draw.Step> {
+    let steps: Vec<bloodsheet.draw.Step> = std.Vec.with_capacity(corners.len() + 1)
+    for i in 0..corners.len() {
+        let (x, y) = corners[i]
+        steps.push(if i == 0 { .Move { x, y } } else { .Line { x, y } })
+    }
+    steps.push(.Close)
+    steps
+}
+
+/// A place on a circle around `center`.
+fn around(center: (f64, f64), radius: f64, angle: f64) -> (f64, f64) { (center.0 + radius * bloodsheet.maths.cos(angle), center.1 + radius * bloodsheet.maths.sin(angle)) }
+
+fn polygon(center: (f64, f64), radius: f64, corners: u64, turn: f64) -> Vec<bloodsheet.draw.Step> { outline_of([around(center, radius, turn + CIRCLE * i.to_f64() / corners.to_f64()) for i in 0..corners]) }
+
+fn circle(center: (f64, f64), radius: f64) -> Vec<bloodsheet.draw.Step> { polygon(center, radius, ROUND_CORNERS, 0.0) }
+
+const STAR_CORNERS: u64 = 10
+const STAR_INSIDE: f64 = 0.42
+
+fn star(center: (f64, f64), radius: f64) -> Vec<bloodsheet.draw.Step> { outline_of([around(center, if i % 2 == 0 { radius } else { radius * STAR_INSIDE }, -QUARTER_CIRCLE + HALF_CIRCLE * i.to_f64() / 5.0) for i in 0..STAR_CORNERS]) }
+
+const ARM: f64 = 0.3
+const PLUS_CORNERS: [(f64, f64); 12] = [
+    (-ARM, -1.0), (ARM, -1.0), (ARM, -ARM), (1.0, -ARM), (1.0, ARM), (ARM, ARM),
+    (ARM, 1.0), (-ARM, 1.0), (-ARM, ARM), (-1.0, ARM), (-1.0, -ARM), (-ARM, -ARM),
+]
+
+fn plus_sign(center: (f64, f64), radius: f64, turn: f64) -> Vec<bloodsheet.draw.Step> {
+    let (sin, cos) = (bloodsheet.maths.sin(turn), bloodsheet.maths.cos(turn))
+    outline_of([(center.0 + radius * (x * cos - y * sin), center.1 + radius * (x * sin + y * cos)) for (x, y) in PLUS_CORNERS])
+}
+
+fn dash(center: (f64, f64), half: f64) -> Vec<bloodsheet.draw.Step> {
+    let height = half * 0.25
+    let (x, y) = center
+    outline_of([(x - half, y - height), (x + half, y - height), (x + half, y + height), (x - half, y + height)])
+}
+
+fn Marker.draw(marker: Marker, mut pen: bloodsheet.draw.Pen, at: (f64, f64), size: f64, ink: Ink) {
+    let half = size / 2.0
+    let steps = match marker {
+        .Nothing => return
+        .Square => return pen.rect(at.0 - half, at.1 - half, size, size, ink)
+        .Circle | .Automatic => circle(at, half)
+        .Dot => circle(at, half * 0.5)
+        .Diamond => polygon(at, half, 4, -QUARTER_CIRCLE)
+        .Triangle => polygon(at, half, 3, -QUARTER_CIRCLE)
+        .Star => star(at, half)
+        .Plus => plus_sign(at, half, 0.0)
+        .Cross => plus_sign(at, half, EIGHTH_CIRCLE)
+        .Dash => dash(at, half)
+    }
+    pen.outline(steps, ink, .None)
+}

@@ -1,0 +1,140 @@
+/// Cell styles in the JSON shape of the original engine's API.
+namespace bloodsheet.api
+
+/// `thinLine` as `ThinLine`: files and the API spell the same names differently.
+fn capitalized(name: str) -> str { "${std.text.ascii_upper_str(name[0..1].clone())}${name[1..]}" }
+
+fn JsonWriter.color(mut json: JsonWriter, color: Option<bloodsheet.model.Color>) {
+    let .Some(own) = color else {
+        json.nothing()
+        return
+    }
+    if own is .Automatic {
+        json.text("Auto")
+        return
+    }
+    json.open('{')
+    match own {
+        .Rgb { value } => { json.key("Rgb"); json.text(bloodsheet.model.color_text(value)) }
+        .Indexed { index } => { json.key("Indexed"); json.whole(index) }
+        .Theme { slot, tint } => {
+            json.key("Theme")
+            json.open('{')
+            json.key("idx"); json.whole(slot)
+            json.key("tint"); json.number(tint)
+            json.close('}')
+        }
+        .Automatic => ()
+    }
+    json.close('}')
+}
+
+pub fn JsonWriter.font(mut json: JsonWriter, font: bloodsheet.model.Font) {
+    json.open('{')
+    json.key("name"); json.text_or_nothing(font.name)
+    json.key("size_pt"); json.number_or_nothing(font.points)
+    json.key("bold"); json.flag(font.is_bold)
+    json.key("italic"); json.flag(font.is_italic)
+    json.key("underline"); json.flag(font.underline != .None)
+    if font.underline != .None && font.underline != .Single { json.key("underline_style"); json.text(font.underline.name()) }
+    json.key("strike"); json.flag(font.is_struck)
+    json.key("color"); json.color(font.color)
+    json.close('}')
+}
+
+pub fn JsonWriter.fill(mut json: JsonWriter, fill: bloodsheet.model.Fill) {
+    match fill {
+        .None => json.text("None")
+        .Solid { color } => { json.open('{'); json.key("Solid"); json.color(.Some(color)); json.close('}') }
+        .Patterned { pattern, front, back } => {
+            json.open('{')
+            json.key("Pattern")
+            json.open('{')
+            json.key("pattern"); json.text(pattern.name())
+            json.key("fg"); json.color(front)
+            json.key("bg"); json.color(back)
+            json.close('}')
+            json.close('}')
+        }
+    }
+}
+
+fn JsonWriter.line(mut json: JsonWriter, side: str, line: Option<bloodsheet.model.Line>) {
+    json.key(side)
+    let .Some(own) = line else {
+        json.nothing()
+        return
+    }
+    json.open('{')
+    json.key("style"); json.text(capitalized(own.style.name()))
+    json.key("color"); json.color(own.color)
+    json.close('}')
+}
+
+pub fn JsonWriter.border(mut json: JsonWriter, border: bloodsheet.model.Border) {
+    json.open('{')
+    json.line("left", border.left)
+    json.line("right", border.right)
+    json.line("top", border.top)
+    json.line("bottom", border.bottom)
+    json.close('}')
+}
+
+/// Whether parts of a look that say nothing are written.
+@derive(Copy, Eq)
+pub enum Unsaid {
+    Written
+    LeftOut
+}
+
+pub fn JsonWriter.alignment(mut json: JsonWriter, alignment: bloodsheet.model.Alignment, unsaid: Unsaid) {
+    json.open('{')
+    json.key("h"); if alignment.across is .Some(across) { json.text(capitalized(across.name())) } else { json.nothing() }
+    json.key("v"); if alignment.down is .Some(down) { json.text(capitalized(down.name())) } else { json.nothing() }
+    json.key("wrap_text"); json.flag(alignment.is_wrapped)
+    json.key("shrink_to_fit"); json.flag(alignment.is_shrunk)
+    json.facet("text_rotation", unsaid, if alignment.rotation is .Some(value) { .Some("$value") } else { .None })
+    json.facet("indent", unsaid, if alignment.indent is .Some(value) { .Some("$value") } else { .None })
+    json.facet("relative_indent", unsaid, if alignment.relative_indent is .Some(value) { .Some("$value") } else { .None })
+    json.facet("justify_last_line", unsaid, if alignment.justifies_last_line is .Some(value) { .Some("$value") } else { .None })
+    json.facet("reading_order", unsaid, if alignment.reading_order is .Some(value) { .Some("$value") } else { .None })
+    json.close('}')
+}
+
+/// A part of a look that most don't have.
+fn JsonWriter.facet(mut json: JsonWriter, key: str, unsaid: Unsaid, value: Option<str>) {
+    if value is .None && unsaid == .LeftOut { return }
+    json.key(key)
+    json.raw(value ?? "null")
+}
+
+/// Everything about how cells with `style` look, with defaults where the style says nothing.
+pub fn JsonWriter.style(mut json: JsonWriter, styles: bloodsheet.model.Styles, style: Option<u32>) {
+    json.open('{')
+    json.look(styles.look(style), .Written)
+    json.close('}')
+}
+
+pub fn JsonWriter.look(mut json: JsonWriter, look: bloodsheet.model.Look, unsaid: Unsaid) {
+    json.key("font"); json.font(look.font)
+    json.key("fill"); json.fill(look.fill)
+    json.key("border"); json.border(look.border)
+    json.key("numberFormat")
+    json.open('{')
+    match look.number {
+        .Own { code } => {
+            json.key("kind"); json.text("custom")
+            json.key("pattern"); json.text(code)
+        }
+        .Builtin { id } => {
+            json.key("kind"); json.text("builtin")
+            json.key("id"); json.whole(id)
+        }
+    }
+    json.close('}')
+    json.key("alignment"); json.alignment(look.alignment, unsaid)
+    json.facet("protection", unsaid, if look.protection is .Some(own) { .Some("{\"locked\":${own.is_locked},\"hidden\":${own.is_hidden}}") } else { .None })
+    json.facet("xfId", unsaid, if look.parent is .Some(id) { .Some("$id") } else { .None })
+    json.facet("quotePrefix", unsaid, if look.has_quote_prefix { .Some("true") } else if unsaid == .Written { .Some("false") } else { .None })
+    json.facet("pivotButton", unsaid, if look.has_pivot_button { .Some("true") } else if unsaid == .Written { .Some("false") } else { .None })
+}

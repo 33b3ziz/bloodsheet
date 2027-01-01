@@ -1,0 +1,318 @@
+/// Functions of whole matrices.
+namespace bloodsheet.calc
+
+/// A block of numbers, row by row.
+struct Matrix {
+    rows: u64
+    cols: u64
+    cells: Vec<f64>
+}
+
+fn Matrix.at(m: Matrix, row: u64, col: u64) -> f64 { m.cells[row * m.cols + col] }
+
+fn cubed(n: u64) -> u64 { n * n * n }
+
+/// Argument `i` as a matrix with as many rows as columns.
+fn Calc.square_matrix(mut c: Calc, args: Args) -> Matrix fails { Wrong } {
+    check_count(args, 1, 1)?
+    let block = any_block(c.answer(c.arg(args, 0)))
+    let cells: Vec<f64> = []
+    for value in block.cells { if right(value)? is .Number { value: x } { cells.push(x) } else { fail Wrong { kind: .Value } } }
+    if block.rows != block.cols { fail Wrong { kind: .Value } }
+    Matrix { rows: block.rows, cols: block.cols, cells }
+}
+
+/// The row at or below `col` with the largest number in that column.
+fn Matrix.pivot(m: Matrix, col: u64) -> u64 {
+    let best = col
+    for row in (col + 1)..m.rows { if m.at(row, col).abs() > m.at(best, col).abs() { best = row } }
+    best
+}
+
+fn Matrix.swap_rows(mut m: Matrix, a: u64, b: u64) {
+    for col in 0..m.cols {
+        let kept = m.at(a, col)
+        m.cells[a * m.cols + col] = m.at(b, col)
+        m.cells[b * m.cols + col] = kept
+    }
+}
+
+/// Takes `factor` times row `from` away from row `to`, from column `first` on.
+fn Matrix.reduce(mut m: Matrix, to: u64, from: u64, factor: f64, first: u64) {
+    for col in first..m.cols { m.cells[to * m.cols + col] -= factor * m.at(from, col) }
+}
+
+fn identity_matrix(n: u64) -> Matrix {
+    let cells: Vec<f64> = std.Vec.filled(n * n, 0.0)
+    for i in 0..n { cells[i * n + i] = 1.0 }
+    Matrix { rows: n, cols: n, cells }
+}
+
+const SCALE_STEP: i64 = 512
+
+/// A product whose parts may be out of range while the whole isn't.
+@derive(Copy)
+struct Product {
+    digits: f64 = 1.0
+    exponent: i64 = 0
+}
+
+fn Product.multiply(mut p: Product, factor: f64) {
+    let step = bloodsheet.maths.scale(1.0, SCALE_STEP)
+    p.digits *= factor
+    if !std.f64.is_finite(p.digits) || p.digits == 0.0 { return }
+    while p.digits.abs() > step {
+        p.digits /= step
+        p.exponent += SCALE_STEP
+    }
+    while p.digits.abs() < 1.0 / step {
+        p.digits *= step
+        p.exponent -= SCALE_STEP
+    }
+}
+
+fn Calc.determinant(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let m = c.square_matrix(args)?
+    c.must_step(cubed(m.rows))?
+    let product = Product {}
+    for col in 0..m.rows {
+        let pivot = m.pivot(col)
+        if m.at(pivot, col) == 0.0 { return num(0.0) }
+        if pivot != col {
+            m.swap_rows(pivot, col)
+            product.digits = -product.digits
+        }
+        let divisor = m.at(col, col)
+        product.multiply(divisor)
+        for row in (col + 1)..m.rows {
+            let factor = m.at(row, col) / divisor
+            if factor != 0.0 { m.reduce(row, col, factor, col + 1) }
+        }
+    }
+    num(bloodsheet.maths.scale(product.digits, product.exponent))
+}
+
+fn inverse_of(move m: Matrix) -> Vec<f64> fails { Wrong } {
+    let inverse = identity_matrix(m.rows)
+    for col in 0..m.rows {
+        let pivot = m.pivot(col)
+        if m.at(pivot, col) == 0.0 { fail Wrong { kind: .Num } }
+        if pivot != col {
+            m.swap_rows(pivot, col)
+            inverse.swap_rows(pivot, col)
+        }
+        let divisor = m.at(col, col)
+        for k in 0..m.cols {
+            m.cells[col * m.cols + k] /= divisor
+            inverse.cells[col * m.cols + k] /= divisor
+        }
+        for row in 0..m.rows {
+            let factor = m.at(row, col)
+            if row == col || factor == 0.0 { continue }
+            m.reduce(row, col, factor, 0)
+            inverse.reduce(row, col, factor, 0)
+        }
+    }
+    inverse.cells
+}
+
+fn Calc.inverse(mut c: Calc, args: Args) -> Answer fails { Wrong } {
+    let m = c.square_matrix(args)?
+    c.must_spend(checked_size(m.rows, m.cols)?)?
+    c.must_step(cubed(m.rows))?
+    let rows = m.rows
+    number_answer(rows, rows, inverse_of(m)?)
+}
+
+fn number_answer(rows: u64, cols: u64, numbers: Vec<f64>) -> Answer {
+    let cells: Vec<bloodsheet.model.Value> = std.Vec.with_capacity(numbers.len())
+    for x in numbers { cells.push(num(x)) }
+    block_answer(rows, cols, cells)
+}
+
+fn Calc.unit_matrix(mut c: Calc, args: Args) -> Answer fails { Wrong } {
+    let n = place_number(c.only_number(args)?)?
+    c.must_spend(checked_size(n, n)?)?
+    number_answer(n, n, identity_matrix(n).cells)
+}
+
+/// How many rows or columns RANDARRAY makes.
+fn Calc.side(mut c: Calc, args: Args, i: u32) -> u64 fails { Wrong } {
+    let side = c.number_or(args, i, 1.0)?
+    if side >= 0.0 && side < 1.0 { fail Wrong { kind: .Calc } }
+    place_number(side)?
+}
+
+fn Calc.random_block(mut c: Calc, args: Args) -> Answer fails { Wrong } {
+    if args.count > 5 { fail Wrong { kind: .Value } }
+    let rows = c.side(args, 0)?
+    let cols = c.side(args, 1)?
+    let least = c.number_or(args, 2, 0.0)?
+    let most = c.number_or(args, 3, 1.0)?
+    let is_whole = c.number_or(args, 4, 0.0)? != 0.0
+    let low = if is_whole { least.ceil() } else { least }
+    let high = if is_whole { most.floor() } else { most }
+    if least > most || low > high { fail Wrong { kind: .Value } }
+    c.must_spend(checked_size(rows, cols)?)?
+    let numbers: Vec<f64> = std.Vec.with_capacity(rows * cols)
+    let span = high - low + 1.0
+    for _ in 0..(rows * cols) {
+        let share = c.next_random()
+        let between = std.f64.clamp((1.0 - share) * low + share * high, low, high)
+        numbers.push(if !is_whole { between } else if std.f64.is_finite(span) { low + std.f64.min((share * span).floor(), high - low) } else { std.f64.clamp(between.floor(), low, high) })
+    }
+    number_answer(rows, cols, numbers)
+}
+
+/// Argument `i` as a block, and whether its values come from cells.
+fn Calc.found_block(mut c: Calc, args: Args, i: u32) -> (Block, bool) fails { Wrong } {
+    let place = c.arg(args, i)
+    if is_given(place) { return (c.block(args, i)?, false) }
+    match c.node(place) {
+        .Name { sheet, name } => { if c.binding(sheet, name) is .None { return (c.block(args, i)?, c.area_at(place) is .Some(_)) } }
+        .Span { .. } => return (c.block(args, i)?, true)
+        .Call { function, args: inner, .. } => {
+            if function == .Offset || function == .Indirect { return (c.block(args, i)?, true) }
+            if function == .Index {
+                let (answer, is_place) = c.index_answer(inner)?
+                return (block_of(answer)?, is_place)
+            }
+        }
+        _ => {}
+    }
+    let block = c.block(args, i)?
+    (block, c.area_at(place) is .Some(_))
+}
+
+/// One number of a matrix. Cells have to hold one, while other values may be read as one.
+fn Calc.matrix_number(c: Calc, value: bloodsheet.model.Value, is_found: bool) -> f64 fails { Wrong } {
+    if is_found && !(value is .Number { .. }) && !(value is .Error { .. }) { fail Wrong { kind: .Value } }
+    c.ungrouped_number(value)?
+}
+
+fn Calc.product_block(mut c: Calc, args: Args) -> Answer fails { Wrong } {
+    check_count(args, 2, 2)?
+    let (left, is_left_found) = c.found_block(args, 0)?
+    let (other, is_other_found) = c.found_block(args, 1)?
+    if left.cols != other.rows { fail Wrong { kind: .Value } }
+    let count = checked_size(left.rows, other.cols)?
+    c.must_spend(count)?
+    c.must_step(count * left.cols)?
+    let numbers: Vec<f64> = std.Vec.with_capacity(count)
+    for row in 0..left.rows {
+        for col in 0..other.cols {
+            let sum: f64 = 0.0
+            for k in 0..left.cols { sum += c.matrix_number(left.at(row, k), is_left_found)? * c.matrix_number(other.at(k, col), is_other_found)? }
+            numbers.push(sum)
+        }
+    }
+    number_answer(left.rows, other.cols, numbers)
+}
+
+/// A matrix of numbers only. Constants count when nothing is around the function.
+fn Calc.plain_matrix(mut c: Calc, place: u32, takes_constants: bool) -> Matrix fails { Wrong } {
+    if takes_constants && !is_given(place) && c.node(place) is .Constant { cols, .. } {
+        let cells = c.constant_numbers(place)?
+        let count = cells.len()
+        return Matrix { rows: count / cols.to_u64(), cols: cols.to_u64(), cells }
+    }
+    let .Some(area) = c.area_at(place) else {
+        let .Number { value } = right(c.evaluate(place))? else { fail Wrong { kind: .Value } }
+        return Matrix { rows: 1, cols: 1, cells: [value] }
+    }
+    let own = c.bounded(area)
+    let values = c.area_values(own)?
+    if own.count() < area.count() { fail Wrong { kind: .Value } }
+    let cells: Vec<f64> = []
+    for value in values { if right(value)? is .Number { value: x } { cells.push(x) } else { fail Wrong { kind: .Value } } }
+    Matrix { rows: area.rows, cols: area.cols, cells }
+}
+
+/// The numbers of a constant like `{1,2;3,4}`.
+fn Calc.constant_numbers(mut c: Calc, place: u32) -> Vec<f64> fails { Wrong } {
+    let .Constant { items, .. } = c.node(place) else { fail Wrong { kind: .Value } }
+    c.must_spend(items.count.to_u64())?
+    let numbers: Vec<f64> = []
+    for i in 0..items.count { if right(c.value(items, i))? is .Number { value } { numbers.push(value) } else { fail Wrong { kind: .Value } } }
+    numbers
+}
+
+/// The top left number of a product of matrices.
+fn Calc.product_corner(mut c: Calc, args: Args, takes_constants: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let left = c.plain_matrix(c.arg(args, 0), takes_constants)?
+    let other = c.plain_matrix(c.arg(args, 1), takes_constants)?
+    if left.cols != other.rows { fail Wrong { kind: .Value } }
+    let sum: f64 = 0.0
+    for k in 0..left.cols { sum += left.cells[k] * other.at(k, 0) }
+    num(sum)
+}
+
+/// The numbers of one argument of SUMPRODUCT, with 0 for anything else.
+fn Calc.factors(mut c: Calc, place: u32, area: Option<Area>, cut: Option<Area>) -> (u64, u64, Vec<f64>) fails { Wrong } {
+    let (rows, cols, values): (u64, u64, Vec<bloodsheet.model.Value>) = if area is .Some(all) && cut is .Some(own) {
+        (all.rows, all.cols, c.area_values(own)?)
+    } else {
+        match c.answer(place) {
+            .Many { block } => (block.rows, block.cols, block.cells)
+            .One { value } => return (1, 1, [c.plain_number(value)?])
+            .Function { .. } => fail Wrong { kind: .Value }
+        }
+    }
+    let numbers: Vec<f64> = std.Vec.with_capacity(values.len())
+    for value in values { numbers.push(if right(value)? is .Number { value: x } { x } else { 0.0 }) }
+    (rows, cols, numbers)
+}
+
+fn Calc.sum_product(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    if args.count == 0 { fail Wrong { kind: .Value } }
+    let areas: Vec<Option<Area>> = []
+    for i in 0..args.count { areas.push(c.area_at(c.arg(args, i))) }
+    let cut = c.cut_together(areas)
+    let products: Vec<f64> = []
+    let shape: (u64, u64) = (0, 0)
+    for i in 0..args.count {
+        let at = i.to_u64()
+        let (rows, cols, numbers) = c.factors(c.arg(args, i), areas[at], cut[at])?
+        if i == 0 {
+            shape = (rows, cols)
+            products = numbers
+            continue
+        }
+        if rows != shape.0 || cols != shape.1 { fail Wrong { kind: .Value } }
+        for k in 0..std.num.min(products.len(), numbers.len()) { products[k] *= numbers[k] }
+    }
+    num(total(products) + 0.0)
+}
+
+/// SUMPRODUCT where single values and lines go with all of a block.
+fn Calc.sum_product_block(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let answers: Vec<Answer> = []
+    let has_block = false
+    let rows: u64 = 1
+    let cols: u64 = 1
+    for i in 0..args.count {
+        let answer = c.answer(c.arg(args, i))
+        let (own_rows, own_cols) = answer.size()
+        rows = std.num.max(rows, own_rows)
+        cols = std.num.max(cols, own_cols)
+        if answer is .Many { .. } { has_block = true }
+        answers.push(answer)
+    }
+    if !has_block { return c.sum_product(args)? }
+    let sum: f64 = 0.0
+    for row in 0..rows {
+        for col in 0..cols {
+            let product: f64 = 1.0
+            for answer in answers {
+                product *= match right(answer.stretched(row, col))? {
+                    .Number { value } => value
+                    .Bool { value } => if value { 1.0 } else { 0.0 }
+                    _ => 0.0
+                }
+            }
+            sum += product
+        }
+    }
+    num(sum)
+}

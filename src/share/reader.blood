@@ -1,0 +1,171 @@
+/// Reading updates that may come from anyone. Everything has to be written the shortest way.
+namespace bloodsheet.share
+
+/// Why bytes can't be read as part of a shared document.
+@derive(Eq)
+pub struct BadUpdate { reason: str }
+
+const LARGEST_CLIENT: u64 = 9_007_199_254_740_991
+const LARGEST_CLOCK: u64 = 0x7fff_ffff
+const LARGEST_32_BITS: u64 = 0xffff_ffff
+const LARGEST_SIGNED: u64 = 0x7fff_ffff_ffff_ffff
+const LARGEST_UNSIGNED: u64 = 0xffff_ffff_ffff_ffff
+const DEEPEST_VALUE: u64 = 64
+const MOST_VALUES: u64 = 1_000_000
+
+fn bad(reason: str) -> BadUpdate { BadUpdate { reason: reason.clone() } }
+
+fn bad_number() -> BadUpdate { bad("failed to decode variable length integer") }
+
+fn too_short(wanted: u64) -> BadUpdate { bad("while trying to read more data (expected: $wanted bytes), an unexpected end of buffer was reached") }
+
+/// Where reading has got to, and how many values were read on the way.
+@derive(Copy)
+struct Reader {
+    at: u64 = 0
+    values: u64 = 0
+    most_values: u64 = MOST_VALUES
+}
+
+fn Reader.left(r: Reader, bytes: [u8]) -> u64 { bytes.len() - r.at }
+
+fn Reader.byte(mut r: Reader, bytes: [u8]) -> u8 fails { BadUpdate } {
+    if r.at >= bytes.len() { fail too_short(1) }
+    r.at += 1
+    bytes[r.at - 1]
+}
+
+/// Takes the next `count` bytes, and gives where they start.
+fn Reader.skip(mut r: Reader, bytes: [u8], count: u64) -> u64 fails { BadUpdate } {
+    if count > r.left(bytes) { fail too_short(count) }
+    r.at += count
+    r.at - count
+}
+
+fn Reader.number(mut r: Reader, bytes: [u8]) -> u64 fails { BadUpdate } {
+    let value: u64 = 0
+    let shift: u64 = 0
+    while true {
+        let byte = r.byte(bytes)?
+        let payload = byte.to_u64() & SEVEN_BITS
+        if shift > 63 || payload > (LARGEST_UNSIGNED >> shift) { fail bad_number() }
+        value = value | (payload << shift)
+        if byte < GOES_ON {
+            if shift > 0 && payload == 0 { fail bad_number() }
+            break
+        }
+        shift += 7
+    }
+    value
+}
+
+fn Reader.small(mut r: Reader, bytes: [u8]) -> u64 fails { BadUpdate } {
+    let value = r.number(bytes)?
+    if value > LARGEST_32_BITS { fail bad_number() }
+    value
+}
+
+fn Reader.signed(mut r: Reader, bytes: [u8]) -> i64 fails { BadUpdate } {
+    let byte = r.byte(bytes)?
+    let is_negative = byte & IS_NEGATIVE != 0
+    let value = byte.to_u64() & SIX_BITS
+    let shift: u64 = 6
+    while byte >= GOES_ON {
+        byte = r.byte(bytes)?
+        let payload = byte.to_u64() & SEVEN_BITS
+        if shift >= 63 || payload > (LARGEST_SIGNED >> shift) || (byte < GOES_ON && payload == 0) { fail bad_number() }
+        value = value | (payload << shift)
+        shift += 7
+    }
+    if is_negative && value == 0 { fail bad_number() }
+    if is_negative { 0 - value.to_i64() } else { value.to_i64() }
+}
+
+/// Reads a number of `size` bytes, the most important one first.
+fn Reader.fixed(mut r: Reader, bytes: [u8], size: u64) -> u64 fails { BadUpdate } {
+    let start = r.skip(bytes, size)?
+    let value: u64 = 0
+    for i in start..start + size { value = (value << 8) | bytes[i].to_u64() }
+    value
+}
+
+fn Reader.text(mut r: Reader, bytes: [u8]) -> str fails { BadUpdate } {
+    let size = r.small(bytes)?
+    let start = r.skip(bytes, size)?
+    try { std.bytes.to_str(bytes[start..start + size])? } catch { problem => { fail bad("invalid utf-8 sequence") } }
+}
+
+fn Reader.client(mut r: Reader, bytes: [u8]) -> u64 fails { BadUpdate } {
+    let client = r.number(bytes)?
+    if client > LARGEST_CLIENT { fail bad("client ID exceeds the 53-bit Yjs limit") }
+    client
+}
+
+fn check_clock(clock: u64) -> u32 fails { BadUpdate } {
+    if clock > LARGEST_CLOCK { fail bad("clock exceeds the supported i32 range") }
+    clock.to_u32()
+}
+
+fn Reader.clock(mut r: Reader, bytes: [u8]) -> u32 fails { BadUpdate } {
+    let clock = r.small(bytes)?
+    check_clock(clock)?
+}
+
+/// Reads how many values follow, which can't be more than there are bytes for.
+fn Reader.count(mut r: Reader, bytes: [u8], problem: str) -> u64 fails { BadUpdate } {
+    let count = r.number(bytes)?
+    if count > r.left(bytes) || r.values + count > r.most_values { fail bad(problem) }
+    count
+}
+
+fn Reader.any(mut r: Reader, bytes: [u8], depth: u64) -> Any fails { BadUpdate } {
+    if depth >= DEEPEST_VALUE { fail bad("update value nesting exceeds 64 levels") }
+    r.values += 1
+    if r.values > r.most_values { fail bad("update contains too many values") }
+    let kind = r.byte(bytes)?
+    match kind {
+        UNDEFINED => .Undefined
+        NULL => .Null
+        SMALL_WHOLE => .Number(r.signed(bytes)?.to_f64())
+        SHORT_FLOAT => .Number(f32.from_bits(r.fixed(bytes, 4)?.to_u32()).to_f64())
+        LONG_FLOAT => .Number(f64.from_bits(r.fixed(bytes, 8)?))
+        LARGE_WHOLE => .Whole(signed_from_bits(r.fixed(bytes, 8)?))
+        FALSE => .Flag(false)
+        TRUE => .Flag(true)
+        TEXT => .Text(r.text(bytes)?)
+        FIELDS => .Fields(r.fields(bytes, depth)?)
+        LIST => {
+            let items: Vec<Any> = []
+            for _ in 0..r.count(bytes, "update array length exceeds its payload")? { items.push(r.any(bytes, depth + 1)?) }
+            .List(items)
+        }
+        BYTES => {
+            let size = r.small(bytes)?
+            let start = r.skip(bytes, size)?
+            .Bytes(bytes[start..start + size].to_vec())
+        }
+        _ => { fail bad("while reading, an unexpected value was found") }
+    }
+}
+
+/// Reads named values. A name that comes again replaces what it had before.
+fn Reader.fields(mut r: Reader, bytes: [u8], depth: u64) -> Vec<(str, Any)> fails { BadUpdate } {
+    let fields: Vec<(str, Any)> = []
+    for _ in 0..r.count(bytes, "update map length exceeds its payload")? {
+        let name = r.text(bytes)?
+        let value = r.any(bytes, depth + 1)?
+        fields.retain({ field => field.0 != name })
+        fields.push((name, value))
+    }
+    fields
+}
+
+/// Reads a value from bytes that were checked before.
+fn Reader.checked_any(mut r: Reader, bytes: [u8]) -> Any { try { r.any(bytes, 0)? } catch { BadUpdate { .. } => .Undefined } }
+
+/// Goes past the value at `at` in bytes that were checked before.
+fn past_value(bytes: [u8], at: u64) -> u64 {
+    let r = Reader { at, most_values: LARGEST_32_BITS }
+    let _ = r.checked_any(bytes)
+    r.at
+}

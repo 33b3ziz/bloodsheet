@@ -1,0 +1,85 @@
+/// The parts of a conditional format that the model keeps only as the file has them.
+namespace bloodsheet.read
+
+/// Where a color of a color scale belongs.
+@derive(Copy)
+pub enum ScalePlace {
+    Least
+    Most
+    Number { value: f64 }
+    Percent { value: f64 }
+    Percentile { value: f64 }
+}
+
+@derive(Copy)
+pub struct ScalePoint {
+    pub place: ScalePlace
+    pub color: bloodsheet.model.Color
+}
+
+pub struct RuleFacts {
+    pub stops: bool = false
+    pub rank: Option<u32> = .None
+    pub is_percent: bool = false
+    pub is_bottom: bool = false
+    pub is_above: bool = true
+    pub takes_equal: bool = false
+    pub deviations: f64 = 0.0
+    /// The colors of a color scale, or nothing if it makes no sense.
+    pub scale: Option<Vec<ScalePoint>> = .None
+}
+
+/// Rules made with the engine have no source, and then nothing special about them.
+pub fn RuleFacts.of(source: str) -> RuleFacts {
+    try { read_rule_facts(source)? } catch { BadWorkbook { .. } => RuleFacts {} }
+}
+
+fn read_rule_facts(source: str) -> RuleFacts fails { BadWorkbook } {
+    let r = Reader.over(source)
+    if !(r.next()? is .Open) || !r.is("cfRule") { return RuleFacts {} }
+    let facts = RuleFacts {
+        stops: r.flag("stopIfTrue", false)
+        rank: r.whole("rank")
+        is_percent: r.flag("percent", false)
+        is_bottom: r.flag("bottom", false)
+        is_above: r.flag("aboveAverage", true)
+        takes_equal: r.flag("equalAverage", false)
+        deviations: r.number("stdDev") ?? 0.0
+    }
+    facts.scale = try { read_scale(mut r)? } catch { BadWorkbook { .. } => .None }
+    facts
+}
+
+const MOST_SCALE_POINTS: u64 = 3
+const FEWEST_SCALE_POINTS: u64 = 2
+
+fn read_scale(mut r: Reader) -> Option<Vec<ScalePoint>> fails { BadWorkbook } {
+    let places: Vec<ScalePlace> = []
+    let colors: Vec<bloodsheet.model.Color> = []
+    let is_inside = false
+    loop {
+        match r.next()? {
+            .Open => {
+                if r.is("colorScale") { is_inside = true }
+                else if is_inside && r.is("cfvo") { places.push(r.scale_place()? ?? return .None) }
+                else if is_inside && r.is("color") { colors.push(r.color()? ?? return .None) }
+            }
+            .Close => { if r.is("colorScale") { break } }
+            .Text => ()
+            .Done => return .None
+        }
+    }
+    if places.len() != colors.len() || places.len() < FEWEST_SCALE_POINTS || places.len() > MOST_SCALE_POINTS { return .None }
+    .Some([ScalePoint { place: places[i], color: colors[i] } for i in 0..places.len()])
+}
+
+fn Reader.scale_place(r: Reader) -> Option<ScalePlace> fails { BadWorkbook } {
+    match r.attribute_or("type", "")? {
+        "min" => .Some(.Least)
+        "max" => .Some(.Most)
+        "num" | "formula" => .Some(.Number { value: r.number("val")? })
+        "percent" => .Some(.Percent { value: r.number("val")? })
+        "percentile" => .Some(.Percentile { value: r.number("val")? })
+        _ => .None
+    }
+}

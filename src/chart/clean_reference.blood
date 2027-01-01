@@ -1,0 +1,113 @@
+/// Checks what someone wants a series to refer to.
+namespace bloodsheet.chart
+
+const LONGEST_REFERENCE: u64 = 8192
+/// What stands before a name of the workbook itself.
+const OWN_BOOK: str = "[0]!"
+
+fn bad_reference(field: str, reason: str) -> BadChart { unsupported("$field $reason; give one range on an existing sheet, such as Sheet1!$$B$$2:$$B$$5 or 'My Sheet'!$$B$$2:$$B$$5, or a defined name in this workbook") }
+
+/// The reference as charts write it. It has to be one row or column (categories can have more)
+/// or a name that the workbook has.
+fn clean_reference(typed: str, field: str, book: bloodsheet.model.Workbook, owner: u64) -> str fails { BadChart } {
+    let reference = typed.trim()
+    if reference.starts_with("=") { reference = reference[1..].trim() }
+    if reference == "" || reference.len() > LONGEST_REFERENCE || !bloodsheet.write.is_xml_text(reference) { fail bad_reference(field, "must be a nonempty reference of at most $LONGEST_REFERENCE characters") }
+    if reference.starts_with(OWN_BOOK) {
+        if !has_name(book, reference[OWN_BOOK.len()..].clone(), .None) { fail bad_reference(field, "$reference is not a workbook defined name after $OWN_BOOK") }
+        return reference
+    }
+    let .Some((sheet, target)) = sheet_and_area(reference) else { fail bad_reference(field, "$reference is not a single range or a defined name of this workbook") }
+    if sheet is .Some(name) {
+        check_sheet_reference(SheetReference { sheet: name, target, is_quoted: reference.starts_with("'") }, field, book)?
+        return reference
+    }
+    if is_line(target) is .Some(_) { fail bad_reference(field, "must name its sheet${sheet_example(target, book, owner)}") }
+    if has_name(book, target, .Some(owner.to_u32())) { return "${quoted_name(book.sheets[owner].name)}!$target" }
+    if has_name(book, target, .None) { return "$OWN_BOOK$target" }
+    fail bad_reference(field, "$reference is not a single range or a defined name of this workbook")
+}
+
+/// A reference that names its sheet.
+struct SheetReference {
+    sheet: str
+    target: str
+    is_quoted: bool
+}
+
+fn check_sheet_reference(own: SheetReference, field: str, book: bloodsheet.model.Workbook) fails { BadChart } {
+    let SheetReference { sheet: name, target, is_quoted } = own
+    let index = sheet_named(book, name) ?? fail bad_reference(field, "names sheet $name, which this workbook does not hold")
+    if !has_cells(book, index) { fail bad_reference(field, "names sheet $name, which is not a worksheet") }
+    if !is_quoted && !is_plain_name(name) { fail bad_reference(field, "needs its sheet name quoted, as in ${quoted_name(name)}!$target") }
+    if is_line(target) is .Some(is_one) {
+        if !is_one && field != "categories" { fail bad_reference(field, "$target must be one row or one column") }
+        return
+    }
+    if !has_name(book, target, .Some(index.to_u32())) { fail bad_reference(field, "$target is not a cell range or a name defined on sheet $name") }
+}
+
+fn has_cells(book: bloodsheet.model.Workbook, sheet: u64) -> bool { book.sheets[sheet].facts.kind == .Worksheet }
+
+/// How the reference could look, if there is a sheet it could be on.
+fn sheet_example(target: str, book: bloodsheet.model.Workbook, owner: u64) -> str {
+    if has_cells(book, owner) { return ", as in ${quoted_name(book.sheets[owner].name)}!$target" }
+    for i in 0..book.sheets.len() { if has_cells(book, i) { return ", as in ${quoted_name(book.sheets[i].name)}!$target" } }
+    ""
+}
+
+fn has_name(book: bloodsheet.model.Workbook, name: str, sheet: Option<u32>) -> bool {
+    for own in book.names { if own.sheet == sheet && std.text.ascii_lower_str(own.name) == std.text.ascii_lower_str(name) { return true } }
+    false
+}
+
+/// Whether an area is only one row or column. None if it is no area at all.
+fn is_line(area: str) -> Option<bool> {
+    if range_in(area) is .Some(range) { return .Some(range.start.row == range.end.row || range.start.col == range.end.col) }
+    let colon = area.find(":") ?? return .None
+    let start = without_dollar(area[0..colon].clone())
+    let end = without_dollar(area[colon + 1..].clone())
+    let are_rows = is_whole_row(start) && is_whole_row(end)
+    let are_columns = is_whole_column(start) && is_whole_column(end)
+    if are_rows || are_columns { .Some(std.text.ascii_upper_str(start) == std.text.ascii_upper_str(end)) } else { .None }
+}
+
+fn without_dollar(text: str) -> str { if text.starts_with("$$") { text[1..].clone() } else { text.clone() } }
+
+const MOST_ROW_DIGITS: u64 = 7
+
+fn is_whole_row(text: str) -> bool {
+    if text.len() == 0 || text.len() > MOST_ROW_DIGITS { return false }
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { return false } }
+    let row = bloodsheet.read.whole_number(text) ?? return false
+    row >= 1 && row <= bloodsheet.model.MAX_ROWS
+}
+
+fn is_whole_column(text: str) -> bool {
+    if text.len() == 0 { return false }
+    for i in 0..text.len() { if !std.text.is_ascii_alpha(text.byte(i)) { return false } }
+    range_in("${text}1") is .Some(_)
+}
+
+/// Whether a sheet's name needs no quotes in a chart.
+fn is_plain_name(name: str) -> bool {
+    let at: u64 = 0
+    while at < name.len() {
+        let letter = std.text.decode_char(name, at)
+        let is_start = std.text.is_alphabetic(letter.c) || letter.c == '_'
+        if !is_start && (at == 0 || !(std.text.is_alphanumeric(letter.c) || letter.c == '.')) { return false }
+        at += letter.len
+    }
+    name != "" && range_in(name) is .None && !is_relative_reference(std.text.ascii_upper_str(name))
+}
+
+/// Whether a name looks like `R1C1`.
+fn is_relative_reference(name: str) -> bool {
+    if name == "R" || name == "C" { return true }
+    if !name.starts_with("R") { return false }
+    let at: u64 = 1
+    while at < name.len() && std.text.is_ascii_digit(name.byte(at)) { at += 1 }
+    at < name.len() && name.byte(at) == 'C'
+}
+
+fn quoted_name(name: str) -> str { if is_plain_name(name) { name.clone() } else { "'${name.replace("'", "''")}'" } }

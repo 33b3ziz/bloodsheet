@@ -31,9 +31,13 @@ fn Shown.fill(mut s: Shown, with: str) {
     s.marks.push(Mark { at: s.text.len(), is_fill: true, like: with.clone() })
 }
 
-/// Adds digits in which a space stands for a missing one.
-fn Shown.digits(mut s: Shown, digits: str) {
-    for i in 0..digits.len() { if digits.byte(i) == ' ' { s.gap("0") } else { s.text.push(digits[i..i + 1]) } }
+/// Adds digits in which a space stands for a missing one, and a comma for what parts thousands.
+fn Shown.digits(mut s: Shown, digits: str, locale: Locale) {
+    for i in 0..digits.len() { match digits.byte(i) {
+        ' ' => s.gap("0")
+        ',' => s.add(locale.group)
+        _ => s.text.push(digits[i..i + 1])
+    } }
 }
 
 fn Shown.append(mut s: Shown, other: Shown) {
@@ -63,11 +67,13 @@ pub fn Format.show_text(f: Format, text: str) -> Shown {
     shown
 }
 
-pub fn Format.show_number(f: Format, n: f64, system: bloodsheet.model.DateSystem) -> Shown {
-    if f.is_general { return Shown { text: general(n) } }
+pub fn Format.show_number(f: Format, n: f64, system: bloodsheet.model.DateSystem) -> Shown { f.show_number_in(Locale {}, n, system) }
+
+pub fn Format.show_number_in(f: Format, locale: Locale, n: f64, system: bloodsheet.model.DateSystem) -> Shown {
+    if f.is_general { return Shown { text: locale.with_decimal(general(n)) } }
     let (which, needs_minus) = f.choose(n)
-    let shown = if f.sections[which].is_date() { show_date(f.sections[which], n, system) } else {
-        let body = show_size(f.sections[which], n.abs())
+    let shown = if show_system_date(f.sections[which], n, system, locale) is .Some(own) { own } else if f.sections[which].is_date() { show_date(f.sections[which], n, system, locale, locale.month_use(f.sections[which])) } else {
+        let body = show_size(f.sections[which], n.abs(), locale)
         if needs_minus {
             let signed = Shown { text: MINUS }
             signed.append(body)
@@ -84,18 +90,18 @@ fn has_piece(pieces: [Piece], is_wanted: Piece -> bool) -> bool {
 }
 
 /// Shows a number without its sign.
-fn show_size(section: Section, size: f64) -> Shown {
+fn show_size(section: Section, size: f64, locale: Locale) -> Shown {
     let pieces = section.pieces.view_of()
-    if has_piece(pieces, { piece => piece is .General }) { return show_general(pieces, size) }
-    if section.fraction is .None && has_piece(pieces, { piece => piece is .Slash }) { return Shown { text: general(size) } }
-    if has_piece(pieces, { piece => piece is .Exponent(_) }) { return show_scientific(pieces, size) }
-    if section.fraction is .Some(fraction) { return show_fraction(pieces, size, fraction) }
-    show_decimal(pieces, size, true)
+    if has_piece(pieces, { piece => piece is .General }) { return show_general(pieces, size, locale) }
+    if section.fraction is .None && has_piece(pieces, { piece => piece is .Slash }) { return Shown { text: locale.with_decimal(general(size)) } }
+    if has_piece(pieces, { piece => piece is .Exponent(_) }) { return show_scientific(pieces, size, locale) }
+    if section.fraction is .Some(fraction) { return show_fraction(pieces, size, fraction, locale) }
+    show_decimal(pieces, size, true, locale)
 }
 
-fn show_general(pieces: [Piece], size: f64) -> Shown {
+fn show_general(pieces: [Piece], size: f64, locale: Locale) -> Shown {
     let shown = Shown {}
-    for piece in pieces { if piece is .General { shown.add(general(size)) } else { shown.fixed(piece) } }
+    for piece in pieces { if piece is .General { shown.add(locale.with_decimal(general(size))) } else { shown.fixed(piece) } }
     shown
 }
 
@@ -143,7 +149,7 @@ struct Digits {
     part: str
 }
 
-fn show_decimal(pieces: [Piece], size: f64, is_scaled: bool) -> Shown {
+fn show_decimal(pieces: [Piece], size: f64, is_scaled: bool, locale: Locale) -> Shown {
     let dot = find_dot(pieces)
     let after = if dot < pieces.len() { pieces[dot + 1..] } else { pieces[0..0] }
     let whole_kinds = digit_kinds(pieces[0..dot])
@@ -163,10 +169,10 @@ fn show_decimal(pieces: [Piece], size: f64, is_scaled: bool) -> Shown {
     }
     let (whole, part) = split_digits(scaled, part_kinds.len())
     let digits = Digits { whole: fill_whole(whole_kinds, whole, is_grouped), whole_count: whole.len(), part, whole_kinds, part_kinds }
-    place_digits(pieces, digits, size)
+    place_digits(pieces, digits, size, locale)
 }
 
-fn place_digits(pieces: [Piece], digits: Digits, size: f64) -> Shown {
+fn place_digits(pieces: [Piece], digits: Digits, size: f64, locale: Locale) -> Shown {
     let shown = Shown {}
     let is_past_dot = false
     let used: u64 = 0
@@ -181,17 +187,17 @@ fn place_digits(pieces: [Piece], digits: Digits, size: f64) -> Shown {
                 } else {
                     whole_seen += 1
                     let end = digits.whole.len() - std.num.min(digits.whole_after(whole_seen), digits.whole.len())
-                    shown.digits(digits.whole[used..std.num.max(end, used)].clone())
+                    shown.digits(digits.whole[used..std.num.max(end, used)].clone(), locale)
                     used = std.num.max(end, used)
                 }
             }
             .Dot => {
                 is_past_dot = true
-                if digits.whole_kinds.is_empty() { shown.digits(digits.whole) }
-                if digits.has_part() { shown.add(".") }
+                if digits.whole_kinds.is_empty() { shown.digits(digits.whole, locale) }
+                if digits.has_part() { shown.add(locale.decimal) }
             }
             .Percent => shown.add("%")
-            .Text => shown.add(general(size))
+            .Text => shown.add(locale.with_decimal(general(size)))
             _ => shown.fixed(piece)
         }
     }
@@ -247,7 +253,7 @@ fn grouped(digits: str) -> str {
 }
 
 /// The places before the point set the step of the exponent, so `##0.0E+0` moves by three.
-fn show_scientific(pieces: [Piece], size: f64) -> Shown {
+fn show_scientific(pieces: [Piece], size: f64, locale: Locale) -> Shown {
     let split: u64 = 0
     while !(pieces[split] is .Exponent(_)) { split += 1 }
     let has_plus = pieces[split] is .Exponent(plus) && plus
@@ -266,8 +272,15 @@ fn show_scientific(pieces: [Piece], size: f64) -> Shown {
         if whole.len().to_i64() > step { exponent += step }
         scaled = scaled / ten_to(exponent)
     }
-    let shown = show_decimal(mantissa_pieces, scaled, false)
+    let shown = show_decimal(mantissa_pieces, scaled, false, locale)
     shown.add(if exponent < 0 { "E-" } else if has_plus { "E+" } else { "E" })
-    shown.append(show_decimal(pieces[split + 1..], exponent.abs().to_f64(), false))
+    shown.append(show_decimal(pieces[split + 1..], exponent.abs().to_f64(), false, locale))
     shown
+}
+
+/// Whether the part of the code that `n` is shown by is nothing but `General`.
+pub fn Format.is_general_for(f: Format, n: f64) -> bool {
+    if f.is_general { return true }
+    let (which, _) = f.choose(n)
+    f.sections[which].pieces.len() == 1 && f.sections[which].pieces[0] is .General
 }

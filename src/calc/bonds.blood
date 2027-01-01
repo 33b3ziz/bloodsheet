@@ -1,0 +1,331 @@
+/// Prices, yields and interest of bonds, bills and other papers.
+namespace bloodsheet.calc
+
+const FACE_VALUE: f64 = 100.0
+const USUAL_PAR: f64 = 1000.0
+
+// Interest due
+
+/// ACCRINT.
+fn Calc.interest_due(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 6, 8)?
+    let (issued, first_paid, sold) = c.three_numbers(args)?
+    let rate = c.number(args, 3)?
+    let par = c.number_or(args, 4, USUAL_PAR)?
+    let given_payments = c.number(args, 5)?
+    let basis = c.number_or(args, 6, 0.0)?
+    let is_from_issue = c.number_or(args, 7, 1.0)? != 0.0
+    let issue = c.trade_day(issued)?
+    let first = c.trade_day(first_paid)?
+    let sale = c.trade_day(sold)?
+    let payments = payments_a_year(given_payments)?
+    let way = day_count_numbered(basis)?
+    must_hold(issue < sale && rate > 0.0 && par > 0.0)?
+    let start = if is_from_issue || sale <= first { issue } else { first }
+    let days = PaymentDays { anchor: first, payments, is_month_end: is_month_end(first) }
+    num(par * rate / payments.to_f64() * c.periods_between(days, start, sale, way)?)
+}
+
+/// How many periods, and parts of them, lie between two days.
+fn Calc.periods_between(mut c: Calc, days: PaymentDays, start: i64, end: i64, way: DayCount) -> f64 fails { Wrong } {
+    let back = days.last_until(start)
+    let total = 0.0
+    loop {
+        let period = days.stretch(back)
+        if period.start >= end { return total }
+        c.must_spend(1)?
+        total += days.share(period, start, end, way)
+        back -= 1
+    }
+}
+
+/// ACCRINTM.
+fn Calc.interest_at_end(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 5)?
+    let (issued, sold, rate) = c.three_numbers(args)?
+    let par = c.number_or(args, 3, USUAL_PAR)?
+    let basis = c.number_or(args, 4, 0.0)?
+    let issue = c.trade_day(issued)?
+    let sale = c.trade_day(sold)?
+    let way = day_count_numbered(basis)?
+    must_hold(issue < sale && rate > 0.0 && par > 0.0)?
+    num(par * rate * way.years(issue, sale)?)
+}
+
+// Bonds with regular payments
+
+@derive(Copy)
+struct Bond {
+    coupon: Coupon
+    payments: i64
+}
+
+fn Calc.bond(c: Calc, sold: f64, end: f64, payments: f64, basis: f64) -> Bond fails { Wrong } {
+    let sale = c.trade_day(sold)?
+    let last = c.trade_day(end)?
+    let count = payments_a_year(payments)?
+    let way = day_count_numbered(basis)?
+    must_hold(sale < last)?
+    Bond { coupon: coupon_at(sale, last, count, way), payments: count }
+}
+
+/// A bond as PRICE and YIELD are given it; `quote` is its yield or its price.
+@derive(Copy)
+struct Offer {
+    bond: Bond
+    rate: f64
+    quote: f64
+    redemption: f64
+}
+
+fn Calc.bond_offer(mut c: Calc, args: Args) -> Offer fails { Wrong } {
+    check_count(args, 6, 7)?
+    let (sold, end, rate) = c.three_numbers(args)?
+    let quote = c.number(args, 3)?
+    let redemption = c.number(args, 4)?
+    let payments = c.number(args, 5)?
+    let basis = c.number_or(args, 6, 0.0)?
+    Offer { bond: c.bond(sold, end, payments, basis)?, rate, quote, redemption }
+}
+
+/// Payments still to come, counted in periods: `lead` until the first, which is `first` of a whole one.
+@derive(Copy)
+struct Flows {
+    lead: f64
+    first: f64
+    regular: f64
+    held: f64
+}
+
+fn Coupon.flows(coupon: Coupon) -> Flows { Flows { lead: coupon.left / coupon.length, first: 1.0, regular: coupon.remaining - 1.0, held: coupon.held / coupon.length } }
+
+/// What the payments and the redemption are worth now at a yield.
+fn Calc.worth_at(mut c: Calc, flows: Flows, rate: f64, bond_yield: f64, redemption: f64, payments: i64) -> f64 fails { Wrong } {
+    let regular = flows.regular.to_u64()
+    c.must_spend(regular + 1)?
+    let cash = FACE_VALUE * rate / payments.to_f64()
+    let base = 1.0 + bond_yield / payments.to_f64()
+    let total = redemption / bloodsheet.maths.pow(base, flows.lead + flows.regular)
+    if cash == 0.0 { return total }
+    total += cash * flows.first / bloodsheet.maths.pow(base, flows.lead)
+    for i in 1..regular + 1 { total += cash / bloodsheet.maths.pow(base, flows.lead + i.to_f64()) }
+    total - cash * flows.held
+}
+
+/// PRICE.
+fn Calc.bond_price(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let offer = c.bond_offer(args)?
+    must_hold(offer.rate >= 0.0 && offer.quote >= 0.0 && offer.redemption > 0.0)?
+    num(c.worth_at(offer.bond.coupon.flows(), offer.rate, offer.quote, offer.redemption, offer.bond.payments)?)
+}
+
+/// YIELD.
+fn Calc.bond_yield(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let offer = c.bond_offer(args)?
+    must_hold(offer.rate >= 0.0 && offer.quote > 0.0 && offer.redemption > 0.0)?
+    let coupon = offer.bond.coupon
+    let payments = offer.bond.payments.to_f64()
+    if coupon.remaining <= 1.0 {
+        let paid = offer.quote / FACE_VALUE + coupon.held / coupon.length * offer.rate / payments
+        let returned = offer.redemption / FACE_VALUE + offer.rate / payments
+        return num((returned - paid) / paid * payments * coupon.length / coupon.left)
+    }
+    num(c.yield_at(coupon.flows(), offer.rate, offer.quote, offer.redemption, offer.bond.payments)?)
+}
+
+const YIELD_STEPS: u64 = 100
+const YIELD_TOLERANCE: f64 = 1e-13
+const MOST_WIDENINGS: u64 = 60
+const SLOPE_STEP: f64 = 1e-7
+
+/// The yield at which the payments are worth `price`, by Newton's method kept within bounds.
+fn Calc.yield_at(mut c: Calc, flows: Flows, rate: f64, price: f64, redemption: f64, payments: i64) -> f64 fails { Wrong } {
+    let low = -payments.to_f64()
+    let high = 1.0
+    let widenings: u64 = 0
+    while c.worth_at(flows, rate, high, redemption, payments)? - price > 0.0 {
+        low = high
+        high *= 2.0
+        widenings += 1
+        must_hold(widenings <= MOST_WIDENINGS)?
+    }
+    let y = if low < USUAL_GUESS && USUAL_GUESS < high { USUAL_GUESS } else { 0.5 * (low + high) }
+    let step = high - low
+    let step_before = step
+    for _ in 0..YIELD_STEPS {
+        let gap = c.worth_at(flows, rate, y, redemption, payments)? - price
+        must_hold(!gap.is_nan())?
+        if gap == 0.0 { return y }
+        if gap > 0.0 { low = y } else { high = y }
+        let h = SLOPE_STEP * (1.0 + y.abs())
+        let slope = (c.worth_at(flows, rate, y + h, redemption, payments)? - price - gap) / h
+        let newton = y - gap / slope
+        let is_fast = newton > low && newton < high && (2.0 * gap).abs() <= (step_before * slope).abs()
+        let next = if is_fast { newton } else { 0.5 * (low + high) }
+        step_before = step
+        step = next - y
+        if step.abs() <= YIELD_TOLERANCE * (1.0 + next.abs()) { return next }
+        y = next
+    }
+    fail Wrong { kind: .Num }
+}
+
+/// DURATION, and MDURATION if `is_modified`.
+fn Calc.bond_duration(mut c: Calc, args: Args, is_modified: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 5, 6)?
+    let (sold, end, rate) = c.three_numbers(args)?
+    let bond_yield = c.number(args, 3)?
+    let payments = c.number(args, 4)?
+    let basis = c.number_or(args, 5, 0.0)?
+    let bond = c.bond(sold, end, payments, basis)?
+    must_hold(rate >= 0.0 && bond_yield >= 0.0)?
+    let duration = c.macaulay(bond, rate, bond_yield)?
+    num(if is_modified { duration / (1.0 + bond_yield / bond.payments.to_f64()) } else { duration })
+}
+
+/// The time until the payments of a bond, on average, by what they are worth now.
+fn Calc.macaulay(mut c: Calc, bond: Bond, rate: f64, bond_yield: f64) -> f64 fails { Wrong } {
+    let count = bond.coupon.remaining.to_u64()
+    c.must_spend(count)?
+    let cash = FACE_VALUE * rate / bond.payments.to_f64()
+    let base = 1.0 + bond_yield / bond.payments.to_f64()
+    let lead = bond.coupon.left / bond.coupon.length - 1.0
+    let weighted = 0.0
+    let total = 0.0
+    for i in 1..count + 1 {
+        let time = i.to_f64() + lead
+        let flow = if i == count { cash + FACE_VALUE } else { cash }
+        let present = flow / bloodsheet.maths.pow(base, time)
+        weighted += time * present
+        total += present
+    }
+    weighted / total / bond.payments.to_f64()
+}
+
+// Papers without payments in between
+
+/// The years a paper runs for, and the two amounts it is described by.
+fn Calc.discounted(mut c: Calc, args: Args) -> (f64, f64, f64) fails { Wrong } {
+    check_count(args, 4, 5)?
+    let (sold, end, first) = c.three_numbers(args)?
+    let second = c.number(args, 3)?
+    let basis = c.number_or(args, 4, 0.0)?
+    let sale = c.trade_day(sold)?
+    let last = c.trade_day(end)?
+    let way = day_count_numbered(basis)?
+    must_hold(sale < last && first > 0.0 && second > 0.0)?
+    (way.years(sale, last)?, first, second)
+}
+
+/// PRICEDISC.
+fn Calc.discount_price(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let (years, discount, redemption) = c.discounted(args)?
+    num(redemption * (1.0 - discount * years))
+}
+
+/// DISC.
+fn Calc.discount_rate(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let (years, price, redemption) = c.discounted(args)?
+    num((redemption - price) / redemption / years)
+}
+
+/// INTRATE.
+fn Calc.invested_rate(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let (years, investment, redemption) = c.discounted(args)?
+    num((redemption - investment) / investment / years)
+}
+
+/// RECEIVED.
+fn Calc.received(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let (years, investment, discount) = c.discounted(args)?
+    let kept = 1.0 - discount * years
+    must_hold(kept > 0.0)?
+    num(investment / kept)
+}
+
+/// YIELDDISC.
+fn Calc.discount_yield(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let (years, price, redemption) = c.discounted(args)?
+    num((redemption / price - 1.0) / years)
+}
+
+/// A paper that pays its interest at the end: the years it runs for, and those before and after its sale.
+@derive(Copy)
+struct Term {
+    all: f64
+    held: f64
+    left: f64
+    rate: f64
+    quote: f64
+}
+
+fn Calc.term(mut c: Calc, args: Args) -> Term fails { Wrong } {
+    check_count(args, 5, 6)?
+    let (sold, end, issued) = c.three_numbers(args)?
+    let rate = c.number(args, 3)?
+    let quote = c.number(args, 4)?
+    let basis = c.number_or(args, 5, 0.0)?
+    let sale = c.trade_day(sold)?
+    let last = c.trade_day(end)?
+    let issue = c.trade_day(issued)?
+    let way = day_count_numbered(basis)?
+    must_hold(sale < last && issue < sale && rate >= 0.0)?
+    Term { all: way.years(issue, last)?, held: way.years(issue, sale)?, left: way.years(sale, last)?, rate, quote }
+}
+
+/// PRICEMAT.
+fn Calc.price_until_end(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let term = c.term(args)?
+    must_hold(term.quote >= 0.0)?
+    num((FACE_VALUE + term.all * term.rate * FACE_VALUE) / (1.0 + term.left * term.quote) - term.held * term.rate * FACE_VALUE)
+}
+
+/// YIELDMAT.
+fn Calc.yield_until_end(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let term = c.term(args)?
+    must_hold(term.quote > 0.0)?
+    let paid = term.quote / FACE_VALUE + term.held * term.rate
+    num((1.0 + term.all * term.rate - paid) / paid / term.left)
+}
+
+// Treasury bills
+
+const HALF_YEAR_DAYS: f64 = 182.0
+
+/// The days a bill runs for, a year at most, and its discount or price.
+fn Calc.bill(mut c: Calc, args: Args) -> (f64, f64) fails { Wrong } {
+    check_count(args, 3, 3)?
+    let (sold, end, amount) = c.three_numbers(args)?
+    let sale = c.trade_day(sold)?
+    let last = c.trade_day(end)?
+    let a_year_on = months_later(sale, MONTHS, false)
+    must_hold(sale < last && last <= a_year_on)?
+    ((last - sale).to_f64(), amount)
+}
+
+/// The days of a bill, its discount and what it costs for each unit it pays.
+fn Calc.discounted_bill(mut c: Calc, args: Args) -> (f64, f64, f64) fails { Wrong } {
+    let (days, discount) = c.bill(args)?
+    let price = 1.0 - discount * days / YEAR_OF_360
+    must_hold(discount > 0.0 && price > 0.0)?
+    (days, discount, price)
+}
+
+/// TBILLPRICE.
+fn Calc.bill_price(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } { num(FACE_VALUE * c.discounted_bill(args)?.2) }
+
+/// TBILLYIELD.
+fn Calc.bill_yield(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let (days, price) = c.bill(args)?
+    must_hold(price > 0.0)?
+    num((FACE_VALUE - price) / price * YEAR_OF_360 / days)
+}
+
+/// TBILLEQ.
+fn Calc.bill_as_bond(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let (days, discount, price) = c.discounted_bill(args)?
+    if days <= HALF_YEAR_DAYS { return num(YEAR_OF_365 * discount / (YEAR_OF_360 - discount * days)) }
+    let t = days / YEAR_OF_365
+    let root = (t * t - (2.0 * t - 1.0) * (1.0 - 1.0 / price)).sqrt()
+    num((root - t) / (t - 0.5))
+}

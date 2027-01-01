@@ -1,7 +1,7 @@
 /// A whole workbook in memory. Rows, columns and sheets count from 0.
 namespace bloodsheet.model
 
-@derive(Copy)
+@derive(Copy, Eq, bind.Pack)
 pub struct Cell {
     pub col: u32
     pub style: Option<u32> = .None
@@ -13,12 +13,13 @@ pub struct Cell {
 pub fn Cell.is_blank(cell: Cell) -> bool { cell.style is .None && cell.value is .Empty && cell.formula is .None }
 
 /// One row's cells, from left to right.
+@derive(bind.Pack)
 pub struct Row {
     pub row: u32
     pub cells: Vec<Cell> = []
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub struct FrozenPane {
     pub rows: u32
     pub cols: u32
@@ -26,6 +27,7 @@ pub struct FrozenPane {
     pub top_left: CellRef
 }
 
+@derive(Eq, bind.Pack)
 pub struct Hyperlink {
     pub range: CellRange
     pub target: Option<str>
@@ -34,6 +36,7 @@ pub struct Hyperlink {
     pub display: Option<str>
 }
 
+@derive(Eq, bind.Pack)
 pub struct ConditionalRule {
     pub id: u32
     pub kind: str
@@ -43,14 +46,26 @@ pub struct ConditionalRule {
     pub change: Option<u32>
     /// The rule as the file has it.
     pub source: str
+    /// The colors as they were written by whoever made the rule here.
+    pub given_text_color: str = ""
+    pub given_fill: str = ""
+    /// What a rule that others know of is called by all of them.
+    pub shared_id: str = ""
 }
 
+/// Rules of other kinds stay as the file has them.
+pub fn ConditionalRule.is_editable(rule: ConditionalRule) -> bool { rule.kind == "cellIs" || rule.kind == "expression" }
+
+pub fn ConditionalRule.name(rule: ConditionalRule) -> str { if rule.shared_id == "" { "cf${rule.id}" } else { rule.shared_id.clone() } }
+
+@derive(Eq, bind.Pack)
 pub struct ConditionalFormat {
     /// The ranges it applies to, with spaces between them.
     pub ranges: str
     pub rules: Vec<ConditionalRule>
 }
 
+@derive(Eq, bind.Pack)
 pub struct AutoFilter {
     pub range: CellRange
     pub source: str
@@ -61,14 +76,14 @@ pub struct AutoFilter {
     pub is_sorted: bool
 }
 
-@derive(Copy)
+@derive(Copy, Eq, bind.Pack)
 pub struct ColumnStyle {
     pub first: u32
     pub last: u32
     pub style: u32
 }
 
-@derive(Copy)
+@derive(Copy, Eq, bind.Pack)
 pub struct SheetFormat {
     /// In points.
     pub row_height: Option<f64> = .None
@@ -82,6 +97,11 @@ pub struct SheetFormat {
 
 pub struct Sheet {
     pub name: str
+    /// Which sheet of the file it was read from. New sheets are from none.
+    pub origin: Option<u32> = .None
+    /// What those who share the workbook call this sheet.
+    pub key: str = ""
+    pub facts: SheetFacts = SheetFacts {}
     /// From top to bottom, without rows that have no cells.
     pub rows: Vec<Row> = []
     pub frozen: Option<FrozenPane> = .None
@@ -101,8 +121,17 @@ pub struct Sheet {
     pub row_styles: std.BTreeMap<u32, u32> = std.BTreeMap.new()
     /// The range each array formula fills, by the row and column of its cell.
     pub arrays: std.BTreeMap<(u32, u32), CellRange> = std.BTreeMap.new()
+    pub charts: Vec<Chart> = []
+    pub pictures: Vec<Picture> = []
 }
 
+/// What tells the sheet at `place` from all others.
+pub fn Workbook.sheet_key(book: Workbook, place: u32) -> str {
+    let key = book.sheets[place.to_u64()].key
+    if key == "" { "sheet:$place" } else { key.clone() }
+}
+
+@derive(Eq, bind.Pack)
 pub struct DefinedName {
     pub name: str
     pub formula: str
@@ -110,6 +139,7 @@ pub struct DefinedName {
     pub is_hidden: bool
 }
 
+@derive(Eq, bind.Pack)
 pub struct Table {
     pub name: str
     pub sheet: u32
@@ -117,28 +147,58 @@ pub struct Table {
     pub header_rows: u32
     pub total_rows: u32
     pub columns: Vec<str>
+    /// The part of the file it was read from.
+    pub part: Option<str> = .None
+    /// The name of the style a table made here is to have.
+    pub style: Option<str> = .None
+    /// What its style shows of it, from the lowest part to the highest.
+    pub elements: Vec<TableElement> = []
 }
 
+@derive(bind.Pack)
 pub struct Workbook {
     pub sheets: Vec<Sheet> = []
     pub active_sheet: u32 = 0
     pub date_system: DateSystem = .From1900
     pub has_full_precision: bool = true
     pub iterates: bool = false
+    /// Whether the file asks for its formulas to be worked out when it is opened, or leaves out
+    /// what some of them came to.
+    pub needs_calculation: bool = false
     pub names: Vec<DefinedName> = []
     pub tables: Vec<Table> = []
     pub styles: Styles = Styles {}
     /// Every text in a cell, starting with the file's shared strings.
     pub texts: Vec<str> = []
+    /// How many of `texts` are the file's shared strings.
+    pub shared_texts: u64 = 0
+    /// The runs of the texts that have some, by their place in `texts`.
+    pub rich_texts: std.Map<u32, Vec<RichRun>> = std.Map.new()
+    /// Texts with runs that don't make sense, by their place in `texts`.
+    pub odd_texts: std.Set<u32> = std.Set.new()
     pub formulas: Vec<str> = []
+    /// Formulas the file has no result for, by the sheet of the file, each with its row and column.
+    pub uncached: std.Map<u32, Vec<(u32, u32)>> = std.Map.new()
+    /// What the file has about its charts, by the name of their part.
+    pub chart_sources: std.Map<str, ChartSource> = std.Map.new()
+    /// What happened to sheets, rows and columns since the file was read.
+    pub moves: Vec<MoveRecord> = []
+}
+
+/// Between which places `wanted` has to be among `count` rising numbers from `first` to `last`.
+/// Without gaps that is one place.
+fn closest(wanted: u32, first: u32, last: u32, count: u64) -> (u64, u64) {
+    let after = (last - wanted).to_u64()
+    let low = if count - 1 > after { count - 1 - after } else { 0 }
+    (low, std.num.min((wanted - first).to_u64(), count - 1))
 }
 
 /// Where a row is in `sheet.rows`, or where it would go.
 fn Sheet.row_place(sheet: Sheet, row: u32) -> (u64, bool) {
     let count = sheet.rows.len()
     if count == 0 || sheet.rows[count - 1].row < row { return (count, false) }
-    let low: u64 = 0
-    let high = count
+    if row <= sheet.rows[0].row { return (0, sheet.rows[0].row == row) }
+    let (low, high) = closest(row, sheet.rows[0].row, sheet.rows[count - 1].row, count)
     while low < high {
         let middle = (low + high) / 2
         if sheet.rows[middle].row < row { low = middle + 1 } else { high = middle }
@@ -149,14 +209,20 @@ fn Sheet.row_place(sheet: Sheet, row: u32) -> (u64, bool) {
 fn Row.place(row: Row, col: u32) -> (u64, bool) {
     let count = row.cells.len()
     if count == 0 || row.cells[count - 1].col < col { return (count, false) }
-    let low: u64 = 0
-    let high = count
+    if col <= row.cells[0].col { return (0, row.cells[0].col == col) }
+    let (low, high) = closest(col, row.cells[0].col, row.cells[count - 1].col, count)
     while low < high {
         let middle = (low + high) / 2
         if row.cells[middle].col < col { low = middle + 1 } else { high = middle }
     }
     (low, row.cells[low].col == col)
 }
+
+/// Where the first row from `row` on is in `sheet.rows`.
+pub fn Sheet.first_row_from(sheet: Sheet, row: u32) -> u64 { sheet.row_place(row).0 }
+
+/// Where the first cell from `col` on is in `row.cells`.
+pub fn Row.first_cell_from(row: Row, col: u32) -> u64 { row.place(col).0 }
 
 pub fn Sheet.cell(sheet: Sheet, row: u32, col: u32) -> Option<Cell> {
     let (at, has_row) = sheet.row_place(row)
@@ -178,12 +244,73 @@ pub fn Sheet.set_cell(mut sheet: Sheet, row: u32, cell: Cell) {
     if has_cell { sheet.rows[at].cells[place] = cell } else { put(mut sheet.rows[at].cells, place, cell) }
 }
 
+/// Takes the item at `at` out of a list, if there is one.
+pub fn take_out<T>(mut list: Vec<T>, at: u64) -> bool {
+    if at >= list.len() { return false }
+    try {
+        let _ = list.remove(at)?
+        true
+    } catch { std.NotFound => false }
+}
+
+/// Takes a cell out, and its row if that is empty then.
+pub fn Sheet.remove_cell(mut sheet: Sheet, row: u32, col: u32) {
+    let (at, has_row) = sheet.row_place(row)
+    if !has_row { return }
+    let (place, has_cell) = sheet.rows[at].place(col)
+    if has_cell { let _ = take_out(mut sheet.rows[at].cells, place) }
+    if sheet.rows[at].cells.len() == 0 { let _ = take_out(mut sheet.rows, at) }
+}
+
+/// Changes what a cell holds and nothing else about it. True if there was such a cell.
+pub fn Sheet.set_value(mut sheet: Sheet, row: u32, col: u32, value: Value) -> bool {
+    let (at, has_row) = sheet.row_place(row)
+    if !has_row { return false }
+    let (place, has_cell) = sheet.rows[at].place(col)
+    if has_cell { sheet.rows[at].cells[place].value = value }
+    has_cell
+}
+
 /// The style a cell that isn't there takes from its row or column.
 pub fn Sheet.inherited_style(sheet: Sheet, row: u32, col: u32) -> Option<u32> {
     if sheet.row_styles.get_cloned(row) is .Some(style) { return .Some(style) }
+    sheet.col_style(col)
+}
+
+/// The style of cells in a column that say nothing themselves.
+pub fn Sheet.col_style(sheet: Sheet, col: u32) -> Option<u32> {
     for i in 0..sheet.col_styles.len() {
         let run = sheet.col_styles[sheet.col_styles.len() - 1 - i]
         if run.first <= col && col <= run.last { return .Some(run.style) }
     }
     .None
+}
+
+/// The style a cell is shown in.
+pub fn Sheet.effective_style(sheet: Sheet, row: u32, col: u32) -> Option<u32> { if sheet.cell(row, col) is .Some(cell) { cell.style } else { sheet.inherited_style(row, col) } }
+
+/// Whether a row is hidden. Sheets can hide every row that nothing is said about.
+pub fn Sheet.hides_row(sheet: Sheet, row: u32) -> bool {
+    if sheet.row_heights.get_cloned(row) is .Some(height) { return height <= 0.0 }
+    sheet.format.hides_rows && !sheet.row_styles.contains(row) && !sheet.row_place(row).1
+}
+
+pub fn Sheet.hides_col(sheet: Sheet, col: u32) -> bool { (sheet.col_widths.get_cloned(col) ?? 1.0) <= 0.0 }
+
+/// The smallest range with every cell, link and merged range in it.
+pub fn Sheet.used_range(sheet: Sheet) -> Option<CellRange> {
+    let used: Option<CellRange> = .None
+    for row in sheet.rows {
+        // A result that got smaller leaves blank cells behind.
+        let first: u64 = 0
+        while first < row.cells.len() && row.cells[first].is_blank() { first += 1 }
+        if first == row.cells.len() { continue }
+        let last = row.cells.len() - 1
+        while row.cells[last].is_blank() { last -= 1 }
+        let own = CellRange { start: CellRef { row: row.row, col: row.cells[first].col }, end: CellRef { row: row.row, col: row.cells[last].col } }
+        used = .Some(own.with(used))
+    }
+    for link in sheet.hyperlinks { used = .Some(link.range.with(used)) }
+    for merge in sheet.merges { used = .Some(merge.with(used)) }
+    used
 }

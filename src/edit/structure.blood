@@ -1,0 +1,398 @@
+/// Changes that move cells or sheets around, with every reference following.
+namespace bloodsheet.edit
+
+
+/// Everything a change of structure can touch.
+@derive(bind.Pack)
+struct Layout {
+    sheets: Vec<bloodsheet.model.Sheet>
+    names: Vec<bloodsheet.model.DefinedName>
+    tables: Vec<bloodsheet.model.Table>
+    moves: Vec<bloodsheet.model.MoveRecord>
+    removal: Option<Removal> = .None
+}
+
+/// A sheet that is in only one of two layouts, and which sheets were looked at around that.
+@derive(Copy, bind.Pack)
+struct Removal {
+    index: u32
+    is_undone: bool = false
+    /// Whether it was this sheet that was looked at.
+    was_active: bool
+    active_before: u32
+    active_after: u32 = 0
+}
+
+fn layout_of(book: bloodsheet.model.Workbook) -> Layout {
+    let sheets: Vec<bloodsheet.model.Sheet> = []
+    for sheet in book.sheets {
+        let copy = frame_of(sheet)
+        copy.rows = sheet.rows.clone()
+        sheets.push(copy)
+    }
+    Layout { sheets, names: book.names.clone(), tables: book.tables.clone(), moves: book.moves.clone() }
+}
+
+/// Puts another layout in place and gives the one there was.
+fn Session.swap_layout(mut s: Session, move layout: Layout) -> Layout {
+    let removal: Option<Removal> = if layout.removal is .Some(own) { .Some(own.turned(s.book.active_sheet)) } else { .None }
+    let old = Layout {
+        sheets: std.mem.replace(mut s.book.sheets, layout.sheets), names: std.mem.replace(mut s.book.names, layout.names)
+        tables: std.mem.replace(mut s.book.tables, layout.tables), moves: std.mem.replace(mut s.book.moves, layout.moves), removal
+    }
+    if layout.removal is .Some(own) { s.book.active_sheet = s.active_around(own) }
+    old
+}
+
+/// What has to be known to go the other way while sheet `active` is looked at.
+fn Removal.turned(removal: Removal, active: u32) -> Removal {
+    if removal.is_undone { Removal { is_undone: false, active_before: active, ..removal } } else { Removal { is_undone: true, active_after: active, ..removal } }
+}
+
+/// The sheet to look at once a removed sheet is back, or is gone again.
+fn Session.active_around(s: Session, removal: Removal) -> u32 {
+    let active = s.book.active_sheet
+    if removal.is_undone {
+        if active == removal.index { return if removal.was_active { removal.active_after } else { s.nearest_shown(active) } }
+        return if active > removal.index { active - 1 } else { active }
+    }
+    if removal.was_active && !s.book.sheets[removal.active_before.to_u64()].facts.is_hidden() { return removal.active_before }
+    if active >= removal.index { active + 1 } else { active }
+}
+
+/// Has everything that refers to cells follow `change`, which isn't made yet.
+fn Session.follow(mut s: Session, change: bloodsheet.model.Move) {
+    let sheets: Vec<str> = [sheet.name.clone() for sheet in s.book.sheets]
+    for i in 0..s.book.sheets.len() {
+        let owner = sheets[i].clone()
+        for j in 0..s.book.sheets[i].rows.len() {
+            for k in 0..s.book.sheets[i].rows[j].cells.len() {
+                let .Some(id) = s.book.sheets[i].rows[j].cells[k].formula else { continue }
+                let own_change = s.seen_from(change, i.to_u32(), s.book.sheets[i].rows[j].row, s.book.sheets[i].rows[j].cells[k].col)
+                if bloodsheet.formula.followed(s.book.formulas[id.to_u64()], own_change, .Some(owner.clone()), sheets) is .Some(formula) {
+                    let own = s.add_formula(formula)
+                    s.engine.note_followed(id, own)
+                    s.book.sheets[i].rows[j].cells[k].formula = .Some(own)
+                }
+            }
+        }
+        for j in 0..s.book.sheets[i].hyperlinks.len() { s.book.sheets[i].hyperlinks[j].location = followed_location(s.book.sheets[i].hyperlinks[j].location, change, owner, sheets) }
+        for j in 0..s.book.sheets[i].charts.len() {
+            for k in 0..s.book.sheets[i].charts[j].references.len() {
+                let formula = s.book.sheets[i].charts[j].references[k].formula.clone()
+                if bloodsheet.formula.followed(formula, change, .Some(owner.clone()), sheets) is .Some(own) { s.book.sheets[i].charts[j].references[k].formula = own }
+            }
+        }
+        for j in 0..s.book.sheets[i].conditional_formats.len() {
+            for k in 0..s.book.sheets[i].conditional_formats[j].rules.len() {
+                for l in 0..s.book.sheets[i].conditional_formats[j].rules[k].formulas.len() {
+                    let formula = s.book.sheets[i].conditional_formats[j].rules[k].formulas[l].clone()
+                    if bloodsheet.formula.followed(formula, change, .Some(owner.clone()), sheets) is .Some(own) { s.book.sheets[i].conditional_formats[j].rules[k].formulas[l] = own }
+                }
+            }
+        }
+    }
+    for i in 0..s.book.names.len() {
+        let owner = name_owner(s.book.names[i], sheets)
+        if bloodsheet.formula.followed(s.book.names[i].formula, change, owner, sheets) is .Some(formula) { s.book.names[i].formula = formula }
+    }
+    let origins: Vec<Option<u32>> = [sheet.origin for sheet in s.book.sheets]
+    s.book.moves.push(bloodsheet.model.MoveRecord { change: change.clone(), sheets, origins })
+}
+
+/// The change as a formula in one cell has to follow it.
+fn Session.seen_from(s: Session, change: bloodsheet.model.Move, sheet: u32, row: u32, col: u32) -> bloodsheet.model.Move {
+    let .ColumnRenamed { table, from, to, .. } = change else { return change.clone() }
+    let is_local = false
+    for own in s.book.tables { if own.name == table && own.sheet == sheet && own.range.contains(bloodsheet.model.CellRef { row, col }) { is_local = true } }
+    .ColumnRenamed { table: table.clone(), from: from.clone(), to: to.clone(), is_local }
+}
+
+/// The table and column whose header a cell is.
+fn Session.header_at(s: Session, sheet: u32, at: bloodsheet.model.CellRef) -> Option<(u64, u64)> {
+    for i in 0..s.book.tables.len() {
+        let table = s.book.tables[i]
+        if table.sheet == sheet && table.header_rows > 0 && at.row == table.range.start.row && at.col >= table.range.start.col && at.col <= table.range.end.col { return .Some((i, (at.col - table.range.start.col).to_u64())) }
+    }
+    .None
+}
+
+const LONGEST_HEADER: u64 = 255
+
+/// A name for a column that no other column of the table has.
+fn free_header(columns: Vec<str>, place: u64, wanted: str) -> str {
+    let base = if wanted == "" { "Column" } else { wanted.clone() }
+    let name = if wanted == "" { "Column1" } else { wanted.clone() }
+    let number: u64 = 1
+    loop {
+        let is_free = true
+        for i in 0..columns.len() { if i != place && columns[i].lower() == name.lower() { is_free = false } }
+        if is_free { return name }
+        number += 1
+        name = "$base$number"
+    }
+}
+
+/// Writes `text` into the header of a table, whose column is called that from then on.
+fn Session.write_header(mut s: Session, sheet: u32, at: bloodsheet.model.CellRef, header: (u64, u64), text: str, style: Option<u32>, mut steps: Vec<Restore>) fails { BadEdit } {
+    if s.is_shared() { fail BadEdit { reason: HEADERS_ARE_FIXED } }
+    let (place, column) = header
+    if column >= s.book.tables[place].columns.len() { fail BadEdit { reason: "the table has no column for this header" } }
+    let name = free_header(s.book.tables[place].columns, column, text)
+    if std.text.char_count(name) > LONGEST_HEADER { fail BadEdit { reason: "table header edit is unsupported: table column name exceeds Excel's $LONGEST_HEADER-character limit" } }
+    let old = s.book.tables[place].columns[column].clone()
+    if old != name {
+        steps.push(.Structure { layout: Apart.of(layout_of(s.book)) })
+        if old.lower() != name.lower() { s.follow(.ColumnRenamed { table: s.book.tables[place].name.clone(), from: old, to: name.clone(), is_local: true }) }
+        s.book.tables[place].columns[column] = name.clone()
+    }
+    let value = s.add_text(name)
+    steps.push(s.swap_cell(sheet, at.row, at.col, .Some(bloodsheet.model.Cell { col: at.col, style, value })))
+}
+
+/// The sheet a name's references mean when they don't say which.
+fn name_owner(name: bloodsheet.model.DefinedName, sheets: Vec<str>) -> Option<str> {
+    if name.sheet is .Some(place) && place.to_u64() < sheets.len() { return .Some(sheets[place.to_u64()].clone()) }
+    if sheets.len() == 1 { .Some(sheets[0].clone()) } else { .None }
+}
+
+fn followed_location(location: Option<str>, change: bloodsheet.model.Move, owner: str, sheets: Vec<str>) -> Option<str> {
+    let own = location?
+    let has_mark = own.starts_with("#")
+    let formula = if has_mark { own[1..].clone() } else { own.clone() }
+    let .Some(new) = bloodsheet.formula.followed(formula, change, .Some(owner.clone()), sheets) else { return .Some(own.clone()) }
+    .Some(if has_mark && !new.starts_with("#") { "#$new" } else { new })
+}
+
+fn Session.shift(mut s: Session, sheet: u32, shift: bloodsheet.model.Shift, mut steps: Vec<Restore>) fails { BadEdit } {
+    s.check_sheet(sheet)?
+    let limit = if shift.is_row { bloodsheet.model.MAX_ROWS } else { bloodsheet.model.MAX_COLS }
+    let track = if shift.is_row { "row" } else { "column" }
+    if shift.count == 0 { fail BadEdit { reason: "$track operation count must be positive" } }
+    if shift.at.to_u64() + shift.count.to_u64() > limit.to_u64() { fail BadEdit { reason: "$track operation exceeds sheet bounds" } }
+    let place = sheet.to_u64()
+    check_room(s.book.sheets[place], shift)?
+    let tables = s.shifted_tables(sheet, shift)?
+    steps.push(.Structure { layout: Apart.of(layout_of(s.book)) })
+    s.follow(.Shifted { sheet: s.book.sheets[place].name.clone(), origin: s.book.sheets[place].origin, shift })
+    s.book.tables = tables
+    shift_sheet(mut s.book.sheets[place], shift)
+}
+
+fn no_room(shift: bloodsheet.model.Shift) -> BadEdit { BadEdit { reason: "${if shift.is_row { "row" } else { "column" }} insertion would discard content at the sheet boundary" } }
+
+/// Nothing may fall off the end of the sheet.
+fn check_room(sheet: bloodsheet.model.Sheet, shift: bloodsheet.model.Shift) fails { BadEdit } {
+    if !shift.is_insert { return }
+    for row in sheet.rows {
+        if shift.is_row && shift.index(row.row) is .None { fail no_room(shift) }
+        if !shift.is_row && row.cells.len() > 0 && shift.index(row.cells[row.cells.len() - 1].col) is .None { fail no_room(shift) }
+    }
+    for range in sheet.merges { if shift.range(range) is .None { fail no_room(shift) } }
+    for link in sheet.hyperlinks { if shift.range(link.range) is .None { fail no_room(shift) } }
+    for chart in sheet.charts { if shift.placement(chart.placement) is .None { fail leaves_sheet(chart.part) } }
+    for picture in sheet.pictures { if shift.placement(picture.placement) is .None { fail leaves_sheet(picture.part) } }
+}
+
+fn leaves_sheet(part: str) -> BadEdit { BadEdit { reason: "the anchor of $part would leave the sheet grid" } }
+
+/// Tables move along and grow with new rows, but their columns can't come and go yet.
+fn Session.shifted_tables(s: Session, sheet: u32, shift: bloodsheet.model.Shift) -> Vec<bloodsheet.model.Table> fails { BadEdit } {
+    let tables = s.book.tables.clone()
+    for i in 0..tables.len() {
+        if tables[i].sheet != sheet { continue }
+        let old = tables[i].range
+        let .Some(new) = shift.range(old) else { fail BadEdit { reason: "table ${tables[i].name} would be deleted" } }
+        if !shift.is_row && new.end.col - new.start.col != old.end.col - old.start.col { fail BadEdit { reason: "columns of table ${tables[i].name} can't be added or deleted yet" } }
+        let header = old.start.row + tables[i].header_rows
+        let is_header_hit = shift.is_row && !shift.is_insert && shift.at < header && shift.at + shift.count > old.start.row
+        if is_header_hit || (shift.is_row && new.end.row - new.start.row < tables[i].header_rows + tables[i].total_rows) { fail BadEdit { reason: "the header of table ${tables[i].name} can't be deleted" } }
+        tables[i].range = new
+    }
+    tables
+}
+
+fn shift_sheet(mut sheet: bloodsheet.model.Sheet, shift: bloodsheet.model.Shift) {
+    shift_cells(mut sheet, shift)
+    shift_arrays(mut sheet, shift)
+    if shift.is_row { shift_rows_looks(mut sheet, shift) } else { shift_column_looks(mut sheet, shift) }
+    sheet.merges = shifted_merges(sheet.merges, shift)
+    let links: Vec<bloodsheet.model.Hyperlink> = []
+    for link in sheet.hyperlinks { if shift.range(link.range) is .Some(range) { links.push(bloodsheet.model.Hyperlink { range, ..link.clone() }) } }
+    sheet.hyperlinks = links
+    let formats: Vec<bloodsheet.model.ConditionalFormat> = []
+    for format in sheet.conditional_formats {
+        let ranges = shifted_ranges(format.ranges, shift)
+        if ranges.len() > 0 { formats.push(bloodsheet.model.ConditionalFormat { ranges, ..format.clone() }) }
+    }
+    sheet.conditional_formats = formats
+    for chart in mut sheet.charts { chart.placement = shift.placement(chart.placement) ?? chart.placement }
+    for picture in mut sheet.pictures { picture.placement = shift.placement(picture.placement) ?? picture.placement }
+    if sheet.auto_filter is .Some(filter) { sheet.auto_filter = shifted_filter(filter.clone(), shift) }
+}
+
+fn shift_cells(mut sheet: bloodsheet.model.Sheet, shift: bloodsheet.model.Shift) {
+    let rows: Vec<bloodsheet.model.Row> = []
+    for row in std.mem.take(mut sheet.rows) {
+        let place = if shift.is_row { shift.index(row.row) ?? continue } else { row.row }
+        if shift.is_row { rows.push(bloodsheet.model.Row { row: place, cells: row.cells.clone() }); continue }
+        let cells: Vec<bloodsheet.model.Cell> = []
+        for cell in row.cells { if shift.index(cell.col) is .Some(col) { cells.push(bloodsheet.model.Cell { col, ..cell }) } }
+        if cells.len() > 0 { rows.push(bloodsheet.model.Row { row: place, cells }) }
+    }
+    sheet.rows = rows
+}
+
+fn shift_arrays(mut sheet: bloodsheet.model.Sheet, shift: bloodsheet.model.Shift) {
+    let arrays: std.BTreeMap<(u32, u32), bloodsheet.model.CellRange> = std.BTreeMap.new()
+    for (at, range) in sheet.arrays.entries_cloned() {
+        let start = shift.cell(bloodsheet.model.CellRef { row: at.0, col: at.1 }) ?? continue
+        let end = bloodsheet.model.CellRef {
+            row: std.num.min(start.row + (range.end.row - range.start.row), bloodsheet.model.MAX_ROWS - 1)
+            col: std.num.min(start.col + (range.end.col - range.start.col), bloodsheet.model.MAX_COLS - 1)
+        }
+        arrays.insert((start.row, start.col), bloodsheet.model.CellRange { start, end })
+    }
+    sheet.arrays = arrays
+}
+
+/// New rows look like the one above them.
+fn shift_rows_looks(mut sheet: bloodsheet.model.Sheet, shift: bloodsheet.model.Shift) {
+    let above: Option<u32> = if shift.at > 0 { sheet.row_styles.get_cloned(shift.at - 1) } else { .None }
+    let styles: std.BTreeMap<u32, u32> = std.BTreeMap.new()
+    for (row, style) in sheet.row_styles.entries_cloned() { if shift.index(row) is .Some(place) { styles.insert(place, style) } }
+    if shift.is_insert && above is .Some(style) { for row in shift.at..shift.at + shift.count { styles.insert(row, style) } }
+    sheet.row_styles = styles
+    sheet.row_heights = shift.sizes(sheet.row_heights)
+    sheet.hidden_row_heights = shift.sizes(sheet.hidden_row_heights)
+}
+
+/// New columns look like the one before them, and have its width if the one after has it too.
+fn shift_column_looks(mut sheet: bloodsheet.model.Sheet, shift: bloodsheet.model.Shift) {
+    let before: Option<f64> = if shift.at > 0 { sheet.col_widths.get_cloned(shift.at - 1) } else { .None }
+    let hidden: Option<f64> = if shift.at > 0 { sheet.hidden_col_widths.get_cloned(shift.at - 1) } else { .None }
+    let is_inside = before is .Some(_) && before == sheet.col_widths.get_cloned(shift.at)
+    let style: Option<u32> = if shift.at > 0 { column_style(sheet, shift.at - 1) } else { .None }
+    sheet.col_widths = shift.sizes(sheet.col_widths)
+    sheet.hidden_col_widths = shift.sizes(sheet.hidden_col_widths)
+    if shift.is_insert && is_inside {
+        for col in shift.at..shift.at + shift.count {
+            if before is .Some(width) { sheet.col_widths.insert(col, width) }
+            if hidden is .Some(width) { sheet.hidden_col_widths.insert(col, width) }
+        }
+    }
+    let runs: Vec<bloodsheet.model.ColumnStyle> = []
+    for run in sheet.col_styles {
+        let last = if shift.is_insert && run.last >= shift.at { std.num.min(run.last.to_u64() + shift.count.to_u64(), bloodsheet.model.MAX_COLS.to_u64() - 1).to_u32() } else { run.last }
+        if shift.is_insert { if shift.index(run.first) is .Some(first) { runs.push(bloodsheet.model.ColumnStyle { first, last, style: run.style }) } }
+        else if shift.interval(run.first, run.last) is .Some(own) { runs.push(bloodsheet.model.ColumnStyle { first: own.0, last: own.1, style: run.style }) }
+    }
+    sheet.col_styles = runs
+    if shift.is_insert && style is .Some(own) && column_style(sheet, shift.at) != style { sheet.col_styles.push(bloodsheet.model.ColumnStyle { first: shift.at, last: shift.at + shift.count - 1, style: own }) }
+}
+
+fn column_style(sheet: bloodsheet.model.Sheet, col: u32) -> Option<u32> {
+    let style: Option<u32> = .None
+    for run in sheet.col_styles { if run.first <= col && col <= run.last { style = .Some(run.style) } }
+    style
+}
+
+/// A single cell isn't merged with anything any more.
+fn shifted_merges(merges: Vec<bloodsheet.model.CellRange>, shift: bloodsheet.model.Shift) -> Vec<bloodsheet.model.CellRange> {
+    let moved: Vec<bloodsheet.model.CellRange> = []
+    for range in merges { if shift.range(range) is .Some(own) && own.start != own.end { moved.push(own) } }
+    moved
+}
+
+/// Several ranges with spaces between them.
+pub fn shifted_ranges(ranges: str, shift: bloodsheet.model.Shift) -> str {
+    let moved: Vec<str> = []
+    for text in std.text.split_whitespace(ranges) {
+        let range = try { bloodsheet.model.CellRange.parse(text)? } catch { bloodsheet.model.BadAddress => { moved.push(text.clone()); continue } }
+        // Ranges that stay are left as they are written.
+        if shift.range(range) is .Some(own) { moved.push(if own == range { text.clone() } else { own.a1() }) }
+    }
+    std.text.join(moved, " ")
+}
+
+fn shifted_filter(move filter: bloodsheet.model.AutoFilter, shift: bloodsheet.model.Shift) -> Option<bloodsheet.model.AutoFilter> {
+    let old = filter.range
+    let new = shift.range(old)?
+    filter.range = new
+    if shift.is_row { return .Some(filter) }
+    let columns: Vec<Option<u32>> = []
+    for column in filter.filtered {
+        let .Some(own) = column else { columns.push(.None); continue }
+        if shift.index(old.start.col + own) is .Some(place) && place >= new.start.col && place <= new.end.col { columns.push(.Some(place - new.start.col)) }
+    }
+    filter.filtered = columns
+    .Some(filter)
+}
+
+fn Session.rename_sheet(mut s: Session, sheet: u32, name: str, mut steps: Vec<Restore>) fails { BadEdit } {
+    s.check_sheet(sheet)?
+    let old = s.book.sheets[sheet.to_u64()].name.clone()
+    if old == name { return }
+    if old.lower() != name.lower() { s.check_sheet_name(name)? }
+    steps.push(.Structure { layout: Apart.of(layout_of(s.book)) })
+    s.follow(.Renamed { from: old, to: name.clone() })
+    s.book.sheets[sheet.to_u64()].name = name.clone()
+    s.check_followed_names(name)?
+}
+
+/// A longer name can make what names the sheet too long to be written.
+fn Session.check_followed_names(s: Session, name: str) fails { BadEdit } {
+    for own in s.book.names { if own.formula.len() > LONGEST_STORED_FORMULA { fail BadEdit { reason: "defined name ${own.name} has a formula above the length limit" } } }
+    let is_unwritable = has_control_character(name)
+    let unwritable = BadEdit { reason: "sheet name contains a character xml cannot carry, and the workbook references the sheet" }
+    if is_unwritable { for own in s.book.names { if own.formula.contains(name) { fail unwritable } } }
+    for sheet in s.book.sheets {
+        for chart in sheet.charts {
+            for reference in chart.references {
+                if reference.formula.len() > LONGEST_CHART_REFERENCE { fail BadEdit { reason: "chart reference exceeds the supported length" } }
+                if is_unwritable && reference.formula.contains(name) { fail unwritable }
+            }
+        }
+        for row in sheet.rows {
+            for cell in row.cells {
+                let .Some(id) = cell.formula else { continue }
+                let formula = s.book.formulas[id.to_u64()]
+                if formula.len() > LONGEST_STORED_FORMULA { fail BadEdit { reason: "workbook contains a formula above the length limit" } }
+                if is_unwritable && formula.contains(name) { fail unwritable }
+            }
+        }
+        if is_unwritable { for link in sheet.hyperlinks { if link.location is .Some(place) && place.contains(name) { fail unwritable } } }
+    }
+}
+
+/// Whether a text has a character that no XML file can have.
+fn has_control_character(text: str) -> bool {
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte < 32 && byte != 9 && byte != 10 && byte != 13 { return true }
+    }
+    false
+}
+
+fn Session.remove_sheet(mut s: Session, index: u32, mut steps: Vec<Restore>) fails { BadEdit } {
+    if index.to_u64() >= s.book.sheets.len() { fail BadEdit { reason: "sheet index $index out of range" } }
+    if s.book.sheets.len() == 1 { fail BadEdit { reason: "workbook has no sheets" } }
+    let layout = layout_of(s.book)
+    layout.removal = .Some(Removal { index, was_active: s.book.active_sheet == index, active_before: s.book.active_sheet })
+    steps.push(.Structure { layout: Apart.of(layout) })
+    let tables: Vec<str> = [table.name.clone() for table in s.book.tables if table.sheet == index]
+    s.follow(.Removed { sheet: s.book.sheets[index.to_u64()].name.clone(), tables })
+    s.book.tables = s.book.tables.filter { table => table.sheet != index }.map { table => table.clone() }
+    let was_active = s.book.active_sheet == index
+    let _ = s.take_sheet(index)
+    if was_active { s.book.active_sheet = s.nearest_shown(index) }
+}
+
+/// The sheet to show in place of one that was at `index`: the next that isn't hidden, or else the
+/// one before.
+fn Session.nearest_shown(s: Session, index: u32) -> u32 {
+    let count = s.book.sheets.len().to_u32()
+    for i in index..count { if !s.book.sheets[i.to_u64()].facts.is_hidden() { return i } }
+    for i in 0..index { if !s.book.sheets[(index - 1 - i).to_u64()].facts.is_hidden() { return index - 1 - i } }
+    std.num.min(index, count - 1)
+}

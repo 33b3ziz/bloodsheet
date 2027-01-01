@@ -1,0 +1,55 @@
+/// Sets of the numbers that clients gave to their changes.
+namespace bloodsheet.share
+
+/// The clocks from `start` up to `end`, without `end` itself.
+@derive(Copy, Eq)
+pub struct Span { start: u32, end: u32 }
+
+/// For every client of a document, by its place there, spans in order that don't touch.
+@derive(Eq)
+pub struct Ranges { by_peer: Vec<Vec<Span>> = [] }
+
+/// How many of `spans` end before `clock`.
+fn spans_before(spans: Vec<Span>, clock: u32) -> u64 {
+    let low: u64 = 0
+    let high = spans.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if spans[middle].end < clock { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+fn add_span(mut spans: Vec<Span>, span: Span) {
+    if span.start >= span.end { return }
+    let first = spans_before(spans, span.start)
+    let last = first
+    let whole = span
+    while last < spans.len() && spans[last].start <= span.end {
+        whole = Span { start: std.num.min(whole.start, spans[last].start), end: std.num.max(whole.end, spans[last].end) }
+        last += 1
+    }
+    if last == first {
+        spans.insert(first, whole) ?? return
+        return
+    }
+    spans[first] = whole
+    for i in last..spans.len() { spans[first + 1 + i - last] = spans[i] }
+    spans.truncate(spans.len() - (last - first - 1))
+}
+
+pub fn Ranges.add(mut r: Ranges, peer: u32, span: Span) {
+    while r.by_peer.len() <= peer.to_u64() { r.by_peer.push([]) }
+    add_span(mut r.by_peer[peer.to_u64()], span)
+}
+
+fn Ranges.holds(r: Ranges, id: Id) -> bool {
+    if id.peer.to_u64() >= r.by_peer.len() { return false }
+    let at = spans_before(r.by_peer[id.peer.to_u64()], id.clock + 1)
+    at < r.by_peer[id.peer.to_u64()].len() && r.by_peer[id.peer.to_u64()][at].start <= id.clock
+}
+
+pub fn Ranges.is_empty(r: Ranges) -> bool {
+    for spans in r.by_peer { if spans.len() > 0 { return false } }
+    true
+}

@@ -1,0 +1,52 @@
+/// Suggested changes. `parity/calls.mjs` compares this with another engine.
+namespace bloodsheet
+
+/// Makes a call whose argument is `request`, with single quotes for double ones.
+fn proposal_answer(mut document: bloodsheet.api.Document, call: str, request: str) -> str fails { bloodsheet.api.BadRequest, std.json.Bad } {
+    answer(mut document, "[\"$call\",${std.json.encode(request.replace("'", "\""))}]")?
+}
+
+const SUGGEST_SEVEN: str = "{'agentId':'helper','edits':[{'sheet':0,'row':3,'col':3,'input':'7'}]}"
+const D4: str = "{'sheet':0,'row':3,'col':3}"
+
+test "a suggestion waits until it is accepted, and is drawn meanwhile" {
+    let document = chart_document()?
+    assert proposal_answer(mut document, "proposeJson", SUGGEST_SEVEN)?.contains("\"newText\":\"7\"")
+    assert !proposal_answer(mut document, "cellJson", D4)?.contains("\"input\":\"7\"")
+    assert proposal_answer(mut document, "displayListJson", "{'x':0,'y':0,'width':600,'height':300}")?.contains("\"ghost\":true")
+    let accepted = proposal_answer(mut document, "acceptProposalJson", "{'id':'p1'}")?
+    assert accepted.contains("\"applied\":true")
+    assert accepted.contains("\"proposalId\":\"p1\"")
+    assert proposal_answer(mut document, "cellJson", D4)?.contains("\"input\":\"7\"")
+    assert answer(mut document, "[\"listProposalsJson\"]")? == "{\"proposals\":[]}"
+}
+
+test "a suggestion for a cell that changed since needs force" {
+    let document = chart_document()?
+    let _ = proposal_answer(mut document, "proposeJson", SUGGEST_SEVEN)?
+    let _ = proposal_answer(mut document, "editCellJson", "{'sheet':0,'row':3,'col':3,'input':'8'}")?
+    assert answer(mut document, "[\"listProposalsJson\"]")?.contains("\"staleTargets\":[\"D4\"]")
+    let reason = try { proposal_answer(mut document, "acceptProposalJson", "{'id':'p1'}")? } catch {
+        bloodsheet.api.BadRequest { reason } => reason
+        _ => ?
+    }
+    assert reason.contains("staleProposal")
+    assert proposal_answer(mut document, "acceptProposalJson", "{'id':'p1','force':true}")?.contains("\"applied\":true")
+}
+
+test "suggestions follow the cells they are about, and come back with them" {
+    let document = chart_document()?
+    let _ = proposal_answer(mut document, "proposeJson", SUGGEST_SEVEN)?
+    let _ = proposal_answer(mut document, "applyOpsJson", "{'ops':[{'type':'insertRows','sheet':0,'at':0,'count':2}]}")?
+    assert answer(mut document, "[\"listProposalsJson\"]")?.contains("\"a1\":\"D6\"")
+    let _ = answer(mut document, "[\"undoJson\"]")?
+    assert answer(mut document, "[\"listProposalsJson\"]")?.contains("\"a1\":\"D4\"")
+    assert proposal_answer(mut document, "rejectProposalJson", "{'id':'p1'}")? == "{\"removed\":true}"
+}
+
+test "a cell edit and a removed sheet can be one change" {
+    let document = chart_document()?
+    let sheets = answer(mut document, "[\"sheetCount\"]")?
+    let _ = proposal_answer(mut document, "applyOpsJson", "{'ops':[{'type':'addSheet','index':0,'name':'New'},{'type':'setRangeNumberFormat','sheet':1,'range':{'start':{'row':0,'col':0},'end':{'row':1,'col':1}},'format':{'type':'percent'}},{'type':'removeSheet','index':0}]}")?
+    assert answer(mut document, "[\"sheetCount\"]")? == sheets
+}

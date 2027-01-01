@@ -1,0 +1,103 @@
+/// The part of a sheet that a picture of it shows.
+namespace bloodsheet.draw
+
+const LARGEST_SIDE: u32 = 16_384
+const MOST_PIXELS: u64 = 16_777_216
+/// What of an empty sheet is shown.
+const EMPTY_RANGE: bloodsheet.model.CellRange = bloodsheet.model.CellRange { start: bloodsheet.model.CellRef { row: 0, col: 0 }, end: bloodsheet.model.CellRef { row: 49, col: 25 } }
+
+/// Why there can't be a picture or a printed page.
+@derive(Copy)
+pub enum CantShow {
+    BadWindow
+    TooManyCells { cells: u64, most: u64 }
+    TooLong { width: u32, height: u32 }
+    TooLarge { width: u32, height: u32 }
+}
+
+pub fn CantShow.reason(problem: CantShow) -> str {
+    match problem {
+        .BadWindow => "viewport must have finite positive dimensions"
+        .TooManyCells { cells, most } => "requested viewport spans $cells cells, exceeds the $most-cell display-list cap"
+        .TooLong { width, height } => "requested render is ${width}x${height}px, exceeds the ${LARGEST_SIDE}px per-side cap; narrow the range or lower scale"
+        .TooLarge { width, height } => "requested render is ${width}x${height}px, exceeds the $MOST_PIXELS-pixel allocation cap; narrow the range or lower scale"
+    }
+}
+
+/// What to make a picture of, and how large.
+@derive(Copy)
+pub struct PictureOptions {
+    /// Everything there is on the sheet if it is left out.
+    pub range: Option<bloodsheet.model.CellRange> = .None
+    pub scale: f32 = 1.0
+    pub most_width: Option<u32> = .None
+    pub most_height: Option<u32> = .None
+}
+
+pub fn window_over(grid: bloodsheet.layout.Grid, range: bloodsheet.model.CellRange) -> bloodsheet.layout.Viewport {
+    let x = grid.cols.start(range.start.col)
+    let y = grid.rows.start(range.start.row)
+    bloodsheet.layout.Viewport { x, y, width: grid.cols.start(range.end.col + 1) - x, height: grid.rows.start(range.end.row + 1) - y }
+}
+
+/// The window that shows what a picture is of.
+pub fn picture_window(sheet: bloodsheet.model.Sheet, grid: bloodsheet.layout.Grid, options: PictureOptions, most_cells: u64) -> bloodsheet.layout.Viewport fails { CantShow } {
+    let window = if options.range is .Some(range) { window_over(grid, range) } else { used_window(sheet, grid, options.scale, most_cells) }
+    window.width = capped(window.width, options.most_width, options.scale)
+    window.height = capped(window.height, options.most_height, options.scale)
+    check_picture(sheet, grid, window, options.scale, most_cells)?
+    window
+}
+
+/// Checks that a picture isn't too large.
+pub fn check_picture(sheet: bloodsheet.model.Sheet, grid: bloodsheet.layout.Grid, window: bloodsheet.layout.Viewport, scale: f32, most_cells: u64) fails { CantShow } {
+    if !window.is_fine() { fail .BadWindow }
+    let width = whole_pixels(window.width * scale)
+    let height = whole_pixels(window.height * scale)
+    if width > LARGEST_SIDE || height > LARGEST_SIDE { fail .TooLong { width, height } }
+    if width.to_u64() * height.to_u64() > MOST_PIXELS { fail .TooLarge { width, height } }
+    let frozen: (u32, u32) = if sheet.frozen is .Some(pane) { (pane.rows, pane.cols) } else { (0, 0) }
+    check_cells(bloodsheet.layout.shown_cells(sheet, grid, window, frozen), most_cells)?
+}
+
+fn check_cells(cells: u64, most: u64) fails { CantShow } { if cells > most { fail .TooManyCells { cells, most } } }
+
+fn whole_pixels(length: f32) -> u32 { std.num.max(length.ceil().to_u32_sat(), 1) }
+
+/// The longest that isn't more than `most` pixels at this scale.
+fn capped(length: f32, most: Option<u32>, scale: f32) -> f32 {
+    let .Some(cap) = most else { return length }
+    let limit = cap.to_f32() / scale
+    while limit > 0.0 && (limit * scale).ceil() > cap.to_f32() { limit = std.f32.from_bits(std.f32.to_bits(limit) - 1) }
+    std.f32.min(length, limit)
+}
+
+/// All cells with something in them, and the charts as long as that isn't too much.
+fn used_window(sheet: bloodsheet.model.Sheet, grid: bloodsheet.layout.Grid, scale: f32, most_cells: u64) -> bloodsheet.layout.Viewport {
+    let window = window_over(grid, sheet.used_range() ?? EMPTY_RANGE)
+    for chart in sheet.charts {
+        let .Some(own) = placed(chart.placement, grid, NO_FREEZE) else { continue }
+        let grown = grown_to(window, own.place)
+        let is_fine = try { check_picture(sheet, grid, grown, scale, most_cells)?; true } catch { CantShow.BadWindow | CantShow.TooManyCells { .. } | CantShow.TooLong { .. } | CantShow.TooLarge { .. } => false }
+        if is_fine { window = grown }
+    }
+    window
+}
+
+fn grown_to(window: bloodsheet.layout.Viewport, place: Place) -> bloodsheet.layout.Viewport {
+    let x = std.f32.min(window.x, place.x.to_f32())
+    let y = std.f32.min(window.y, place.y.to_f32())
+    bloodsheet.layout.Viewport {
+        x, y
+        width: std.f32.max(window.x + window.width, (place.x + place.w).to_f32()) - x
+        height: std.f32.max(window.y + window.height, (place.y + place.h).to_f32()) - y
+    }
+}
+
+/// The window over a printed range.
+pub fn printed_window(sheet: bloodsheet.model.Sheet, grid: bloodsheet.layout.Grid, range: bloodsheet.model.CellRange, most_cells: u64) -> bloodsheet.layout.Viewport fails { CantShow } {
+    let window = window_over(grid, range)
+    if !window.is_fine() { fail .BadWindow }
+    check_cells(bloodsheet.layout.shown_cells(sheet, grid, window, (0, 0)), most_cells)?
+    window
+}

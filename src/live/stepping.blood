@@ -1,0 +1,52 @@
+/// Takes back what was changed here, as long as that doesn't take away what others did.
+namespace bloodsheet.live
+
+const UNDO_REFUSED: str = "undo would remove a sheet that holds collaborators' edits"
+
+/// Goes one change back or forward. Gives what is different then, or nothing if there is no such change.
+pub fn Replica.step(mut r: Replica, direction: bloodsheet.share.Direction) -> Option<Vec<bloodsheet.share.Touch>> fails { BadShare } {
+    if direction == .Forward { return r.doc.step(direction) }
+    let .Some((place, keys)) = r.last_sheet_step() else { return r.doc.step(direction) }
+    // What was done since comes first.
+    if r.doc.step_back_to(place + 1) is .Some(touched) { return .Some(touched) }
+    if r.holds_more(keys) {
+        r.doc.drop_last_step()
+        fail BadShare { kind: .Edit, reason: UNDO_REFUSED }
+    }
+    r.doc.step(direction)
+}
+
+/// The last change that made sheets which are still there, and their keys.
+fn Replica.last_sheet_step(r: Replica) -> Option<(u64, Vec<str>)> {
+    let count = r.doc.undo_depth()
+    for i in 0..count {
+        let step = count - 1 - i
+        let keys: Vec<str> = [key.clone() for key in r.keys if key.starts_with(NEW_SHEET) && r.doc.put_by(step, r.root(SHEETS), key)]
+        if keys.len() > 0 { return .Some((step, keys)) }
+    }
+    .None
+}
+
+/// Whether sheets have something in them that the last change didn't put there. What every empty
+/// sheet has doesn't count.
+fn Replica.holds_more(r: Replica, keys: Vec<str>) -> bool {
+    let doc = r.doc.clone()
+    let sheets = r.root(SHEETS)
+    let lost: Vec<(u32, str)> = []
+    doc.begin()
+    for key in keys {
+        let map = r.map_of(key)
+        for (name, value) in empty_parts() { if doc.get(map, name) is .Value(own) && own == value { doc.unset(map, name) } }
+        lost.push((sheets, key.clone()))
+        for name in r.doc.keys(r.root(NAMES)) { if name.starts_with("$NAME_KEY$key/") { lost.push((r.root(NAMES), name.clone())) } }
+    }
+    let _ = doc.commit(.Untracked)
+    doc.would_lose(lost)
+}
+
+fn empty_parts() -> Vec<(str, bloodsheet.share.Any)> {
+    [
+        (FROZEN, .Null), (MERGES, .List([])), (ROW_STYLES, .List([])), (COL_STYLES, .List([]))
+        (LINKS, .Text("[]")), (CHARTS, .Text("[]")), (RULES, .Text("[]")), (FILTER, .Text("null"))
+    ]
+}

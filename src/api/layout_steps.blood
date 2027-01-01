@@ -1,0 +1,84 @@
+/// Turns steps about rows, columns, merges, filters, tables and rules into changes.
+namespace bloodsheet.api
+
+fn Document.plan_layout(mut d: Document, mut planner: Planner, step: BatchStep, found: Found) -> Vec<bloodsheet.edit.Edit> fails { Refusal } {
+    let target = step.target
+    let is_merging = step.operation is .Merge { .. } | .Unmerge
+    let left = MOST_BATCH_CELLS - planner.visits
+    let most = if is_merging { std.num.min(left, MOST_MERGES) } else { left }
+    let edits = d.layout_edits(step, found, most + 1)?
+    if is_merging && edits.len() > MOST_MERGES { fail refused_step(target, "limit-exceeded", "a step makes at most $MOST_MERGES merge writes") }
+    planner.visits += edits.len()
+    if planner.visits > MOST_BATCH_CELLS { fail refused_step(target, "limit-exceeded", "a batch addresses at most $MOST_BATCH_CELLS cells and layout writes") }
+    if step.operation is .RemoveRule { id } && !d.has_rule(found.sheet, id) { fail refused_step(target, "missing-target", "conditional format $id not found") }
+    if !is_checked_when_made(step.operation) { try { d.session.check_edits(edits)? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_step(target, if step.operation is .RemoveRule { .. } { "unsupported" } else { "invalid-step" }, reason) } } }
+    if step.operation is .AddRule { rule } && rule.has_bad_color { fail refused_step(target, "invalid-step", "colors must be in #RRGGBB format") }
+    if step.operation is .Merge { .. } { d.check_merges(edits, found, target)? }
+    edits
+}
+
+/// Whether what is wrong with a step is only told once all steps are planned.
+fn is_checked_when_made(operation: Operation) -> bool { operation is .Filter { .. } | .AddTable { .. } }
+
+fn Document.has_rule(d: Document, sheet: u32, id: str) -> bool {
+    for format in d.session.book.sheets[sheet.to_u64()].conditional_formats { for rule in format.rules { if rule.name() == id { return true } } }
+    false
+}
+
+/// The changes a step comes to, or the first `most` of them.
+fn Document.layout_edits(d: Document, step: BatchStep, found: Found, most: u64) -> Vec<bloodsheet.edit.Edit> fails { Refusal } {
+    let sheet = found.sheet
+    let range = found.range
+    let rows: Vec<u32> = [found.at(i, 0).row for i in 0..std.num.min(found.rows(), most)]
+    let cols: Vec<u32> = [found.at(0, i).col for i in 0..std.num.min(found.cols(), most)]
+    match step.operation {
+        .SetWidths { width } => [.SetColumnWidth { sheet, col, width } for col in cols]
+        .SetHeights { height } => [.SetRowHeight { sheet, row, height } for row in rows]
+        .HideColumns { is_hidden } => [.HideColumn { sheet, col, is_hidden } for col in cols]
+        .HideRows { is_hidden } => [.HideRow { sheet, row, is_hidden } for row in rows]
+        .Freeze { rows: above, cols: beside } => [.Freeze { sheet, pane: frozen_pane(above, beside) ?? fail refused_step(step.target, "invalid-step", "freeze pane is out of range") }]
+        .Merge { is_across } => if is_across { [.Merge { sheet, range: row_of(range, row) } for row in rows] } else { [.Merge { sheet, range }] }
+        .Unmerge => d.unmerges(step, found, most)?
+        .Filter { is_on } => [.SetFilter { sheet, range: if is_on { .Some(range) } else { .None } }]
+        .AddTable { name, style, has_header, has_totals } => [.AddTable { sheet, table: bloodsheet.edit.NewTable { range, name: name.clone(), style: style.clone(), has_header, has_totals } }]
+        .AddRule { rule } => [.AddRule { sheet, rule: bloodsheet.edit.NewRule { range, kind: rule.kind.clone(), operator: rule.operator.clone(), formulas: rule.formulas.clone(), look: rule.look } }]
+        .RemoveRule { id } => [.RemoveRule { sheet, id: id.clone() }]
+        _ => []
+    }
+}
+
+fn row_of(range: bloodsheet.model.CellRange, row: u32) -> bloodsheet.model.CellRange {
+    bloodsheet.model.CellRange { start: bloodsheet.model.CellRef { row, col: range.start.col }, end: bloodsheet.model.CellRef { row, col: range.end.col } }
+}
+
+/// The panes that keep some rows and columns in sight, or no panes. None if there can't be any.
+fn frozen_pane(rows: f64, cols: f64) -> Option<Option<bloodsheet.model.FrozenPane>> {
+    if !(rows >= 0.0 && rows < bloodsheet.model.MAX_ROWS.to_f64()) || !(cols >= 0.0 && cols < bloodsheet.model.MAX_COLS.to_f64()) || rows.floor() != rows || cols.floor() != cols { return .None }
+    let own_rows = rows.to_i64().to_u32()
+    let own_cols = cols.to_i64().to_u32()
+    if own_rows == 0 && own_cols == 0 { return .Some(.None) }
+    .Some(.Some(bloodsheet.model.FrozenPane { rows: own_rows, cols: own_cols, top_left: bloodsheet.model.CellRef { row: own_rows, col: own_cols } }))
+}
+
+fn covers(outer: bloodsheet.model.CellRange, inner: bloodsheet.model.CellRange) -> bool { outer.contains(inner.start) && outer.contains(inner.end) }
+
+fn partly_merged(target: Target, merged: bloodsheet.model.CellRange) -> Refusal { refused_step(target, "invalid-step", "the target partly overlaps merge ${merged.a1()}") }
+
+fn Document.unmerges(d: Document, step: BatchStep, found: Found, most: u64) -> Vec<bloodsheet.edit.Edit> fails { Refusal } {
+    let edits: Vec<bloodsheet.edit.Edit> = []
+    for merged in d.session.book.sheets[found.sheet.to_u64()].merges {
+        if !merged.overlaps(found.range) { continue }
+        if !covers(found.range, merged) { fail partly_merged(step.target, merged) }
+        edits.push(.Unmerge { sheet: found.sheet, range: merged })
+        if edits.len() == most { break }
+    }
+    edits
+}
+
+fn Document.check_merges(d: Document, edits: Vec<bloodsheet.edit.Edit>, found: Found, target: Target) fails { Refusal } {
+    for edit in edits {
+        let .Merge { range, .. } = edit else { continue }
+        for merged in d.session.book.sheets[found.sheet.to_u64()].merges { if merged.overlaps(range) && !covers(range, merged) { fail partly_merged(target, merged) } }
+        for table in d.session.book.tables { if table.sheet == found.sheet && range.overlaps(table.range) { fail refused_step(target, "invalid-step", "the merge range overlaps a table") } }
+    }
+}

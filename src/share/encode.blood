@@ -1,0 +1,174 @@
+/// Writing a document, or what someone else is missing of it.
+namespace bloodsheet.share
+
+/// How many changes someone knows of a client.
+@derive(Copy, Eq)
+pub struct Known { client: u64, clock: u32 }
+
+/// What is known of every client, in the order of their numbers.
+pub fn Doc.known(d: Doc) -> Vec<Known> {
+    let known: Vec<Known> = []
+    for peer in 0..d.peers.len() {
+        let clock = d.clock_of(peer.to_u32())
+        if clock > 0 { known.push(Known { client: d.peers[peer].client, clock }) }
+    }
+    known.sort_by({ a, b => a.client.cmp(b.client) })
+    known
+}
+
+/// Writes what is known, so that others can tell what is missing.
+pub fn write_known(known: Vec<Known>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_number(mut out, known.len())
+    for entry in known {
+        put_number(mut out, entry.client)
+        put_number(mut out, entry.clock.to_u64())
+    }
+    out
+}
+
+const SMALLEST_ENTRY: u64 = 2
+
+pub fn read_known(bytes: [u8]) -> Vec<Known> fails { BadUpdate } {
+    if bytes.len() == 0 { fail bad("state vector is empty") }
+    let r = Reader {}
+    let count = try { r.small(bytes)? } catch { problem => { fail bad("invalid state vector entry count") } }
+    if count > MOST_CLIENTS { fail bad("state vector contains $count entries, exceeds the $MOST_CLIENTS-entry limit") }
+    if count > r.left(bytes) / SMALLEST_ENTRY { fail bad("state vector entry count exceeds its payload") }
+    let known: Vec<Known> = []
+    let clients: Set<u64> = Set.new()
+    for _ in 0..count {
+        let client = r.client(bytes)?
+        if !clients.insert(client) { fail bad("state vector contains a duplicate client") }
+        known.push(Known { client, clock: r.clock(bytes)? })
+    }
+    if r.left(bytes) > 0 { fail bad("state vector contains trailing bytes") }
+    known
+}
+
+/// The whole document as an update.
+pub fn Doc.write(d: Doc) -> Vec<u8> { d.write_since([]) }
+
+/// What someone who knows `known` is missing, as an update. It always has everything that was removed.
+pub fn Doc.write_since(d: Doc, known: Vec<Known>) -> Vec<u8> {
+    let clock_known: Map<u64, u32> = Map.new()
+    for entry in known { clock_known.insert(entry.client, entry.clock) }
+    let ours = d.known()
+    let out: Vec<u8> = Vec.with_capacity(d.pool.len())
+    let missing: Vec<(u32, u32)> = []
+    for i in 0..ours.len() {
+        let entry = ours[ours.len() - 1 - i]
+        let clock = clock_known.get_cloned(entry.client) ?? 0
+        if entry.clock > clock { missing.push((d.peer_of.get_cloned(entry.client) ?? continue, clock)) }
+    }
+    put_number(mut out, missing.len())
+    for (peer, clock) in missing { d.write_client(mut out, peer, clock) }
+    d.write_removed(mut out, ours)
+    out
+}
+
+fn Doc.write_client(d: Doc, mut out: Vec<u8>, peer: u32, clock: u32) {
+    let first = d.place(Id { peer, clock }) ?? return
+    let blocks = d.peers[peer.to_u64()].blocks.view_of()
+    put_number(mut out, blocks.len() - first)
+    put_number(mut out, d.peers[peer.to_u64()].client)
+    put_number(mut out, clock.to_u64())
+    d.write_block(mut out, blocks[first], clock - d.block(blocks[first]).id.clock)
+    for i in first + 1..blocks.len() { d.write_block(mut out, blocks[i], 0) }
+}
+
+fn Doc.write_id(d: Doc, mut out: Vec<u8>, id: Id) {
+    put_number(mut out, d.peers[id.peer.to_u64()].client)
+    put_number(mut out, id.clock.to_u64())
+}
+
+/// Writes a block without its first `offset` changes.
+fn Doc.write_block(d: Doc, mut out: Vec<u8>, at: u32, offset: u32) {
+    let block = d.block(at)
+    if block.kind == .Gone {
+        out.push(GONE_BLOCK)
+        put_number(mut out, (block.len - offset).to_u64())
+        return
+    }
+    let origin = if offset > 0 { Id { peer: block.id.peer, clock: block.id.clock + offset - 1 } } else { block.origin }
+    let info = info_of(block, origin)
+    out.push(info)
+    if origin.peer != NONE { d.write_id(mut out, origin) }
+    if block.right_origin.peer != NONE { d.write_id(mut out, block.right_origin) }
+    if info & (HAS_ORIGIN | HAS_RIGHT_ORIGIN) == 0 { d.write_parent(mut out, block) }
+    d.write_content(mut out, block, offset)
+}
+
+fn info_of(block: Block, origin: Id) -> u8 {
+    let info = match block.kind {
+        .Deleted => DELETED_BLOCK
+        .Shared => SHARED_BLOCK
+        _ => VALUES_BLOCK
+    }
+    if origin.peer != NONE { info = info | HAS_ORIGIN }
+    if block.right_origin.peer != NONE { info = info | HAS_RIGHT_ORIGIN }
+    if block.slot != NONE { info = info | HAS_KEY }
+    info
+}
+
+const IS_ROOT: u8 = 1
+
+fn Doc.write_parent(d: Doc, mut out: Vec<u8>, block: Block) {
+    let parent = d.shared[block.parent.to_u64()]
+    if parent.block == NONE {
+        out.push(IS_ROOT)
+        put_bytes(mut out, d.name_of(parent))
+    } else {
+        out.push(0)
+        d.write_id(mut out, d.block(parent.block).id)
+    }
+    if block.slot != NONE { put_bytes(mut out, d.key_of(d.slots[block.slot.to_u64()])) }
+}
+
+fn put_bytes(mut out: Vec<u8>, bytes: [u8]) {
+    put_number(mut out, bytes.len())
+    out.push_bytes(bytes)
+}
+
+fn Doc.write_content(d: Doc, mut out: Vec<u8>, block: Block, offset: u32) {
+    match block.kind {
+        .Shared => out.push(if d.shared[block.at.to_u64()].kind == .List { LIST_TYPE } else { MAP_TYPE })
+        .Values => {
+            put_number(mut out, (block.len - offset).to_u64())
+            let start = d.value_at(block, offset)
+            out.push_bytes(d.pool.view_range(start.to_u64(), (block.at + block.size).to_u64()))
+        }
+        _ => put_number(mut out, (block.len - offset).to_u64())
+    }
+}
+
+/// The changes of a client that are deleted by now.
+fn Doc.removed_of(d: Doc, peer: u32) -> Vec<Span> {
+    let spans: Vec<Span> = []
+    for at in d.peers[peer.to_u64()].blocks {
+        let block = d.block(at)
+        if !block.is_deleted { continue }
+        let end = block.id.clock + block.len
+        let last = spans.len()
+        if last > 0 && spans[last - 1].end == block.id.clock { spans[last - 1].end = end } else { spans.push(Span { start: block.id.clock, end }) }
+    }
+    spans
+}
+
+fn Doc.write_removed(d: Doc, mut out: Vec<u8>, ours: Vec<Known>) {
+    let clients: u64 = 0
+    let body: Vec<u8> = []
+    for entry in ours {
+        let spans = d.removed_of(d.peer_of.get_cloned(entry.client) ?? continue)
+        if spans.len() == 0 { continue }
+        clients += 1
+        put_number(mut body, entry.client)
+        put_number(mut body, spans.len())
+        for span in spans {
+            put_number(mut body, span.start.to_u64())
+            put_number(mut body, (span.end - span.start).to_u64())
+        }
+    }
+    put_number(mut out, clients)
+    out.push_bytes(body.view_of())
+}

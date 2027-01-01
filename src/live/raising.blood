@@ -1,0 +1,245 @@
+/// Brings documents that earlier releases of the original wrote up to date.
+namespace bloodsheet.live
+
+/// A document of an earlier release on its way to what documents are now.
+struct Raising {
+    old: OldFile
+    /// The styles of the file as the document means them.
+    styles: bloodsheet.model.Styles
+    layout: u32
+    reading: Reading
+    looks: OldLooks
+}
+
+/// The styles of the file as shared documents have them, and as the release that wrote this one had them.
+struct OldLooks {
+    keys: Vec<str> = []
+    entries: Vec<str> = []
+    /// The key each style had when less was known about it.
+    before: Vec<str> = []
+}
+
+/// A look as releases saw it that read styles like `reading` says.
+fn look_by(reading: Reading, look: bloodsheet.model.Look) -> bloodsheet.model.Look {
+    let own = if reading.has_facets { look.clone() } else {
+        bloodsheet.model.Look { font: look.font.clone(), fill: look.fill, border: look.border.clone(), number: look.number.clone(), alignment: basic_alignment(look.alignment) }
+    }
+    if !reading.has_patterns {
+        own.fill = without_pattern(own.fill)
+        own.border = older_border(own.border)
+    }
+    own
+}
+
+/// The entry for a look that doesn't say which style it is from.
+fn look_json(look: bloodsheet.model.Look) -> str { source_json(bloodsheet.edit.LookSource { look: look.clone() }) }
+
+fn OldLooks.of(styles: bloodsheet.model.Styles, reading: Reading) -> OldLooks {
+    let looks = OldLooks {}
+    for style in 0..styles.cells.len() {
+        let entry = style_json(styles, style.to_u32())
+        looks.keys.push(digest_text(entry))
+        looks.entries.push(entry)
+        looks.before.push(digest_text(look_json(look_by(reading, styles.look(.Some(style.to_u32()))))))
+    }
+    looks
+}
+
+fn places_of(keys: Vec<str>) -> std.Map<str, u64> {
+    let places: std.Map<str, u64> = std.Map.new()
+    for i in 0..keys.len() { if !places.contains(keys[i]) { let _ = places.put(keys[i].clone(), i) } }
+    places
+}
+
+/// Which layout a document has.
+fn Replica.layout(r: Replica) -> u32 fails { BadShare } {
+    let layout: f64 = match r.doc.get(r.root(ABOUT), LAYOUT) {
+        .Value(.Number(number)) => number
+        .Value(.Whole(number)) => number.to_f64()
+        _ => fail bad_state("missing schema version")
+    }
+    if layout != layout.floor() || !(layout >= OLDEST_LAYOUT.to_f64() && layout <= LAST_LAYOUT.to_f64()) { fail bad_state("unsupported schema version $layout; supported versions are $OLDEST_LAYOUT through $LAST_LAYOUT") }
+    layout.to_u32()
+}
+
+/// Whether two documents are laid out alike and about the same file.
+pub fn Replica.is_like(r: Replica, other: Replica) -> bool {
+    for key in [FINGERPRINT, LAYOUT] { if !is_same_stored(r.doc.get(r.root(ABOUT), key), other.doc.get(other.root(ABOUT), key)) { return false } }
+    true
+}
+
+fn is_same_stored(a: bloodsheet.share.Held, b: bloodsheet.share.Held) -> bool {
+    if a is .Value(x) && b is .Value(y) {
+        let (first, second): (Vec<u8>, Vec<u8>) = ([], [])
+        bloodsheet.share.put_any(mut first, x)
+        bloodsheet.share.put_any(mut second, y)
+        return first == second
+    }
+    a is .Nothing && b is .Nothing
+}
+
+/// Makes this the document it would be today, if it is about `file`. `before` was started from the same file.
+/// Tells whether formats that every workbook has are what they usually are, although the file has its own.
+pub fn Replica.raise(mut r: Replica, before: Replica, file: [u8]) -> bool fails { BadShare } {
+    let layout = r.layout()?
+    let text = r.text_at(r.root(ABOUT), FINGERPRINT) ?? fail bad_state("missing workbook base fingerprint")
+    let old = OldFile.read(file)?
+    let redefines = redefines_formats(old.book.styles)
+    let is_known = if redefines && layout == LAST_LAYOUT { r.is_like(before) } else { old.is_known_as(text, layout) }
+    if !is_known { fail bad_state("workbook base fingerprint does not match shared state") }
+    let styles = old.book.styles.clone()
+    styles.keeps_usual_formats = redefines && layout < LAST_LAYOUT
+    let reading = reading_of(tag_of(text)) ?? Reading {}
+    let target = if styles.keeps_usual_formats { plain_fingerprint(old.book).text } else { before.text_at(before.root(ABOUT), FINGERPRINT) ?? text.clone() }
+    let keeps_usual = styles.keeps_usual_formats
+    let own = Raising { looks: OldLooks.of(styles, reading), old, styles, layout, reading }
+    r.doc.begin()
+    r.drop_repeated_sheets()
+    if text != target && !reading.has_facets { own.raise_looks(mut r, before) }
+    for key in r.doc.keys(r.root(SHEETS)) { own.raise_sheet(mut r, key) }
+    r.doc.set_new(r.root(ABOUT), FINGERPRINT, .Text(target))
+    r.doc.set_new(r.root(ABOUT), LAYOUT, .Number(if keeps_usual { USUAL_LAYOUT } else { std.f64.max(layout.to_f64(), layout_of(own.styles)) }))
+    if !reading.has_patterns && has_newer_looks(own.styles) { own.keep_patterns(mut r, before)? }
+    for key in r.keys_of_sheets() { r.keep_rules(before, key) }
+    let _ = r.doc.commit(.Untracked)
+    keeps_usual
+}
+
+/// Two people may have listed the same sheet.
+fn Replica.drop_repeated_sheets(mut r: Replica) {
+    let known: std.Set<str> = std.Set.new()
+    let place: u32 = 0
+    for item in r.doc.items(r.root(ORDER)) {
+        let is_new = if item is .Text(key) { known.insert(key.clone()) } else { true }
+        if is_new { place += 1 } else { r.doc.remove_item(r.root(ORDER), place) }
+    }
+}
+
+fn Replica.keys_of_sheets(r: Replica) -> Vec<str> { r.doc.keys(r.root(SHEETS)) }
+
+/// The style of the file that a cell had when `before` was started.
+fn Replica.first_style(before: Replica, sheet: str, cell: str) -> Option<u64> {
+    let styles = before.doc.nested(before.map_of(sheet), STYLES)?
+    let key = before.text_at(styles, cell)?
+    let place = before.style_places.get_cloned(key)?
+    .Some(place.to_u64())
+}
+
+/// Gives cells the styles that they would have if as much had been known as today.
+fn Raising.raise_looks(raising: Raising, mut r: Replica, before: Replica) {
+    let looks = raising.looks
+    if looks.keys == looks.before { return }
+    let (first, own_keys) = (places_of(looks.before), places_of(looks.keys))
+    let catalog = r.root(LOOKS)
+    // What each entry of the document says, without where it is from.
+    let readings: std.Map<str, str> = std.Map.new()
+    for key in r.doc.keys(catalog) {
+        let json = r.text_at(catalog, key) ?? continue
+        let source = try { bloodsheet.api.read_shared_look(json)? } catch { bloodsheet.api.BadRequest { .. } => continue }
+        let _ = readings.put(key.clone(), digest_text(look_json(source.look)))
+    }
+    let used: std.Set<u64> = std.Set.new()
+    for sheet in r.keys_of_sheets() {
+        let styles = r.doc.nested(r.map_of(sheet), STYLES) ?? continue
+        for cell in r.doc.keys(styles) {
+            let now = r.text_at(styles, cell) ?? continue
+            let reading = readings.get_cloned(now) ?? now.clone()
+            let same: Option<u64> = if before.first_style(sheet, cell) is .Some(place) && looks.before[place] == reading { .Some(place) } else { first.get_cloned(reading) }
+            let place = same ?? continue
+            r.doc.set_new(styles, cell, .Text(looks.keys[place].clone()))
+            used.insert(place)
+        }
+    }
+    for i in 0..looks.keys.len() { if used.contains(i) { r.doc.set_new(catalog, looks.keys[i], .Text(looks.entries[i].clone())) } }
+    let plain = digest_text(look_json(bloodsheet.model.Look {}))
+    for key in r.doc.keys(catalog) {
+        let reading = readings.get_cloned(key) ?? continue
+        if first.contains(reading) && !own_keys.contains(key) && key != plain { r.doc.unset(catalog, key) }
+    }
+}
+
+/// Adds what documents didn't say about sheets when this one was written.
+fn Raising.raise_sheet(raising: Raising, mut r: Replica, key: str) {
+    let layout = raising.layout
+    let place = base_place(key) ?? return
+    if layout >= CHARTS_LAYOUT || place >= raising.old.book.sheets.len() { return }
+    let sheet = raising.old.book.sheets[place]
+    let sized = raising.old.sized.sheets[place]
+    let map = r.map_of(key)
+    if r.doc.nested(map, COL_WIDTHS) is .Some(widths) { r.add_hidden(widths, sheet.col_widths, sized.col_widths) }
+    if r.doc.nested(map, ROW_HEIGHTS) is .Some(heights) { r.add_hidden(heights, sheet.row_heights, sized.row_heights) }
+    if layout < PANES_LAYOUT { r.doc.set_new(map, FROZEN, shared_pane(sheet.frozen)) }
+    if layout < LINKS_LAYOUT { r.doc.set_new(map, LINKS, .Text(links_json(sheet.hyperlinks))) }
+    r.doc.set_new(map, CHARTS, .Text(charts_json(sheet.charts)))
+}
+
+/// Hidden rows and columns without a size of their own weren't noticed.
+fn Replica.add_hidden(mut r: Replica, map: u32, now: std.BTreeMap<u32, f64>, then: std.BTreeMap<u32, f64>) {
+    for (at, size) in now.entries_cloned() { if !then.contains(at) && r.doc.get(map, "$at") is .Nothing { r.doc.set_new(map, "$at", .Number(size)) } }
+}
+
+/// Gives cells that nobody changed the patterns of the file back.
+fn Raising.keep_patterns(raising: Raising, mut r: Replica, before: Replica) fails { BadShare } {
+    let looks = raising.looks
+    let catalog = r.root(LOOKS)
+    let known: std.Map<str, str> = std.Map.new()
+    let plain = Reading { has_facets: true }
+    for sheet in r.keys_of_sheets() {
+        let styles = r.doc.nested(r.map_of(sheet), STYLES) ?? continue
+        for cell in r.doc.keys(styles) {
+            let place = before.first_style(sheet, cell) ?? continue
+            let now = r.text_at(styles, cell) ?? fail bad_state("cell style $cell is not a string")
+            if now == looks.keys[place] { continue }
+            let look = raising.styles.look(.Some(place.to_u32()))
+            let older = look_by(plain, look)
+            if older == look { continue }
+            if !known.contains(now) {
+                let json = r.text_at(catalog, now) ?? continue
+                let source = try { bloodsheet.api.read_shared_look(json)? } catch { bloodsheet.api.BadRequest { .. } => continue }
+                let _ = known.put(now.clone(), look_json(source.look))
+            }
+            let said = known.get_cloned(now) ?? continue
+            if said != look_json(look) && said != look_json(older) { continue }
+            r.doc.set_new(catalog, looks.keys[place], .Text(looks.entries[place].clone()))
+            r.doc.set_new(styles, cell, .Text(looks.keys[place].clone()))
+        }
+    }
+}
+
+/// Has a sheet's rules be those of the file, if the only difference is what wasn't read before.
+fn Replica.keep_rules(mut r: Replica, before: Replica, sheet: str) {
+    let own = r.text_at(r.map_of(sheet), RULES) ?? return
+    let first = before.text_at(before.map_of(sheet), RULES) ?? return
+    if own == first { return }
+    let is_older = try { is_older_reading(std.json.Value.parse(own)?, std.json.Value.parse(first)?) } catch { std.json.Bad => false }
+    if is_older { r.doc.set_new(r.map_of(sheet), RULES, .Text(first)) }
+}
+
+/// What releases have read of the looks of rules, one after the other.
+const NEWER_LOOKS: [str; 2] = ["italic", "fill"]
+
+/// Whether `old` says all that `new` says, but for some of `NEWER_LOOKS`.
+fn is_older_reading(old: std.json.Value, new: std.json.Value) -> bool {
+    match (old, new) {
+        (.List { items }, .List { items: newer }) => {
+            if items.len() != newer.len() { return false }
+            for i in 0..items.len() { if !is_older_reading(items[i], newer[i]) { return false } }
+            true
+        }
+        (.Object { keys, values }, .Object { keys: newer, values: new_values }) => {
+            let place: u64 = 0
+            for i in 0..newer.len() {
+                if place < keys.len() && keys[place] == newer[i] {
+                    if !is_older_reading(values[place], new_values[i]) { return false }
+                    place += 1
+                    continue
+                }
+                let is_newer = false
+                for name in NEWER_LOOKS { if name == newer[i] { is_newer = true } }
+                if !is_newer { return false }
+            }
+            place == keys.len()
+        }
+        _ => std.json.encode(old) == std.json.encode(new)
+    }
+}

@@ -1,0 +1,160 @@
+/// What conditional formats have to know about all the cells they apply to.
+namespace bloodsheet.calc
+
+/// Works that out for a rule, once.
+fn Calc.know_totals(mut c: Calc, mut rule: Rule, sheet: u32) {
+    if !(rule.totals is .None) || rule.kind is .Unclear { return }
+    let totals = c.totals_of(rule, sheet)
+    if c.settle_fixed_parts(rule, sheet) { rule.totals = .Some(totals) } else { rule.totals = .Some(.Unknown) }
+}
+
+fn Calc.totals_of(mut c: Calc, rule: Rule, sheet: u32) -> RuleTotals {
+    match rule.kind {
+        .Compares { .. } | .LiesBetween { .. } | .Holds | .Unclear => .Nothing
+        .IsExtreme { rank, is_percent, is_bottom } => .Limit { value: extreme_limit(c.rule_numbers(rule, sheet), rank, is_percent, is_bottom) }
+        .IsBeyondAverage { is_above, deviations, .. } => {
+            let (mean, deviation) = mean_and_deviation(c.rule_numbers(rule, sheet))
+            .Limit { value: .Some(if is_above { mean + deviations * deviation } else { mean - deviations * deviation }) }
+        }
+        .IsRepeated { .. } => .Counts { counts: c.value_counts(rule, sheet) }
+        .IsOnScale { points } => .Scale { points: placed_colors(points, c.rule_numbers(rule, sheet), c.book.styles.palette) }
+    }
+}
+
+/// Works out the parts of a rule's formulas that are the same for all cells. False if that
+/// can't be done.
+fn Calc.settle_fixed_parts(mut c: Calc, rule: Rule, sheet: u32) -> bool {
+    for formula in rule.formulas {
+        let .Some(template) = formula else { continue }
+        for part in template.fixed {
+            c.script.nodes[part.node.to_u64()] = part.first
+            c.restart(sheet, rule.first)
+            let value = c.evaluate(part.node)
+            if c.spent_errors > 0 || c.unsupported > 0 || c.missing.len() > 0 { return false }
+            let words = if value is .Text { id } { c.words(id).to_owned() } else { "" }
+            c.script.settle_part(part, value, words)
+        }
+    }
+    true
+}
+
+/// The numbers in a rule's cells.
+fn Calc.rule_numbers(c: Calc, rule: Rule, sheet: u32) -> Vec<f64> {
+    let numbers: Vec<f64> = []
+    for range in rule.ranges { each_value(c.book.sheets[sheet.to_u64()], range, { value => if value is .Number { value: number } { numbers.push(number) } }) }
+    numbers
+}
+
+/// Goes over the cells of a range that are there.
+fn each_value(sheet: bloodsheet.model.Sheet, range: bloodsheet.model.CellRange, take: (bloodsheet.model.Value) -> ()) {
+    let at = sheet.first_row_from(range.start.row)
+    while at < sheet.rows.len() && sheet.rows[at].row <= range.end.row {
+        let place = sheet.rows[at].first_cell_from(range.start.col)
+        while place < sheet.rows[at].cells.len() && sheet.rows[at].cells[place].col <= range.end.col {
+            take(sheet.rows[at].cells[place].value)
+            place += 1
+        }
+        at += 1
+    }
+}
+
+/// The value the last of the `rank` largest or smallest numbers has.
+priv fn extreme_limit(move numbers: Vec<f64>, rank: u32, is_percent: bool, is_bottom: bool) -> Option<f64> {
+    let count = if is_percent { std.num.max(numbers.len() * rank.to_u64() / 100, 1) } else { rank.to_u64() }
+    if count == 0 || numbers.len() == 0 { return .None }
+    let sorted = numbers
+    std.slice.sort_f64(mut sorted)
+    let place = std.num.min(count, sorted.len()) - 1
+    .Some(if is_bottom { sorted[place] } else { sorted[sorted.len() - 1 - place] })
+}
+
+fn mean_and_deviation(numbers: Vec<f64>) -> (f64, f64) {
+    let count = numbers.len().to_f64()
+    let sum = 0.0
+    for number in numbers { sum += number }
+    let mean = sum / count
+    let squares = 0.0
+    for number in numbers { squares += (number - mean) * (number - mean) }
+    (mean, (squares / std.f64.max(count - 1.0, 1.0)).sqrt())
+}
+
+fn Calc.value_counts(c: Calc, rule: Rule, sheet: u32) -> ValueCounts {
+    let counts = ValueCounts {}
+    for range in rule.ranges {
+        each_value(c.book.sheets[sheet.to_u64()], range, { value =>
+            match value {
+                .Number { value: number } => {
+                    let key = (number + 0.0).to_bits()
+                    let _ = counts.numbers.put(key, (counts.numbers.get_cloned(key) ?? 0) + 1)
+                }
+                .Text { .. } => {
+                    let key = c.lowered(value)
+                    let times = counts.texts.get_cloned(key) ?? 0
+                    let _ = counts.texts.put(key, times + 1)
+                }
+                .Bool { value: is_true } => { if is_true { counts.yes += 1 } else { counts.no += 1 } }
+                .Empty | .Error { .. } => ()
+            }
+        })
+    }
+    counts
+}
+
+fn Calc.lowered(c: Calc, value: bloodsheet.model.Value) -> str { if value is .Text { id } { c.words(id).lower() } else { "" } }
+
+/// How many cells hold the same as this one.
+fn Calc.times_of(c: Calc, counts: ValueCounts, value: bloodsheet.model.Value) -> u32 {
+    match value {
+        .Number { value: number } => counts.numbers.get_cloned((number + 0.0).to_bits()) ?? 0
+        .Text { .. } => counts.texts.get_cloned(c.lowered(value)) ?? 0
+        .Bool { value: is_true } => if is_true { counts.yes } else { counts.no }
+        .Empty | .Error { .. } => 0
+    }
+}
+
+/// Where the colors of a scale belong among `numbers`. Nothing if one of them has no place.
+fn placed_colors(points: Vec<bloodsheet.read.ScalePoint>, move numbers: Vec<f64>, palette: bloodsheet.model.Palette) -> Vec<(f64, u32)> {
+    let placed: Vec<(f64, u32)> = []
+    if numbers.len() == 0 { return placed }
+    let sorted = numbers
+    std.slice.sort_f64(mut sorted)
+    let least = sorted[0]
+    let most = sorted[sorted.len() - 1]
+    for point in points {
+        let color = palette.resolve(point.color) ?? return []
+        let place = match point.place {
+            .Least => least
+            .Most => most
+            .Number { value } => value
+            .Percent { value } => least + (most - least) * value / 100.0
+            .Percentile { value } => {
+                let rank = std.f64.clamp(value / 100.0, 0.0, 1.0) * (sorted.len() - 1).to_f64()
+                let below = rank.floor()
+                let at = below.to_u64()
+                let next = sorted[std.num.min(at + 1, sorted.len() - 1)]
+                sorted[at] + (next - sorted[at]) * (rank - below)
+            }
+        }
+        placed.push((place, color))
+    }
+    placed
+}
+
+/// The color a number has on a scale.
+fn scale_color(points: Vec<(f64, u32)>, number: f64) -> u32 {
+    let after = for i in 0..points.len() { if number <= points[i].0 { break i } } else { points.len() }
+    if after == 0 { return points[0].1 }
+    if after == points.len() { return points[after - 1].1 }
+    let (low, from) = points[after - 1]
+    let (high, to) = points[after]
+    let share = std.f64.clamp((number - low) / (high - low), 0.0, 1.0)
+    (mixed_channel(from, to, 16, share) << 16) | (mixed_channel(from, to, 8, share) << 8) | mixed_channel(from, to, 0, share)
+}
+
+const CHANNEL: u32 = 0xff
+
+fn mixed_channel(from: u32, to: u32, shift: u32, share: f64) -> u32 {
+    let start = ((from >> shift) & CHANNEL).to_f64()
+    let end = ((to >> shift) & CHANNEL).to_f64()
+    (start + (end - start) * share + 0.5).floor().to_u32()
+}

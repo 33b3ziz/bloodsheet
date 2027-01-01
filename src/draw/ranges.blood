@@ -1,0 +1,73 @@
+/// Finds the merged range or the link that a cell is in.
+namespace bloodsheet.draw
+
+/// Where a range is in one row.
+@derive(Copy)
+struct RowPart {
+    first: u32
+    last: u32
+    /// Which of the ranges it is.
+    index: u64
+}
+
+/// Ranges by the rows of a window. Of two that overlap, the earlier one counts.
+struct RangeIndex {
+    ranges: Vec<bloodsheet.model.CellRange>
+    /// For every row in the window, from left to right, and where each row's parts begin.
+    parts: Vec<RowPart> = []
+    starts: Vec<u64> = [0]
+    overlaps: bool = false
+}
+
+fn RangeIndex.of(move ranges: Vec<bloodsheet.model.CellRange>, rows: bloodsheet.layout.Axis) -> RangeIndex {
+    let index = RangeIndex { ranges }
+    let by_row: Vec<Vec<RowPart>> = [[] for _ in rows.tracks]
+    for i in 0..index.ranges.len() {
+        let range = index.ranges[i]
+        let at = rows.track_from(range.start.row)
+        while at < rows.tracks.len() && rows.tracks[at].index <= range.end.row {
+            by_row[at].push(RowPart { first: range.start.col, last: range.end.col, index: i })
+            at += 1
+        }
+    }
+    for row in by_row { index.add_row(row) }
+    index
+}
+
+fn RangeIndex.add_row(mut index: RangeIndex, row: Vec<RowPart>) {
+    let from = index.parts.len()
+    for part in row { index.parts.push(part) }
+    std.slice.sort_by(mut index.parts.slice_mut(from, index.parts.len()), { a, b => if a.first < b.first { .Less } else if a.first > b.first { .Greater } else { .Equal } })
+    for i in from + 1..index.parts.len() { if index.parts[i - 1].last >= index.parts[i].first { index.overlaps = true } }
+    index.starts.push(index.parts.len())
+}
+
+/// The range that a cell is in. `track` is the place of its row in the window, if it is in there.
+fn RangeIndex.at(index: RangeIndex, track: Option<u64>, at: bloodsheet.model.CellRef) -> Option<u64> {
+    let .Some(row) = track else { return index.anywhere(at) }
+    let low = index.starts[row]
+    let end = index.starts[row + 1]
+    if low == end { return .None }
+    if index.overlaps { return index.earliest(low, end, at.col) }
+    let from = low
+    let high = end
+    while low < high {
+        let middle = (low + high) / 2
+        if index.parts[middle].first <= at.col { low = middle + 1 } else { high = middle }
+    }
+    if low > from && index.parts[low - 1].last >= at.col { .Some(index.parts[low - 1].index) } else { .None }
+}
+
+fn RangeIndex.earliest(index: RangeIndex, from: u64, to: u64, col: u32) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in from..to {
+        let part = index.parts[i]
+        if part.first <= col && col <= part.last && part.index < (found ?? index.ranges.len()) { found = .Some(part.index) }
+    }
+    found
+}
+
+fn RangeIndex.anywhere(index: RangeIndex, at: bloodsheet.model.CellRef) -> Option<u64> {
+    for i in 0..index.ranges.len() { if index.ranges[i].contains(at) { return .Some(i) } }
+    .None
+}

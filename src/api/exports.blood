@@ -1,0 +1,93 @@
+/// Calls for pictures and printed pages.
+namespace bloodsheet.api
+
+/// How a sheet of the file wants its rows printed, by its place in the file.
+struct KnownPrinting {
+    sheet: u32
+    rules: Option<bloodsheet.layout.RowRules>
+}
+
+/// Draws what a picture of the window shows.
+fn Document.picture_list(mut d: Document, request: std.json.Value) -> str fails { BadRequest } {
+    let viewport = read_viewport(request)?
+    let sheet = d.session.book.active_sheet
+    let at = d.lay_out(sheet)
+    try { bloodsheet.draw.check_picture(d.session.book.sheets[sheet.to_u64()], d.laid_out[at].grid, viewport, 1.0, MOST_SHOWN_CELLS)? } catch { problem => { fail BadRequest { reason: problem.reason() } } }
+    d.drawn(mut bloodsheet.draw.Request { sheet, viewport, most_cells: MOST_SHOWN_CELLS, ghosts: d.ghosts_on(sheet) })?
+}
+
+/// Draws a range, or everything on the active sheet, at any scale.
+fn Document.range_picture_list(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
+    let options = read_picture_options(args)?
+    let sheet = d.session.book.active_sheet
+    let at = d.lay_out(sheet)
+    let viewport = try { bloodsheet.draw.picture_window(d.session.book.sheets[sheet.to_u64()], d.laid_out[at].grid, options, MOST_SHOWN_CELLS)? } catch { problem => { fail BadRequest { reason: problem.reason() } } }
+    d.drawn(mut bloodsheet.draw.Request { sheet, viewport, most_cells: bloodsheet.layout.ALL, factor: options.scale })?
+}
+
+fn read_picture_options(args: std.json.Value) -> bloodsheet.draw.PictureOptions fails { BadRequest } {
+    let range: Option<bloodsheet.model.CellRange> = if text_if(args, "range")? is .Some(text) { .Some(address_range(text.upper())?) } else { .None }
+    let scale = (number_if(args, "scale")? ?? 1.0).to_f32()
+    if !scale.is_finite() || scale <= 0.0 { fail BadRequest { reason: "scale must be a positive number, got $scale" } }
+    bloodsheet.draw.PictureOptions { range, scale, most_width: whole_if(args, "maxWidth")?, most_height: whole_if(args, "maxHeight")? }
+}
+
+/// Draws a range as it is printed.
+fn Document.print_list(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
+    let sheet = whole_field(args, "sheet")?
+    let range = address_range(text_field(args, "range")?)?
+    let .Some(printer) = args.get_view("metrics") else { fail bad("missing field `metrics`") }
+    let metrics = read_metrics(printer)?
+    let has_gridlines = flag_if(args, "gridlines")? ?? fail bad("missing field `gridlines`")
+    let place = d.sheet_at(sheet)?
+    let rules = d.row_rules(place)
+    let has_rules = rules is .Some(_)
+    let book = d.session.book
+    let grid = bloodsheet.layout.printed_grid(book, sheet, metrics, rules)
+    let window = try { bloodsheet.draw.printed_window(book.sheets[place], grid, range, MOST_SHOWN_CELLS)? } catch { problem => {
+        if !has_rules { fail refused_drawing(problem) }
+        grid = bloodsheet.layout.printed_grid(book, sheet, metrics, .None)
+        try { bloodsheet.draw.printed_window(book.sheets[place], grid, range, MOST_SHOWN_CELLS)? } catch { last => { fail refused_drawing(last) } }
+    } }
+    let wanted = bloodsheet.draw.Request { sheet, viewport: window, most_cells: bloodsheet.layout.ALL, paper: .Some(bloodsheet.draw.Paper { metrics, has_gridlines }) }
+    d.drawn_on(mut wanted, mut grid) ?? fail too_many_strokes()
+}
+
+/// Tells screens how much too large it is, so that they can ask for less.
+fn refused_drawing(problem: bloodsheet.draw.CantShow) -> BadRequest {
+    let .TooManyCells { cells, most } = problem else { return BadRequest { reason: problem.reason() } }
+    let json = JsonWriter {}
+    json.open('{')
+    json.key("cells"); json.long(cells)
+    json.key("code"); json.text("displayTooLarge")
+    json.key("maxCells"); json.long(most)
+    json.key("message"); json.text(problem.reason())
+    json.close('}')
+    BadRequest { reason: json.text_of() }
+}
+
+fn read_metrics(json: std.json.Value) -> bloodsheet.layout.PrintMetrics fails { BadRequest } {
+    let metrics = bloodsheet.layout.PrintMetrics {
+        dpi: small_field(json, "dpi")?, digit_width: small_field(json, "maxDigitWidth")?, row_height: small_field(json, "defaultRowHeightPt")?
+        col_width: number_if(json, "defaultColumnWidth")?, points: small_field(json, "fontSizePt")?, family: text_field(json, "fontFamily")?
+        ascent: small_field(json, "fontAscent")?, descent: small_field(json, "fontDescent")?
+    }
+    if !metrics.is_fine() { fail BadRequest { reason: bloodsheet.draw.CantShow.BadWindow.reason() } }
+    metrics
+}
+
+/// How the file wants the rows of a sheet printed, as far as it says so.
+fn Document.row_rules(mut d: Document, place: u64) -> Option<bloodsheet.layout.RowRules> {
+    let origin = d.session.book.sheets[place].origin?
+    let known: Option<u64> = .None
+    for i in 0..d.printing.len() { if d.printing[i].sheet == origin { known = .Some(i) } }
+    let at = known ?? d.learn_printing(origin)
+    let rules = d.printing[at].rules.clone()?
+    .Some(bloodsheet.layout.RowRules { family: rules.family, custom_rows: bloodsheet.write.rows_now(d.session.book.moves, origin, rules.custom_rows) })
+}
+
+fn Document.learn_printing(mut d: Document, origin: u32) -> u64 {
+    let rules = try { bloodsheet.read.Package.open(d.session.source.view_of())?.print_facts(origin.to_u64()) } catch { bloodsheet.read.BadWorkbook { reason: _ } => .None }
+    d.printing.push(KnownPrinting { sheet: origin, rules })
+    d.printing.len() - 1
+}

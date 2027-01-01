@@ -1,0 +1,175 @@
+/// The whole way from a file to the fonts it needs first.
+namespace bloodsheet.preflight
+
+const WORKBOOK_PATH: str = "xl/workbook.xml"
+
+/// A cell that is seen and has something to show.
+@derive(Copy)
+struct SeenCell { at: u64, look: u64 }
+
+/// The fonts that the first cells of a workbook need, as JSON.
+pub fn needed_fonts(bytes: [u8]) -> str fails { BadPreflight } {
+    let s = Survey { zip: StrictZip.open(bytes)? }
+    let book = s.main_part(WORKBOOK_PATH, "workbook", .Doubtful)?
+    let relations = s.relations(WORKBOOK_PATH)?
+    let .Some(path) = s.first_sheet(book, relations)? else { return Faces {}.told(false) }
+    let sheet = s.main_part(path, "worksheet", .Cells)?
+    let looks = s.read_looks(relations)?
+    s.doubt_view(sheet)
+    let window = s.window(sheet)
+    let cells = s.seen_cells(sheet, window, looks)
+    let texts = s.shared_texts(sheet, cells, relations)?
+    let faces = s.faces_of(sheet, cells, looks, texts)
+    faces.told(s.is_complete)
+}
+
+fn is_visible(book: Part, sheet: u64) -> bool { (book.attribute(sheet, "state") ?? "visible") == "visible" }
+
+/// The part of the sheet that is shown first, or nothing if it has no cells.
+fn Survey.first_sheet(mut s: Survey, book: Part, relations: Vec<PartRelation>) -> Option<str> fails { BadPreflight } {
+    let sheets: Vec<u64> = if book.child(book.root, "sheets") is .Some(list) { book.nodes[list].children.filter { child => book.name(child) == "sheet" } } else { [] }
+    let place = s.active_sheet(book)
+    if place >= sheets.len() || !is_visible(book, sheets[place]) {
+        s.doubt()
+        place = 0
+        while place < sheets.len() && !is_visible(book, sheets[place]) { place += 1 }
+    }
+    check(place < sheets.len(), NO_PART)?
+    let usual = "xl/worksheets/sheet${place + 1}.xml"
+    let .Some(id) = book.attribute(sheets[place], RELATION_ID) else { return .Some(usual) }
+    for own in relations {
+        if own.id != id { continue }
+        return if own.kind == "worksheet" { .Some(own.target.clone()) } else { .None }
+    }
+    .Some(usual)
+}
+
+fn Survey.active_sheet(mut s: Survey, book: Part) -> u64 {
+    let .Some(views) = book.child(book.root, "bookViews") else { return 0 }
+    let .Some(view) = book.child(views, "workbookView") else { return 0 }
+    s.whole(book, view, "activeTab") ?? 0
+}
+
+fn Survey.read_looks(mut s: Survey, relations: Vec<PartRelation>) -> Looks fails { BadPreflight } {
+    let known = target_of(relations, "styles")
+    let is_known = known is .Some(_)
+    let .Some(part) = s.part_with(known ?? "xl/styles.xml", "styleSheet", .First)? else {
+        if is_known { s.doubt() }
+        return Looks {}
+    }
+    s.looks(part)
+}
+
+/// Casts doubt if something else than the first cells may be seen, or if they may show more than
+/// their own looks and values.
+fn Survey.doubt_view(mut s: Survey, sheet: Part) {
+    if sheet.child(sheet.root, "sheetViews") is .Some(views) && sheet.child(views, "sheetView") is .Some(view) {
+        if (sheet.attribute(view, "topLeftCell") ?? "A1") != "A1" || sheet.child(view, "pane") is .Some(_) { s.doubt() }
+    }
+    if sheet.nodes[sheet.root].children.any({ child => sheet.name(child) == "conditionalFormatting" || sheet.name(child) == "hyperlinks" || sheet.name(child) == "drawing" }) { s.doubt() }
+}
+
+fn Survey.seen_cells(mut s: Survey, sheet: Part, window: Window, looks: Looks) -> Vec<SeenCell> {
+    let seen: Vec<SeenCell> = []
+    for place in 0..WINDOW_CELLS {
+        let .Some(at) = window.cells[place] else { continue }
+        if window.hidden_rows[place / WINDOW_COLUMNS] || window.hidden_columns[place % WINDOW_COLUMNS] {
+            if window.anchors[place] { s.doubt() }
+            continue
+        }
+        if window.covered[place] { continue }
+        if sheet.child(at, "f") is .Some(_) { s.doubt() }
+        if !s.shows_something(sheet, at) { continue }
+        let look = s.whole(sheet, at, "s") ?? 0
+        if looks.own_format(look) is .Some(format) {
+            if format == HIDING_FORMAT { continue }
+            s.doubt()
+        }
+        seen.push(SeenCell { at, look })
+    }
+    seen
+}
+
+fn Survey.shows_something(mut s: Survey, sheet: Part, cell: u64) -> bool {
+    let value = sheet.value(cell)
+    match sheet.attribute(cell, "t") ?? "n" {
+        "inlineStr" => if sheet.child(cell, "is") is .Some(text) { !are_empty(sheet.texts(text)) } else { false }
+        "n" => {
+            let number = std.text.trim(value)
+            if number == "" { return false }
+            let is_number = bloodsheet.read.any_number(number) is .Some(_)
+            if !is_number { s.doubt() }
+            is_number
+        }
+        "s" | "str" | "b" | "e" => value != ""
+        _ => {
+            s.doubt()
+            false
+        }
+    }
+}
+
+/// What a cell holds, or nothing.
+fn Part.value(sheet: Part, cell: u64) -> str {
+    if sheet.child(cell, "v") is .Some(value) { sheet.nodes[value].text.clone() } else { "" }
+}
+
+/// Which of the shared texts a cell shows.
+fn Part.shared_text(sheet: Part, cell: u64) -> Option<u64> {
+    if (sheet.attribute(cell, "t") ?? "n") != "s" { return .None }
+    .Some(bloodsheet.read.whole_number(std.text.trim(sheet.value(cell)))?.to_u64())
+}
+
+/// The shared texts that cells show, by their place in the list, and what is left to look at.
+struct SharedTexts {
+    by_place: std.Map<u64, ReadText> = std.Map.new()
+    room: TextRoom = TextRoom {}
+}
+
+fn Survey.shared_texts(mut s: Survey, sheet: Part, cells: Vec<SeenCell>, relations: Vec<PartRelation>) -> SharedTexts fails { BadPreflight } {
+    let texts = SharedTexts {}
+    let wanted: std.Set<u64> = std.Set.new()
+    for cell in cells { if sheet.shared_text(cell.at) is .Some(place) { wanted.insert(place) } }
+    if wanted.len() == 0 { return texts }
+    let .Some(part) = s.part_with(target_of(relations, "sharedStrings") ?? "xl/sharedStrings.xml", "sst", .Doubtful)? else { return texts }
+    let place: u64 = 0
+    for item in part.nodes[part.root].children {
+        if part.name(item) != "si" { continue }
+        if wanted.contains(place) { let _ = texts.by_place.put(place, s.text(part, item, mut texts.room)) }
+        place += 1
+    }
+    texts
+}
+
+fn Survey.faces_of(mut s: Survey, sheet: Part, cells: Vec<SeenCell>, looks: Looks, move texts: SharedTexts) -> Faces {
+    let faces = Faces {}
+    for cell in cells {
+        let .Some(text) = s.text_of(sheet, cell.at, mut texts) else { continue }
+        let (family, cut) = s.font_of(looks, cell.look)
+        faces.need(family, cut, text.scripts)
+        for run in text.runs {
+            let own = Cut { is_bold: run.is_bold ?? cut.is_bold, is_italic: run.is_italic ?? cut.is_italic }
+            if run.family is .Some(other) { faces.need(other, own, run.scripts) } else { faces.need(family, own, run.scripts) }
+        }
+    }
+    faces
+}
+
+/// What a cell shows, or nothing if that is empty.
+fn Survey.text_of(mut s: Survey, sheet: Part, cell: u64, mut texts: SharedTexts) -> Option<ReadText> {
+    let text = match sheet.attribute(cell, "t") ?? "n" {
+        "s" => {
+            let place = sheet.shared_text(cell)
+            let found: Option<ReadText> = if place is .Some(own) { texts.by_place.get_cloned(own) } else { .None }
+            if found is .None { s.doubt() }
+            found?
+        }
+        "inlineStr" => s.text(sheet, sheet.child(cell, "is")?, mut texts.room)
+        "str" | "e" => {
+            let pieces: Vec<str> = [sheet.value(cell)]
+            ReadText { is_empty: false, scripts: s.scripts(pieces, mut texts.room), runs: [] }
+        }
+        _ => ReadText { is_empty: false, scripts: [], runs: [] }
+    }
+    if text.is_empty { .None } else { .Some(text) }
+}

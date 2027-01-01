@@ -1,0 +1,149 @@
+/// Prints workbooks as JSON, in the shape the comparison scripts expect.
+namespace bloodsheet.api
+
+fn JsonWriter.value(mut json: JsonWriter, book: bloodsheet.model.Workbook, content: bloodsheet.model.Value) {
+    json.open('{')
+    json.key("kind")
+    match content {
+        .Empty => json.text("empty")
+        .Number { value } => { json.text("number"); json.key("value"); json.number(value) }
+        .Text { id } => { json.text("text"); json.key("value"); json.text(book.texts[id.to_u64()]) }
+        .Bool { value } => { json.text("bool"); json.key("value"); json.flag(value) }
+        .Error { kind } => { json.text("error"); json.key("value"); json.text(kind.text()) }
+    }
+    json.close('}')
+}
+
+/// Every cell with something in it.
+pub fn dump_cells(book: bloodsheet.model.Workbook) -> str {
+    let display = bloodsheet.format.Display {}
+    let shadowed = bloodsheet.formula.ShadowedFunctions.of(book.names)
+    let json = JsonWriter {}
+    json.open('[')
+    for i in 0..book.sheets.len() {
+        for row in book.sheets[i].rows {
+            for cell in row.cells {
+                json.open('{')
+                json.key("sheet"); json.whole(i.to_u32())
+                json.key("a1"); json.text(bloodsheet.model.CellRef { row: row.row, col: cell.col }.a1())
+                json.key("displayText"); json.text(display.text(book, cell))
+                json.key("formula")
+                if cell.formula is .Some(id) { json.text(bloodsheet.formula.shown_formula(book.formulas[id.to_u64()], shadowed, .Some(i.to_u32()))) } else { json.nothing() }
+                json.key("value"); json.value(book, cell.value)
+                json.close('}')
+            }
+        }
+    }
+    json.close(']')
+    json.text_of()
+}
+
+/// The styles of all cells, and everything about the sheets apart from their cells.
+pub fn dump_looks(book: bloodsheet.model.Workbook) -> str {
+    let json = JsonWriter {}
+    json.open('{')
+    json.key("styles")
+    json.open('[')
+    // Cells without a style ask for the first one, even in files that have none.
+    for i in 0..std.num.max(1, book.styles.cells.len()) { json.style(book.styles, .Some(i.to_u32())) }
+    json.close(']')
+    json.key("names")
+    json.open('[')
+    let shadowed = bloodsheet.formula.ShadowedFunctions.of(book.names)
+    for name in book.names {
+        json.open('{')
+        json.key("name"); json.text(name.name)
+        json.key("refersTo"); json.text(bloodsheet.formula.shown_formula(name.formula, shadowed, name.sheet))
+        json.key("scope"); json.whole_or_nothing(name.sheet)
+        json.key("hidden"); json.flag(name.is_hidden)
+        json.close('}')
+    }
+    json.close(']')
+    json.key("sheets")
+    json.open('[')
+    for i in 0..book.sheets.len() { json.sheet(book.sheets[i], book.styles, shadowed, i.to_u32()) }
+    json.close(']')
+    json.close('}')
+    json.text_of()
+}
+
+fn JsonWriter.corner(mut json: JsonWriter, at: bloodsheet.model.CellRef) {
+    json.open('{')
+    json.key("row"); json.whole(at.row)
+    json.key("col"); json.whole(at.col)
+    json.close('}')
+}
+
+fn JsonWriter.sheet(mut json: JsonWriter, sheet: bloodsheet.model.Sheet, styles: bloodsheet.model.Styles, shadowed: bloodsheet.formula.ShadowedFunctions, index: u32) {
+    json.open('{')
+    json.key("name"); json.text(sheet.name)
+    json.key("frozenRows"); json.whole(if sheet.frozen is .Some(pane) { pane.rows } else { 0 })
+    json.key("frozenCols"); json.whole(if sheet.frozen is .Some(pane) { pane.cols } else { 0 })
+    json.key("autoFilter"); json.text_or_nothing(if sheet.auto_filter is .Some(filter) { .Some(filter.range.a1()) } else { .None })
+    json.key("cells")
+    json.open('[')
+    for row in sheet.rows {
+        for cell in row.cells {
+            json.open('[')
+            json.text(bloodsheet.model.CellRef { row: row.row, col: cell.col }.a1())
+            json.whole(cell.style ?? 0)
+            json.close(']')
+        }
+    }
+    json.close(']')
+    json.key("merges")
+    json.open('[')
+    for range in sheet.merges {
+        json.open('{')
+        json.key("start"); json.corner(range.start)
+        json.key("end"); json.corner(range.end)
+        json.close('}')
+    }
+    json.close(']')
+    json.key("conditionalFormats"); json.rules(sheet, styles, shadowed, index)
+    json.close('}')
+}
+
+/// The conditional formats of a sheet, one after the other.
+fn JsonWriter.rules(mut json: JsonWriter, sheet: bloodsheet.model.Sheet, styles: bloodsheet.model.Styles, shadowed: bloodsheet.formula.ShadowedFunctions, index: u32) {
+    json.open('[')
+    for format in sheet.conditional_formats {
+        for rule in format.rules {
+            let shown: Vec<str> = []
+            for formula in rule.formulas { shown.push(bloodsheet.formula.shown_formula(formula, shadowed, .Some(index))) }
+            json.rule(format.ranges, rule, shown, styles)
+        }
+    }
+    json.close(']')
+}
+
+fn JsonWriter.rule(mut json: JsonWriter, ranges: str, rule: bloodsheet.model.ConditionalRule, formulas: Vec<str>, styles: bloodsheet.model.Styles) {
+    json.open('{')
+    json.key("id"); json.text(rule.name())
+    json.key("range"); json.text(ranges)
+    json.key("type"); json.text(rule.kind)
+    if rule.operator is .Some(operator) { json.key("operator"); json.text(operator) }
+    json.key("formulas")
+    json.open('[')
+    for formula in formulas { json.text(formula) }
+    json.close(']')
+    json.key("priority"); json.whole(rule.priority)
+    // Rules made here have looks of their own, which aren't in the file yet.
+    if rule.change is .Some(id) && rule.source != "" { json.key("dxfId"); json.whole(id) }
+    json.key("format"); json.change(styles, rule)
+    json.key("editable"); json.flag(rule.kind == "cellIs" || rule.kind == "expression")
+    json.close('}')
+}
+
+pub fn JsonWriter.change(mut json: JsonWriter, styles: bloodsheet.model.Styles, rule: bloodsheet.model.ConditionalRule) {
+    json.open('{')
+    let at = if rule.change is .Some(own) { own.to_u64() } else { styles.changes.len() }
+    if at < styles.changes.len() {
+        let change = styles.changes[at]
+        if change.text_color is .Some(color) { json.key("fontColor"); json.text(if rule.given_text_color == "" { bloodsheet.model.color_text(color) } else { rule.given_text_color }) }
+        if change.is_bold is .Some(is_bold) { json.key("bold"); json.flag(is_bold) }
+        if change.is_italic is .Some(is_italic) { json.key("italic"); json.flag(is_italic) }
+        if change.fill is .Some(color) { json.key("fill"); json.text(if rule.given_fill == "" { bloodsheet.model.color_text(color) } else { rule.given_fill }) }
+    }
+    json.close('}')
+}

@@ -1,0 +1,154 @@
+/// Bars and columns.
+namespace bloodsheet.chart
+
+const USUAL_GAP: f64 = 150.0
+const PERCENT: f64 = 100.0
+
+/// How the bars of a category are laid out.
+@derive(Copy)
+struct BarRoom {
+    /// The room for a category.
+    slot: f64
+    bar: f64
+    /// The room before the first bar.
+    lead: f64
+    /// From one bar to the next.
+    step: f64
+}
+
+fn finite_or(value: Option<f64>, usual: f64) -> f64 { if value is .Some(own) && own.is_finite() { own } else { usual } }
+
+fn ChartSpace.bar_room(space: ChartSpace, family: Family, categories: u64, extent: f64) -> BarRoom {
+    let group = space.groups[family.group]
+    let is_apart = group.stacking == .Apart
+    let lanes = if is_apart { std.num.max(group.series.len(), 1).to_f64() } else { 1.0 }
+    let gap = std.f64.clamp(finite_or(group.gap, USUAL_GAP), 0.0, 500.0) / PERCENT
+    let overlap = std.f64.clamp(finite_or(group.overlap, if is_apart { 0.0 } else { PERCENT }), -PERCENT, PERCENT) / PERCENT
+    let slot = extent / std.num.max(categories, 1).to_f64()
+    let span = lanes - (lanes - 1.0) * overlap
+    let bar = std.f64.clamp(slot / std.f64.max(span + gap, 0.1), 0.5, std.f64.max(extent, 0.5))
+    BarRoom { slot, bar, lead: std.f64.max(slot - bar * span, 0.0) / 2.0, step: bar * (1.0 - overlap) }
+}
+
+fn ChartSpace.draw_bars(space: ChartSpace, mut pen: bloodsheet.draw.Pen, family: Family, plot: PlotArea) {
+    let count = space.category_count(family)
+    let series = space.groups[family.group].series.len()
+    if count == 0 || series == 0 { return }
+    space.draw_axes(mut pen, family, plot)
+    let lies = space.lies(family)
+    let scale = space.value_scale(family)
+    let room = space.bar_room(family, count, if lies { plot.h } else { plot.w })
+    let look = space.look_of(family.category_axis)
+    let has_labels = !family.hides_category_labels && !space.hides_labels(family.category_axis)
+    let is_apart = space.stacking_of(family) == .Apart
+    let spans: Vec<(f64, f64)> = []
+    for category in 0..count {
+        if pen.is_done() { return }
+        let slot = room.slot * space.category_place(family, category, count).to_f64()
+        if has_labels { space.bar_category(mut pen, family, plot, look, category, (slot, room.slot)) }
+        space.spans(family, category, mut spans)
+        for i in 0..series {
+            let spot = Spot { family, series: i, index: category }
+            let own = space.groups[family.group].series[i]
+            if own.known_value(category) is .None { continue }
+            let offset = slot + room.lead + room.step * (if is_apart { i.to_f64() } else { 0.0 })
+            let bar = Bar { offset, thickness: room.bar, start: spans[i].0, end: spans[i].1 }
+            if lies { space.lying_bar(mut pen, spot, plot, scale, bar) } else { space.standing_bar(mut pen, spot, plot, scale, bar) }
+        }
+    }
+}
+
+/// The label of a category of bars. `slot` tells where its room starts and how large it is.
+fn ChartSpace.bar_category(space: ChartSpace, mut pen: bloodsheet.draw.Pen, family: Family, plot: PlotArea, look: Lettering, category: u64, slot: (f64, f64)) {
+    let label = space.category(family, category)
+    let lines = line_count(label)
+    let step = look.size * LABEL_LINE
+    let is_far = space.has_far_labels(family.category_axis, family.axis, false)
+    let line: f64 = 0.0
+    for part in label.split("\n") {
+        let text = part.trim()
+        if space.lies(family) {
+            let width = look.roomy_width(text)
+            let y = look.line_around(plot.y + slot.0 + slot.1 / 2.0) - step * (lines - 1).to_f64() / 2.0 + step * line
+            if is_far { pen.text(text, plot.right() + look.gap(), y, width, look, .Start) } else { pen.text(text, plot.x - look.gap() - width, y, width, look, .End) }
+        } else { pen.text(text, plot.x + slot.0 + 2.0, space.category_line(family, plot, look, lines) + step * line, slot.1 - 4.0, look, .Center) }
+        line += 1.0
+    }
+}
+
+/// A bar, across the plot in pixels and along it in values.
+@derive(Copy)
+struct Bar {
+    offset: f64
+    thickness: f64
+    start: f64
+    end: f64
+}
+
+/// The letters of a label reach this far above and below their line, in sizes.
+const LABEL_ASCENT: f64 = 0.95
+const LABEL_DESCENT: f64 = 0.27
+const LYING_LABEL_GAP: f64 = 8.0
+const STANDING_LABEL_GAP: f64 = 6.0
+
+/// Where the label of a bar goes along it, and to which side of that place.
+fn label_anchor(place: LabelPlace, start: f64, end: f64, usual_direction: f64, gap: f64) -> (f64, f64) {
+    let direction = if end == start { usual_direction } else { std.f64.signum(end - start) }
+    let (fraction, offset): (f64, f64) = match place {
+        .Center => (0.5, 0.0)
+        .InsideEnd => (1.0, -gap)
+        .InsideBase => (0.0, gap)
+        _ => (1.0, gap)
+    }
+    (start + (end - start) * fraction + direction * offset, if offset == 0.0 { 0.0 } else { direction * std.f64.signum(offset) })
+}
+
+/// Where the labels of bars go, unless something else fits them is said.
+fn ChartSpace.bar_label_place(space: ChartSpace, spot: Spot, look: Option<LabelLook>) -> LabelPlace {
+    if look is .Some(own) && own.place is (.Center | .InsideEnd | .InsideBase | .OutsideEnd) { return own.place }
+    if space.stacking_of(spot.family) == .Apart { .OutsideEnd } else { .Center }
+}
+
+/// 1 where larger values are further from the origin of the axis, otherwise -1.
+fn ChartSpace.value_direction(space: ChartSpace, spot: Spot) -> f64 {
+    let is_positive = space.groups[spot.family.group].series[spot.series].value(spot.index) >= 0.0
+    if is_positive == space.is_reversed(spot.family.axis) { -1.0 } else { 1.0 }
+}
+
+fn ChartSpace.lying_bar(space: ChartSpace, mut pen: bloodsheet.draw.Pen, spot: Spot, plot: PlotArea, scale: Scale, bar: Bar) {
+    let own = space.groups[spot.family.group].series[spot.series]
+    let (from, to) = (scale.x(plot, bar.start), scale.x(plot, bar.end))
+    let y = plot.y + bar.offset
+    pen.rect(std.f64.min(from, to), y, (to - from).abs(), bar.thickness, own.point_ink(spot.index))
+    if !space.may_have_label(spot) { return }
+    let look = own.label_look(spot.index)
+    let (start, end) = (from, to)
+    let direction = space.value_direction(spot)
+    if space.stacking_of(spot.family) != .Apart {
+        direction = if scale.x(plot, 1.0) < scale.x(plot, 0.0) { -1.0 } else { 1.0 }
+        start = if direction < 0.0 { std.f64.max(from, to) } else { std.f64.min(from, to) }
+        end = if direction < 0.0 { std.f64.min(from, to) } else { std.f64.max(from, to) }
+    }
+    let (anchor, side) = label_anchor(space.bar_label_place(spot, look), start, end, direction, LYING_LABEL_GAP)
+    let line = y + bar.thickness / 2.0 + (LABEL_ASCENT - LABEL_DESCENT) / 2.0 * space.label_lettering(look).size
+    let room = if side < 0.0 { LabelRoom { x: anchor - LABEL_ROOM, y: line, width: LABEL_ROOM, side: .End } }
+        else if side > 0.0 { LabelRoom { x: anchor, y: line, width: LABEL_ROOM, side: .Start } }
+        else { LabelRoom { x: anchor - LABEL_ROOM / 2.0, y: line, width: LABEL_ROOM, side: .Center } }
+    space.point_label(mut pen, spot, room)
+}
+
+fn ChartSpace.standing_bar(space: ChartSpace, mut pen: bloodsheet.draw.Pen, spot: Spot, plot: PlotArea, scale: Scale, bar: Bar) {
+    let own = space.groups[spot.family.group].series[spot.series]
+    let (from, to) = (scale.y(plot, bar.start), scale.y(plot, bar.end))
+    let x = plot.x + bar.offset
+    pen.rect(x, std.f64.min(from, to), bar.thickness, std.f64.max((from - to).abs(), 1.0), own.point_ink(spot.index))
+    if !space.may_have_label(spot) { return }
+    let .Some(text) = space.label_text(spot, space.category_total(spot.family, spot.index)) else { return }
+    let look = own.label_look(spot.index)
+    let size = space.label_lettering(look).size
+    let (anchor, side) = label_anchor(space.bar_label_place(spot, look), from, to, -space.value_direction(spot), STANDING_LABEL_GAP)
+    let spread = size * LABEL_LINE * (line_count(text) - 1).to_f64() / 2.0
+    let y = if side < 0.0 { anchor - LABEL_DESCENT * size - spread } else if side > 0.0 { anchor + LABEL_ASCENT * size + spread } else { anchor + (LABEL_ASCENT - LABEL_DESCENT) / 2.0 * size }
+    let width = std.f64.max(bar.thickness, NARROWEST_LABEL)
+    space.write_label(mut pen, spot, text, LabelRoom { x: x + (bar.thickness - width) / 2.0, y, width, side: .Center })
+}

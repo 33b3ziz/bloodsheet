@@ -1,0 +1,55 @@
+/// Changing, moving and saving charts. `parity/calls.mjs` compares this with another engine.
+namespace bloodsheet
+
+const TIED_ANCHOR: str = "<xdr:twoCellAnchor><xdr:from><xdr:col>3</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>4</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>6</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>9</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>"
+
+/// The drawing with its chart tied to D5:G10.
+fn tied_drawing() -> str {
+    let start = DRAWING.find("<xdr:absoluteAnchor>") ?? 0
+    let end = DRAWING.find("<xdr:graphicFrame") ?? 0
+    let rest = DRAWING[end..].clone().replace("absoluteAnchor", "twoCellAnchor")
+    "${DRAWING[0..start]}$TIED_ANCHOR$rest"
+}
+
+fn chart_document() -> bloodsheet.api.Document fails { zip.Error, bloodsheet.read.BadWorkbook } {
+    let file = file_with(tied_drawing(), "rect")?
+    let opened = bloodsheet.api.open_workbook(file.view_of(), bloodsheet.api.OpenOptions {})?
+    bloodsheet.api.Document.start(bloodsheet.edit.Session.start(opened, file, bloodsheet.calc.CalcOptions { now: .Some(45_292.0) }), "test")
+}
+
+fn answer(mut document: bloodsheet.api.Document, call: str) -> str fails { bloodsheet.api.BadRequest, std.json.Bad } {
+    document.call(bloodsheet.api.Call.of(std.json.Value.parse(call)?), bloodsheet.api.Moment { now: 45_292.0 })?
+}
+
+fn saved_part(document: bloodsheet.api.Document, name: str) -> str fails { zip.Error, bloodsheet.api.BadRequest } {
+    let archive = zip.Archive.from_bytes(document.saved()?.view_of())?
+    std.text.from_utf8_lossy(archive.bytes(name, zip.Options {})?.view_of())
+}
+
+const LIST: str = "[\"chartsJson\",0]"
+
+test "charts say what they are about" {
+    let document = chart_document()?
+    let charts = answer(mut document, LIST)?
+    assert charts.contains("\"anchorRange\":\"D5:G10\"")
+    assert charts.contains("\"valueRef\":\"Data!$$A$$1:$$A$$2\"")
+    assert charts.contains("\"editable\":true")
+}
+
+test "a chart's new title is shown, saved and taken back" {
+    let document = chart_document()?
+    answer(mut document, "[\"editChartsJson\",\"[{\\\"action\\\":\\\"set_chart_title\\\",\\\"sheet\\\":0,\\\"chart\\\":0,\\\"title\\\":\\\"Sales\\\"}]\"]")?
+    assert answer(mut document, LIST)?.contains("\"title\":\"Sales\"")
+    assert saved_part(document, "xl/charts/chart1.xml")?.contains("Sales")
+    answer(mut document, "[\"undoJson\"]")?
+    assert !answer(mut document, LIST)?.contains("Sales")
+}
+
+test "charts and what they refer to follow new rows" {
+    let document = chart_document()?
+    answer(mut document, "[\"applyOpsJson\",\"{\\\"ops\\\":[{\\\"type\\\":\\\"insertRows\\\",\\\"sheet\\\":0,\\\"at\\\":0,\\\"count\\\":2}]}\"]")?
+    let charts = answer(mut document, LIST)?
+    assert charts.contains("\"anchorRange\":\"D7:G12\"")
+    assert charts.contains("Data!$$A$$3:$$A$$4")
+    assert saved_part(document, "xl/drawings/drawing1.xml")?.contains("<xdr:row>6</xdr:row>")
+}

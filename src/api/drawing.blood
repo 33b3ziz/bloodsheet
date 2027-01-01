@@ -1,0 +1,58 @@
+/// Calls that draw sheets.
+namespace bloodsheet.api
+
+fn Document.display_list(mut d: Document, sheet: u32, request: std.json.Value) -> str fails { BadRequest } {
+    let viewport = try { read_viewport(request)? } catch { BadRequest { reason } => { fail BadRequest { reason: "bad viewport: $reason" } } }
+    let locale = read_locale(request)?
+    let _ = d.sheet_at(sheet)?
+    let wanted = bloodsheet.draw.Request { sheet, viewport, most_cells: MOST_SHOWN_CELLS, ghosts: d.ghosts_on(sheet) }
+    if locale.is_usual() { return d.drawn(mut wanted)? }
+    let usual = d.lend_display(locale)
+    let drawing = try { d.drawn(mut wanted)? } catch { BadRequest { reason } => {
+        d.take_back_display(usual)
+        fail BadRequest { reason }
+    } }
+    let decimal = d.display.locale.decimal.clone()
+    d.take_back_display(usual)
+    if decimal == bloodsheet.format.USUAL_DECIMAL { return drawing }
+    "${drawing[0..drawing.len() - 1]},\"numberDecimal\":${std.json.encode(decimal)}}"
+}
+
+/// Has everything shown the way of `locale` until `take_back_display`, and gives what is used otherwise.
+fn Document.lend_display(mut d: Document, move locale: bloodsheet.format.Locale) -> bloodsheet.format.Display {
+    let local = std.mem.replace(mut d.local_display, bloodsheet.format.Display {})
+    if !local.locale.is_same(locale) { local = bloodsheet.format.Display { locale } }
+    std.mem.replace(mut d.display, local)
+}
+
+fn Document.take_back_display(mut d: Document, move usual: bloodsheet.format.Display) { d.local_display = std.mem.replace(mut d.display, usual) }
+
+fn Document.drawn(mut d: Document, mut request: bloodsheet.draw.Request) -> str fails { BadRequest } {
+    let at = d.lay_out(request.sheet)
+    if d.session.book.sheets[request.sheet.to_u64()].conditional_formats.len() > 0 {
+        let window = request.window(d.session.book, d.laid_out[at].grid)
+        request.effects = d.session.painted(request.sheet, window)
+    }
+    // The grid is lent out, and comes back for the next call.
+    let grid = std.mem.replace(mut d.laid_out[at].grid, bloodsheet.layout.Grid.none())
+    let drawing = d.drawn_on(mut request, mut grid)
+    std.mem.swap(mut d.laid_out[at].grid, mut grid)
+    drawing ?? fail too_many_strokes()
+}
+
+fn too_many_strokes() -> BadRequest { BadRequest { reason: "chart rendering exceeds the ${bloodsheet.draw.MOST_STROKES}-operation frame limit" } }
+
+/// Draws on any grid. None if charts take too many strokes.
+fn Document.drawn_on(mut d: Document, mut request: bloodsheet.draw.Request, mut grid: bloodsheet.layout.Grid) -> Option<str> {
+    let kept = bloodsheet.draw.Kept {
+        grid: std.mem.replace(mut grid, bloodsheet.layout.Grid.none())
+        display: std.mem.replace(mut d.display, bloodsheet.format.Display {})
+        charts: std.mem.replace(mut d.charts, bloodsheet.draw.ChartKeeper {})
+    }
+    let json = JsonWriter {}
+    let is_drawn = try { bloodsheet.draw.draw_sheet(d.session.book, mut request, mut kept, mut json)?; true } catch { bloodsheet.draw.TooManyStrokes {} => false }
+    std.mem.swap(mut grid, mut kept.grid)
+    std.mem.swap(mut d.display, mut kept.display)
+    std.mem.swap(mut d.charts, mut kept.charts)
+    if is_drawn { .Some(json.text_of()) } else { .None }
+}

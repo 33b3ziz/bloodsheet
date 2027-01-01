@@ -1,0 +1,148 @@
+/// Reads what an export should hold. Fields nobody knows are refused.
+namespace bloodsheet.api
+
+const USUAL_EXPORT_CELLS: u32 = 100_000
+const MOST_EXPORT_CELLS: u32 = 1_000_000
+const FEWEST_EXPORT_BYTES: u32 = 1_024
+const USUAL_EXPORT_BYTES: u32 = 8_388_608
+const MOST_EXPORT_BYTES: u32 = 16_777_216
+const USUAL_MARKDOWN_ROWS: u32 = 200
+const MOST_MARKDOWN_ROWS: u32 = 100_000
+const USUAL_MARKDOWN_COLS: u32 = 50
+const USUAL_MARKDOWN_CELLS: u32 = 10_000
+const MOST_MARKDOWN_CELLS: u32 = 1_000_000
+const FEWEST_MARKDOWN_BYTES: u32 = 4_096
+
+struct WantedSheet {
+    sheet: u32
+    range: Option<str>
+}
+
+struct ExportOptions {
+    scope: Option<Vec<WantedSheet>>
+    included: bloodsheet.export.Included
+    cells: u32
+    /// The size asked for, if any.
+    bytes: Option<u32>
+}
+
+@derive(Copy)
+struct MarkdownOptions {
+    rows: u32
+    cols: u32
+    cells: u32
+    bytes: Option<u32>
+    has_markers: bool
+}
+
+fn is_known_field(texts: [str], text: str) -> bool {
+    for own in texts { if own == text { return true } }
+    false
+}
+
+fn expect_object(json: std.json.Value, known: [str]) fails { BadRequest } {
+    let .Object { keys, .. } = json else { fail bad("an object is missing") }
+    for i in 0..keys.len() {
+        if !is_known_field(known, keys[i]) { fail bad("unknown field `${keys[i]}`") }
+        for j in 0..i { if keys[j] == keys[i] { fail bad("duplicate field `${keys[i]}`") } }
+    }
+}
+
+/// A field that may be missing or null.
+fn field_if(json: std.json.Value, key: str) -> Option<view std.json.Value> {
+    let value = json.get_view(key)?
+    if value.is_null() { return .None }
+    .Some(value)
+}
+
+fn whole_if(json: std.json.Value, key: str) -> Option<u32> fails { BadRequest } {
+    if field_if(json, key) is .None { return .None }
+    .Some(whole_field(json, key)?)
+}
+
+fn flag_if(json: std.json.Value, key: str) -> Option<bool> fails { BadRequest } {
+    let .Some(value) = field_if(json, key) else { return .None }
+    .Some(value.as_bool() ?? fail bad("$key isn't true or false"))
+}
+
+fn text_if(json: std.json.Value, key: str) -> Option<str> fails { BadRequest } {
+    let .Some(value) = field_if(json, key) else { return .None }
+    .Some(value.as_str() ?? fail bad("$key isn't a text"))
+}
+
+fn read_export_options(json: std.json.Value) -> ExportOptions fails { BadRequest } {
+    expect_object(json, ["scope", "includeHiddenSheets", "includeHiddenRows", "includeHiddenColumns", "includeDefinedNames", "includeHiddenNames", "maxCells", "maxBytes"])?
+    let scope: Option<Vec<WantedSheet>> = .None
+    if field_if(json, "scope") is .Some(list) {
+        if !list.is_array() { fail bad("scope isn't a list") }
+        let wanted: Vec<WantedSheet> = []
+        for i in 0..list.len() {
+            let .Some(own) = list.at_view(i) else { break }
+            expect_object(own, ["sheet", "range"])?
+            wanted.push(WantedSheet { sheet: whole_field(own, "sheet")?, range: text_if(own, "range")? })
+        }
+        scope = .Some(wanted)
+    }
+    let included = bloodsheet.export.Included {
+        hidden_sheets: flag_if(json, "includeHiddenSheets")? ?? false, hidden_rows: flag_if(json, "includeHiddenRows")? ?? false
+        hidden_cols: flag_if(json, "includeHiddenColumns")? ?? false, names: flag_if(json, "includeDefinedNames")? ?? true
+        hidden_names: flag_if(json, "includeHiddenNames")? ?? false
+    }
+    ExportOptions { scope, included, cells: whole_if(json, "maxCells")? ?? USUAL_EXPORT_CELLS, bytes: whole_if(json, "maxBytes")? }
+}
+
+fn read_markdown_options(json: std.json.Value) -> MarkdownOptions fails { BadRequest } {
+    expect_object(json, ["maxRows", "maxColumns", "maxCells", "maxBytes", "blockMarkers"])?
+    MarkdownOptions {
+        rows: whole_if(json, "maxRows")? ?? USUAL_MARKDOWN_ROWS, cols: whole_if(json, "maxColumns")? ?? USUAL_MARKDOWN_COLS
+        cells: whole_if(json, "maxCells")? ?? USUAL_MARKDOWN_CELLS, bytes: whole_if(json, "maxBytes")?, has_markers: flag_if(json, "blockMarkers")? ?? true
+    }
+}
+
+fn too_much(move message: str) -> bloodsheet.export.ExportFailure { bloodsheet.export.ExportFailure { code: "limit-exceeded", message } }
+
+/// A number that has to be from 1 to `most`.
+fn bounded(name: str, value: u32, most: u32) -> u64 fails { bloodsheet.export.ExportFailure } {
+    if value == 0 { fail bloodsheet.export.ExportFailure { code: "invalid-options", message: "$name must be positive" } }
+    if value > most { fail too_much("$name is at most $most") }
+    value.to_u64()
+}
+
+fn ExportOptions.limits(options: ExportOptions) -> bloodsheet.export.ExportLimits fails { bloodsheet.export.ExportFailure } {
+    let cells = bounded("maxCells", options.cells, MOST_EXPORT_CELLS)?
+    let bytes = options.bytes ?? USUAL_EXPORT_BYTES
+    if bytes > MOST_EXPORT_BYTES { fail too_much("maxBytes is at most $MOST_EXPORT_BYTES") }
+    if bytes < FEWEST_EXPORT_BYTES { fail too_much("maxBytes must be at least $FEWEST_EXPORT_BYTES") }
+    bloodsheet.export.ExportLimits { cells: cells.to_u32(), bytes: bytes.to_u64() }
+}
+
+/// `export_bytes` is the size asked for of the export itself. The Markdown doesn't exceed it either.
+fn MarkdownOptions.limits(options: MarkdownOptions, export_bytes: Option<u32>) -> bloodsheet.export.MarkdownLimits fails { bloodsheet.export.ExportFailure } {
+    let own_bytes = options.bytes ?? USUAL_EXPORT_BYTES
+    if own_bytes < FEWEST_MARKDOWN_BYTES { fail too_much("maxBytes must be at least $FEWEST_MARKDOWN_BYTES") }
+    let rows = bounded("maxRows", options.rows, MOST_MARKDOWN_ROWS)?
+    let cols = bounded("maxColumns", options.cols, bloodsheet.model.MAX_COLS)?
+    let cells = bounded("maxCells", options.cells, MOST_MARKDOWN_CELLS)?
+    let most = bounded("maxBytes", own_bytes, MOST_EXPORT_BYTES)?
+    let bytes = if options.bytes is .None { (export_bytes ?? USUAL_EXPORT_BYTES).to_u64() } else { std.num.min(most, (export_bytes ?? own_bytes).to_u64()) }
+    bloodsheet.export.MarkdownLimits { rows, cols, cells, bytes, has_markers: options.has_markers }
+}
+
+/// The sheets to export, in the workbook's order.
+fn ExportOptions.selections(options: ExportOptions, book: bloodsheet.model.Workbook) -> Vec<bloodsheet.export.Selection> fails { bloodsheet.export.ExportFailure } {
+    let .Some(scope) = options.scope else { return [bloodsheet.export.Selection { sheet: i.to_u32(), range: .None } for i in 0..book.sheets.len()] }
+    if scope.len() == 0 { fail bad_scope(.None, "scope must name at least one sheet") }
+    let all: Vec<bloodsheet.export.Selection> = []
+    for own in scope {
+        if own.sheet.to_u64() >= book.sheets.len() { fail bad_scope(.None, "sheet ${own.sheet} does not exist; the workbook has ${book.sheets.len()} sheets") }
+        let target: Option<bloodsheet.export.Anchor> = .Some(.Sheet { sheet: bloodsheet.export.identity_of(book, own.sheet.to_u64()) })
+        let range: Option<bloodsheet.model.CellRange> = .None
+        if own.range is .Some(text) { range = .Some(try { range_at(.A1 { text: text.clone() })? } catch { BadRequest { reason } => { fail bad_scope(target, reason) } }) }
+        for other in all { if other.sheet == own.sheet { fail bad_scope(target, "sheet ${own.sheet} appears more than once in scope") } }
+        all.push(bloodsheet.export.Selection { sheet: own.sheet, range })
+    }
+    std.slice.sort_by(mut all, { a, b => a.sheet.cmp(b.sheet) })
+    all
+}
+
+fn bad_scope(move target: Option<bloodsheet.export.Anchor>, move message: str) -> bloodsheet.export.ExportFailure { bloodsheet.export.ExportFailure { code: "invalid-scope", target, message } }

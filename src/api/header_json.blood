@@ -1,0 +1,100 @@
+/// Headers and footers as JSON, split into their left, middle and right parts.
+namespace bloodsheet.api
+
+fn JsonWriter.header_footer(mut json: JsonWriter, header: Option<bloodsheet.model.HeaderFooter>) {
+    let .Some(own) = header else { json.nothing(); return }
+    json.open('{')
+    json.key("differentFirst"); json.flag(own.differs_first)
+    json.key("differentOddEven"); json.flag(own.differs_even)
+    json.key("scaleWithDoc"); json.flag(own.scales)
+    json.key("alignWithMargins"); json.flag(own.aligns)
+    json.key("odd"); json.header_pair(own.odd)
+    json.key("even"); if own.differs_even { json.header_pair(own.even) } else { json.nothing() }
+    json.key("first"); if own.differs_first { json.header_pair(own.first) } else { json.nothing() }
+    json.close('}')
+}
+
+fn JsonWriter.header_pair(mut json: JsonWriter, pair: bloodsheet.model.HeaderPair) {
+    json.open('{')
+    json.key("header"); json.header_text(pair.header)
+    json.key("footer"); json.header_text(pair.footer)
+    json.close('}')
+}
+
+fn JsonWriter.header_text(mut json: JsonWriter, text: Option<str>) {
+    let .Some(raw) = text else { json.nothing(); return }
+    let parts = header_parts(raw)
+    json.open('{')
+    json.key("raw"); json.text(raw)
+    json.key("left"); json.text(parts[0])
+    json.key("center"); json.text(parts[1])
+    json.key("right"); json.text(parts[2])
+    json.close('}')
+}
+
+/// What a code stands for, for people to read. Codes for looks stand for nothing.
+fn field_named(code: u8) -> Option<str> {
+    match code {
+        'P' => .Some("&[Page]")
+        'N' => .Some("&[Pages]")
+        'D' => .Some("&[Date]")
+        'T' => .Some("&[Time]")
+        'F' => .Some("&[File]")
+        'Z' => .Some("&[Path]")
+        'A' => .Some("&[Tab]")
+        'G' => .Some("&[Picture]")
+        '&' => .Some("&")
+        'B' | 'I' | 'U' | 'E' | 'S' | 'X' | 'Y' | 'O' | 'H' => .Some("")
+        _ => .None
+    }
+}
+
+const COLOR_LENGTH: u64 = 6
+
+/// How long the color after `&K` is: `RRGGBB`, or a theme color such as `04+012`.
+fn color_length(raw: str, from: u64) -> u64 {
+    if from + COLOR_LENGTH > raw.len() { return 0 }
+    let is_hex = true
+    let is_theme = raw.byte(from + 2) == '+' || raw.byte(from + 2) == '-'
+    for i in 0..COLOR_LENGTH {
+        let byte = raw.byte(from + i)
+        if std.enc.HEX_VALUES[byte.to_u64()] > 15 { is_hex = false }
+        if i != 2 && !std.text.is_ascii_digit(byte) { is_theme = false }
+    }
+    if is_hex || is_theme { COLOR_LENGTH } else { 0 }
+}
+
+/// Splits a header at `&L`, `&C` and `&R`, and drops what only says how it looks.
+fn header_parts(raw: str) -> [str; 3] {
+    let parts: [str; 3] = ["", "", ""]
+    let part: u64 = 1
+    let at: u64 = 0
+    while at < raw.len() {
+        let byte = raw.byte(at)
+        if byte != '&' {
+            let next = at + 1
+            while next < raw.len() && raw.byte(next) != '&' { next += 1 }
+            let piece = raw[at..next].clone().replace("\r\n", "\n")
+            parts[part].push(piece.replace("\r", "\n"))
+            at = next
+            continue
+        }
+        if at + 1 == raw.len() { parts[part].push("&"); break }
+        let code = raw.byte(at + 1)
+        at += 2
+        if code == 'L' { part = 0 } else if code == 'C' { part = 1 } else if code == 'R' { part = 2 }
+        else if code == '"' {
+            while at < raw.len() && raw.byte(at) != '"' { at += 1 }
+            if at < raw.len() { at += 1 }
+        } else if std.text.is_ascii_digit(code) { while at < raw.len() && std.text.is_ascii_digit(raw.byte(at)) { at += 1 } }
+        else if code == 'K' { at += color_length(raw, at) }
+        else if field_named(code) is .Some(field) { parts[part].push(field) }
+        else {
+            // Nobody knows this code, so it is shown as it is.
+            parts[part].push("&")
+            at -= 1
+            if raw.byte(at) >= ' ' { let next = std.text.next_grapheme(raw, at); parts[part].push(raw[at..next]); at = next }
+        }
+    }
+    parts
+}

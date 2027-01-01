@@ -96,14 +96,25 @@ fn tokens_of(source: [u8]) -> Vec<Token> {
         let start = at
         let byte = source[at]
         at += 1
-        let kind: Kind = if byte == '"' || byte == '\'' { at = bloodsheet.read.after_quoted(source, start); .Other }
-            else if byte == '[' { at = bloodsheet.read.after_brackets(source, start); .Bracket }
+        let kind: Kind = if byte == '"' || byte == '\'' { at = after_quoted(source, start); .Other }
+            else if byte == '[' { at = after_brackets(source, start); .Bracket }
             else if is_name_byte(byte) { while at < source.len() && is_name_byte(source[at]) { at += 1 }; .Name }
             else if is_space(byte) { while at < source.len() && is_space(source[at]) { at += 1 }; .Space }
             else { mark_kind(byte) }
         tokens.push(Token { kind, start, end: at })
     }
     tokens
+}
+
+/// The names in a formula that brackets follow.
+pub fn called_functions(formula: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let last: Option<Token> = .None
+    for token in tokens_of(formula) {
+        if token.kind == .Open && last is .Some(name) { names.push(formula[name.start..name.end].clone()) }
+        if token.kind != .Space { last = if token.kind == .Name { .Some(token) } else { .None } }
+    }
+    names
 }
 
 fn mark_kind(byte: u8) -> Kind {

@@ -2,7 +2,7 @@
 /// a fill and borders the same way.
 namespace bloodsheet.model
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub enum Pattern {
     Gray125
     Gray0625
@@ -71,7 +71,7 @@ pub fn Pattern.name(kind: Pattern) -> str {
     }
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub enum LineStyle {
     Thin
     Medium
@@ -128,7 +128,7 @@ pub fn LineStyle.name(kind: LineStyle) -> str {
     }
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub enum Across {
     General
     Left
@@ -170,7 +170,7 @@ pub fn Across.name(kind: Across) -> str {
     }
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub enum Down {
     Top
     Center
@@ -203,7 +203,7 @@ pub fn Down.name(kind: Down) -> str {
     }
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub enum Underline {
     None
     Single
@@ -236,6 +236,7 @@ pub fn Underline.name(kind: Underline) -> str {
     }
 }
 
+@derive(Eq, bind.Pack)
 pub struct Font {
     pub name: Option<str> = .None
     pub points: Option<f64> = .None
@@ -246,19 +247,20 @@ pub struct Font {
     pub color: Option<Color> = .None
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub enum Fill {
     None
     Solid { color: Color }
     Patterned { pattern: Pattern, front: Option<Color>, back: Option<Color> }
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub struct Line {
     pub style: LineStyle
     pub color: Option<Color> = .None
 }
 
+@derive(Eq, bind.Pack)
 pub struct Border {
     pub left: Option<Line> = .None
     pub right: Option<Line> = .None
@@ -266,7 +268,7 @@ pub struct Border {
     pub bottom: Option<Line> = .None
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, bind.Pack)
 pub struct Alignment {
     pub across: Option<Across> = .None
     pub down: Option<Down> = .None
@@ -279,12 +281,13 @@ pub struct Alignment {
     pub reading_order: Option<u32> = .None
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub struct Protection {
     pub is_locked: bool = true
     pub is_hidden: bool = false
 }
 
+@derive(Eq, bind.Pack)
 pub struct CellStyle {
     pub font: Option<u32> = .None
     pub fill: Option<u32> = .None
@@ -298,7 +301,7 @@ pub struct CellStyle {
 }
 
 /// What a conditional format or a table style changes about a cell.
-@derive(Copy)
+@derive(Copy, Eq, bind.Pack)
 pub struct StyleChange {
     pub text_color: Option<u32> = .None
     pub is_bold: Option<bool> = .None
@@ -306,21 +309,42 @@ pub struct StyleChange {
     pub fill: Option<u32> = .None
 }
 
+/// Adds what `other` changes where this doesn't change anything yet.
+pub fn StyleChange.over(change: StyleChange, other: StyleChange) -> StyleChange {
+    StyleChange {
+        text_color: if change.text_color is .None { other.text_color } else { change.text_color }
+        is_bold: if change.is_bold is .None { other.is_bold } else { change.is_bold }
+        is_italic: if change.is_italic is .None { other.is_italic } else { change.is_italic }
+        fill: if change.fill is .None { other.fill } else { change.fill }
+    }
+}
+
+@derive(bind.Pack)
 pub struct NumberFormat {
     pub id: u32
     pub code: str
 }
 
+@derive(bind.Pack)
 pub struct Styles {
     pub fonts: Vec<Font> = []
     pub fills: Vec<Fill> = []
     pub borders: Vec<Border> = []
     pub cells: Vec<CellStyle> = []
+    /// Where each of `cells` comes from. The file, for those it doesn't reach to.
+    pub sources: Vec<StyleSource> = []
     /// The workbook's own number formats.
     pub formats: Vec<NumberFormat> = []
     pub palette: Palette = Palette {}
     pub changes: Vec<StyleChange> = []
+    /// Those of `changes` whose pattern has two colors, so that there isn't just one to fill with.
+    pub patterned_changes: std.Map<u32, bool> = std.Map.new()
+    /// Whether formats that every workbook has stay what they usually are, whatever this one says.
+    pub keeps_usual_formats: bool = false
 }
+
+/// Formats of a workbook start here. Those before are the same everywhere.
+pub const FIRST_OWN_FORMAT: u32 = 164
 
 /// The style a cell names, if the workbook has it.
 pub fn Styles.style(styles: Styles, id: Option<u32>) -> Option<view CellStyle> {
@@ -355,7 +379,7 @@ const NOWHERE: u32 = 4_294_967_295
 
 /// The number format a cell with this style is shown with. 0 is General.
 pub fn Styles.format_id(styles: Styles, style: Option<u32>) -> u32 {
-    let .Some(own) = styles.style(style) else { return GENERAL }
+    let .Some(own) = styles.style(.Some(style ?? 0)) else { return GENERAL }
     own.format ?? GENERAL
 }
 
@@ -363,8 +387,21 @@ pub const GENERAL: u32 = 0
 
 /// The workbook's own code for a number format. Without one, the format is a built-in one.
 pub fn Styles.own_code(styles: Styles, id: u32) -> Option<str> {
-    if id == GENERAL { return .None }
+    if id == GENERAL || (styles.keeps_usual_formats && id < FIRST_OWN_FORMAT) { return .None }
     for format in styles.formats { if format.id == id { return .Some(format.code.clone()) } }
     .None
 }
 
+/// Whether the workbook has a code of its own for a number format.
+pub fn Styles.has_format(styles: Styles, id: u32) -> bool {
+    for format in styles.formats { if format.id == id { return true } }
+    false
+}
+
+
+/// The font cells have that don't name one.
+pub fn Styles.usual_font(styles: Styles) -> Font {
+    let own = styles.own_style(.Some(0))
+    if own.font is .Some(at) && at.to_u64() < styles.fonts.len() { return styles.fonts[at.to_u64()].clone() }
+    if styles.fonts.len() > 0 { styles.fonts[0].clone() } else { Font {} }
+}

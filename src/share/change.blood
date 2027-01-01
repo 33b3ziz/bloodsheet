@@ -1,0 +1,211 @@
+/// Changes to a shared document, from their start until everything they left behind is tidied up.
+namespace bloodsheet.share
+
+/// What happened since `begin`.
+@derive(std.Default)
+struct Change {
+    /// How many changes were known of every client before.
+    before: Vec<u32> = []
+    made: Ranges = Ranges {}
+    removed: Ranges = Ranges {}
+    /// Blocks that may be put together with their neighbors.
+    loose: Vec<Id> = []
+    /// Which lists, and which slots of maps, may read differently now.
+    touched: Vec<Touch> = []
+}
+
+/// A list or map that changed, and where, if it is a map.
+@derive(Copy, Eq)
+pub struct Touch { shared: u32, slot: u32 }
+
+/// What a change is to undo.
+@derive(Copy, Eq)
+pub enum History {
+    /// It can be taken back.
+    Tracked
+    Untracked
+    Undoing
+    Redoing
+}
+
+pub fn Doc.begin(mut d: Doc) {
+    let before: Vec<u32> = []
+    for peer in 0..d.peers.len() { before.push(d.clock_of(peer.to_u32())) }
+    d.change = Change { before }
+}
+
+/// Ends what `begin` started, and gives what was touched.
+pub fn Doc.commit(mut d: Doc, history: History) -> Vec<Touch> {
+    let change = std.mem.take(mut d.change)
+    d.note_step(change, history)
+    d.forget(change.removed)
+    d.tidy_removed(change.removed)
+    d.tidy_made(change.made)
+    for id in change.loose { d.tidy_loose(id) }
+    change.touched
+}
+
+/// Drops the content of what was removed, unless undo needs it.
+fn Doc.forget(mut d: Doc, removed: Ranges) {
+    for peer in 0..removed.by_peer.len() {
+        for span in removed.by_peer[peer] {
+            let place = d.place(Id { peer: peer.to_u32(), clock: span.start }) ?? continue
+            while place < d.peers[peer].blocks.len() {
+                let at = d.peers[peer].blocks[place]
+                let block = d.block(at)
+                if block.id.clock + block.len > span.end { break }
+                if d.can_go(at) {
+                    d.forget_children(at)
+                    if d.block(at).is_item() { d.empty(at, .Deleted) }
+                }
+                place += 1
+            }
+        }
+    }
+}
+
+fn Doc.can_go(d: Doc, at: u32) -> bool { d.block(at).is_item() && d.block(at).is_deleted && !d.block(at).is_kept }
+
+fn Doc.empty(mut d: Doc, at: u32, kind: Kind) {
+    d.blocks[at.to_u64()].kind = kind
+    d.blocks[at.to_u64()].size = 0
+}
+
+/// Drops everything in the list or map that the block at `outer` holds.
+fn Doc.forget_children(mut d: Doc, outer: u32) {
+    let open: Vec<u32> = [outer]
+    while true {
+        let holder = open.pop() ?? break
+        for at in d.take_children(holder) {
+            if !d.can_go(at) { continue }
+            if d.block(at).kind == .Shared { open.push(at) } else { d.empty(at, .Gone) }
+        }
+        if holder != outer { d.empty(holder, .Gone) }
+    }
+}
+
+/// Takes all blocks out of a list or map.
+fn Doc.take_children(mut d: Doc, holder: u32) -> Vec<u32> {
+    let children: Vec<u32> = []
+    if d.block(holder).kind != .Shared { return children }
+    let shared = d.block(holder).at.to_u64()
+    let at = d.shared[shared].start
+    while at != NONE {
+        children.push(at)
+        at = d.block(at).right
+    }
+    d.shared[shared].start = NONE
+    let slot = d.shared[shared].first_slot
+    while slot != NONE {
+        at = d.slots[slot.to_u64()].head
+        while at != NONE {
+            children.push(at)
+            at = d.block(at).left
+        }
+        d.slots[slot.to_u64()].head = NONE
+        slot = d.slots[slot.to_u64()].next
+    }
+    children
+}
+
+/// Whether the block at `right` can become a part of the one at `left`.
+fn Doc.fit_together(d: Doc, left: u32, right: u32) -> bool {
+    let a = d.block(left)
+    let b = d.block(right)
+    if a.kind != b.kind || a.kind == .Shared { return false }
+    if a.kind == .Gone { return true }
+    b.origin == a.last_id() && a.right_origin == b.right_origin && a.right == right && a.is_deleted == b.is_deleted && a.redone.peer == NONE && b.redone.peer == NONE
+}
+
+fn Doc.put_together(mut d: Doc, left: u32, right: u32) {
+    let a = d.block(left)
+    let b = d.block(right)
+    if a.kind == .Values { d.join_values(left, a, b) }
+    d.blocks[left.to_u64()].len = a.len + b.len
+    if a.kind == .Gone { return }
+    d.blocks[left.to_u64()].right = b.right
+    d.blocks[left.to_u64()].is_kept = a.is_kept || b.is_kept
+    if b.right != NONE { d.blocks[b.right.to_u64()].left = left }
+    if b.slot != NONE && d.slots[b.slot.to_u64()].head == right { d.slots[b.slot.to_u64()].head = left }
+}
+
+fn Doc.join_values(mut d: Doc, left: u32, a: Block, b: Block) {
+    let start = a.at
+    if a.at + a.size != b.at {
+        start = d.pool.len().to_u32()
+        d.pool.reserve_u8((a.size + b.size).to_u64())
+        for part in [a, b] {
+            for i in part.at.to_u64()..(part.at + part.size).to_u64() { d.pool.push(d.pool[i]) }
+        }
+    }
+    d.blocks[left.to_u64()].at = start
+    d.blocks[left.to_u64()].size = a.size + b.size
+}
+
+/// Puts together what fits, from the place `last` down to the place `first`. With `goes_on`, it
+/// doesn't stop at `first` as long as everything fits.
+fn Doc.join_places(mut d: Doc, peer: u64, first: u64, last: u64, further: Further) {
+    let place = last
+    let joined: u64 = 0
+    let lowest = last
+    let fitted = false
+    while place > 0 && (place >= first || (further == .WhileFitting && fitted)) {
+        let left = d.peers[peer].blocks[place - 1]
+        let right = d.peers[peer].blocks[place]
+        fitted = d.fit_together(left, right)
+        if fitted {
+            d.put_together(left, right)
+            d.unused.push(right)
+            d.peers[peer].blocks[place] = NONE
+            joined += 1
+            lowest = place
+        }
+        place -= 1
+    }
+    if joined > 0 { d.close_gaps(peer, lowest, last) }
+}
+
+@derive(Copy, Eq)
+enum Further {
+    Never
+    WhileFitting
+}
+
+/// Removes the places without a block from `first` up to `last`.
+fn Doc.close_gaps(mut d: Doc, peer: u64, first: u64, last: u64) {
+    let to = first
+    for from in first..d.peers[peer].blocks.len() {
+        let at = d.peers[peer].blocks[from]
+        if at == NONE && from <= last { continue }
+        d.peers[peer].blocks[to] = at
+        to += 1
+    }
+    d.peers[peer].blocks.truncate(to)
+}
+
+fn Doc.tidy_removed(mut d: Doc, removed: Ranges) {
+    for peer in 0..removed.by_peer.len() {
+        for i in 0..removed.by_peer[peer].len() {
+            let span = removed.by_peer[peer][removed.by_peer[peer].len() - 1 - i]
+            let first = d.place(Id { peer: peer.to_u32(), clock: span.start }) ?? continue
+            if d.block(d.peers[peer].blocks[first]).id.clock < span.start { first += 1 }
+            let last = d.place(Id { peer: peer.to_u32(), clock: span.end - 1 }) ?? continue
+            d.join_places(peer, std.num.max(first, 1), std.num.min(last + 1, d.peers[peer].blocks.len() - 1), .Never)
+        }
+    }
+}
+
+fn Doc.tidy_made(mut d: Doc, made: Ranges) {
+    for peer in 0..made.by_peer.len() {
+        if made.by_peer[peer].len() == 0 { continue }
+        let first = d.place(Id { peer: peer.to_u32(), clock: made.by_peer[peer][0].start }) ?? 0
+        d.join_places(peer, std.num.max(first, 1), d.peers[peer].blocks.len() - 1, .WhileFitting)
+    }
+}
+
+fn Doc.tidy_loose(mut d: Doc, id: Id) {
+    let peer = id.peer.to_u64()
+    let place = d.place(id) ?? return
+    let last = if place + 1 < d.peers[peer].blocks.len() { place + 1 } else { place }
+    d.join_places(peer, last, last, .WhileFitting)
+}

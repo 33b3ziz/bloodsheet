@@ -1,0 +1,147 @@
+/// One of the copies of a shared workbook: the shared document, and what the workbook was before
+/// anyone changed it.
+namespace bloodsheet.live
+
+/// Why something can't be put into a shared document, or can't be taken from one.
+pub struct BadShare {
+    pub kind: Trouble = .State
+    pub reason: str
+}
+
+@derive(Copy, Eq)
+pub enum Trouble {
+    /// The shared document says something nobody could have meant.
+    State
+    /// The bytes of an update make no sense.
+    Update
+    /// Someone moved what has to stay where it is.
+    Structure
+    /// It is about a change that can't be shared.
+    Edit
+    TooLarge
+}
+
+fn bad_state(reason: str) -> BadShare { BadShare { reason: reason.clone() } }
+
+/// What people can work on together: a workbook that is shared from the start, or only a workbook
+/// whose changes others can be told about.
+@derive(Copy, Eq)
+pub enum Sharing {
+    Together
+    Alone
+}
+
+/// A list of things that are only told once.
+struct News {
+    events: Vec<Vec<u8>> = []
+    size: u64 = 0
+    /// Whether there were too many of them.
+    is_over: bool = false
+}
+
+pub struct Replica {
+    doc: bloodsheet.share.Doc
+    pub sharing: Sharing
+    /// The sheets as they were at first, without their cells.
+    base: Vec<bloodsheet.model.Sheet>
+    base_names: Vec<bloodsheet.model.DefinedName>
+    /// The key of each style of the workbook, and which style each key stands for.
+    style_keys: Vec<str> = []
+    style_places: std.Map<str, u32> = std.Map.new()
+    /// How many of the styles the document surely has.
+    told_styles: u64 = 0
+    /// The keys of the sheets, in order.
+    pub keys: Vec<str> = []
+    sheets_made: u64 = 0
+    /// How often everything was moved around, and how many moves that was about.
+    generation: u64 = 0
+    told_moves: u64 = 0
+    news: Option<News> = .None
+    /// Whether the workbook has changed without the document being told.
+    pub is_behind: bool = false
+    /// Who started the document.
+    seed: u64
+}
+
+/// Who started the document counts as nobody that takes part.
+pub fn first_client(book: bloodsheet.model.Workbook) -> u64 { fingerprint(book).client }
+
+/// A copy of the workbook in `book`, which is just as its file has it.
+pub fn Replica.start(book: bloodsheet.model.Workbook, client: u64, sharing: Sharing) -> Replica fails { BadShare } {
+    let start = fingerprint(book)
+    if start.client == client { fail BadShare { reason: "collaboration client ID $client conflicts with the workbook bootstrap ID", kind: .Edit } }
+    let doc = seeded(book, start)
+    doc.client = client
+    let r = Replica { doc, sharing, seed: start.client, base: [bare(sheet) for sheet in book.sheets], base_names: book.names.clone(), keys: [sheet_key(i) for i in 0..book.sheets.len()] }
+    r.watch()
+    r.note_styles(book.styles)
+    r.told_styles = r.style_keys.len()
+    r
+}
+
+/// Has the document note what people can take back.
+fn Replica.watch(mut r: Replica) {
+    r.doc.drops_strays = true
+    r.doc.track([r.root(SHEETS), r.root(ORDER), r.doc.root_or_new(NAMES, .Map)])
+}
+
+/// A sheet with only what is compared with later on.
+fn bare(sheet: bloodsheet.model.Sheet) -> bloodsheet.model.Sheet {
+    bloodsheet.model.Sheet {
+        name: sheet.name.clone(), hyperlinks: sheet.hyperlinks.clone(), conditional_formats: sheet.conditional_formats.clone(), auto_filter: sheet.auto_filter.clone()
+        merges: sheet.merges.clone(), charts: sheet.charts.clone(), frozen: sheet.frozen, format: sheet.format
+    }
+}
+
+/// A copy that has yet to hear what the workbook is now.
+pub fn Replica.fallen_behind(r: Replica) -> Replica { Replica { is_behind: true, ..r.clone() } }
+
+pub fn Replica.client(r: Replica) -> u64 { r.doc.client }
+
+fn Replica.root(r: Replica, name: str) -> u32 { r.doc.root(name) ?? bloodsheet.share.NONE }
+
+/// Learns the keys of the styles that came in since the last time.
+fn Replica.note_styles(mut r: Replica, styles: bloodsheet.model.Styles) {
+    for style in r.style_keys.len()..styles.cells.len() {
+        let key = digest_text(style_json(styles, style.to_u32()))
+        if !r.style_places.contains(key) { let _ = r.style_places.put(key.clone(), style.to_u32()) }
+        r.style_keys.push(key)
+    }
+}
+
+/// The map of a sheet.
+fn Replica.sheet_map(r: Replica, sheet: u32) -> u32 { r.map_of(r.keys[sheet.to_u64()]) }
+
+fn Replica.map_of(r: Replica, key: str) -> u32 { r.doc.nested(r.root(SHEETS), key) ?? bloodsheet.share.NONE }
+
+/// A map within that of a sheet.
+fn Replica.part(r: Replica, sheet: u32, name: str) -> u32 { r.doc.nested(r.sheet_map(sheet), name) ?? bloodsheet.share.NONE }
+
+const FILE_SHEET: str = "sheet:"
+const NEW_SHEET: str = "replica:"
+
+/// Which sheet of the file a key stands for.
+fn base_place(key: str) -> Option<u64> {
+    let own = std.text.strip_prefix(key, FILE_SHEET) ?? return .None
+    let place = std.text.parse_u64(own) ?? return .None
+    if own == "$place" { .Some(place) } else { .None }
+}
+
+/// The sheet as the file has it, or an empty one.
+fn Replica.base_sheet(r: Replica, key: str) -> bloodsheet.model.Sheet {
+    if base_place(key) is .Some(place) && place < r.base.len() { return r.base[place].clone() }
+    bloodsheet.model.Sheet { name: "" }
+}
+
+/// The keys of a sheet's map that start with `prefix`, in order.
+fn Replica.keys_with(r: Replica, map: u32, prefix: str) -> Vec<str> {
+    let keys: Vec<str> = [key.clone() for key in r.doc.keys(map) if key.starts_with(prefix)]
+    keys.sort_by({ a, b => a.cmp(b) })
+    keys
+}
+
+fn Replica.text_at(r: Replica, map: u32, key: str) -> Option<str> { if r.doc.get(map, key) is .Value(.Text(text)) { .Some(text) } else { .None } }
+
+pub fn Replica.undo_depth(r: Replica) -> u64 { r.doc.undo_depth() }
+
+pub fn Replica.redo_depth(r: Replica) -> u64 { r.doc.redo_depth() }

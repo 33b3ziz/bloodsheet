@@ -1,0 +1,318 @@
+/// SUMIF, COUNTIFS and the other functions that pick cells by a condition.
+namespace bloodsheet.calc
+
+@derive(Copy, Eq)
+enum Test {
+    Same
+    Other
+    Above
+    AtLeast
+    Below
+    AtMost
+}
+
+/// A condition such as `">5"` or `"a*"`.
+struct Criterion {
+    kind: Test = .Same
+    number: Option<f64> = .None
+    /// In lower case, unless it is a pattern.
+    text: str = ""
+    pattern: Option<Vec<PatternPart>> = .None
+    error: Option<bloodsheet.model.ErrorKind> = .None
+}
+
+@derive(Copy, Eq)
+enum PatternPart {
+    AnyText
+    AnyLetter
+    Letter { code: u32 }
+}
+
+const TESTS: [(str, Test); 6] = [(">=", .AtLeast), ("<=", .AtMost), ("<>", .Other), (">", .Above), ("<", .Below), ("=", .Same)]
+
+fn is_pattern(text: str) -> bool { text.contains("*") || text.contains("?") || text.contains("~~") }
+
+const FINAL_SIGMA: u32 = 0x3c2
+const SIGMA: u32 = 0x3c3
+
+/// Letters in lower case where that is a single letter, and both small sigmas as one.
+fn folded_letters(text: str) -> Vec<u32> {
+    let letters: Vec<u32> = []
+    for letter in std.text.chars(text) {
+        let own = std.text.from_scalar(letter)
+        let lower = own.lower()
+        let first = std.text.decode_char(lower, 0)
+        let code: u32 = if first.len == lower.len() { first.c } else { letter }
+        letters.push(if code == FINAL_SIGMA { SIGMA } else { code })
+    }
+    letters
+}
+
+/// Reads a pattern, in which `~` takes the meaning from the next `*`, `?` or `~`.
+fn pattern_of(text: str) -> Vec<PatternPart> {
+    let letters = folded_letters(text)
+    let parts: Vec<PatternPart> = []
+    let at: u64 = 0
+    while at < letters.len() {
+        let code = letters[at]
+        let is_escape = code == '~' && at + 1 < letters.len() && (letters[at + 1] == '*' || letters[at + 1] == '?' || letters[at + 1] == '~')
+        if is_escape { at += 1 }
+        parts.push(if is_escape { .Letter { code: letters[at] } } else if code == '*' { .AnyText } else if code == '?' { .AnyLetter } else { .Letter { code } })
+        at += 1
+    }
+    parts
+}
+
+fn PatternPart.takes(part: PatternPart, code: u32) -> bool {
+    match part {
+        .AnyText => false
+        .AnyLetter => true
+        .Letter { code: own } => own == code
+    }
+}
+
+/// Whether a pattern covers all of a text.
+fn matches_pattern(pattern: [PatternPart], text: str) -> bool {
+    let letters = folded_letters(text)
+    let at: u64 = 0
+    let place: u64 = 0
+    let last_star: Option<u64> = .None
+    let star_place: u64 = 0
+    while place < letters.len() {
+        if at < pattern.len() && pattern[at] == .AnyText {
+            last_star = .Some(at)
+            star_place = place
+            at += 1
+        } else if at < pattern.len() && pattern[at].takes(letters[place]) {
+            at += 1
+            place += 1
+        } else if last_star is .Some(star) {
+            at = star + 1
+            star_place += 1
+            place = star_place
+        } else {
+            return false
+        }
+    }
+    while at < pattern.len() && pattern[at] == .AnyText { at += 1 }
+    at == pattern.len()
+}
+
+fn error_named(text: str) -> Option<bloodsheet.model.ErrorKind> { bloodsheet.model.ErrorKind.parse(std.text.ascii_upper_str(text)) }
+
+fn Calc.criterion_from(c: Calc, raw: str) -> Criterion {
+    let kind: Test = .Same
+    let rest = raw.clone()
+    for i in 0..TESTS.len() {
+        if raw.starts_with(TESTS[i].0) {
+            kind = TESTS[i].1
+            rest = raw[TESTS[i].0.len()..].clone()
+            break
+        }
+    }
+    let number = c.text_number(rest)
+    let error = error_named(rest)
+    if is_pattern(rest) { return Criterion { kind, number, pattern: .Some(pattern_of(rest)), text: rest, error } }
+    Criterion { kind, number, text: rest.lower(), error }
+}
+
+fn Calc.criterion_of(c: Calc, value: bloodsheet.model.Value) -> Criterion {
+    match value {
+        .Number { value: own } => Criterion { number: .Some(own) }
+        .Empty => Criterion { number: .Some(0.0) }
+        .Bool { value: own } => c.criterion_from(if own { "TRUE" } else { "FALSE" })
+        .Text { id } => c.criterion_from(c.words(id).to_owned())
+        .Error { kind } => c.criterion_from(kind.text())
+    }
+}
+
+/// The number a cell counts as in a condition.
+fn Calc.counted_number(c: Calc, value: bloodsheet.model.Value) -> Option<f64> {
+    match value {
+        .Number { value: own } => .Some(own)
+        .Bool { value: own } => .Some(if own { 1.0 } else { 0.0 })
+        .Text { id } => c.text_number(c.words(id).to_owned())
+        .Empty | .Error { .. } => .None
+    }
+}
+
+fn Calc.counted_text(c: Calc, value: bloodsheet.model.Value) -> str {
+    match value {
+        .Text { id } => c.words(id).lower()
+        .Bool { value: own } => if own { "true" } else { "false" }
+        .Number { value: own } => number_text(own)
+        .Empty | .Error { .. } => ""
+    }
+}
+
+fn Calc.is_equal_to(c: Calc, value: bloodsheet.model.Value, criterion: Criterion) -> bool {
+    if criterion.error is .Some(wanted) { return value is .Error { kind } && kind == wanted }
+    if criterion.number is .Some(wanted) { return c.counted_number(value) is .Some(x) && x == wanted }
+    if criterion.text.len() == 0 { return value is .Empty }
+    if criterion.pattern is .Some(pattern) { return value is .Text { id } && matches_pattern(pattern, c.words(id).to_owned()) }
+    c.counted_text(value) == criterion.text
+}
+
+fn Calc.meets(c: Calc, value: bloodsheet.model.Value, criterion: Criterion) -> bool {
+    if criterion.kind == .Same { return c.is_equal_to(value, criterion) }
+    if criterion.kind == .Other { return !c.is_equal_to(value, criterion) }
+    let order: std.Ordering = if criterion.number is .Some(wanted) {
+        compare_numbers(c.counted_number(value) ?? return false, wanted)
+    } else {
+        match value {
+            .Text { id } => compare_texts(c.words(id), criterion.text)
+            .Empty => if criterion.text.len() == 0 { .Equal } else { return false }
+            _ => return false
+        }
+    }
+    match criterion.kind {
+        .Above => order is .Greater
+        .AtLeast => !(order is .Less)
+        .Below => order is .Less
+        _ => !(order is .Greater)
+    }
+}
+
+fn Area.is_full_height(area: Area) -> bool { area.rows >= bloodsheet.model.MAX_ROWS.to_u64() }
+
+fn Area.is_full_width(area: Area) -> bool { area.cols >= bloodsheet.model.MAX_COLS.to_u64() }
+
+/// Cuts whole columns and rows down to the most any of them uses, so that they stay as large as
+/// each other.
+fn Calc.cut_together(mut c: Calc, areas: Vec<Option<Area>>) -> Vec<Option<Area>> {
+    let rows: u64 = 0
+    let cols: u64 = 0
+    for area in areas {
+        if area is .Some(own) {
+            let bounded = c.bounded(own)
+            if own.is_full_height() { rows = std.num.max(rows, bounded.rows) }
+            if own.is_full_width() { cols = std.num.max(cols, bounded.cols) }
+        }
+    }
+    let cut: Vec<Option<Area>> = []
+    for area in areas {
+        if area is .Some(own) {
+            let shorter = own
+            if own.is_full_height() { shorter.rows = rows }
+            if own.is_full_width() { shorter.cols = cols }
+            cut.push(.Some(shorter))
+        } else {
+            cut.push(.None)
+        }
+    }
+    cut
+}
+
+/// Areas to test against conditions, and the one to take values from.
+struct Picking {
+    areas: Vec<Area>
+    criteria: Vec<Criterion>
+    values: Area
+    /// How many cells there are past the end of the sheet's used part.
+    unread: u64
+}
+
+/// Reads the ranges and conditions from argument `first` on. `values` is the range the values
+/// come from.
+fn Calc.picking(mut c: Calc, args: Args, first: u32, values: Option<u32>) -> Picking fails { Wrong } {
+    let count = args.count - first
+    if count == 0 || count % 2 != 0 { fail Wrong { kind: .Value } }
+    let areas: Vec<Option<Area>> = []
+    for i in 0..(count / 2) { areas.push(.Some(c.area_at(c.arg(args, first + i * 2)) ?? fail Wrong { kind: .Value })) }
+    let shape = areas[0] ?? fail Wrong { kind: .Value }
+    for area in areas { if area is .Some(own) && (own.rows != shape.rows || own.cols != shape.cols) { fail Wrong { kind: .Value } } }
+    if values is .Some(place) {
+        let own = c.area_at(place) ?? fail Wrong { kind: .Value }
+        if own.is_full_height() { own.rows = shape.rows }
+        if own.is_full_width() { own.cols = shape.cols }
+        if own.rows != shape.rows || own.cols != shape.cols { fail Wrong { kind: .Value } }
+        areas.push(.Some(own))
+    }
+    let cut: Vec<Area> = []
+    for area in c.cut_together(areas) { cut.push(area ?? shape) }
+    let last = cut[cut.len() - 1]
+    if values is .Some(_) { cut.truncate(cut.len() - 1) }
+    let criteria: Vec<Criterion> = []
+    for i in 0..(count / 2) {
+        let value = c.value(args, first + i * 2 + 1)
+        criteria.push(c.criterion_of(value))
+    }
+    let read = cut[0].count()
+    Picking { areas: cut, criteria, values: last, unread: shape.count() - read }
+}
+
+/// One range and its condition, with values from a range of the same size at `values`.
+fn Calc.single_picking(mut c: Calc, area: Area, criterion: bloodsheet.model.Value, values: Area) -> Picking {
+    let sized = values
+    sized.rows = area.rows
+    sized.cols = area.cols
+    let cut = c.cut_together([.Some(area), .Some(sized)])
+    Picking { areas: [cut[0] ?? area], criteria: [c.criterion_of(criterion)], values: cut[1] ?? sized, unread: 0 }
+}
+
+/// The places, counted along the rows, where all conditions hold.
+fn Calc.picked_places(mut c: Calc, picking: Picking) -> Vec<u64> fails { Wrong } {
+    if c.indexed_places(picking)? is .Some(places) { return places }
+    let count = picking.areas[0].count()
+    let is_in: Vec<bool> = std.Vec.filled(count, true)
+    for i in 0..picking.areas.len() {
+        let values = c.area_values(picking.areas[i])?
+        for at in 0..count { if is_in[at] && !c.meets(values[at], picking.criteria[i]) { is_in[at] = false } }
+    }
+    let places: Vec<u64> = []
+    for at in 0..count { if is_in[at] { places.push(at) } }
+    places
+}
+
+/// The numbers at the places where all conditions hold.
+fn Calc.picked_numbers(mut c: Calc, picking: Picking) -> Vec<f64> fails { Wrong } {
+    let numbers: Vec<f64> = []
+    let cols = picking.values.cols
+    for at in c.picked_places(picking)? {
+        add_found(mut numbers, c.read(picking.values.sheet, picking.values.row + (at / cols).to_u32(), picking.values.col + (at % cols).to_u32()))?
+    }
+    numbers
+}
+
+fn Calc.sum_if(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 3)?
+    let area = c.area(args, 0)?
+    let criterion = c.value(args, 1)
+    let values = c.area_at(c.arg(args, if args.count == 3 { 2 } else { 0 })) ?? fail Wrong { kind: .Value }
+    let picking = c.single_picking(area, criterion, values)
+    num(total(c.picked_numbers(picking)?) + 0.0)
+}
+
+fn Calc.average_if(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 3)?
+    let area = c.area_at(c.arg(args, 0)) ?? fail Wrong { kind: .Value }
+    let values = c.area_at(c.arg(args, if args.count == 3 { 2 } else { 0 })) ?? fail Wrong { kind: .Value }
+    let criterion = c.value(args, 1)
+    let picking = c.single_picking(area, criterion, values)
+    reduced(.Average, c.picked_numbers(picking)?)
+}
+
+/// SUMIFS, AVERAGEIFS, MAXIFS and MINIFS.
+fn Calc.total_ifs(mut c: Calc, args: Args, kind: Total) -> bloodsheet.model.Value fails { Wrong } {
+    if args.count < 3 { fail Wrong { kind: .Value } }
+    let picking = c.picking(args, 1, .Some(c.arg(args, 0)))?
+    let value = reduced(kind, c.picked_numbers(picking)?)
+    if value is .Number { value: x } { num(x + 0.0) } else { value }
+}
+
+fn Calc.count_ifs(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let picking = c.picking(args, 0, .None)?
+    let found = c.picked_places(picking)?.len()
+    let takes_empty = true
+    for criterion in picking.criteria { if !c.meets(.Empty, criterion) { takes_empty = false } }
+    count(found + (if takes_empty { picking.unread } else { 0 }))
+}
+
+fn Calc.count_blank(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 1)?
+    let area = c.area_at(c.arg(args, 0)) ?? fail Wrong { kind: .Value }
+    let filled: u64 = 0
+    let walk = c.walk(area)?
+    while walk.next(mut c) is .Some(found) { if !(found.value is .Text { id } && c.words(id).len() == 0) { filled += 1 } }
+    count(area.count() - filled)
+}

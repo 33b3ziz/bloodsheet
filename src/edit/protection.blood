@@ -1,0 +1,115 @@
+/// Keeps protected sheets, and sheets that aren't made of cells, from being changed.
+namespace bloodsheet.edit
+
+/// What becomes of changes to protected sheets.
+@derive(Copy, Eq)
+pub enum Protection {
+    Respected
+    Ignored
+}
+
+const LARGEST_RANGE: u64 = 100_000
+
+pub fn Session.check_worksheet(s: Session, sheet: u32) fails { BadEdit } {
+    s.check_sheet(sheet)?
+    if s.book.sheets[sheet.to_u64()].facts.kind != .Worksheet { fail BadEdit { reason: "sheet $sheet is not an editable worksheet" } }
+}
+
+/// A range that takes a reasonable amount of work.
+pub fn Session.check_area(s: Session, sheet: u32, range: bloodsheet.model.CellRange) fails { BadEdit } {
+    s.check_worksheet(sheet)?
+    check_range(range)?
+    let rows = range.end.row - range.start.row + 1
+    let cols = range.end.col - range.start.col + 1
+    if range.area() > LARGEST_RANGE { fail BadEdit { reason: "range ${rows}x$cols exceeds the $LARGEST_RANGE-cell copy cap" } }
+}
+
+/// Whether nobody may type into a cell while its sheet is protected.
+fn Session.is_locked(s: Session, sheet: u32, at: bloodsheet.model.CellRef) -> bool {
+    let style = (s.book.sheets[sheet.to_u64()].effective_style(at.row, at.col) ?? 0).to_u64()
+    // A small file may do without any styles.
+    if style >= s.book.styles.cells.len() { return true }
+    if s.book.styles.cells[style].protection is .Some(own) { own.is_locked } else { true }
+}
+
+fn Session.check_unlocked(s: Session, sheet: u32, at: bloodsheet.model.CellRef) fails { BadEdit } {
+    let own = s.book.sheets[sheet.to_u64()]
+    if own.facts.is_protected() && s.is_locked(sheet, at) { fail BadEdit { reason: "${at.a1()} is locked on protected sheet ${bloodsheet.model.quoted(own.name)}" } }
+}
+
+/// Whether all cells of `range` can be written into, apart from those in `spared`.
+pub fn Session.check_writable(s: Session, sheet: u32, range: bloodsheet.model.CellRange, spared: Option<bloodsheet.model.CellRange>) fails { BadEdit } {
+    if !s.book.sheets[sheet.to_u64()].facts.is_protected() { return }
+    for row in range.start.row..=range.end.row {
+        for col in range.start.col..=range.end.col {
+            let at = bloodsheet.model.CellRef { row, col }
+            if spared is .Some(own) && own.contains(at) { continue }
+            s.check_unlocked(sheet, at)?
+        }
+    }
+}
+
+/// Whether the looks of cells can be changed.
+pub fn Session.check_formattable(s: Session, sheet: u32) fails { BadEdit } {
+    let own = s.book.sheets[sheet.to_u64()]
+    if own.facts.forbids("formatCells") { fail BadEdit { reason: "sheet ${bloodsheet.model.quoted(own.name)} is protected" } }
+}
+
+/// Whether filling over `target` would change how a cell of it looks.
+fn Session.fill_changes_looks(s: Session, sheet: u32, source: bloodsheet.model.CellRange, target: bloodsheet.model.CellRange) -> bool {
+    let own = s.book.sheets[sheet.to_u64()]
+    for row in target.start.row..=target.end.row {
+        for col in target.start.col..=target.end.col {
+            let from = tiled(source, row, col)
+            if (own.effective_style(from.row, from.col) ?? 0) != (own.effective_style(row, col) ?? 0) { return true }
+        }
+    }
+    false
+}
+
+/// Whether people may fill `source` over `target`.
+pub fn Session.check_fill(s: Session, sheet: u32, source: bloodsheet.model.CellRange, target: bloodsheet.model.CellRange) fails { BadEdit } {
+    s.check_area(sheet, source)?
+    s.check_area(sheet, target)?
+    s.check_writable(sheet, target, .Some(source))?
+    if !target.contains(source.end) || source.start.row != target.start.row || source.start.col != target.start.col { return }
+    if s.fill_changes_looks(sheet, source, target) { s.check_formattable(sheet)? }
+}
+
+/// Whether people may move `source` to `target`.
+pub fn Session.check_move(s: Session, sheet: u32, source: bloodsheet.model.CellRange, target: bloodsheet.model.CellRef) fails { BadEdit } {
+    s.check_area(sheet, source)?
+    check_cell(target)?
+    let to = bloodsheet.model.CellRange { start: target, end: bloodsheet.model.CellRef { row: target.row + (source.end.row - source.start.row), col: target.col + (source.end.col - source.start.col) } }
+    s.check_area(sheet, to)?
+    s.check_writable(sheet, source, .None)?
+    s.check_writable(sheet, to, .None)?
+}
+
+/// The sheet whose cells, rows or columns a change is about. None for changes to the workbook.
+fn Edit.worksheet(edit: Edit) -> Option<u32> {
+    match edit {
+        .SetCell { sheet, .. } | .SetColumnWidth { sheet, .. } | .SetRowHeight { sheet, .. } | .HideColumn { sheet, .. } | .HideRow { sheet, .. } | .Freeze { sheet, .. } => .Some(sheet)
+        .SetLink { sheet, .. } | .RemoveLink { sheet, .. } | .Merge { sheet, .. } | .Unmerge { sheet, .. } | .ChangeLook { sheet, .. } | .CopyLooks { sheet, .. } | .ChangeFormat { sheet, .. } => .Some(sheet)
+        .ShiftCells { sheet, .. } | .SetFilter { sheet, .. } | .AddRule { sheet, .. } | .RemoveRule { sheet, .. } | .AddTable { sheet, .. } | .Fill { sheet, .. } | .MoveCells { sheet, .. } => .Some(sheet)
+        .SetName { .. } | .RemoveName { .. } | .AddSheet { .. } | .MoveSheet { .. } | .RemoveSheet { .. } | .RenameSheet { .. } | .PlaceChart { .. } | .RepinChart { .. } | .Internal => .None
+    }
+}
+
+/// Protection keeps rows, columns and tables from coming and going.
+pub fn Session.check_allowed(s: Session, edit: Edit) fails { BadEdit } {
+    let .Some(sheet) = edit.worksheet() else { return }
+    s.check_worksheet(sheet)?
+    let (action, doing) = match edit {
+        .ShiftCells { shift, .. } => shift_action(shift)
+        .AddTable { .. } => ("", "adding tables")
+        _ => return
+    }
+    let own = s.book.sheets[sheet.to_u64()]
+    if own.facts.forbids(action) { fail BadEdit { reason: "sheet ${bloodsheet.model.quoted(own.name)} is protected against $doing" } }
+}
+
+fn shift_action(shift: bloodsheet.model.Shift) -> (str, str) {
+    if shift.is_row { if shift.is_insert { ("insertRows", "inserting rows") } else { ("deleteRows", "deleting rows") } }
+    else if shift.is_insert { ("insertColumns", "inserting columns") } else { ("deleteColumns", "deleting columns") }
+}

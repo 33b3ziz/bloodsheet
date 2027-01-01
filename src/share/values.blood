@@ -1,0 +1,114 @@
+/// A document that several people change at once, as Yjs defines it (https://github.com/yjs/yjs):
+/// updates can arrive in any order and everyone ends up with the same content.
+namespace bloodsheet.share
+
+/// A value inside a shared document.
+@derive(Eq)
+pub enum Any {
+    Undefined
+    Null
+    Flag(bool)
+    Number(f64)
+    Whole(i64)
+    Text(str)
+    List(Vec<Any>)
+    Fields(Vec<(str, Any)>)
+    Bytes(Vec<u8>)
+}
+
+const UNDEFINED: u8 = 127
+const NULL: u8 = 126
+const SMALL_WHOLE: u8 = 125
+const SHORT_FLOAT: u8 = 124
+const LONG_FLOAT: u8 = 123
+const LARGE_WHOLE: u8 = 122
+const FALSE: u8 = 121
+const TRUE: u8 = 120
+const TEXT: u8 = 119
+const FIELDS: u8 = 118
+const LIST: u8 = 117
+const BYTES: u8 = 116
+
+const LARGEST_SAFE_WHOLE: f64 = 9_007_199_254_740_991.0
+const GOES_ON: u8 = 128
+const SEVEN_BITS: u64 = 127
+const SIX_BITS: u64 = 63
+const IS_NEGATIVE: u8 = 64
+
+/// The number whose 64 bits are those of `bits`, negative if the first one is set.
+fn signed_from_bits(bits: u64) -> i64 { if bits <= LARGEST_SIGNED { bits.to_i64() } else { 0 - (LARGEST_UNSIGNED - bits).to_i64() - 1 } }
+
+fn bits_of_signed(number: i64) -> u64 { if number >= 0 { number.to_u64() } else { LARGEST_UNSIGNED - (0 - (number + 1)).to_u64() } }
+
+/// Writes a number in groups of seven bits, the least important ones first.
+pub fn put_number(mut out: Vec<u8>, number: u64) {
+    let rest = number
+    while rest > SEVEN_BITS {
+        out.push((rest & SEVEN_BITS).to_u8() | GOES_ON)
+        rest = rest >> 7
+    }
+    out.push(rest.to_u8())
+}
+
+/// Writes a number that may be negative.
+fn put_signed(mut out: Vec<u8>, number: i64) {
+    let is_negative = number < 0
+    let rest: u64 = if is_negative { (0 - number).to_u64() } else { number.to_u64() }
+    let first = (rest & SIX_BITS).to_u8() | (if is_negative { IS_NEGATIVE } else { 0 })
+    rest = rest >> 6
+    out.push(first | (if rest > 0 { GOES_ON } else { 0 }))
+    if rest > 0 { put_number(mut out, rest) }
+}
+
+pub fn put_text(mut out: Vec<u8>, text: str) {
+    put_number(mut out, text.len())
+    out.push_str(text)
+}
+
+fn put_float(mut out: Vec<u8>, number: f64) {
+    if number == number.trunc() && number.abs() <= LARGEST_SAFE_WHOLE {
+        out.push(SMALL_WHOLE)
+        put_signed(mut out, number.to_i64())
+    } else if number.to_f32().to_f64() == number {
+        out.push(SHORT_FLOAT)
+        out.push_u32_be(number.to_f32().to_bits())
+    } else {
+        out.push(LONG_FLOAT)
+        out.push_u64_be(number.to_bits())
+    }
+}
+
+pub fn put_any(mut out: Vec<u8>, value: Any) {
+    match value {
+        .Undefined => out.push(UNDEFINED)
+        .Null => out.push(NULL)
+        .Flag(flag) => out.push(if flag { TRUE } else { FALSE })
+        .Number(number) => put_float(mut out, number)
+        .Whole(number) => {
+            out.push(LARGE_WHOLE)
+            out.push_u64_be(bits_of_signed(number))
+        }
+        .Text(text) => {
+            out.push(TEXT)
+            put_text(mut out, text)
+        }
+        .List(items) => {
+            out.push(LIST)
+            put_number(mut out, items.len())
+            for item in items { put_any(mut out, item) }
+        }
+        .Fields(fields) => {
+            out.push(FIELDS)
+            put_number(mut out, fields.len())
+            for (name, field) in fields {
+                put_text(mut out, name)
+                put_any(mut out, field)
+            }
+        }
+        .Bytes(bytes) => {
+            out.push(BYTES)
+            put_number(mut out, bytes.len())
+            out.push_bytes(bytes.view_of())
+        }
+    }
+}

@@ -1,0 +1,194 @@
+/// The list that tells what the colors of a chart stand for.
+namespace bloodsheet.chart
+
+const MOST_ENTRIES: u64 = 8
+/// In sizes of the letters: the square, the room after it, and what is between entries and lines.
+const LEGEND_KEY: f64 = 0.53
+const LEGEND_KEY_GAP: f64 = 0.32
+const LEGEND_PITCH: f64 = 1.53
+const LEGEND_LINE: f64 = 0.24
+const LEGEND_ROW: f64 = 1.4
+const ENTRY_GAP: f64 = 0.65
+/// The height of a line of a title.
+const TITLE_LINE: f64 = 1.22
+/// The room at the edge of the chart.
+const LEGEND_EDGE: f64 = 13.0
+/// The room between a title or a legend and the plot.
+const BAND_GAP: f64 = 12.0
+
+struct LegendEntry {
+    lines: Vec<str>
+    ink: Ink
+    width: f64
+}
+
+struct LegendRow {
+    entries: Vec<LegendEntry> = []
+    width: f64 = 0.0
+    height: f64 = 0.0
+}
+
+struct LegendBox {
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+    /// Whether entries stand side by side.
+    lies: bool
+    rows: Vec<LegendRow>
+    look: Lettering
+    /// Whether any text was measured, even if there was no room for it.
+    is_measured: bool
+}
+
+/// What the legend lists: the series, or the slices where each has its own color.
+fn ChartSpace.legend_entries(space: ChartSpace) -> Vec<(str, Ink)> {
+    let entries: Vec<(str, Ink)> = []
+    let count: u64 = 0
+    for group in space.groups { count += group.series.len() }
+    let lists_points = false
+    for group in space.groups {
+        if group.kind is (.Pie | .Doughnut | .PieOfPie) || (count == 1 && group.varies_colors && group.kind is (.Bar | .Column)) { lists_points = true }
+    }
+    for group in space.groups {
+        for series in group.series {
+            if lists_points {
+                for i in 0..std.num.min(series.length(), MOST_ENTRIES) { entries.push((if i < series.categories.len() { series.categories[i].clone() } else { "${i + 1}" }, series.point_ink(i))) }
+                return entries
+            }
+            if entries.len() == MOST_ENTRIES { return entries }
+            entries.push((series.name.clone() ?? "Series ${entries.len() + 1}", series.ink))
+        }
+    }
+    entries
+}
+
+fn legend_lead(look: Lettering) -> f64 { look.size * (LEGEND_KEY + LEGEND_KEY_GAP) }
+
+/// Keeps the rows there is room for.
+fn fitting_rows(move rows: Vec<LegendRow>, room: f64) -> Vec<LegendRow> {
+    let used: f64 = 0.0
+    let count: u64 = 0
+    for row in rows {
+        used += row.height
+        if !(used <= room) { break }
+        count += 1
+    }
+    rows.truncate(count)
+    rows
+}
+
+fn rows_height(rows: Vec<LegendRow>) -> f64 {
+    let height: f64 = 0.0
+    for row in rows { height += row.height }
+    height
+}
+
+fn rows_width(rows: Vec<LegendRow>) -> f64 {
+    let width: f64 = 0.0
+    for row in rows { width = std.f64.max(width, row.width) }
+    width
+}
+
+/// Lays out the legend in the chart. `plot_floor` is the least room to leave for the plot.
+fn ChartSpace.legend_box(space: ChartSpace, room: Share, title_height: f64, plot_floor: Option<f64>) -> Option<LegendBox> {
+    let .Some(legend) = space.legend else { return .None }
+    let look = legend.text.over(space.text).settled(LABEL_SIZE)
+    if !(legend.place is (.Top | .Bottom)) { return .Some(space.side_legend(room, title_height, legend.place, move look)) }
+    let w = std.f64.max(room.w - 2.0 * PAD, 0.0)
+    let left = if plot_floor is .Some(floor) { room.h - title_height - BAND_GAP - floor } else { room.h - title_height - PAD }
+    let all = space.legend_rows(w, look)
+    let is_measured = all.len() > 0 && all[0].entries.len() > 0
+    let rows = fitting_rows(all, std.f64.max(left, 0.0))
+    let h = rows_height(rows)
+    let y = if legend.place == .Bottom { room.y + room.h - PAD - h } else { room.y + title_height }
+    .Some(LegendBox { x: room.x + PAD, y, w, h, lies: true, rows, look, is_measured })
+}
+
+/// A legend at the left or the right, one entry below the other.
+fn ChartSpace.side_legend(space: ChartSpace, room: Share, title_height: f64, place: LegendPlace, move look: Lettering) -> LegendBox {
+    let lead = legend_lead(look)
+    let limit = std.f64.max(room.w / 3.0, lead + look.size)
+    let rows: Vec<LegendRow> = []
+    for (label, ink) in space.legend_entries() {
+        let lines = look.wrapped(label, limit - lead)
+        let widest: f64 = 0.0
+        for line in lines { widest = std.f64.max(widest, look.typical_width(line)) }
+        let width = lead + widest
+        let height = look.size * LEGEND_PITCH + look.size * TITLE_LINE * (lines.len() - 1).to_f64()
+        rows.push(LegendRow { entries: [LegendEntry { lines, ink, width }], width, height })
+    }
+    let is_measured = rows.len() > 0
+    space.turn_stacked_rows(mut rows)
+    let top = if space.has_chart_title() { room.y + title_height } else { room.y }
+    let first = if place == .TopRight { top + LEGEND_EDGE } else { top }
+    rows = fitting_rows(rows, std.f64.max(room.y + room.h - first, 0.0))
+    let w = std.f64.min(rows_width(rows), limit)
+    let h = rows_height(rows)
+    LegendBox {
+        x: if place == .Left { room.x + LEGEND_EDGE } else { room.x + room.w - LEGEND_EDGE - w }
+        y: if place == .TopRight { first } else { std.f64.max((top + room.y + room.h) / 2.0 - h / 2.0, top) }
+        w, h, lies: false, rows, look, is_measured
+    }
+}
+
+/// Lists stacked series from the top one to the one below all.
+fn ChartSpace.turn_stacked_rows(space: ChartSpace, mut rows: Vec<LegendRow>) {
+    let start: u64 = 0
+    for group in space.groups {
+        let end = std.num.min(start + group.series.len(), rows.len())
+        if group.kind is (.Column | .Area) && group.stacking != .Apart {
+            for i in 0..(end - start) / 2 { std.slice.swap(mut rows, start + i, end - 1 - i) }
+        }
+        start = end
+    }
+}
+
+/// The entries side by side, in as many rows as they need.
+fn ChartSpace.legend_rows(space: ChartSpace, width: f64, look: Lettering) -> Vec<LegendRow> {
+    let lead = legend_lead(look)
+    let gap = look.size * ENTRY_GAP
+    if width <= lead { return [] }
+    let rows: Vec<LegendRow> = []
+    let row = LegendRow {}
+    for (label, ink) in space.legend_entries() {
+        let lines = look.wrapped(label, width - lead)
+        let widest: f64 = 0.0
+        for line in lines { widest = std.f64.max(widest, look.roomy_width(line)) }
+        let own = lead + widest
+        if row.entries.len() > 0 && row.width + gap + own > width { rows.push(std.mem.replace(mut row, LegendRow {})) }
+        if row.entries.len() > 0 { row.width += gap }
+        row.width += own
+        row.height = std.f64.max(row.height, look.size * (LEGEND_ROW + TITLE_LINE * (lines.len() - 1).to_f64()))
+        row.entries.push(LegendEntry { lines, ink, width: own })
+    }
+    rows.push(row)
+    rows
+}
+
+fn LegendBox.draw(legend: LegendBox, mut pen: bloodsheet.draw.Pen) {
+    if legend.w <= 0.0 { return }
+    let size = legend.look.size
+    let key = size * LEGEND_KEY
+    let lead = legend_lead(legend.look)
+    let y = legend.y
+    for row in legend.rows {
+        let x = if legend.lies { legend.x + std.f64.max((legend.w - row.width) / 2.0, 0.0) } else { legend.x }
+        let middle = if legend.lies { y + row.height / 2.0 } else { y + size * LEGEND_PITCH / 2.0 }
+        for entry in row.entries {
+            pen.rect(x, middle - key / 2.0, key, key, entry.ink)
+            let width = std.f64.max((if legend.lies { entry.width } else { legend.w }) - lead + SLACK, 1.0)
+            for i in 0..entry.lines.len() { pen.text(entry.lines[i], x + lead, legend.line_of(middle, i, entry.lines.len()), width, legend.look, .Start) }
+            x += entry.width + size * ENTRY_GAP
+        }
+        y += row.height
+    }
+}
+
+/// The line that part `i` of an entry is written on.
+fn LegendBox.line_of(legend: LegendBox, middle: f64, i: u64, count: u64) -> f64 {
+    let size = legend.look.size
+    if !legend.lies { return middle + size * (LEGEND_LINE + TITLE_LINE * i.to_f64()) }
+    let line = size * TITLE_LINE
+    middle - line * (count - 1).to_f64() / 2.0 + size * LEGEND_LINE + line * i.to_f64()
+}

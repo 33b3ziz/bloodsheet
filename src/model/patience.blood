@@ -1,0 +1,16 @@
+/// Long work tells every now and then that it is still going on, so that whoever waits for it
+/// doesn't give up.
+namespace bloodsheet.model
+
+pub service Patience {
+    fn still_working()
+}
+
+/// For work that nobody waits for.
+pub layer Patience.Alone: Patience { fn still_working() {} }
+
+/// Steps from one sign of life to the next.
+const STEPS_BETWEEN: u64 = 4096
+
+/// Has to be called with the number of every step that was done.
+pub fn note_step(step: u64) needs { Patience } { if step % STEPS_BETWEEN == 0 { Patience.still_working() } }

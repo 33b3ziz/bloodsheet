@@ -1,0 +1,106 @@
+/// Which sheet is open in each window on the workbook, and which tabs are selected there.
+namespace bloodsheet.write
+
+/// What becomes of the windows once sheets came, went or moved, or another one was opened.
+struct ViewPlan {
+    book_views: Vec<u8>
+    windows: Vec<OpenWindow> = []
+    /// Whether each sheet was in the file.
+    is_known: Vec<bool>
+}
+
+@derive(Copy)
+struct OpenWindow {
+    active: u32
+    /// Whether the same sheet is open as before, with which others may be selected.
+    keeps_group: bool
+}
+
+/// None if everything is where it was.
+fn view_plan(outline: Outline, before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook) -> Option<ViewPlan> fails { bloodsheet.read.BadWorkbook } {
+    if before.active_sheet == after.active_sheet && has_same_order(before, after) { return .None }
+    let p = outline.prefix
+    let views = Outline.of(if outline.child("bookViews") is .Some(at) { outline.source(at).to_vec() } else { std.bytes.of_str("<${p}bookViews/>") })?
+    let plan = ViewPlan { book_views: [], is_known: [sheet.origin is .Some(_) for sheet in after.sheets] }
+    if views.child("workbookView") is .None {
+        let view = plan.open_window("<${p}workbookView/>", before, after)?
+        plan.book_views = views.with([Replacement { name: "workbookView", content: view }], ["workbookView", "extLst"])
+        return .Some(plan)
+    }
+    let content = std.bytes.Bytes.with_capacity(views.part.len() + 32)
+    let done: u64 = 0
+    for i in 0..views.children.len() {
+        if views.children[i].name != "workbookView" { continue }
+        content.push_bytes(views.part[done..views.children[i].start])
+        content.push_bytes(plan.open_window(views.source(i), before, after)?.view_of())
+        done = views.children[i].end
+    }
+    content.push_bytes(views.part[done..])
+    plan.book_views = std.bytes.Bytes.into_vec(content)
+    .Some(plan)
+}
+
+/// Notes the next window, and gives it back showing the same tabs as before.
+fn ViewPlan.open_window(mut plan: ViewPlan, view: [u8], before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook) -> Vec<u8> fails { bloodsheet.read.BadWorkbook } {
+    let r = bloodsheet.read.Reader.over(view)
+    let _ = r.next()?
+    let is_main = plan.windows.len() == 0
+    let source = if is_main { before.active_sheet } else { r.whole("activeTab") ?? 0 }
+    let active = if is_main { after.active_sheet } else { new_place(after, source) }
+    plan.windows.push(OpenWindow { active, keeps_group: active.to_u64() < after.sheets.len() && after.sheets[active.to_u64()].origin == .Some(source) })
+    let known_first = r.whole("firstSheet")
+    let first = new_place(after, known_first ?? 0)
+    let patches: Vec<Patch> = [Patch { name: "activeTab", value: .Some("$active") }]
+    if first != 0 || known_first is .Some(_) { patches.push(Patch { name: "firstSheet", value: .Some("$first") }) }
+    patched_element(view, patches)
+}
+
+fn has_same_order(before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook) -> bool {
+    if before.sheets.len() != after.sheets.len() { return false }
+    for i in 0..after.sheets.len() { if after.sheets[i].origin != .Some(i.to_u32()) { return false } }
+    true
+}
+
+/// Where a sheet of the file is now. In place of one that is gone it is the last that could be.
+fn new_place(after: bloodsheet.model.Workbook, origin: u32) -> u32 {
+    for i in 0..after.sheets.len() { if after.sheets[i].origin == .Some(origin) { return i.to_u32() } }
+    std.num.min(origin, after.sheets.len().to_u32() - 1)
+}
+
+/// A sheet's part with its tab selected in the windows that have it open, and in no others. None
+/// if that is so.
+fn ViewPlan.select(plan: ViewPlan, part: Vec<u8>, sheet: u64) -> Option<Vec<u8>> fails { bloodsheet.read.BadWorkbook } {
+    let outline = Outline.of(part.clone())?
+    let p = outline.prefix
+    let is_open = false
+    for window in plan.windows { if window.active.to_u64() == sheet { is_open = true } }
+    let place = outline.child("sheetViews")
+    if place is .None && !is_open { return .None }
+    let views = Outline.of(if place is .Some(at) { outline.source(at).to_vec() } else { std.bytes.of_str("<sheetViews/>") })?
+    if views.children.len() == 0 { views = Outline.of(std.bytes.of_str("<${p}sheetViews></${p}sheetViews>"))? }
+    let has_view: Vec<bool> = std.Vec.filled(plan.windows.len(), false)
+    let content = Copier {}
+    for i in 0..views.children.len() {
+        if views.children[i].name != "sheetView" { continue }
+        let (window, was_selected) = selection_of(views.source(i))?
+        if window >= plan.windows.len() { continue }
+        has_view[window] = true
+        let is_selected = plan.windows[window].active.to_u64() == sheet || (plan.windows[window].keeps_group && plan.is_known[sheet] && was_selected)
+        if is_selected == was_selected { continue }
+        let new = patched_element(views.source(i), [Patch { name: "tabSelected", value: .Some(if is_selected { "1" } else { "0" }) }])
+        content.replace(views.part.view_of(), views.children[i].start, views.children[i].end, new.view_of())
+    }
+    let added = ""
+    for i in 0..plan.windows.len() { if !has_view[i] && plan.windows[i].active.to_u64() == sheet { added.push("<${p}sheetView workbookViewId=\"$i\" tabSelected=\"1\"/>") } }
+    let end = if views.children.len() > 0 { views.children[views.children.len() - 1].end } else { views.root_end }
+    if added != "" { content.replace(views.part.view_of(), end, end, added) }
+    let .Some(new) = content.finish(views.part.view_of()) else { return .None }
+    .Some(outline.with([Replacement { name: "sheetViews", content: new }], SHEET_ORDER))
+}
+
+/// The window a view of a sheet is for, and whether the sheet's tab is selected there.
+fn selection_of(view: [u8]) -> (u64, bool) fails { bloodsheet.read.BadWorkbook } {
+    let r = bloodsheet.read.Reader.over(view)
+    let _ = r.next()?
+    ((r.whole("workbookViewId") ?? 0).to_u64(), r.flag("tabSelected", false))
+}

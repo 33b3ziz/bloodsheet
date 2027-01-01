@@ -1,0 +1,433 @@
+/// Averages, spreads and the lines through pairs of numbers.
+namespace bloodsheet.calc
+
+/// The numbers from the smallest to the largest.
+fn sorted(numbers: Vec<f64>) -> Vec<f64> {
+    let copy = numbers.clone()
+    std.slice.sort_by(mut copy, { a, b => compare_numbers(a, b) })
+    copy
+}
+
+fn mean_of(numbers: Vec<f64>) -> f64 { total(numbers) / numbers.len().to_f64() }
+
+/// The sum of how far each number is from `center`, squared.
+fn squared_distances(numbers: Vec<f64>, center: f64) -> f64 {
+    let sum: f64 = -0.0
+    for x in numbers { sum += (x - center) * (x - center) }
+    sum
+}
+
+/// Which numbers a function counts, and whether they are all there are or only a sample.
+@derive(Copy, Eq)
+enum Spread {
+    Sample
+    Population
+}
+
+fn variance_of(numbers: Vec<f64>, spread: Spread) -> f64 fails { Wrong } {
+    let lost: u64 = if spread == .Sample { 1 } else { 0 }
+    if numbers.len() <= lost { fail Wrong { kind: .Div0 } }
+    squared_distances(numbers, mean_of(numbers)) / (numbers.len() - lost).to_f64()
+}
+
+// Pairs
+
+/// Numbers at the same places of two ranges.
+struct Pairs {
+    ys: Vec<f64> = []
+    xs: Vec<f64> = []
+}
+
+/// The value at each place of an argument, or of the part `cut` of a range.
+fn Calc.placed_values(mut c: Calc, place: u32, cut: Option<Area>) -> Vec<bloodsheet.model.Value> fails { Wrong } {
+    let values: Vec<bloodsheet.model.Value> = if cut is .Some(area) { c.area_values(area)? } else { any_block(c.answer(place)).cells }
+    for value in values { let _ = right(value)? }
+    values
+}
+
+/// Arguments `first` and the one after it, place by place, where both have a number.
+fn Calc.pairs(mut c: Calc, args: Args, first: u32) -> Pairs fails { Wrong } {
+    let a = c.area_at(c.arg(args, first))
+    let b = c.area_at(c.arg(args, first + 1))
+    if a is .Some(area) && b is .Some(other) && area.count() != other.count() { fail Wrong { kind: .NotAvailable } }
+    let cut = c.cut_together([a, b])
+    let ys = c.placed_values(c.arg(args, first), cut[0])?
+    let xs = c.placed_values(c.arg(args, first + 1), cut[1])?
+    if xs.len() != ys.len() { fail Wrong { kind: .NotAvailable } }
+    let pairs = matched(ys, xs)
+    if pairs.xs.len() == 0 { fail Wrong { kind: .Div0 } }
+    pairs
+}
+
+fn matched(ys: Vec<bloodsheet.model.Value>, xs: Vec<bloodsheet.model.Value>) -> Pairs {
+    let pairs = Pairs {}
+    for i in 0..std.num.min(ys.len(), xs.len()) {
+        if ys[i] is .Number { value: y } && xs[i] is .Number { value: x } {
+            pairs.ys.push(y)
+            pairs.xs.push(x)
+        }
+    }
+    pairs
+}
+
+/// Sums that describe how two series go together.
+@derive(Copy)
+struct Moments {
+    count: f64
+    mean_x: f64
+    mean_y: f64
+    xx: f64 = 0.0
+    yy: f64 = 0.0
+    xy: f64 = 0.0
+}
+
+fn Pairs.moments(pairs: Pairs) -> Moments {
+    let m = Moments { count: pairs.xs.len().to_f64(), mean_x: mean_of(pairs.xs), mean_y: mean_of(pairs.ys) }
+    for i in 0..pairs.xs.len() {
+        let dx = pairs.xs[i] - m.mean_x
+        let dy = pairs.ys[i] - m.mean_y
+        m.xx += dx * dx
+        m.yy += dy * dy
+        m.xy += dx * dy
+    }
+    m
+}
+
+fn Calc.only_moments(mut c: Calc, args: Args) -> Moments fails { Wrong } {
+    check_count(args, 2, 2)?
+    c.pairs(args, 0)?.moments()
+}
+
+/// `a / b` for a `b` that must not be 0.
+fn share(a: f64, b: f64) -> f64 fails { Wrong } { if b == 0.0 { fail Wrong { kind: .Div0 } } else { a / b } }
+
+fn Moments.correlation(m: Moments) -> f64 fails { Wrong } {
+    if m.xx == 0.0 || m.yy == 0.0 { fail Wrong { kind: .Div0 } }
+    m.xy / (m.xx * m.yy).sqrt()
+}
+
+/// RSQ.
+fn Calc.shared_variance(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let r = c.only_moments(args)?.correlation()?
+    num(r * r)
+}
+
+fn Calc.intercept(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let m = c.only_moments(args)?
+    num(m.mean_y - share(m.xy, m.xx)? * m.mean_x)
+}
+
+fn Calc.forecast(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 3)?
+    let x = c.number(args, 0)?
+    let m = c.pairs(args, 1)?.moments()
+    num(m.mean_y + share(m.xy, m.xx)? * (x - m.mean_x))
+}
+
+fn Calc.covariance(mut c: Calc, args: Args, spread: Spread) -> bloodsheet.model.Value fails { Wrong } {
+    let m = c.only_moments(args)?
+    let freedom = if spread == .Sample { m.count - 1.0 } else { m.count }
+    if freedom <= 0.0 { fail Wrong { kind: .Div0 } }
+    num(m.xy / freedom)
+}
+
+const LEAST_FOR_ERROR: u64 = 3
+
+/// STEYX.
+fn Calc.standard_error(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let pairs = c.pairs(args, 0)?
+    if pairs.xs.len() < LEAST_FOR_ERROR { fail Wrong { kind: .Div0 } }
+    let m = pairs.moments()
+    let unexplained = m.yy - share(m.xy * m.xy, m.xx)?
+    if unexplained.is_nan() { fail Wrong { kind: .Num } }
+    num((std.f64.max(unexplained, 0.0) / (m.count - 2.0)).sqrt())
+}
+
+/// PROB.
+fn Calc.probability(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 4)?
+    let xs = c.argument_values(c.arg(args, 0))?.0
+    for x in xs { let _ = right(x)? }
+    let chances = c.argument_values(c.arg(args, 1))?.0
+    for chance in chances { let _ = right(chance)? }
+    if xs.len() != chances.len() { fail Wrong { kind: .NotAvailable } }
+    let least = c.number(args, 2)?
+    let most = c.number_or(args, 3, least)?
+    let pairs = matched(chances, xs)
+    for chance in pairs.ys { if chance <= 0.0 || chance > 1.0 { fail Wrong { kind: .Num } } }
+    if (total(pairs.ys) - 1.0).abs() > CHANCE_ERROR { fail Wrong { kind: .Num } }
+    let within: Vec<f64> = []
+    for i in 0..pairs.xs.len() { if pairs.xs[i] >= least && pairs.xs[i] <= most { within.push(pairs.ys[i]) } }
+    num(total(within))
+}
+
+/// How far chances may be from adding up to 1.
+const CHANCE_ERROR: f64 = 1e-9
+
+// Places in order
+
+/// The number `along` of the way from the smallest to the largest.
+fn percentile_of(numbers: Vec<f64>, along: f64) -> f64 fails { Wrong } {
+    if numbers.len() == 0 || !(along >= 0.0 && along <= 1.0) { fail Wrong { kind: .Num } }
+    let place = along * (numbers.len() - 1).to_f64()
+    let below = numbers[place.floor().to_u64()]
+    below + (place - place.floor()) * (numbers[place.ceil().to_u64()] - below)
+}
+
+/// The same, where the smallest and largest numbers aren't at the very ends.
+fn inner_percentile_of(numbers: Vec<f64>, along: f64) -> f64 fails { Wrong } {
+    let count = numbers.len().to_f64()
+    let rank = along * (count + 1.0)
+    if along <= 0.0 || along >= 1.0 || rank < 1.0 || rank > count { fail Wrong { kind: .Num } }
+    let place = rank.floor().to_u64()
+    let below = numbers[place - 1]
+    if place == numbers.len() { return below }
+    below + (rank - rank.floor()) * (numbers[place] - below)
+}
+
+fn percentile_by(numbers: Vec<f64>, along: f64, is_inner: bool) -> f64 fails { Wrong } {
+    if is_inner { inner_percentile_of(numbers, along)? } else { percentile_of(numbers, along)? }
+}
+
+/// The numbers of the first argument in order. The inner kind of functions needs at least one.
+fn Calc.ranked(mut c: Calc, args: Args, is_inner: bool) -> Vec<f64> fails { Wrong } {
+    let numbers = sorted(c.numbers_in(args, 0)?)
+    if is_inner && numbers.len() == 0 { fail Wrong { kind: .Num } }
+    numbers
+}
+
+fn Calc.percentile(mut c: Calc, args: Args, is_inner: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let numbers = c.ranked(args, is_inner)?
+    num(percentile_by(numbers, c.number(args, 1)?, is_inner)?)
+}
+
+const QUARTERS: f64 = 4.0
+
+fn Calc.quartile(mut c: Calc, args: Args, is_inner: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let numbers = c.ranked(args, is_inner)?
+    num(percentile_by(numbers, c.number(args, 1)?.trunc() / QUARTERS, is_inner)?)
+}
+
+fn median_of(numbers: Vec<f64>) -> f64 fails { Wrong } {
+    if numbers.len() == 0 { fail Wrong { kind: .Num } }
+    let ranked = sorted(numbers)
+    let middle = ranked.len() / 2
+    if ranked.len() % 2 == 1 { ranked[middle] } else { (ranked[middle - 1] + ranked[middle]) / 2.0 }
+}
+
+/// How often each different number occurs, in the order they first do.
+fn tallies(numbers: Vec<f64>) -> Vec<(f64, u64)> {
+    let places: std.Map<u64, u64> = std.Map.new()
+    let counts: Vec<(f64, u64)> = []
+    for x in numbers {
+        let key = (x + 0.0).to_bits()
+        if places.get_cloned(key) is .Some(place) {
+            counts[place].1 += 1
+        } else {
+            places.put(key, counts.len())
+            counts.push((x, 1))
+        }
+    }
+    counts
+}
+
+/// The numbers that occur most often, provided they do more than once.
+fn modes(numbers: Vec<f64>) -> Vec<f64> fails { Wrong } {
+    let counts = tallies(numbers)
+    let most: u64 = 0
+    for (_, times) in counts { most = std.num.max(most, times) }
+    if most < 2 { fail Wrong { kind: .NotAvailable } }
+    let common: Vec<f64> = []
+    for (x, times) in counts { if times == most { common.push(x) } }
+    common
+}
+
+fn Calc.all_modes(mut c: Calc, args: Args) -> Answer fails { Wrong } {
+    let common = modes(c.numbers(args)?)?
+    c.must_spend(common.len())?
+    number_answer(common.len(), 1, common)
+}
+
+/// The `k`th number from the start or the end of `numbers` in order.
+fn nth_of(numbers: Vec<f64>, k: f64, is_from_end: bool) -> f64 fails { Wrong } {
+    let place = k.trunc()
+    if place < 1.0 || place > numbers.len().to_f64() { fail Wrong { kind: .Num } }
+    numbers[if is_from_end { numbers.len() - place.to_u64() } else { place.to_u64() - 1 }]
+}
+
+/// LARGE and SMALL.
+fn Calc.nth_number(mut c: Calc, args: Args, is_from_end: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let numbers = c.numbers_in(args, 0)?
+    let k = c.number(args, 1)?
+    num(nth_of(sorted(numbers), k, is_from_end)?)
+}
+
+/// The numbers in the cells of an argument, which has to refer to some.
+fn Calc.cell_numbers(mut c: Calc, place: u32) -> Vec<f64> fails { Wrong } {
+    let areas = c.all_areas(place)? ?? fail Wrong { kind: .Value }
+    let numbers: Vec<f64> = []
+    for area in areas {
+        let walk = c.walk(area)?
+        while walk.next(mut c) is .Some(found) { if found.value is .Number { value } { numbers.push(value) } }
+    }
+    numbers
+}
+
+fn Calc.rank(mut c: Calc, args: Args, is_average: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 3)?
+    let target = c.number(args, 0)?
+    let _ = c.all_areas(c.arg(args, 1))? ?? fail Wrong { kind: .Value }
+    let is_upwards = args.count == 3 && c.number(args, 2)? != 0.0
+    let same: u64 = 0
+    let better: u64 = 0
+    for x in c.cell_numbers(c.arg(args, 1))? {
+        if x == target { same += 1 } else if (x < target) == is_upwards { better += 1 }
+    }
+    if same == 0 { fail Wrong { kind: .NotAvailable } }
+    num(if is_average { better.to_f64() + (same.to_f64() + 1.0) / 2.0 } else { better.to_f64() + 1.0 })
+}
+
+const RANK_DIGITS: f64 = 3.0
+const MOST_RANK_DIGITS: f64 = 308.0
+const RANK_NOISE: f64 = 1e-12
+
+/// Cuts a rank off after some digits, unless it is only just short of the next one.
+fn cut_digits(x: f64, digits: f64) -> f64 {
+    let scale = bloodsheet.maths.powi(10.0, std.f64.min(digits, MOST_RANK_DIGITS).to_i64())
+    let scaled = x * scale
+    if !scaled.is_finite() { return x }
+    let nearest = std.f64.round(scaled)
+    (if (scaled - nearest).abs() <= RANK_NOISE * std.f64.max(nearest.abs(), 1.0) { nearest } else { scaled.floor() }) / scale
+}
+
+/// How many of the ranked numbers are smaller than `x`.
+fn count_below(ranked: Vec<f64>, x: f64) -> u64 {
+    let low: u64 = 0
+    let high = ranked.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if ranked[middle] < x { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+fn Calc.percent_rank(mut c: Calc, args: Args, is_inner: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 3)?
+    let ranked = c.ranked(args, true)?
+    let x = c.number(args, 1)?
+    let digits = c.number_or(args, 2, RANK_DIGITS)?.trunc()
+    if digits < 1.0 { fail Wrong { kind: .Num } }
+    let last = ranked.len() - 1
+    if x < ranked[0] || x > ranked[last] { fail Wrong { kind: .NotAvailable } }
+    let below = count_below(ranked, x)
+    let past = if ranked[below] == x { 1.0 } else { (x - ranked[below - 1]) / (ranked[below] - ranked[below - 1]) }
+    let rank = below.to_f64() + past
+    let share = if is_inner { rank / (ranked.len().to_f64() + 1.0) } else if last == 0 { 1.0 } else { (rank - 1.0) / last.to_f64() }
+    num(cut_digits(share, digits))
+}
+
+// Shapes of a set of numbers
+
+/// The numbers of all arguments, of which there have to be some.
+fn Calc.some_numbers(mut c: Calc, args: Args) -> Vec<f64> fails { Wrong } {
+    let numbers = c.numbers(args)?
+    if numbers.len() == 0 { fail Wrong { kind: .Num } }
+    numbers
+}
+
+fn Calc.some_positive_numbers(mut c: Calc, args: Args) -> Vec<f64> fails { Wrong } {
+    let numbers = c.some_numbers(args)?
+    for x in numbers { if x <= 0.0 { fail Wrong { kind: .Num } } }
+    numbers
+}
+
+fn Calc.geometric_mean(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let logs: Vec<f64> = []
+    for x in c.some_positive_numbers(args)? { logs.push(bloodsheet.maths.ln(x)) }
+    num(bloodsheet.maths.exp(mean_of(logs)))
+}
+
+fn Calc.harmonic_mean(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let shares: Vec<f64> = []
+    for x in c.some_positive_numbers(args)? { shares.push(1.0 / x) }
+    num(shares.len().to_f64() / total(shares))
+}
+
+/// AVEDEV.
+fn Calc.mean_distance(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let numbers = c.some_numbers(args)?
+    let mean = mean_of(numbers)
+    let distances: Vec<f64> = []
+    for x in numbers { distances.push((x - mean).abs()) }
+    num(mean_of(distances))
+}
+
+/// DEVSQ.
+fn Calc.all_distances(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let numbers = c.some_numbers(args)?
+    num(squared_distances(numbers, mean_of(numbers)))
+}
+
+/// The sum of `power`s of how many standard deviations each number is from the mean.
+fn powers_of_distance(numbers: Vec<f64>, spread: Spread, power: i64) -> f64 fails { Wrong } {
+    let variance = variance_of(numbers, spread)?
+    if variance <= 0.0 { fail Wrong { kind: .Div0 } }
+    let mean = mean_of(numbers)
+    let deviation = variance.sqrt()
+    let sum: f64 = -0.0
+    for x in numbers { sum += bloodsheet.maths.powi((x - mean) / deviation, power) }
+    sum
+}
+
+const LEAST_FOR_SKEW: u64 = 3
+const LEAST_FOR_KURTOSIS: u64 = 4
+const SKEW_POWER: i64 = 3
+const KURTOSIS_POWER: i64 = 4
+
+fn Calc.skewness(mut c: Calc, args: Args, spread: Spread) -> bloodsheet.model.Value fails { Wrong } {
+    let numbers = c.numbers(args)?
+    if numbers.len() < LEAST_FOR_SKEW { fail Wrong { kind: .Div0 } }
+    let n = numbers.len().to_f64()
+    let sum = powers_of_distance(numbers, spread, SKEW_POWER)?
+    num(if spread == .Sample { n / ((n - 1.0) * (n - 2.0)) * sum } else { sum / n })
+}
+
+fn Calc.kurtosis(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let numbers = c.numbers(args)?
+    if numbers.len() < LEAST_FOR_KURTOSIS { fail Wrong { kind: .Div0 } }
+    let n = numbers.len().to_f64()
+    let sum = powers_of_distance(numbers, .Sample, KURTOSIS_POWER)?
+    let scale = n * (n + 1.0) / ((n - 1.0) * (n - 2.0) * (n - 3.0))
+    num(scale * sum - 3.0 * (n - 1.0) * (n - 1.0) / ((n - 2.0) * (n - 3.0)))
+}
+
+/// TRIMMEAN.
+fn Calc.trimmed_mean(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let share = c.number(args, 1)?
+    if !(share >= 0.0 && share < 1.0) { fail Wrong { kind: .Num } }
+    let numbers = sorted(c.numbers_in(args, 0)?)
+    if numbers.len() == 0 { fail Wrong { kind: .Num } }
+    let trim = (numbers.len().to_f64() * share / 2.0).floor().to_u64()
+    let kept: Vec<f64> = []
+    for i in trim..(numbers.len() - trim) { kept.push(numbers[i]) }
+    num(mean_of(kept))
+}
+
+/// The variance, with true, false and texts counted as numbers if asked for.
+fn Calc.variance(mut c: Calc, args: Args, spread: Spread, takes_any: bool) -> f64 fails { Wrong } {
+    variance_of(if takes_any { c.numbers_of_any_kind(args)? } else { c.numbers(args)? }, spread)?
+}
+
+fn Calc.standardized(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 3)?
+    let x = c.number(args, 0)?
+    let mean = c.number(args, 1)?
+    let deviation = c.number(args, 2)?
+    if deviation <= 0.0 { fail Wrong { kind: .Num } }
+    num((x - mean) / deviation)
+}

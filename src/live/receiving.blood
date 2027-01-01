@@ -1,0 +1,71 @@
+/// Reads updates that others send.
+namespace bloodsheet.live
+
+/// What an update did to the document.
+pub struct Received {
+    pub touched: Vec<bloodsheet.share.Touch>
+    /// Whether some of it builds on what isn't here yet.
+    pub is_waiting: bool
+    /// Whether anything of it wasn't known.
+    pub is_news: bool
+}
+
+/// A document may have been changed by this many people.
+const MOST_CLIENTS: u64 = 65_536
+/// About how much a change takes in an update.
+const SIZE_PER_CHANGE: u64 = 32
+
+pub fn check_share_size(size: u64) fails { BadShare } { if size > LARGEST_SHARE { fail BadShare { kind: .TooLarge, reason: "collaboration payload is $size bytes, exceeds the $LARGEST_SHARE-byte limit" } } }
+
+/// Takes an update into the document, as far as that is possible. The workbook has to follow with `hear`.
+pub fn Replica.receive(mut r: Replica, bytes: [u8]) -> Received fails { BadShare } {
+    let known = r.doc.known()
+    try {
+        let update = bloodsheet.share.Update {}
+        update.read(bytes, .Anyone)?
+        r.doc.begin()
+        let outcome = r.doc.apply(update)?
+        let touched = r.doc.commit(.Untracked)
+        let is_news = touched.len() > 0 || r.doc.known() != known
+        Received { touched, is_waiting: outcome == .Waiting, is_news }
+    } catch { bloodsheet.share.BadUpdate { reason } => { fail BadShare { kind: .Update, reason: "invalid Yrs v1 update: $reason" } } }
+}
+
+/// Makes sure that the document isn't larger than it may be.
+pub fn Replica.check_total(r: Replica) fails { BadShare } {
+    let clients = r.doc.known().len()
+    if clients > MOST_CLIENTS { fail bad_state("state vector contains $clients entries, exceeds the $MOST_CLIENTS-entry limit") }
+    // Writing it all out just to see how long it is only pays when it may be too long.
+    if r.doc.size_at_most(SIZE_PER_CHANGE) > LARGEST_SHARE { check_share_size(r.doc.write().len())? }
+}
+
+/// Whether nobody has changed anything since the document was started.
+pub fn Replica.is_untouched(r: Replica) -> bool { r.doc.known().len() == 1 && r.doc.is_as_started() }
+
+/// The document that an update is all of, if it is all of one.
+pub fn Replica.whole_in(r: Replica, bytes: [u8]) -> Option<Replica> {
+    let other = Replica { doc: bloodsheet.share.Doc.start(r.doc.client), sharing: r.sharing, base: r.base.clone(), base_names: r.base_names.clone(), news: r.news.clone(), seed: r.seed }
+    let is_complete = try { !other.receive(bytes)?.is_waiting } catch { BadShare { .. } => false }
+    if !is_complete { return .None }
+    for name in [ABOUT, LOOKS, ORDER, SHEETS] { if other.doc.root(name) is .None { return .None } }
+    for key in [FINGERPRINT, LAYOUT, GENERATION] { if other.doc.get(other.root(ABOUT), key) is .Nothing { return .None } }
+    if other.doc.first_writer(other.root(ABOUT), FINGERPRINT) is .Some(client) { other.seed = client }
+    other.watch()
+    .Some(other)
+}
+
+/// Whether two documents grew from the same start.
+pub fn Replica.is_kin(r: Replica, other: Replica) -> bool { r.seed == other.seed }
+
+/// Whether an update is all of a document that someone else started, for this or another file.
+pub fn Replica.is_other_start(r: Replica, bytes: [u8]) -> bool {
+    let update = bloodsheet.share.Update {}
+    try { update.read(bytes, .Anyone)? } catch { bloodsheet.share.BadUpdate { .. } => return false }
+    let known = [own.client for own in r.doc.known()]
+    let clients = update.changers()
+    if !clients.any({ client => !known.contains(client) }) || clients.contains(r.seed) { return false }
+    if r.whole_in(bytes) is .Some(other) { !r.is_kin(other) } else { false }
+}
+
+/// What to say about why something wasn't shared.
+pub fn BadShare.message(problem: BadShare) -> str { if problem.kind == .State { "invalid collaborative workbook state: ${problem.reason}" } else { problem.reason.clone() } }

@@ -1,0 +1,233 @@
+/// The XML parts of a workbook, reduced to what tells about fonts.
+namespace bloodsheet.preflight
+
+const MOST_NODES: u64 = 250_000
+const DEEPEST_NODE: u64 = 128
+const LARGEST_VALUE: u64 = 256
+/// The same for a value as it is written.
+const LARGEST_WRITTEN_VALUE: u64 = 2048
+const MOST_ATTRIBUTES: u64 = 128
+const LONGEST_ATTRIBUTE_NAME: u64 = 128
+const MOST_SPACES: u64 = 256
+const MOST_SPACES_OF_ONE: u64 = 64
+const LONGEST_SPACE_PREFIX: u64 = 64
+const LONGEST_SPACE: u64 = 512
+
+/// What a namespace is about.
+@derive(Copy, Eq)
+enum Topic {
+    Sheets
+    Relations
+    Other
+}
+
+/// Elements of spreadsheets that matter, the usual ones first.
+const SHEET_ELEMENTS: [str; 45] = [
+    "c", "v", "row", "f", "t", "si", "r", "rPr", "rFont", "is", "b", "i", "sz", "scheme", "font", "name", "xf", "numFmt", "col", "mergeCell", "rPh"
+    "workbook", "bookViews", "workbookView", "sheets", "sheet", "worksheet", "sheetViews", "sheetView", "pane", "sheetData", "sst", "styleSheet"
+    "fonts", "cellXfs", "cellStyleXfs", "numFmts", "cols", "mergeCells", "sheetFormatPr", "hyperlinks", "hyperlink", "conditionalFormatting", "drawing", "extLst"
+]
+
+/// Elements that mean the same in any namespace.
+const GENERAL_ELEMENTS: [str; 5] = ["Relationship", "Relationships", "AlternateContent", "Choice", "Fallback"]
+
+/// Attributes that must at least be readable.
+const ATTRIBUTES: [str; 32] = [
+    "r", "s", "t", "val", "ht", "hidden", "customFormat", "min", "max", "width", "style", "ref", "id", "fontId", "applyFont", "applyNumberFormat", "numFmtId", "formatCode"
+    "activeTab", "state", "sheetId", "topLeftCell", "Id", "Type", "Target", "TargetMode"
+    "Requires", "xSplit", "ySplit", "type", "format", "default"
+]
+
+/// The name of an `id` that refers to another part.
+const RELATION_ID: str = "relId"
+
+struct Node {
+    /// Without a prefix, or empty for an element that doesn't matter.
+    name: str
+    attributes: Vec<bloodsheet.read.XmlAttribute> = []
+    children: Vec<u64> = []
+    text: str = ""
+}
+
+/// One part. Elements that don't matter are left out, and what is in them moves up.
+struct Part {
+    nodes: Vec<Node> = []
+    root: u64 = 0
+    /// Whether something was too long to be kept.
+    is_cut: bool = false
+}
+
+struct SpaceBinding { prefix: str, topic: Topic }
+
+fn topic_of(space: str) -> Topic {
+    match space {
+        "http://schemas.openxmlformats.org/spreadsheetml/2006/main" | "http://purl.oclc.org/ooxml/spreadsheetml/main" => .Sheets
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships" | "http://purl.oclc.org/ooxml/officeDocument/relationships" => .Relations
+        _ => .Other
+    }
+}
+
+fn topic_for(bindings: Vec<SpaceBinding>, prefix: str) -> Topic {
+    for i in 0..bindings.len() {
+        let own = bindings[bindings.len() - 1 - i]
+        if own.prefix == prefix { return own.topic }
+    }
+    .Other
+}
+
+fn known_element(topic: Topic, name: str) -> str {
+    if topic == .Sheets { for i in 0..SHEET_ELEMENTS.len() { if SHEET_ELEMENTS[i] == name { return name.clone() } } }
+    for i in 0..GENERAL_ELEMENTS.len() { if GENERAL_ELEMENTS[i] == name { return name.clone() } }
+    ""
+}
+
+fn is_known_attribute(name: str) -> bool {
+    for i in 0..ATTRIBUTES.len() { if ATTRIBUTES[i] == name { return true } }
+    false
+}
+
+/// A qualified name as its prefix and what follows it.
+fn split_name(name: str) -> (str, str) {
+    let colon = std.text.find(name, ":") ?? return ("", name.clone())
+    (name[0..colon].clone(), name[colon + 1..].clone())
+}
+
+/// Reads a part. `room` is how many elements there may still be in all parts together.
+fn Part.of(bytes: [u8], mut room: u64) -> Part fails { BadPreflight, bloodsheet.read.BadWorkbook } {
+    check(std.bytes.is_valid_utf8(bytes), BAD_XML)?
+    let r = bloodsheet.read.Reader.over(bloodsheet.read.decoded_part(bytes)?)
+    r.deepest = DEEPEST_NODE + 1
+    let part = Part { nodes: [Node { name: "" }] }
+    let open: Vec<u64> = [0]
+    let bindings: Vec<SpaceBinding> = []
+    let bound: Vec<u64> = []
+    loop {
+        let event = r.next()?
+        check(!r.has_declaration, BAD_XML)?
+        match event {
+            .Open => {
+                check(room > 0 && r.depth <= DEEPEST_NODE, OVER_LIMIT)?
+                room -= 1
+                bound.push(bindings.len())
+                open.push(part.nodes.len())
+                part.add(r, mut bindings)?
+            }
+            .Close => {
+                let at = open.pop() ?? 0
+                bindings.truncate(bound.pop() ?? 0)
+                check(open.len() > 1 || part.nodes[at].name != "", BAD_XML)?
+                part.hang(at, open[open.len() - 1])
+            }
+            .Text => {
+                let at = open[open.len() - 1]
+                if part.nodes[at].name == "t" || part.nodes[at].name == "v" || part.nodes[at].name == "f" { part.nodes[at].text.push(r.text()?) } else { check(r.has_closed_references(), BAD_XML)? }
+            }
+            .Done => break
+        }
+    }
+    check(part.nodes[0].children.len() == 1, BAD_XML)?
+    part.root = part.nodes[0].children[0]
+    part
+}
+
+/// Puts a finished element into the one around it.
+fn Part.hang(mut part: Part, at: u64, outer: u64) {
+    if part.nodes[at].name != "" {
+        part.nodes[outer].children.push(at)
+        return
+    }
+    let children = std.mem.replace(mut part.nodes[at].children, [])
+    part.nodes[outer].children.append_move(children)
+}
+
+fn Part.add(mut part: Part, r: bloodsheet.read.Reader, mut bindings: Vec<SpaceBinding>) fails { BadPreflight, bloodsheet.read.BadWorkbook } {
+    check(r.attribute_count() <= MOST_ATTRIBUTES, OVER_LIMIT)?
+    let written = r.written_attributes()
+    let already = bindings.len()
+    for own in written {
+        check(own.name.len() <= LONGEST_ATTRIBUTE_NAME, OVER_LIMIT)?
+        let .Some(prefix) = declared_prefix(own.name) else { continue }
+        check(bindings.len() < MOST_SPACES && bindings.len() - already < MOST_SPACES_OF_ONE && prefix.len() <= LONGEST_SPACE_PREFIX && own.value.len() <= LONGEST_SPACE, OVER_LIMIT)?
+        bindings.push(SpaceBinding { prefix, topic: topic_of(bloodsheet.read.attribute_value(own.value)?) })
+    }
+    let (prefix, local) = split_name("${r.prefix()}${std.text.from_utf8_lossy(r.name())}")
+    let name = known_element(topic_for(bindings, prefix), local)
+    let attributes = if name == "" { [] } else { part.known_attributes(written, bindings)? }
+    part.nodes.push(Node { name, attributes })
+}
+
+/// The prefix an attribute declares a namespace for.
+fn declared_prefix(name: str) -> Option<str> {
+    if name == "xmlns" { return .Some("") }
+    if name.starts_with("xmlns:") { .Some(name["xmlns:".len()..].clone()) } else { .None }
+}
+
+fn Part.known_attributes(mut part: Part, written: Vec<bloodsheet.read.XmlAttribute>, bindings: Vec<SpaceBinding>) -> Vec<bloodsheet.read.XmlAttribute> fails { bloodsheet.read.BadWorkbook } {
+    let known: Vec<bloodsheet.read.XmlAttribute> = []
+    for own in written {
+        let (prefix, name) = split_name(own.name)
+        if declared_prefix(own.name) is .Some(_) || !is_known_attribute(name) { continue }
+        let value = if own.value.len() > LARGEST_WRITTEN_VALUE { own.value.clone() } else { bloodsheet.read.attribute_value(own.value)? }
+        if value.len() > LARGEST_VALUE {
+            part.is_cut = true
+            continue
+        }
+        if name == "id" && prefix != "" && topic_for(bindings, prefix) == .Relations { known.push(bloodsheet.read.XmlAttribute { name: RELATION_ID, value: value.clone() }) }
+        known.push(bloodsheet.read.XmlAttribute { name, value })
+    }
+    known
+}
+
+fn Part.name(part: Part, at: u64) -> view str from { part } { part.nodes[at].name }
+
+fn Part.attribute(part: Part, at: u64, name: str) -> Option<str> {
+    for own in part.nodes[at].attributes { if own.name == name { return .Some(own.value.clone()) } }
+    .None
+}
+
+fn Part.has(part: Part, at: u64, name: str) -> bool { part.attribute(at, name) is .Some(_) }
+
+fn Part.child(part: Part, at: u64, name: str) -> Option<u64> {
+    for child in part.nodes[at].children { if part.nodes[child].name == name { return .Some(child) } }
+    .None
+}
+
+fn Part.last_child(part: Part, at: u64, name: str) -> Option<u64> {
+    let last: Option<u64> = .None
+    for child in part.nodes[at].children { if part.nodes[child].name == name { last = .Some(child) } }
+    last
+}
+
+/// Every element called `name` in all that are called `list` in the root.
+fn Part.listed(part: Part, list: str, name: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for outer in part.nodes[part.root].children {
+        if part.nodes[outer].name != list { continue }
+        for child in part.nodes[outer].children { if part.nodes[child].name == name { found.push(child) } }
+    }
+    found
+}
+
+fn is_on(value: str) -> bool { value == "1" || value == "true" || value == "on" }
+
+/// Whether an attribute is switched on.
+fn Part.flag(part: Part, at: u64, name: str) -> bool { if part.attribute(at, name) is .Some(value) { is_on(value) } else { false } }
+
+/// The same for one that counts as switched on if it isn't there.
+fn Part.flag_unless_off(part: Part, at: u64, name: str) -> bool { if part.attribute(at, name) is .Some(value) { is_on(value) } else { true } }
+
+/// Every piece of text in an element.
+fn Part.texts(part: Part, at: u64) -> Vec<str> {
+    let texts: Vec<str> = []
+    part.collect_texts(at, mut texts)
+    texts
+}
+
+fn Part.collect_texts(part: Part, at: u64, mut texts: Vec<str>) {
+    if part.nodes[at].name == "t" { texts.push(part.nodes[at].text.clone()) }
+    for child in part.nodes[at].children { part.collect_texts(child, mut texts) }
+}
+
+fn Part.has_alternatives(part: Part, at: u64) -> bool {
+    part.nodes[at].name == "AlternateContent" || part.nodes[at].children.any({ child => part.has_alternatives(child) })
+}

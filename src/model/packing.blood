@@ -1,0 +1,81 @@
+/// Sheets and palettes as bytes. Everything else in a workbook derives how it is packed.
+namespace bloodsheet.model
+
+fn put_entries<K: std.Ord + Copy + bind.Pack, V: Copy + bind.Pack>(entries: std.BTreeMap<K, V>, mut out: buf<u8>) { bind.Pack.pack(entries.entries_cloned(), mut out) }
+
+fn take_entries<K: std.Ord + Copy + bind.Pack, V: Copy + bind.Pack>(bytes: [u8], mut r: bind.Reader) -> std.BTreeMap<K, V> fails { std.Malformed } {
+    let entries: std.BTreeMap<K, V> = std.BTreeMap.new()
+    let items: Vec<(K, V)> = bind.Pack.unpack(bytes, mut r)?
+    while true {
+        let (key, value) = items.pop() ?? break
+        entries.insert(key, value)
+    }
+    entries
+}
+
+impl bind.Pack for Sheet {
+    fn pack(x: Sheet, mut out: buf<u8>) {
+        bind.Pack.pack(x.name, mut out)
+        bind.Pack.pack(x.origin, mut out)
+        bind.Pack.pack(x.key, mut out)
+        bind.Pack.pack(x.facts, mut out)
+        bind.Pack.pack(x.rows, mut out)
+        bind.Pack.pack(x.frozen, mut out)
+        bind.Pack.pack(x.hyperlinks, mut out)
+        bind.Pack.pack(x.conditional_formats, mut out)
+        bind.Pack.pack(x.auto_filter, mut out)
+        bind.Pack.pack(x.merges, mut out)
+        put_entries(x.col_widths, mut out)
+        put_entries(x.row_heights, mut out)
+        put_entries(x.hidden_col_widths, mut out)
+        put_entries(x.hidden_row_heights, mut out)
+        bind.Pack.pack(x.format, mut out)
+        bind.Pack.pack(x.col_styles, mut out)
+        put_entries(x.row_styles, mut out)
+        put_entries(x.arrays, mut out)
+        bind.Pack.pack(x.charts, mut out)
+        bind.Pack.pack(x.pictures, mut out)
+    }
+
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> Sheet fails { std.Malformed } {
+        bind.enter(mut r)?
+        let sheet = Sheet {
+            name: bind.Pack.unpack(bytes, mut r)?
+            origin: bind.Pack.unpack(bytes, mut r)?
+            key: bind.Pack.unpack(bytes, mut r)?
+            facts: bind.Pack.unpack(bytes, mut r)?
+            rows: bind.Pack.unpack(bytes, mut r)?
+            frozen: bind.Pack.unpack(bytes, mut r)?
+            hyperlinks: bind.Pack.unpack(bytes, mut r)?
+            conditional_formats: bind.Pack.unpack(bytes, mut r)?
+            auto_filter: bind.Pack.unpack(bytes, mut r)?
+            merges: bind.Pack.unpack(bytes, mut r)?
+            col_widths: take_entries(bytes, mut r)?
+            row_heights: take_entries(bytes, mut r)?
+            hidden_col_widths: take_entries(bytes, mut r)?
+            hidden_row_heights: take_entries(bytes, mut r)?
+            format: bind.Pack.unpack(bytes, mut r)?
+            col_styles: bind.Pack.unpack(bytes, mut r)?
+            row_styles: take_entries(bytes, mut r)?
+            arrays: take_entries(bytes, mut r)?
+            charts: bind.Pack.unpack(bytes, mut r)?
+            pictures: bind.Pack.unpack(bytes, mut r)?
+        }
+        bind.leave(mut r)
+        sheet
+    }
+}
+
+impl bind.Pack for Palette {
+    fn pack(x: Palette, mut out: buf<u8>) {
+        for color in x.theme { bind.Pack.pack(color, mut out) }
+        bind.Pack.pack(x.indexed, mut out)
+    }
+
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> Palette fails { std.Malformed } {
+        let palette = Palette {}
+        for i in 0..THEME_SIZE { palette.theme[i] = bind.Pack.unpack(bytes, mut r)? }
+        palette.indexed = bind.Pack.unpack(bytes, mut r)?
+        palette
+    }
+}

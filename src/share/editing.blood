@@ -1,0 +1,162 @@
+/// Reading and changing the lists and maps of a document. Changes go between `begin` and `commit`.
+namespace bloodsheet.share
+
+/// What a map holds for a key.
+pub enum Held {
+    Nothing
+    Value(Any)
+    /// Another list or map.
+    Nested(u32)
+}
+
+fn Doc.values_of(d: Doc, block: Block) -> Vec<Any> {
+    let values: Vec<Any> = []
+    let r = Reader { at: block.at.to_u64(), most_values: LARGEST_32_BITS }
+    for _ in 0..block.len { values.push(r.checked_any(d.pool.view_of())) }
+    values
+}
+
+fn Doc.held_by(d: Doc, at: u32) -> Held {
+    if at == NONE || d.block(at).is_deleted { return .Nothing }
+    let block = d.block(at)
+    if block.kind == .Shared { return .Nested(block.at) }
+    let values = d.values_of(block)
+    .Value(values.pop() ?? .Undefined)
+}
+
+fn Doc.head(d: Doc, map: u32, key: str) -> u32 {
+    let slot = d.slot(map, key)
+    if slot == NONE { NONE } else { d.slots[slot.to_u64()].head }
+}
+
+pub fn Doc.get(d: Doc, map: u32, key: str) -> Held { d.held_by(d.head(map, key)) }
+
+/// The list or map inside `map` under `key`.
+pub fn Doc.nested(d: Doc, map: u32, key: str) -> Option<u32> { if d.get(map, key) is .Nested(shared) { .Some(shared) } else { .None } }
+
+pub fn Doc.kind_of(d: Doc, shared: u32) -> SharedKind { d.shared[shared.to_u64()].kind }
+
+/// The keys that a map holds something for, in the order they were first used.
+pub fn Doc.keys(d: Doc, map: u32) -> Vec<str> {
+    let keys: Vec<str> = []
+    let slot = d.shared[map.to_u64()].first_slot
+    while slot != NONE {
+        let head = d.slots[slot.to_u64()].head
+        if head != NONE && !d.block(head).is_deleted { keys.push(d.key(slot)) }
+        slot = d.slots[slot.to_u64()].next
+    }
+    keys
+}
+
+/// The key of a slot that was touched.
+pub fn Doc.key(d: Doc, slot: u32) -> str { std.text.from_utf8_lossy(d.key_of(d.slots[slot.to_u64()])) }
+
+/// Everything a list holds, without nested lists and maps.
+pub fn Doc.items(d: Doc, list: u32) -> Vec<Any> {
+    let items: Vec<Any> = []
+    let at = d.shared[list.to_u64()].start
+    while at != NONE {
+        let block = d.block(at)
+        if !block.is_deleted && block.kind == .Values { items.append_cloned(d.values_of(block)) }
+        at = block.right
+    }
+    items
+}
+
+fn Doc.next_id(mut d: Doc) -> Id {
+    let peer = d.peer(d.client)
+    Id { peer, clock: d.clock_of(peer) }
+}
+
+fn Doc.last_id_of(d: Doc, at: u32) -> Id { if at == NONE { Id {} } else { d.block(at).last_id() } }
+
+fn Doc.first_id_of(d: Doc, at: u32) -> Id { if at == NONE { Id {} } else { d.block(at).id } }
+
+fn Doc.values_block(mut d: Doc, values: Vec<Any>) -> Block {
+    let at = d.pool.len().to_u32()
+    for value in values { put_any(mut d.pool, value) }
+    Block { id: d.next_id(), len: values.len().to_u32(), kind: .Values, at, size: d.pool.len().to_u32() - at }
+}
+
+fn Doc.put(mut d: Doc, map: u32, key: str, block: Block) {
+    let slot = d.slot_or_new(map, key)
+    let left = d.slots[slot.to_u64()].head
+    let _ = d.integrate(Block { parent: map, slot, left, origin: d.last_id_of(left), ..block })
+}
+
+/// Who was the first to put something into a map for `key`.
+pub fn Doc.first_writer(d: Doc, map: u32, key: str) -> Option<u64> {
+    let at = d.head(map, key)
+    if at == NONE { return .None }
+    while d.block(at).left != NONE { at = d.block(at).left }
+    .Some(d.peers[d.block(at).id.peer.to_u64()].client)
+}
+
+/// Puts a value into a map, even if the map has the same one already.
+pub fn Doc.set(mut d: Doc, map: u32, key: str, value: Any) { d.put(map, key, d.values_block([value.clone()])) }
+
+/// Puts a value into a map if the map has something else.
+pub fn Doc.set_new(mut d: Doc, map: u32, key: str, value: Any) {
+    if d.has_value(map, key, value) { return }
+    d.set(map, key, value)
+}
+
+/// Whether a map holds exactly this value. It compares how the values are stored.
+fn Doc.has_value(d: Doc, map: u32, key: str, value: Any) -> bool {
+    let head = d.head(map, key)
+    if head == NONE || d.block(head).is_deleted || d.block(head).kind != .Values { return false }
+    let block = d.block(head)
+    let start = d.value_at(block, block.len - 1).to_u64()
+    let wanted: Vec<u8> = []
+    put_any(mut wanted, value)
+    d.pool.view_range(start, (block.at + block.size).to_u64()) == wanted.view_of()
+}
+
+/// Puts a new, empty list or map into a map.
+pub fn Doc.set_nested(mut d: Doc, map: u32, key: str, kind: SharedKind) -> u32 {
+    let shared = d.add_shared(kind)
+    d.put(map, key, Block { id: d.next_id(), len: 1, kind: .Shared, at: shared })
+    shared
+}
+
+pub fn Doc.unset(mut d: Doc, map: u32, key: str) {
+    let head = d.head(map, key)
+    if head != NONE { d.remove(head) }
+}
+
+/// Puts values into a list, before the item that is at `index`.
+pub fn Doc.insert(mut d: Doc, list: u32, index: u32, values: Vec<Any>) {
+    if values.len() == 0 { return }
+    let (left, right) = d.gap_at(list, index)
+    let block = d.values_block(values)
+    let _ = d.integrate(Block { parent: list, left, right, origin: d.last_id_of(left), right_origin: d.first_id_of(right), ..block })
+}
+
+/// The blocks to the left and right of the place before the item at `index`.
+fn Doc.gap_at(mut d: Doc, list: u32, index: u32) -> (u32, u32) {
+    let left: u32 = NONE
+    let right = d.shared[list.to_u64()].start
+    let rest = index
+    while right != NONE {
+        let block = d.block(right)
+        let is_seen = !block.is_deleted && block.counts()
+        if is_seen && rest == 0 { break }
+        if is_seen && rest < block.len {
+            left = right
+            right = d.split(right, rest)
+            break
+        }
+        if is_seen { rest -= block.len }
+        left = right
+        right = block.right
+    }
+    (left, right)
+}
+
+/// Removes the item at `index` from a list.
+pub fn Doc.remove_item(mut d: Doc, list: u32, index: u32) {
+    let (_, at) = d.gap_at(list, index)
+    if at == NONE { return }
+    if d.block(at).len > 1 { let _ = d.split(at, 1) }
+    d.remove(at)
+}

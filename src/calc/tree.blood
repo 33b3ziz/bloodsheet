@@ -1,0 +1,218 @@
+/// Puts the parts of a formula together into nodes.
+namespace bloodsheet.calc
+
+const DEEPEST_FORMULA: u64 = 100
+const LARGEST_CONSTANT: u64 = 8_192
+/// How strongly a sign before a value holds on to it.
+const SIGN_STRENGTH: u64 = 10
+
+struct Builder {
+    parts: Vec<Part>
+    at: u64 = 0
+}
+
+/// A finished node and how many levels there are under it.
+@derive(Copy)
+struct Branch {
+    node: u32
+    depth: u64
+}
+
+fn read_tree(mut script: Script, move parts: Vec<Part>) -> u32 fails { BadFormula } {
+    let b = Builder { parts }
+    let root = b.pairs(mut script, 0, 0)?
+    if b.at < b.parts.len() { fail BadFormula {} }
+    root.node
+}
+
+fn Builder.peek(b: Builder) -> Option<Part> { if b.at < b.parts.len() { .Some(b.parts[b.at]) } else { .None } }
+
+fn checked(node: u32, depth: u64) -> Branch fails { BadFormula } {
+    if depth > DEEPEST_FORMULA { fail BadFormula {} }
+    Branch { node, depth }
+}
+
+/// How strongly an operator holds on to the values beside it.
+fn strength(operator: Operator) -> u64 {
+    match operator {
+        .Equal | .Different | .Less | .AtMost | .More | .AtLeast => 1
+        .Join => 3
+        .Add | .Subtract => 5
+        .Multiply | .Divide => 7
+        .Raise => 9
+    }
+}
+
+fn Builder.pairs(mut b: Builder, mut script: Script, least: u64, depth: u64) -> Branch fails { BadFormula } {
+    if depth > DEEPEST_FORMULA { fail BadFormula {} }
+    let left = b.signed(mut script, depth)?
+    loop {
+        let .Some(part) = b.peek() else { return left }
+        let .Sign { operator } = part else { return left }
+        let own = strength(operator)
+        if own < least { return left }
+        b.at += 1
+        let right = b.pairs(mut script, own + 1, depth + 1)?
+        left = checked(script.add(.Pair { operator, left: left.node, right: right.node }), std.num.max(left.depth, right.depth) + 1)?
+    }
+}
+
+fn Builder.signed(mut b: Builder, mut script: Script, depth: u64) -> Branch fails { BadFormula } {
+    if b.peek() is .Some(part) && part is .Sign { operator } && (operator == .Add || operator == .Subtract) {
+        b.at += 1
+        let own = b.pairs(mut script, SIGN_STRENGTH, depth + 1)?
+        let node: Node = if operator == .Add { .Positive { of: own.node } } else { .Negative { of: own.node } }
+        return checked(script.add(node), own.depth + 1)?
+    }
+    b.span(mut script, depth)?
+}
+
+fn Builder.span(mut b: Builder, mut script: Script, depth: u64) -> Branch fails { BadFormula } {
+    let left = b.percent(mut script, depth)?
+    while b.takes(.Colon) {
+        let right = b.percent(mut script, depth + 1)?
+        if !script.can_span(left.node) || !script.can_span(right.node) { fail BadFormula {} }
+        left = checked(script.add(.Span { start: left.node, end: right.node }), std.num.max(left.depth, right.depth) + 1)?
+    }
+    left
+}
+
+fn Script.can_span(script: Script, place: u32) -> bool {
+    match script.nodes[place.to_u64()] {
+        .Name { name, .. } => !is_bare_axis(script.words[name.to_u64()])
+        .Range { sheet, range, .. } => sheet is .None && range.end.col - range.start.col + 1 < bloodsheet.model.MAX_COLS || sheet is .Some(_) && range.end.col - range.start.col + 1 < bloodsheet.model.MAX_COLS
+        .Table { .. } | .Call { .. } | .Span { .. } | .Error { .. } => true
+        _ => false
+    }
+}
+
+/// `A`, `$A` or `$1`, which only mean something as one end of a range.
+fn is_bare_axis(name: str) -> bool {
+    let bare = std.text.trim_matches(name, "$$")
+    let letters: u64 = 0
+    let digits: u64 = 0
+    for i in 0..bare.len() {
+        if std.text.is_ascii_alpha(bare.byte(i)) { letters += 1 }
+        if std.text.is_ascii_digit(bare.byte(i)) { digits += 1 }
+    }
+    letters == bare.len() || digits == bare.len()
+}
+
+fn Builder.percent(mut b: Builder, mut script: Script, depth: u64) -> Branch fails { BadFormula } {
+    let own = b.single(mut script, depth)?
+    while b.takes(.PercentSign) { own = checked(script.add(.Percent { of: own.node }), own.depth + 1)? }
+    own
+}
+
+/// Steps over the next part if it is `wanted`.
+fn Builder.takes(mut b: Builder, wanted: Part) -> bool {
+    let .Some(part) = b.peek() else { return false }
+    let is_same = match wanted {
+        .Colon => part is .Colon
+        .PercentSign => part is .PercentSign
+        .Open => part is .Open
+        .Close => part is .Close
+        .Comma => part is .Comma
+        .CloseBrace => part is .CloseBrace
+        .Semicolon => part is .Semicolon
+        .OpenBrace => part is .OpenBrace
+        .Leaf { .. } | .Word { .. } | .Sign { .. } => false
+    }
+    if is_same { b.at += 1 }
+    is_same
+}
+
+fn Builder.single(mut b: Builder, mut script: Script, depth: u64) -> Branch fails { BadFormula } {
+    let .Some(part) = b.peek() else { fail BadFormula {} }
+    b.at += 1
+    match part {
+        .Leaf { node } => {
+            if node is .Name { .. } && b.peek() is .Some(next) && next is .Open {
+                let name = script.word(UNKNOWN_FUNCTION)
+                return b.call(mut script, name, depth)?
+            }
+            Branch { node: script.add(node), depth: 1 }
+        }
+        .Word { word } => {
+            if b.peek() is .Some(next) && next is .Open { return b.call(mut script, word, depth)? }
+            Branch { node: script.add(.Name { sheet: .None, name: word }), depth: 1 }
+        }
+        .Open => {
+            let inner = b.pairs(mut script, 0, depth + 1)?
+            if b.peek() is .Some(next) && next is .Comma { return b.union(mut script, inner, depth)? }
+            if !b.takes(.Close) { fail BadFormula {} }
+            inner
+        }
+        .OpenBrace => b.constant(mut script, depth)?
+        .Sign { .. } | .PercentSign | .Close | .Comma | .Colon | .CloseBrace | .Semicolon => fail BadFormula {}
+    }
+}
+
+/// What functions of other sheets and add-ins are called, since they can't run.
+const UNKNOWN_FUNCTION: str = "(other)"
+
+/// `(A1,B2:C3)`, several ranges used as one.
+fn Builder.union(mut b: Builder, mut script: Script, first: Branch, depth: u64) -> Branch fails { BadFormula } {
+    let members: Vec<u32> = [first.node]
+    let deepest = first.depth
+    while b.takes(.Comma) {
+        let next = b.pairs(mut script, 0, depth + 1)?
+        members.push(next.node)
+        deepest = std.num.max(deepest, next.depth)
+    }
+    if !b.takes(.Close) { fail BadFormula {} }
+    for member in members { if !script.can_join(member) { fail BadFormula {} } }
+    let args = script.add_args(members)
+    checked(script.add(.Call { name: script.word(UNKNOWN_FUNCTION), function: .Union, args }), deepest + 1)?
+}
+
+fn Script.can_join(script: Script, place: u32) -> bool {
+    match script.nodes[place.to_u64()] {
+        .Range { .. } | .Table { .. } | .Name { .. } | .Call { .. } | .Span { .. } | .Error { .. } => true
+        _ => false
+    }
+}
+
+fn Builder.constant(mut b: Builder, mut script: Script, depth: u64) -> Branch fails { BadFormula } {
+    let items: Vec<u32> = []
+    let deepest: u64 = 0
+    let cols: u64 = 0
+    let col: u64 = 0
+    loop {
+        let item = b.pairs(mut script, 0, depth + 1)?
+        items.push(item.node)
+        deepest = std.num.max(deepest, item.depth)
+        col += 1
+        if items.len() > LARGEST_CONSTANT { fail BadFormula {} }
+        if b.takes(.Comma) { continue }
+        let is_done = b.takes(.CloseBrace)
+        if !is_done && !b.takes(.Semicolon) { fail BadFormula {} }
+        if cols == 0 { cols = col } else if cols != col { fail BadFormula {} }
+        col = 0
+        if is_done { break }
+    }
+    let args = script.add_args(items)
+    checked(script.add(.Constant { cols: cols.to_u32(), items: args }), deepest + 1)?
+}
+
+fn Builder.call(mut b: Builder, mut script: Script, name: u32, depth: u64) -> Branch fails { BadFormula } {
+    b.at += 1
+    let function = script.function(script.words[name.to_u64()].clone())
+    if b.takes(.Close) { return Branch { node: script.add(.Call { name, function, args: NO_ARGS }), depth: 1 } }
+    let items: Vec<u32> = []
+    let deepest: u64 = 0
+    loop {
+        if b.peek() is .Some(next) && (next is .Comma || next is .Close) {
+            items.push(script.add(.Omitted))
+            deepest = std.num.max(deepest, 1)
+        } else {
+            let item = b.pairs(mut script, 0, depth + 1)?
+            items.push(item.node)
+            deepest = std.num.max(deepest, item.depth)
+        }
+        if b.takes(.Close) { break }
+        if !b.takes(.Comma) { fail BadFormula {} }
+    }
+    let args = script.add_args(items)
+    checked(script.add(.Call { name, function, args }), deepest + 1)?
+}

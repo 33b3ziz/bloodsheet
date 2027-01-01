@@ -1,0 +1,240 @@
+/// Lists what a sheet of the file has besides its cells, for those who want to know what they
+/// don't get: comments, pivot tables and everything that lies over the cells.
+namespace bloodsheet.read
+
+const COMPATIBILITY_NAMES: str = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+const NEWER_CHART: str = "http://schemas.microsoft.com/office/drawing/2014/chartex"
+const DIAGRAM: str = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
+
+/// Kinds of relations, each with what people call what they lead to.
+const RELATED_FEATURES: [(str, str); 4] = [
+    ("pivotTable", "pivot tables")
+    ("queryTable", "query tables")
+    ("slicer", "slicers")
+    ("timeline", "timelines")
+]
+
+@derive(Copy, Eq)
+pub enum DrawnKind {
+    Chart
+    Picture
+    Shape
+    Group
+    Connector
+    Diagram
+    Frame
+    Ink
+    Unknown
+}
+
+/// Something that lies over the cells.
+pub struct DrawnObject {
+    pub drawing: str
+    /// Which of the elements in the drawing it is, and which of its places.
+    pub ordinal: u32
+    pub place: Option<u64>
+    pub kind: DrawnKind
+    pub name: Option<str>
+    pub description: Option<str>
+    pub title: Option<str>
+    pub is_hidden: bool
+    pub placement: Option<bloodsheet.model.Placement>
+    /// The part with the picture or chart itself.
+    pub target: Option<str>
+}
+
+pub enum Drawn {
+    Object { object: DrawnObject }
+    Unreadable { part: str }
+}
+
+pub struct SheetInventory {
+    pub unreadable: Vec<str> = []
+    pub comments: u64 = 0
+    /// What people call the things that were found.
+    pub features: Vec<str> = []
+}
+
+struct KnownRelation {
+    id: str
+    relation: Relation
+}
+
+/// What a part refers to inside the file, in its own order. None if nothing is said about that.
+fn Package.relations_in_order(p: Package, path: str) -> Option<Vec<KnownRelation>> fails { BadWorkbook } {
+    let .Some(place) = p.find(relations_path(path)) else { return .None }
+    let tree = Tree.of(p.bytes(place)?.view_of())?
+    let listed: Vec<KnownRelation> = []
+    for at in tree.children_named(ROOT, "Relationship") {
+        if std.text.ascii_lower_str(tree.any_attribute(at, "TargetMode") ?? "") == "external" { continue }
+        let .Some(id) = tree.any_attribute(at, "Id") else { continue }
+        let .Some(target) = tree.any_attribute(at, "Target") else { continue }
+        listed.push(KnownRelation { id, relation: Relation { target, kind: tree.any_attribute(at, "Type"), is_external: false } })
+    }
+    .Some(listed)
+}
+
+/// Whether `name` wasn't in `names` yet, whatever its case. Then it is now.
+fn is_new_part(mut names: Vec<str>, name: str) -> bool {
+    let own = std.text.ascii_lower_str(name)
+    for known in names { if known == own { return false } }
+    names.push(own)
+    true
+}
+
+/// What the sheet whose part is at `path` has besides cells and drawings.
+pub fn Package.inventory(p: Package, path: str) -> SheetInventory {
+    let found = SheetInventory {}
+    let relations = try { p.relations_in_order(path)? ?? [] } catch { BadWorkbook { reason: _ } => {
+        found.unreadable.push(relations_path(path))
+        return found
+    } }
+    for (kind, name) in RELATED_FEATURES {
+        let has_any = false
+        for own in relations { if own.relation.is_kind(kind) { has_any = true } }
+        if has_any { found.features.push(name.clone()) }
+    }
+    let seen: Vec<str> = []
+    let threads: Vec<str> = []
+    for own in relations {
+        let is_thread = own.relation.is_kind("threadedComment")
+        if !is_thread && !own.relation.is_kind("comments") { continue }
+        let part = resolved(folder_of(path), own.relation.target)
+        if !(if is_thread { is_new_part(mut threads, part) } else { is_new_part(mut seen, part) }) { continue }
+        let .Some(place) = p.find(part) else { found.unreadable.push(part); continue }
+        let count = try { count_of(p.bytes(place)?.view_of(), if is_thread { "threadedComment" } else { "comment" })? } catch { BadWorkbook { reason: _ } => {
+            found.unreadable.push(p.name(place))
+            continue
+        } }
+        found.comments += count
+    }
+    found
+}
+
+fn count_of(part: [u8], name: str) -> u64 fails { BadWorkbook } {
+    let r = Reader.over(part)
+    let count: u64 = 0
+    loop {
+        match r.next()? {
+            .Open => { if r.is(name) { count += 1 } }
+            .Done => return count
+            _ => ()
+        }
+    }
+}
+
+/// Everything that lies over the cells of the sheet whose part is at `path`.
+pub fn Package.drawn_objects(p: Package, path: str) -> Vec<Drawn> fails { BadWorkbook } {
+    let found: Vec<Drawn> = []
+    let relations = try { p.relations_in_order(path)? ?? return found } catch { BadWorkbook { reason: _ } => return found }
+    let seen: Vec<str> = []
+    for own in relations {
+        if !own.relation.is_kind("drawing") { continue }
+        let target = resolved(folder_of(path), own.relation.target)
+        if !is_new_part(mut seen, target) { continue }
+        let .Some(place) = p.find(target) else { found.push(.Unreadable { part: target }); continue }
+        let name = p.name(place)
+        let tree = tree_if_fine(p.bytes(place)?.view_of()) ?? {
+            found.push(.Unreadable { part: name })
+            continue
+        }
+        let links = try { p.relations_in_order(name)? ?? [] } catch { BadWorkbook { reason: _ } => [] }
+        p.list_drawn(name, tree, links, mut found)
+    }
+    found
+}
+
+fn Package.list_drawn(p: Package, drawing: str, tree: Tree, links: Vec<KnownRelation>, mut found: Vec<Drawn>) {
+    let places: u64 = 0
+    let children = tree.children(ROOT)
+    for i in 0..children.len() {
+        let at = children[i]
+        let place: Option<u64> = .None
+        if tree.is_place(at) {
+            place = .Some(places)
+            places += 1
+        } else if tree.is(at, COMPATIBILITY_NAMES, "AlternateContent") {
+            at = tree.alternative(at) ?? continue
+            if !tree.is_place(at) { continue }
+        } else { continue }
+        found.push(.Object { object: p.drawn_object(drawing, tree, at, links, i.to_u32(), place) })
+    }
+}
+
+/// The first thing any program is offered.
+fn Tree.alternative(tree: Tree, at: u64) -> Option<u64> {
+    for branch in tree.children(at) {
+        let name = tree.elements[branch].name
+        if (name == "Choice" || name == "Fallback") && branch + 1 < tree.elements[branch].past { return .Some(branch + 1) }
+    }
+    .None
+}
+
+fn Package.drawn_object(p: Package, drawing: str, tree: Tree, at: u64, links: Vec<KnownRelation>, ordinal: u32, place: Option<u64>) -> DrawnObject {
+    let object = DrawnObject { drawing: drawing.clone(), ordinal, place, kind: .Unknown, name: .None, description: .None, title: .None, is_hidden: false, placement: tree.placement(at), target: .None }
+    let .Some(content) = tree.drawn_content(at) else { return object }
+    object.kind = tree.drawn_kind(content)
+    if tree.told_about(content) is .Some(told) {
+        object.name = filled(tree.any_attribute(told, "name"))
+        object.description = filled(tree.any_attribute(told, "descr"))
+        object.title = filled(tree.any_attribute(told, "title"))
+        let hidden = tree.any_attribute(told, "hidden") ?? ""
+        object.is_hidden = hidden == "1" || hidden == "true"
+    }
+    let link: Option<str> = match object.kind {
+        .Picture => tree.attribute_inside(content, "blip", "embed")
+        .Chart => tree.attribute_inside(content, "chart", "id")
+        _ => .None
+    }
+    let .Some(id) = link else { return object }
+    for own in links {
+        if own.id != id { continue }
+        let target = resolved(folder_of(drawing), own.relation.target)
+        object.target = .Some(if object.kind == .Chart && p.find(target) is .Some(part) { p.name(part) } else { target })
+        break
+    }
+    object
+}
+
+fn filled(text: Option<str>) -> Option<str> { if text == .Some("") { .None } else { text } }
+
+const AROUND_CONTENT: [str; 5] = ["from", "to", "pos", "ext", "clientData"]
+
+/// What a place holds.
+fn Tree.drawn_content(tree: Tree, at: u64) -> Option<u64> {
+    for child in tree.children(at) {
+        let is_around = false
+        for name in AROUND_CONTENT { if tree.elements[child].name == name { is_around = true } }
+        if is_around { continue }
+        return .Some(if tree.is(child, COMPATIBILITY_NAMES, "AlternateContent") { tree.alternative(child) ?? child } else { child })
+    }
+    .None
+}
+
+/// The element that names something drawn.
+fn Tree.told_about(tree: Tree, at: u64) -> Option<u64> {
+    for child in tree.children(at) { if tree.elements[child].name.starts_with("nv") { return tree.child(child, "cNvPr") } }
+    .None
+}
+
+/// An attribute of the first element called `name` somewhere in `at`.
+fn Tree.attribute_inside(tree: Tree, at: u64, name: str, attribute: str) -> Option<str> {
+    for i in at + 1..tree.elements[at].past { if tree.elements[i].name == name { return tree.any_attribute(i, attribute) } }
+    .None
+}
+
+fn Tree.drawn_kind(tree: Tree, at: u64) -> DrawnKind {
+    if !tree.is_from(at, DRAWING_NAMES) { return .Unknown }
+    match tree.elements[at].name {
+        "pic" => .Picture
+        "sp" => .Shape
+        "grpSp" => .Group
+        "cxnSp" => .Connector
+        "contentPart" => .Ink
+        "graphicFrame" => {
+            let kind = tree.attribute_inside(at, "graphicData", "uri") ?? ""
+            if kind == CHART_NAMES || kind == NEWER_CHART { .Chart } else if kind == DIAGRAM { .Diagram } else { .Frame }
+        }
+        _ => .Unknown
+    }
+}

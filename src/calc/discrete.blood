@@ -1,0 +1,443 @@
+/// Distributions of whole numbers, whose shares are sums of the chances of each number.
+namespace bloodsheet.calc
+
+/// How far Stirling's formula for the logarithm of a factorial is off, from 1 to 15.
+const STIRLING_ERRORS: [f64; 15] = [
+    0.08106146679532726
+    0.0413406959554093
+    0.02767792568499834
+    0.020790672103765093
+    0.016644691189821193
+    0.013876128823070748
+    0.01189670994589177
+    0.010411265261972096
+    0.009255462182712733
+    0.00833056343336287
+    0.007573675487951841
+    0.00694284010720953
+    0.006408994188004207
+    0.0059513701127588475
+    0.005554733551962801
+]
+
+fn stirling_error(n: f64) -> f64 {
+    if n <= STIRLING_ERRORS.len().to_f64() { return STIRLING_ERRORS[n.to_u64() - 1] }
+    let share = 1.0 / n
+    let square = share * share
+    share * (1.0 / 12.0 - square * (1.0 / 360.0 - square * (1.0 / 1260.0 - square * (1.0 / 1680.0 - square / 1188.0))))
+}
+
+const NEAR_MEAN: f64 = 0.2
+const MOST_DEVIANCE_TERMS: u64 = 64
+
+/// `x ln(x / mean) + mean - x`, exact also near the mean.
+fn deviance(x: f64, mean: f64) -> f64 {
+    let half_sum = 0.5 * x + 0.5 * mean
+    if (x - mean).abs() >= NEAR_MEAN * half_sum { return x * bloodsheet.maths.ln(x / mean) + mean - x }
+    let v = 0.5 * (x - mean) / half_sum
+    let v2 = v * v
+    let sum = (x - mean) * v
+    let power = x * (2.0 * v)
+    let odd: f64 = 1.0
+    for _ in 0..MOST_DEVIANCE_TERMS {
+        power *= v2
+        odd += 2.0
+        let next = sum + power / odd
+        if next == sum || !next.is_finite() { break }
+        sum = next
+    }
+    sum
+}
+
+/// Up to here chances are worked out from exact counts.
+const MOST_COUNTED: f64 = 120.0
+const LEAST_COUNTED_CHANCE: f64 = 1e-280
+
+const LIMBS: u64 = 4
+const LIMB_BITS: u32 = 32
+const LIMB_MASK: u64 = 0xffff_ffff
+
+/// A whole number of up to 128 bits, in parts of 32 bits from the lowest.
+@derive(Copy)
+struct Large {
+    limbs: [u64; 4]
+}
+
+const LARGE_ONE: Large = Large { limbs: [1, 0, 0, 0] }
+
+/// The product, or none if it takes more than 128 bits.
+fn Large.times(large: Large, factor: u64) -> Option<Large> {
+    let product = Large { limbs: [0, 0, 0, 0] }
+    let parts: [u64; 2] = [factor & LIMB_MASK, factor >> LIMB_BITS]
+    for shift in 0..parts.len() {
+        let carry: u64 = 0
+        for i in 0..LIMBS + 1 {
+            let at = i + shift
+            let own = carry + if i < LIMBS { large.limbs[i] * parts[shift] } else { 0 }
+            if at >= LIMBS {
+                if own != 0 { return .None }
+                continue
+            }
+            let sum = product.limbs[at] + (own & LIMB_MASK)
+            product.limbs[at] = sum & LIMB_MASK
+            carry = (own >> LIMB_BITS) + (sum >> LIMB_BITS)
+        }
+    }
+    .Some(product)
+}
+
+/// Divides by a `divisor` of at most 16 bits that leaves no rest.
+fn Large.divide(mut large: Large, divisor: u64) {
+    let rest: u64 = 0
+    for i in 0..LIMBS {
+        let part = (rest << LIMB_BITS) | large.limbs[LIMBS - 1 - i]
+        large.limbs[LIMBS - 1 - i] = part / divisor
+        rest = part % divisor
+    }
+}
+
+/// The nearest `f64`.
+fn Large.to_f64(large: Large) -> f64 {
+    let bits = large.limbs[LIMBS - 1]
+    let shift: i64 = 0
+    for i in 1..LIMBS {
+        let next = large.limbs[LIMBS - 1 - i]
+        for at in 0..LIMB_BITS {
+            let bit = (next >> (LIMB_BITS - 1 - at)) & 1
+            // Bits that no longer fit only matter for which way to round.
+            if bits >> 62 == 0 { bits = (bits << 1) | bit } else {
+                bits |= bit
+                shift += 1
+            }
+        }
+    }
+    bloodsheet.maths.scale(bits.to_f64(), shift)
+}
+
+/// How many ways there are to pick `k` of up to 120 things.
+fn exact_choice(n: f64, k: f64) -> f64 {
+    let all = n.to_u64()
+    let ways = LARGE_ONE
+    for i in 0..std.f64.min(k, n - k).to_u64() {
+        ways = ways.times(all - i) ?? break
+        ways.divide(i + 1)
+    }
+    ways.to_f64()
+}
+
+/// The chance of `k` hits in `n` tries where each hits with chance `p`.
+fn binomial_chance(k: f64, n: f64, p: f64) -> f64 {
+    let q = 1.0 - p
+    if p == 0.0 { return if k == 0.0 { 1.0 } else { 0.0 } }
+    if q == 0.0 { return if k == n { 1.0 } else { 0.0 } }
+    if n <= MOST_COUNTED {
+        let chance = exact_choice(n, k) * bloodsheet.maths.powi(p, k.to_i64()) * bloodsheet.maths.powi(q, (n - k).to_i64())
+        if chance > LEAST_COUNTED_CHANCE { return chance }
+    }
+    if k == 0.0 { return bloodsheet.maths.exp(n * bloodsheet.maths.log1p(-p)) }
+    if k == n { return bloodsheet.maths.exp(n * bloodsheet.maths.ln(p)) }
+    let logs = stirling_error(n) - stirling_error(k) - stirling_error(n - k) - deviance(k, n * p) - deviance(n - k, n * q)
+    let scale = bloodsheet.maths.ln(std.f64.TAU) + bloodsheet.maths.ln(k) + bloodsheet.maths.log1p(-k / n)
+    bloodsheet.maths.exp(logs - 0.5 * scale)
+}
+
+fn poisson_chance(k: f64, mean: f64) -> f64 {
+    if mean == 0.0 { return if k == 0.0 { 1.0 } else { 0.0 } }
+    if k == 0.0 { return bloodsheet.maths.exp(-mean) }
+    bloodsheet.maths.exp(-stirling_error(k) - deviance(k, mean)) / std.f64.TAU.sqrt() / k.sqrt()
+}
+
+/// The chance of `k` misses before the `hits`th hit.
+fn waiting_chance(k: f64, hits: f64, p: f64) -> f64 { hits / (k + hits) * binomial_chance(hits, k + hits, p) }
+
+/// The chance of `k` good ones among `n` drawn from `all`, of which `good` are.
+fn drawing_chance(k: f64, n: f64, good: f64, all: f64) -> f64 {
+    if all <= MOST_COUNTED { return exact_choice(good, k) * exact_choice(all - good, n - k) / exact_choice(all, n) }
+    let p = n / all
+    binomial_chance(k, good, p) * binomial_chance(n - k, all - good, p) / binomial_chance(n, all, p)
+}
+
+@derive(Copy)
+enum Chances {
+    Binomial { tries: f64, p: f64 }
+    Poisson { mean: f64 }
+    Waiting { hits: f64, p: f64 }
+    Drawing { drawn: f64, good: f64, all: f64 }
+}
+
+fn Chances.of(chances: Chances, k: f64) -> f64 {
+    match chances {
+        .Binomial { tries, p } => binomial_chance(k, tries, p)
+        .Poisson { mean } => poisson_chance(k, mean)
+        .Waiting { hits, p } => waiting_chance(k, hits, p)
+        .Drawing { drawn, good, all } => drawing_chance(k, drawn, good, all)
+    }
+}
+
+/// What to multiply the chance of `k` with for that of the number after or before it.
+fn Chances.step(chances: Chances, k: f64, is_down: bool) -> f64 {
+    match chances {
+        .Binomial { tries, p } => {
+            let q = 1.0 - p
+            if is_down { k * q / ((tries - k + 1.0) * p) } else { (tries - k) * p / ((k + 1.0) * q) }
+        }
+        .Poisson { mean } => if is_down { k / mean } else { mean / (k + 1.0) }
+        .Waiting { hits, p } => {
+            let q = 1.0 - p
+            if is_down { k / ((k + hits - 1.0) * q) } else { (k + hits) * q / (k + 1.0) }
+        }
+        .Drawing { drawn, good, all } => {
+            let bad = all - good
+            if is_down { k * (bad - drawn + k) / ((good - k + 1.0) * (drawn - k + 1.0)) } else { (good - k) * (drawn - k) / ((k + 1.0) * (bad - drawn + k + 1.0)) }
+        }
+    }
+}
+
+/// A distribution of whole numbers from `least` to `most`, highest at `peak`.
+@derive(Copy)
+struct Discrete {
+    chances: Chances
+    least: f64 = 0.0
+    most: f64
+    peak: f64
+}
+
+const MOST_SUMMED: u64 = 20_000_000
+const LEAST_PART: f64 = 1e-17
+/// After this many steps a chance is worked out anew.
+const FRESH_CHANCE_EVERY: u64 = 256
+const WIDEST_VARIANCE: f64 = 1e10
+const FARTHEST_PEAK: f64 = 1e15
+
+/// Fails unless the chances of a distribution can be added up in reasonable time.
+fn must_be_summable(variance: f64, peak: f64) fails { Wrong } { must_hold(variance < WIDEST_VARIANCE && peak < FARTHEST_PEAK)? }
+
+/// The sum of the chances from `start` to `end`, away from the peak, until they stop counting.
+fn Discrete.tail(d: Discrete, mut effort: Effort, start: f64, end: f64) -> f64 {
+    let is_down = end < start
+    let step: f64 = if is_down { -1.0 } else { 1.0 }
+    let count = (end - start).abs()
+    let chance = d.chances.of(start)
+    let sum = chance
+    let lost: f64 = 0.0
+    let taken: u64 = 0
+    while taken.to_f64() < count && taken < MOST_SUMMED && chance > sum * LEAST_PART {
+        effort.steps += 1
+        let k = start + step * taken.to_f64()
+        taken += 1
+        chance = if taken % FRESH_CHANCE_EVERY == 0 { d.chances.of(start + step * taken.to_f64()) } else { chance * d.chances.step(k, is_down) }
+        let all = sum + chance
+        lost += if sum >= chance { (sum - all) + chance } else { (chance - all) + sum }
+        sum = all
+    }
+    sum + lost
+}
+
+/// The share up to and including `k`.
+fn Discrete.up_to(d: Discrete, mut effort: Effort, k: f64) -> f64 {
+    if k < d.least { return 0.0 }
+    if k >= d.most { return 1.0 }
+    if k <= d.peak { d.tail(mut effort, k, d.least) } else { 1.0 - d.tail(mut effort, k + 1.0, d.most) }
+}
+
+/// The share from `k` on.
+fn Discrete.from(d: Discrete, mut effort: Effort, k: f64) -> f64 {
+    if k <= d.least { return 1.0 }
+    if k > d.most { return 0.0 }
+    if k > d.peak { d.tail(mut effort, k, d.most) } else { 1.0 - d.tail(mut effort, k - 1.0, d.least) }
+}
+
+fn Discrete.within(d: Discrete, mut effort: Effort, first: f64, last: f64) -> f64 {
+    if first > d.peak { d.from(mut effort, first) - d.from(mut effort, last + 1.0) } else { d.up_to(mut effort, last) - d.up_to(mut effort, first - 1.0) }
+}
+
+/// Argument `i` without its fraction. It can't be negative.
+fn Calc.tally(mut c: Calc, args: Args, i: u32) -> f64 fails { Wrong } { whole_tally(c.number(args, i)?)? }
+
+fn whole_tally(x: f64) -> f64 fails { Wrong } {
+    must_hold(!(x < 0.0))?
+    x.trunc()
+}
+
+fn binomial_of(tries: f64, p: f64) -> Discrete fails { Wrong } {
+    let peak = std.f64.min(((tries + 1.0) * p).floor(), tries)
+    must_be_summable(tries * p * (1.0 - p), peak)?
+    Discrete { chances: .Binomial { tries, p }, most: tries, peak }
+}
+
+/// The share of up to `k` hits.
+fn binomial_up_to(mut effort: Effort, k: f64, tries: f64, p: f64) -> f64 fails { Wrong } {
+    if k < 0.0 { return 0.0 }
+    if k >= tries || p == 0.0 { return 1.0 }
+    if p == 1.0 { return 0.0 }
+    binomial_of(tries, p)?.up_to(mut effort, k)
+}
+
+fn Calc.binomial(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 4, 4)?
+    let (raw_k, raw_tries, p) = c.three_numbers(args)?
+    let is_share = c.truth(args, 3)?
+    let (k, tries) = (whole_tally(raw_k)?, whole_tally(raw_tries)?)
+    must_hold(is_part(p) && k <= tries)?
+    let effort = Effort {}
+    let y = if is_share { binomial_up_to(mut effort, k, tries, p)? } else { binomial_chance(k, tries, p) }
+    c.settled(effort, y)?
+}
+
+
+const WIDEST_PLAIN_SUM: f64 = 1e5
+
+fn Calc.binomial_range(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 4)?
+    let (raw_tries, p, raw_first) = c.three_numbers(args)?
+    let (tries, first) = (whole_tally(raw_tries)?, whole_tally(raw_first)?)
+    let last = if c.has(args, 3) { c.tally(args, 3)? } else { first }
+    must_hold(is_part(p) && first <= tries && last >= first && last <= tries)?
+    let effort = Effort {}
+    let y: f64 = if last - first <= WIDEST_PLAIN_SUM { binomial_sum(mut effort, first, last, tries, p) } else if p == 0.0 || p == 1.0 {
+        binomial_up_to(mut effort, last, tries, p)? - binomial_up_to(mut effort, first - 1.0, tries, p)?
+    } else { binomial_of(tries, p)?.within(mut effort, first, last) }
+    c.settled(effort, y)?
+}
+
+fn binomial_sum(mut effort: Effort, first: f64, last: f64, tries: f64, p: f64) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..=(last - first).to_u64() {
+        effort.steps += 1
+        sum += binomial_chance(first + i.to_f64(), tries, p)
+    }
+    sum
+}
+
+const BINOMIAL_REACH: f64 = 40.0
+
+/// The least number of hits whose share reaches `share`.
+fn Calc.binomial_inverse(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 3)?
+    let (raw_tries, p, share) = c.three_numbers(args)?
+    let tries = whole_tally(raw_tries)?
+    must_hold(is_part(p) && share >= 0.0 && share < 1.0)?
+    if share == 0.0 || p == 0.0 { return num(0.0) }
+    if p == 1.0 { return num(tries) }
+    let d = binomial_of(tries, p)?
+    let effort = Effort {}
+    let place = d.first_reaching(mut effort, share, tries * p, (tries * p * (1.0 - p)).sqrt(), (1.0 - p) - p)
+    c.settled(effort, place)?
+}
+
+/// Looks around where a normal distribution of the same shape would have the place.
+fn Discrete.first_reaching(d: Discrete, mut effort: Effort, wanted: f64, mean: f64, deviation: f64, lean: f64) -> f64 {
+    let reach = BINOMIAL_REACH * deviation + 1.0
+    let bottom = std.f64.max(d.peak - reach, 0.0).to_u64()
+    let top = std.f64.min(d.peak + reach, d.most).to_u64()
+    let z = if wanted > 0.5 { -low_normal_place(mut effort, 1.0 - wanted) } else { low_normal_place(mut effort, wanted) }
+    let guess = std.f64.round(mean + z * deviation + lean * (z * z - 1.0) / 6.0 - 0.5)
+    let low = bottom
+    let high = top
+    let at = std.f64.clamp(guess, bottom.to_f64(), top.to_f64()).to_u64()
+    let step: u64 = 1
+    if d.up_to(mut effort, at.to_f64()) >= wanted {
+        high = at
+        while high > bottom {
+            let probe = if high > step + bottom { high - step } else { bottom }
+            if d.up_to(mut effort, probe.to_f64()) < wanted {
+                low = probe + 1
+                break
+            }
+            high = probe
+            step *= 2
+        }
+    } else {
+        low = at + 1
+        loop {
+            let probe = std.num.min(low + (step - 1), top)
+            if probe == top || d.up_to(mut effort, probe.to_f64()) >= wanted {
+                high = probe
+                break
+            }
+            low = probe + 1
+            step *= 2
+        }
+    }
+    while low < high {
+        let middle = low + (high - low) / 2
+        if d.up_to(mut effort, middle.to_f64()) >= wanted { high = middle } else { low = middle + 1 }
+    }
+    std.num.min(low, high).to_f64()
+}
+
+/// NEGBINOM.DIST, or NEGBINOMDIST which only knows single chances.
+fn Calc.waiting(mut c: Calc, args: Args, is_old: bool) -> bloodsheet.model.Value fails { Wrong } {
+    let wanted: u32 = if is_old { 3 } else { 4 }
+    check_count(args, wanted, wanted)?
+    let (raw_misses, raw_hits, p) = c.three_numbers(args)?
+    let is_share = !is_old && c.truth(args, 3)?
+    let (misses, hits) = (whole_tally(raw_misses)?, whole_tally(raw_hits)?)
+    must_hold(is_part(p) && hits >= 1.0)?
+    if p == 0.0 { return num(0.0) }
+    if !is_share { return num(waiting_chance(misses, hits, p)) }
+    if p == 1.0 { return num(1.0) }
+    let q = 1.0 - p
+    let peak = std.f64.max(((hits - 1.0) * q / p).floor(), 0.0)
+    must_be_summable(hits * q / (p * p), peak)?
+    let d = Discrete { chances: .Waiting { hits, p }, most: std.f64.INFINITY, peak }
+    let effort = Effort {}
+    let y = d.up_to(mut effort, misses)
+    c.settled(effort, y)?
+}
+
+/// HYPGEOM.DIST, or HYPGEOMDIST which only knows single chances.
+fn Calc.drawing(mut c: Calc, args: Args, is_old: bool) -> bloodsheet.model.Value fails { Wrong } {
+    let wanted: u32 = if is_old { 4 } else { 5 }
+    check_count(args, wanted, wanted)?
+    let (raw_k, raw_drawn, raw_good) = c.three_numbers(args)?
+    let raw_all = c.number(args, 3)?
+    let is_share = !is_old && c.truth(args, 4)?
+    let (k, drawn, good, all) = (whole_tally(raw_k)?, whole_tally(raw_drawn)?, whole_tally(raw_good)?, whole_tally(raw_all)?)
+    must_hold(all > 0.0 && drawn > 0.0 && drawn <= all && good > 0.0 && good <= all)?
+    let least = std.f64.max(drawn - all + good, 0.0)
+    let most = std.f64.min(drawn, good)
+    must_hold(k >= least && k <= most)?
+    if !is_share { return num(drawing_chance(k, drawn, good, all)) }
+    if k >= most { return num(1.0) }
+    let peak = std.f64.clamp(((drawn + 1.0) * (good + 1.0) / (all + 2.0)).floor(), least, most)
+    must_be_summable(drawn * good * (all - good) * (all - drawn) / (all * all * (all - 1.0)), peak)?
+    let d = Discrete { chances: .Drawing { drawn, good, all }, least, most, peak }
+    let effort = Effort {}
+    let y = d.up_to(mut effort, k)
+    c.settled(effort, y)?
+}
+
+fn Calc.poisson(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 3, 3)?
+    let raw_k = c.number(args, 0)?
+    let mean = c.number(args, 1)?
+    let is_share = c.truth(args, 2)?
+    let k = whole_tally(raw_k)?
+    must_hold(mean >= 0.0)?
+    if !is_share { return num(poisson_chance(k, mean)) }
+    must_be_summable(mean, mean)?
+    let d = Discrete { chances: .Poisson { mean }, most: std.f64.INFINITY, peak: mean.floor() }
+    let effort = Effort {}
+    let y = d.up_to(mut effort, k)
+    c.settled(effort, y)?
+}
+
+fn Calc.permutations(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let (raw_n, raw_k) = c.two_numbers(args)?
+    let (n, k) = (whole_tally(raw_n)?, whole_tally(raw_k)?)
+    must_hold(n > 0.0 && n >= k)?
+    let product: f64 = 1.0
+    let effort = Effort {}
+    for i in 0..k.to_u64() {
+        if !product.is_finite() { break }
+        effort.steps += 1
+        product *= n - i.to_f64()
+    }
+    c.settled(effort, product)?
+}
+
+fn Calc.repeating_permutations(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    let (n, k) = c.two_numbers(args)?
+    num(bloodsheet.maths.pow(whole_tally(n)?, whole_tally(k)?))
+}

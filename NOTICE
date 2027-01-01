@@ -7,3 +7,25 @@ BetterOffice
 Copyright 2026 Elia Hilse, The OpenOOXML Project
 
 The code was rewritten in another language and its structure changed.
+
+The mathematical functions in src/maths follow the algorithms and constants of FreeBSD's msun
+library, by way of musl and the Rust crate libm:
+
+Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+Developed at SunPro, a Sun Microsystems, Inc. business.
+Permission to use, copy, modify, and distribute this software is freely granted, provided that
+this notice is preserved.
+
+The table styles in src/model/table_style.blood are the ones Excel has built in, as
+presetTableStyles.xml of ECMA-376 lists them.
+
+The letters for the Symbol font in src/draw/symbols.blood come from Adobe's table at
+https://www.unicode.org/Public/MAPPINGS/VENDORS/ADOBE/symbol.txt, version 1.0:
+
+Copyright (c) 1991-2011 Unicode, Inc. All Rights reserved.
+"Unicode, Inc. hereby grants the right to freely use the information supplied in this file in the
+creation of products supporting the Unicode Standard, and to make copies of this file in any form
+for internal or external distribution as long as this notice remains attached."
+
+Those for Wingdings and Webdings, there and in src/export/symbols.blood, come from section 7 of ISO/IEC JTC1/SC2/WG2 N4384
+(https://www.unicode.org/wg2/docs/n4384.pdf).

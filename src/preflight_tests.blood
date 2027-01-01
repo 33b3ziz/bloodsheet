@@ -1,0 +1,49 @@
+/// The fonts a workbook needs first, checked on small files.
+namespace bloodsheet
+
+const PREFLIGHT_BOOK: str = "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"S\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+const PREFLIGHT_RELATIONS: str = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"x/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+const PREFLIGHT_STYLES: str = "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts><font><name val=\"Arial\"/></font><font><b/><name val=\"Tahoma\"/></font></fonts><cellXfs><xf fontId=\"0\"/><xf fontId=\"1\"/></cellXfs></styleSheet>"
+
+fn preflight_file(cells: str) -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    archive.put("xl/workbook.xml", PREFLIGHT_BOOK, .Stored)?
+    archive.put("xl/_rels/workbook.xml.rels", PREFLIGHT_RELATIONS, .Stored)?
+    archive.put("xl/styles.xml", PREFLIGHT_STYLES, .Stored)?
+    archive.put("xl/worksheets/sheet1.xml", "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">$cells</worksheet>", .Stored)?
+    archive.to_bytes()
+}
+
+fn fonts_for(cells: str) -> str fails { zip.Error, bloodsheet.preflight.BadPreflight } { bloodsheet.preflight.needed_fonts(preflight_file(cells)?.view_of())? }
+
+test "every font of a filled cell is told once" {
+    let fonts = fonts_for("<sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"B1\" s=\"1\"><v>2</v></c><c r=\"C1\" s=\"1\"><v>3</v></c></row></sheetData>")?
+    assert(fonts == "{\"faces\":[{\"family\":\"Arial\",\"bold\":false,\"italic\":false,\"scripts\":[]},{\"family\":\"Tahoma\",\"bold\":true,\"italic\":false,\"scripts\":[]}],\"complete\":true}")
+}
+
+test "scripts and the fonts of single runs are told" {
+    let fonts = fonts_for("<sheetData><row><c t=\"inlineStr\"><is><r><t>かな漢字</t></r><r><rPr><i/></rPr><t>ไทย</t></r></is></c></row></sheetData>")?
+    assert(fonts == "{\"faces\":[{\"family\":\"Arial\",\"bold\":false,\"italic\":false,\"scripts\":[\"cjk-jp\",\"thai\"]},{\"family\":\"Arial\",\"bold\":false,\"italic\":true,\"scripts\":[\"thai\"]}],\"complete\":true}")
+}
+
+test "what isn't seen needs no font" {
+    let fonts = fonts_for("<cols><col min=\"2\" max=\"2\" hidden=\"1\"/></cols><sheetData><row r=\"1\"><c r=\"A1\"/><c r=\"B1\"><v>1</v></c></row><row r=\"51\"><c r=\"A51\"><v>1</v></c></row></sheetData>")?
+    assert(fonts == "{\"faces\":[],\"complete\":true}")
+}
+
+test "a formula may need other fonts" {
+    let fonts = fonts_for("<sheetData><row><c><f>1+1</f><v>2</v></c></row></sheetData>")?
+    assert(fonts.ends_with("\"complete\":false}"))
+}
+
+test "a DOCTYPE and a damaged zip are refused" {
+    let refusal = try { fonts_for("<!DOCTYPE x>")? } catch {
+        bloodsheet.preflight.BadPreflight { reason } => reason
+        _ => ?
+    }
+    assert(refusal == "Invalid or unsupported OOXML XML")
+    let file = preflight_file("<sheetData/>")?
+    file.push(0)
+    let other = try { bloodsheet.preflight.needed_fonts(file.view_of())? } catch { bloodsheet.preflight.BadPreflight { reason } => reason }
+    assert(other == "Invalid or unsupported OOXML ZIP")
+}

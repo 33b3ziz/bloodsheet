@@ -1,0 +1,112 @@
+/// Numbers written in base 2, 8 and 16, and functions that look at a number's bits.
+namespace bloodsheet.calc
+
+/// A base, and how many bits a number of ten digits has in it. The first bit is for the sign.
+@derive(Copy)
+struct Radix {
+    base: u64
+    bits: u32
+}
+
+const BINARY: Radix = Radix { base: 2, bits: 10 }
+const OCTAL: Radix = Radix { base: 8, bits: 30 }
+const HEXADECIMAL: Radix = Radix { base: 16, bits: 40 }
+const MOST_RADIX_DIGITS: u64 = 10
+
+fn Radix.size(radix: Radix) -> i64 {
+    let unit: u64 = 1
+    (unit << radix.bits).to_i64()
+}
+
+fn Radix.limit(radix: Radix) -> i64 { radix.size() / 2 }
+
+fn Radix.read(radix: Radix, digits: str) -> i64 fails { Wrong } {
+    must_hold(digits.len() <= MOST_RADIX_DIGITS)?
+    let value: u64 = 0
+    for letter in std.text.chars(digits) { value = value * radix.base + (digit_in(letter, radix.base) ?? fail Wrong { kind: .Num }) }
+    let number = value.to_i64()
+    if number >= radix.limit() { number - radix.size() } else { number }
+}
+
+/// Numbers below 0 always take all ten digits, whatever `places` says.
+fn Radix.write(radix: Radix, value: i64, places: Option<f64>) -> str fails { Wrong } {
+    must_hold(value >= -radix.limit() && value < radix.limit())?
+    let width = if places is .Some(given) { given.trunc() } else { 1.0 }
+    must_hold(width >= 1.0 && width <= MOST_RADIX_DIGITS.to_f64())?
+    if value < 0 { return in_base((value + radix.size()).to_u64(), radix.base, 1) }
+    let digits = in_base(value.to_u64(), radix.base, width.to_u64())
+    must_hold(places is .None || digits.len() <= width.to_u64())?
+    digits
+}
+
+/// Argument `i` as a number; TRUE and FALSE don't count as such here.
+fn Calc.strict_number(mut c: Calc, args: Args, i: u32) -> f64 fails { Wrong } {
+    let value = c.value(args, i)
+    if value is .Bool { .. } { fail Wrong { kind: .Value } }
+    c.number_of(value)?
+}
+
+fn Calc.optional_strict_number(mut c: Calc, args: Args, i: u32) -> Option<f64> fails { Wrong } { if c.has(args, i) { .Some(c.strict_number(args, i)?) } else { .None } }
+
+fn Calc.radix_digits(mut c: Calc, args: Args) -> str fails { Wrong } {
+    let value = right(c.value(args, 0))?
+    if value is .Bool { .. } { fail Wrong { kind: .Value } }
+    c.text_of(value)?
+}
+
+/// BIN2DEC, OCT2DEC and HEX2DEC.
+fn Calc.from_radix(mut c: Calc, args: Args, from: Radix) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 1)?
+    whole(from.read(c.radix_digits(args)?)?)
+}
+
+/// From one base to another.
+fn Calc.change_radix(mut c: Calc, args: Args, from: Radix, to: Radix) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 2)?
+    let digits = c.radix_digits(args)?
+    let places = c.optional_strict_number(args, 1)?
+    c.text_value(to.write(from.read(digits)?, places)?)
+}
+
+/// DEC2BIN, DEC2OCT and DEC2HEX.
+fn Calc.to_radix(mut c: Calc, args: Args, to: Radix) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 2)?
+    let value = c.strict_number(args, 0)?.trunc()
+    let places = c.optional_strict_number(args, 1)?
+    must_hold(value >= -to.limit().to_f64() && value < to.limit().to_f64())?
+    c.text_value(to.write(value.to_i64(), places)?)
+}
+
+const BITS_LIMIT: f64 = 281_474_976_710_656.0
+const LONGEST_SHIFT: f64 = 53.0
+
+fn Calc.bits(mut c: Calc, args: Args, i: u32) -> u64 fails { Wrong } {
+    let value = c.strict_number(args, i)?
+    must_hold(value >= 0.0 && value < BITS_LIMIT && value == value.trunc())?
+    value.to_u64()
+}
+
+/// BITAND, BITOR and BITXOR.
+fn Calc.bitwise(mut c: Calc, args: Args, combine: (u64, u64) -> u64) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let a = c.bits(args, 0)?
+    count(combine(a, c.bits(args, 1)?))
+}
+
+/// BITLSHIFT and BITRSHIFT.
+fn Calc.shifted_bits(mut c: Calc, args: Args, is_left: bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 2, 2)?
+    let bits = c.bits(args, 0)?
+    let given = c.strict_number(args, 1)?.trunc()
+    let distance = if is_left { given } else { -given }
+    must_hold(distance.abs() <= LONGEST_SHIFT)?
+    if distance >= 0.0 { num(bloodsheet.maths.scale(bits.to_f64(), distance.to_i64())) } else { count(bits >> (-distance).to_u32()) }
+}
+
+/// DELTA and GESTEP.
+fn Calc.compared(mut c: Calc, args: Args, holds: (f64, f64) -> bool) -> bloodsheet.model.Value fails { Wrong } {
+    check_count(args, 1, 2)?
+    let a = c.strict_number(args, 0)?
+    let b = c.optional_strict_number(args, 1)? ?? 0.0
+    num(if holds(a, b) { 1.0 } else { 0.0 })
+}

@@ -1,0 +1,95 @@
+/// The steps that change which rows, columns and sheets there are. Each is a batch of its own.
+namespace bloodsheet.api
+
+const LONGEST_SHEET_NAME: u64 = 31
+
+fn Operation.is_structural(operation: Operation) -> bool {
+    match operation {
+        .InsertRows { .. } | .InsertColumns { .. } | .DeleteRows | .DeleteColumns | .AddSheet { .. } | .RemoveSheet | .MoveSheet { .. } | .RenameSheet { .. } => true
+        _ => false
+    }
+}
+
+struct StructureStep {
+    edit: bloodsheet.edit.Edit
+    target: Target
+    /// The sheet that is another one afterwards, unless it is gone.
+    sheet: Option<u32>
+}
+
+fn Document.plan_structure(d: Document, step: BatchStep, protection: bloodsheet.edit.Protection) -> StructureStep fails { Refusal } {
+    if step.guards is .Some(_) { fail refuse("invalid-step", "structure edits take no expect guards") }
+    if step.operation is .AddSheet { name, index } { return d.plan_new_sheet(name, index, step.target)? }
+    let found = d.find(step.target)?
+    let sheet = found.sheet
+    let own = d.session.book.sheets[sheet.to_u64()]
+    if own.facts.kind != .Worksheet { fail refused_step(step.target, "unsupported", "sheet ${bloodsheet.model.quoted(own.name)} is not a worksheet") }
+    let is_about_sheet = step.operation is .RemoveSheet | .MoveSheet { .. } | .RenameSheet { .. }
+    if is_about_sheet && protection == .Respected && own.facts.is_protected() { fail refused_step(step.target, "locked-target", "sheet ${bloodsheet.model.quoted(own.name)} is protected") }
+    let target = d.target_of(found)
+    match step.operation {
+        .RemoveSheet => {
+            if !d.has_other_shown_sheet(sheet) { fail refused_step(step.target, "invalid-step", "A workbook needs at least one sheet.") }
+            StructureStep { edit: .RemoveSheet { index: sheet }, target, sheet: .None }
+        }
+        .MoveSheet { index } => {
+            if index >= d.session.book.sheets.len() { fail refused_step(step.target, "invalid-step", "sheet index $index out of range") }
+            StructureStep { edit: .MoveSheet { from: sheet, to: index.to_u32() }, target, sheet: .Some(index.to_u32()) }
+        }
+        .RenameSheet { name } => {
+            check_sheet_name(name, step.target)?
+            StructureStep { edit: .RenameSheet { sheet, name: name.clone() }, target, sheet: .Some(sheet) }
+        }
+        _ => StructureStep { edit: .ShiftCells { sheet, shift: shift_of(step, found)? }, target, sheet: .Some(sheet) }
+    }
+}
+
+fn shift_of(step: BatchStep, found: Found) -> bloodsheet.model.Shift fails { Refusal } {
+    let range = found.range
+    let rows = found.rows().to_u32()
+    let cols = found.cols().to_u32()
+    match step.operation {
+        .InsertRows { position } => match position {
+            "above" => bloodsheet.model.Shift { is_row: true, is_insert: true, at: range.start.row, count: rows }
+            "below" => bloodsheet.model.Shift { is_row: true, is_insert: true, at: range.end.row + 1, count: rows }
+            _ => fail refused_step(step.target, "invalid-step", "row insertion position must be above or below")
+        }
+        .InsertColumns { position } => match position {
+            "left" => bloodsheet.model.Shift { is_row: false, is_insert: true, at: range.start.col, count: cols }
+            "right" => bloodsheet.model.Shift { is_row: false, is_insert: true, at: range.end.col + 1, count: cols }
+            _ => fail refused_step(step.target, "invalid-step", "column insertion position must be left or right")
+        }
+        .DeleteColumns => bloodsheet.model.Shift { is_row: false, is_insert: false, at: range.start.col, count: cols }
+        _ => bloodsheet.model.Shift { is_row: true, is_insert: false, at: range.start.row, count: rows }
+    }
+}
+
+fn Document.has_other_shown_sheet(d: Document, sheet: u32) -> bool {
+    for i in 0..d.session.book.sheets.len() { if i != sheet.to_u64() && !d.session.book.sheets[i].facts.is_hidden() { return true } }
+    false
+}
+
+fn Document.plan_new_sheet(d: Document, name: Option<str>, index: Option<u64>, target: Target) -> StructureStep fails { Refusal } {
+    let count = d.session.book.sheets.len()
+    let place = index ?? count
+    if place > count { fail refused_step(target, "invalid-step", "sheet index $place out of range") }
+    let own = name ?? d.free_sheet_name()
+    check_sheet_name(own, target)?
+    StructureStep { edit: .AddSheet { index: place.to_u32(), name: own.clone() }, target: target.clone(), sheet: .Some(place.to_u32()) }
+}
+
+fn Document.free_sheet_name(d: Document) -> str {
+    let number = d.session.book.sheets.len() + 1
+    loop {
+        let name = "Sheet$number"
+        let is_free = true
+        for sheet in d.session.book.sheets { if std.text.ascii_lower_str(sheet.name) == std.text.ascii_lower_str(name) { is_free = false } }
+        if is_free { return name }
+        number += 1
+    }
+}
+
+/// Excel keeps "History" to itself.
+fn check_sheet_name(name: str, target: Target) fails { Refusal } {
+    if utf16_length(name) > LONGEST_SHEET_NAME || std.text.ascii_lower_str(name) == "history" || !bloodsheet.edit.is_sheet_name(name) { fail refused_step(target, "invalid-step", "invalid sheet name: ${bloodsheet.model.quoted(name)}") }
+}

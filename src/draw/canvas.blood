@@ -1,0 +1,294 @@
+/// Writes what is to be drawn as a list of commands in JSON, which a viewer paints one by one.
+namespace bloodsheet.draw
+
+@derive(Copy)
+pub struct Rect {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+pub struct Canvas {
+    json: bloodsheet.api.JsonWriter = bloodsheet.api.JsonWriter {}
+    /// How much larger everything is drawn than it is laid out.
+    factor: f32 = 1.0
+}
+
+fn Canvas.start(mut c: Canvas, command: str) {
+    c.json.open('{')
+    c.json.key("op")
+    c.json.text(command)
+}
+
+fn Canvas.end(mut c: Canvas) { c.json.close('}') }
+
+/// A length, scaled.
+fn Canvas.length(mut c: Canvas, name: str, value: f32) {
+    c.json.key(name)
+    c.json.small(value * c.factor)
+}
+
+fn Canvas.length_if(mut c: Canvas, name: str, value: Option<f32>) { if value is .Some(own) { c.length(name, own) } }
+
+/// Added to a color that is to be written in capitals. Viewers read both, but what is written
+/// stays the same as in the file or the format it comes from.
+pub const IN_CAPITALS: u32 = 0x100_0000
+
+fn Canvas.color(mut c: Canvas, name: str, color: u32) {
+    c.json.key(name)
+    let text = bloodsheet.model.color_text(color)
+    c.json.text(if color & IN_CAPITALS == 0 { text } else { std.text.ascii_upper_str(text) })
+}
+
+fn Canvas.word(mut c: Canvas, name: str, word: str) {
+    c.json.key(name)
+    c.json.text(word)
+}
+
+fn Canvas.word_if(mut c: Canvas, name: str, word: Option<str>) { if word is .Some(own) { c.word(name, own) } }
+
+/// Something that is only written when it is so.
+fn Canvas.mark_if(mut c: Canvas, name: str, holds: bool) {
+    if !holds { return }
+    c.json.key(name)
+    c.json.flag(true)
+}
+
+fn Canvas.sides(mut c: Canvas, rect: Rect) {
+    c.length("x", rect.x)
+    c.length("y", rect.y)
+    c.length("w", rect.w)
+    c.length("h", rect.h)
+}
+
+fn Canvas.rect(mut c: Canvas, name: str, rect: Rect) {
+    c.json.key(name)
+    c.json.open('{')
+    c.sides(rect)
+    c.json.close('}')
+}
+
+fn Canvas.fill_rect(mut c: Canvas, rect: Rect, color: u32, clip: Option<Rect>) {
+    c.start("fillRect")
+    c.sides(rect)
+    c.color("color", color)
+    if clip is .Some(own) { c.rect("clip", own) }
+    c.end()
+}
+
+/// What fills a cell.
+@derive(Copy, Eq)
+pub enum Paint {
+    None
+    Plain { color: u32 }
+    Patterned { pattern: bloodsheet.model.Pattern, front: u32, back: u32 }
+}
+
+/// Patterns start at an origin, so that they go on from cell to cell.
+fn Canvas.paint(mut c: Canvas, rect: Rect, paint: Paint, origin: (f32, f32)) {
+    match paint {
+        .None => ()
+        .Plain { color } => c.fill_rect(rect, color, .None)
+        .Patterned { pattern, front, back } => {
+            c.start("patternFill")
+            c.sides(rect)
+            c.word("pattern", pattern.name())
+            c.color("fg", front)
+            c.color("bg", back)
+            c.length("originX", origin.0)
+            c.length("originY", origin.1)
+            c.end()
+        }
+    }
+}
+
+/// How a line is drawn.
+@derive(Copy)
+pub struct Stroke {
+    pub width: f32
+    pub color: u32
+    pub style: Option<bloodsheet.model.LineStyle> = .None
+    pub clip: Option<Rect> = .None
+}
+
+fn Canvas.line(mut c: Canvas, from: (f32, f32), to: (f32, f32), stroke: Stroke) {
+    c.start("line")
+    c.length("x1", from.0)
+    c.length("y1", from.1)
+    c.length("x2", to.0)
+    c.length("y2", to.1)
+    c.length("width", stroke.width)
+    c.color("color", stroke.color)
+    if stroke.style is .Some(style) {
+        c.word("style", dashes_of(style))
+        // A double line is two rails with a gap between them.
+        if style == .Double { c.length("rail", stroke.width / 3.0) }
+    }
+    if stroke.clip is .Some(own) { c.rect("clip", own) }
+    c.end()
+}
+
+/// The finest lines are dotted ones on a screen.
+fn dashes_of(style: bloodsheet.model.LineStyle) -> str { if style == .Hair { "dotted" } else { style.name() } }
+
+@derive(Copy, Eq)
+pub enum Align {
+    Left
+    Center
+    Right
+}
+
+fn Align.name(align: Align) -> str {
+    match align {
+        .Left => "left"
+        .Center => "center"
+        .Right => "right"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Height {
+    Top
+    Center
+    Bottom
+}
+
+fn Height.name(height: Height) -> str {
+    match height {
+        .Top => "top"
+        .Center => "center"
+        .Bottom => "bottom"
+    }
+}
+
+/// How text looks, apart from where it is.
+pub struct Lettering {
+    /// In points.
+    pub size: f32
+    pub color: u32
+    pub family: Option<str> = .None
+    pub is_bold: bool = false
+    pub is_italic: bool = false
+    pub is_underlined: bool = false
+    pub underline: Option<bloodsheet.model.Underline> = .None
+    pub is_struck: bool = false
+}
+
+/// A number whose gaps and fills are only known once it is measured.
+pub struct NumberRoom {
+    pub left: f32
+    pub width: f32
+    pub marks: Vec<bloodsheet.format.Mark>
+    /// The number itself, when it may lose digits to fit.
+    pub general: Option<f64>
+    /// Whether it becomes `###` when it doesn't fit.
+    pub overflows: bool
+}
+
+/// Text that goes on in a new line where its cell ends.
+@derive(Copy)
+pub struct Wrap {
+    pub width: f32
+    pub line_height: f32
+    pub height: Height
+    pub most_lines: Option<u32>
+}
+
+/// Text that is turned, inside its box.
+@derive(Copy)
+pub struct Turned {
+    pub turn: bloodsheet.layout.Turn
+    pub room: Rect
+    pub height: Height
+}
+
+/// What tells the preview of a change from other text.
+pub struct Preview {
+    pub highlight: str
+    pub is_new: bool
+}
+
+pub struct Label {
+    pub x: f32
+    pub y: f32
+    pub text: str
+    pub look: Lettering
+    pub clip: Rect
+    pub align: Align
+    pub number: Option<NumberRoom> = .None
+    pub preview: Option<Preview> = .None
+    pub is_in_chart: bool = false
+    pub turned: Option<Turned> = .None
+    pub wrap: Option<Wrap> = .None
+    pub runs: Vec<LabelRun> = []
+}
+
+pub fn Canvas.label(mut c: Canvas, label: Label) {
+    c.start("text")
+    c.length("x", label.x)
+    c.length("y", label.y)
+    c.word("text", label.text)
+    c.length("fontSize", label.look.size)
+    c.color("color", label.look.color)
+    c.rect("clip", label.clip)
+    c.word("align", label.align.name())
+    c.lettering(label.look)
+    if label.preview is .Some(preview) {
+        c.word("highlight", preview.highlight)
+        c.mark_if("dashedUnderline", preview.is_new)
+    }
+    c.word_if("fontFamily", label.look.family)
+    if label.number is .Some(number) { c.number_room(number) }
+    if label.preview is .Some(preview) { c.mark_if("ghost", preview.is_new) }
+    c.mark_if("chart", label.is_in_chart)
+    if label.turned is .Some(turned) { c.turned(turned) }
+    if label.wrap is .Some(wrap) { c.wrap(wrap) }
+    c.label_runs(label.runs)
+    c.end()
+}
+
+fn Canvas.lettering(mut c: Canvas, look: Lettering) {
+    c.mark_if("bold", look.is_bold)
+    c.mark_if("italic", look.is_italic)
+    c.mark_if("underline", look.is_underlined)
+    if look.underline is .Some(kind) { c.word("underlineStyle", kind.name()) }
+    c.mark_if("strike", look.is_struck)
+}
+
+fn Canvas.number_room(mut c: Canvas, number: NumberRoom) {
+    c.json.key("numberFormat")
+    c.json.open('{')
+    c.length("left", number.left)
+    c.length("width", number.width)
+    c.json.key("parts")
+    c.json.open('[')
+    for mark in number.marks {
+        c.json.open('{')
+        c.json.key("offset"); c.json.whole(mark.at.to_u32())
+        c.word("kind", if mark.is_fill { "fill" } else { "padding" })
+        c.word("character", mark.like)
+        c.json.close('}')
+    }
+    c.json.close(']')
+    if number.general is .Some(value) { c.json.key("general"); c.json.number(value) }
+    c.mark_if("overflow", number.overflows)
+    c.json.close('}')
+}
+
+fn Canvas.turned(mut c: Canvas, turned: Turned) {
+    if turned.turn is .By { degrees } { c.json.key("rotationDeg"); c.json.small(degrees) }
+    c.rect("rotationBox", turned.room)
+    c.word("rotationValign", turned.height.name())
+    c.mark_if("stacked", turned.turn == .Stacked)
+}
+
+fn Canvas.wrap(mut c: Canvas, wrap: Wrap) {
+    c.json.key("wrap")
+    c.json.open('{')
+    c.length("width", wrap.width)
+    c.length("lineHeight", wrap.line_height)
+    c.word("valign", wrap.height.name())
+    if wrap.most_lines is .Some(count) { c.json.key("maxLines"); c.json.whole(count) }
+    c.json.close('}')
+}

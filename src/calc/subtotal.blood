@@ -1,0 +1,298 @@
+/// SUBTOTAL and AGGREGATE, which can leave out hidden rows and other totals.
+namespace bloodsheet.calc
+
+@derive(Copy, Eq)
+enum HiddenRows {
+    Counted
+    /// Only rows a filter hides are left out.
+    Filtered
+    LeftOut
+}
+
+/// Which cells a total passes over.
+struct LeftOut {
+    has_totals: bool
+    hidden: HiddenRows
+    /// Whether each formula met so far has a total in it.
+    known: std.Map<u32, bool> = std.Map.new()
+}
+
+/// The rows that may be left out if hidden.
+@derive(Copy)
+struct RowSpan {
+    first: u32
+    last: u32
+}
+
+const FILTER_CHOICES: [str; 6] = [
+    "filters"
+    "customFilters"
+    "dynamicFilter"
+    "top10"
+    "colorFilter"
+    "iconFilter"
+]
+
+/// Whether a filter picks any rows, going by its XML.
+fn has_choices(source: str) -> bool {
+    for piece in source.split("<") {
+        let end: u64 = 0
+        while end < piece.len() && (std.text.is_ascii_alnum(piece.byte(end)) || piece.byte(end) == ':') { end += 1 }
+        let tag = piece[0..end].clone()
+        let colon = std.text.rfind(tag, ":") ?? tag.len()
+        let name = if colon < tag.len() { tag[(colon + 1)..tag.len()].clone() } else { tag }
+        for choice in FILTER_CHOICES { if name == choice { return true } }
+    }
+    false
+}
+
+fn Calc.hideable_rows(c: Calc, area: Area, hidden: HiddenRows) -> Option<RowSpan> {
+    match hidden {
+        .Counted => .None
+        .LeftOut => .Some(RowSpan { first: 0, last: bloodsheet.model.MAX_ROWS })
+        .Filtered => {
+            let filter = c.book.sheets[area.sheet.to_u64()].auto_filter?
+            if !has_choices(filter.source) { return .None }
+            .Some(RowSpan { first: filter.range.start.row + 1, last: filter.range.end.row })
+        }
+    }
+}
+
+/// The nodes right under a node.
+fn Calc.parts_of(c: Calc, place: u32) -> Vec<u32> {
+    match c.node(place) {
+        .Call { args, .. } => c.places_of(args)
+        .Constant { items, .. } => c.places_of(items)
+        .Negative { of } | .Positive { of } | .Percent { of } => [of]
+        .Pair { left, right, .. } => [left, right]
+        .Span { start, end } => [start, end]
+        _ => []
+    }
+}
+
+fn Calc.places_of(c: Calc, args: Args) -> Vec<u32> {
+    let places: Vec<u32> = []
+    for i in 0..args.count { places.push(c.arg(args, i)) }
+    places
+}
+
+/// Whether a SUBTOTAL or AGGREGATE is anywhere under a node.
+fn Calc.has_total(c: Calc, root: u32) -> bool {
+    if c.node(root) is .Call { function, .. } && (function == .Subtotal || function == .Aggregate) { return true }
+    for part in c.parts_of(root) { if c.has_total(part) { return true } }
+    false
+}
+
+/// Whether the cell of formula `formula` is itself such a total.
+fn Calc.is_total(c: Calc, mut left_out: LeftOut, formula: u32) -> bool {
+    if left_out.known.get_cloned(formula) is .Some(known) { return known }
+    let is_total = c.cells[formula.to_u64()].root is .Some(root) && c.has_total(root)
+    left_out.known.put(formula, is_total)
+    is_total
+}
+
+fn Calc.is_hidden_row(c: Calc, sheet: u32, row: u32) -> bool { c.book.sheets[sheet.to_u64()].row_heights.get_cloned(row) is .Some(height) && !(height > 0.0) }
+
+/// The values of `areas` that aren't left out. Empty cells don't show up.
+fn Calc.kept_cells(mut c: Calc, areas: Vec<Area>, mut left_out: LeftOut) -> Vec<bloodsheet.model.Value> fails { Wrong } {
+    let values: Vec<bloodsheet.model.Value> = []
+    for area in areas {
+        let rows = c.hideable_rows(area, left_out.hidden)
+        let walk = c.walk(area)?
+        while walk.next(mut c) is .Some(found) {
+            let row = area.row + found.row.to_u32()
+            if rows is .Some(span) && row >= span.first && row <= span.last && c.is_hidden_row(area.sheet, row) { continue }
+            if left_out.has_totals && found.formula is .Some(formula) && c.is_total(mut left_out, formula) { continue }
+            values.push(found.value)
+        }
+    }
+    values
+}
+
+/// The numbers of arguments `first` to `end`.
+fn Calc.kept_numbers(mut c: Calc, args: Args, first: u32, end: u32, mut left_out: LeftOut) -> Vec<f64> fails { Wrong } {
+    let numbers: Vec<f64> = []
+    for i in first..end {
+        let place = c.arg(args, i)
+        if c.all_areas(place)? is .Some(areas) {
+            for value in c.kept_cells(areas, mut left_out)? { add_found(mut numbers, value)? }
+        } else { c.add_numbers(mut numbers, place)? }
+    }
+    numbers
+}
+
+/// The same, passing over everything that isn't a number. False when some couldn't be read.
+fn Calc.right_numbers(mut c: Calc, args: Args, first: u32, end: u32, mut left_out: LeftOut) -> (Vec<f64>, bool) {
+    let numbers: Vec<f64> = []
+    let is_read = true
+    for i in first..end {
+        let place = c.arg(args, i)
+        try {
+            let values = if c.all_areas(place)? is .Some(areas) { c.kept_cells(areas, mut left_out)? } else { c.readable_values(place)? }
+            for value in values { if value is .Number { value: x } { numbers.push(x) } }
+        } catch { Wrong { .. } => { is_read = false } }
+    }
+    (numbers, is_read)
+}
+
+/// The values of an argument that isn't a range, which fails only for places that don't exist.
+fn Calc.readable_values(mut c: Calc, place: u32) -> Vec<bloodsheet.model.Value> fails { Wrong } {
+    let answer = c.answer(place)
+    if answer is .One { value } && value is .Error { kind } && (kind == .Ref || kind == .Name) { fail Wrong { kind } }
+    any_block(answer).cells
+}
+
+fn Calc.kept_count(mut c: Calc, args: Args, first: u32, is_any: bool, mut left_out: LeftOut) -> u64 fails { Wrong } {
+    let found: u64 = 0
+    for i in first..args.count {
+        let place = c.arg(args, i)
+        if c.all_areas(place)? is .Some(areas) {
+            for value in c.kept_cells(areas, mut left_out)? { if is_any || value is .Number { .. } { found += 1 } }
+        } else if is_any { if !(c.evaluate(place) is .Empty) { found += 1 } } else { found += c.countable(place)? }
+    }
+    found
+}
+
+/// What the numbers in the first argument stand for.
+@derive(Copy, Eq)
+enum Summary {
+    Average
+    Count
+    CountAny
+    Most
+    Least
+    Product
+    SampleDeviation
+    Deviation
+    Sum
+    SampleVariance
+    Variance
+    Median
+    Mode
+    Large
+    Small
+    Percentile
+    Quartile
+    InnerPercentile
+    InnerQuartile
+}
+
+/// In the order of the numbers that stand for them, from 1.
+const SUMMARIES: [Summary; 19] = [
+    .Average
+    .Count
+    .CountAny
+    .Most
+    .Least
+    .Product
+    .SampleDeviation
+    .Deviation
+    .Sum
+    .SampleVariance
+    .Variance
+    .Median
+    .Mode
+    .Large
+    .Small
+    .Percentile
+    .Quartile
+    .InnerPercentile
+    .InnerQuartile
+]
+const SUBTOTAL_KINDS: i64 = 11
+/// Added to the number of a summary to leave hidden rows out.
+const WITHOUT_HIDDEN: i64 = 100
+const MOST_OPTIONS: i64 = 7
+
+fn summary_of(code: i64, last: i64) -> Summary fails { Wrong } {
+    if code < 1 || code > last { fail Wrong { kind: .Value } }
+    SUMMARIES[(code - 1).to_u64()]
+}
+
+/// Whether a summary also takes which number or how far along.
+fn Summary.takes_place(s: Summary) -> bool { s == .Large || s == .Small || s == .Percentile || s == .Quartile }
+
+fn summarized(summary: Summary, numbers: Vec<f64>) -> bloodsheet.model.Value fails { Wrong } {
+    match summary {
+        .Average => reduced(.Average, numbers)
+        .Most => reduced(.Most, numbers)
+        .Least => reduced(.Least, numbers)
+        .Product => reduced(.Product, numbers)
+        .Sum => reduced(.Sum, numbers)
+        .Count | .CountAny => count(numbers.len())
+        .SampleDeviation => num(variance_of(numbers, .Sample)?.sqrt())
+        .Deviation => num(variance_of(numbers, .Population)?.sqrt())
+        .SampleVariance => num(variance_of(numbers, .Sample)?)
+        .Variance => num(variance_of(numbers, .Population)?)
+        .Median => num(median_of(numbers)?)
+        .Mode => num(modes(numbers)?[0])
+        _ => fail Wrong { kind: .Value }
+    }
+}
+
+fn placed_summary(summary: Summary, numbers: Vec<f64>, k: f64) -> bloodsheet.model.Value fails { Wrong } {
+    let ranked = sorted(numbers)
+    match summary {
+        .Large => num(nth_of(ranked, k, true)?)
+        .Small => num(nth_of(ranked, k, false)?)
+        .Percentile => num(percentile_of(ranked, k)?)
+        .Quartile => num(percentile_of(ranked, k.trunc() / QUARTERS)?)
+        _ => fail Wrong { kind: .Value }
+    }
+}
+
+fn Calc.subtotal(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    if args.count < 2 { fail Wrong { kind: .Value } }
+    let code = c.whole(args, 0)?
+    let leaves_hidden = code > WITHOUT_HIDDEN
+    let summary = summary_of(if leaves_hidden { code - WITHOUT_HIDDEN } else { code }, SUBTOTAL_KINDS)?
+    let left_out = LeftOut { has_totals: true, hidden: if leaves_hidden { .LeftOut } else { .Filtered } }
+    c.summary(args, 1, summary, mut left_out)?
+}
+
+fn Calc.summary(mut c: Calc, args: Args, first: u32, summary: Summary, mut left_out: LeftOut) -> bloodsheet.model.Value fails { Wrong } {
+    if summary == .Count || summary == .CountAny { return count(c.kept_count(args, first, summary == .CountAny, mut left_out)?) }
+    if !summary.takes_place() { return summarized(summary, c.kept_numbers(args, first, args.count, mut left_out)?)? }
+    if args.count != first + 2 { fail Wrong { kind: .Value } }
+    let numbers = c.kept_numbers(args, first, args.count - 1, mut left_out)?
+    placed_summary(summary, numbers, c.number(args, args.count - 1)?)?
+}
+
+fn Calc.aggregate(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    if args.count < 3 { fail Wrong { kind: .Value } }
+    let code = c.whole(args, 0)?
+    let options = c.whole(args, 1)?
+    if options < 0 || options > MOST_OPTIONS { fail Wrong { kind: .Value } }
+    let summary = summary_of(code, SUMMARIES.len().to_i64())?
+    if summary == .InnerPercentile || summary == .InnerQuartile { fail Wrong { kind: .Value } }
+    // The options are whether to leave out hidden rows, errors, and not to leave out other totals.
+    let left_out = LeftOut { has_totals: options & 4 == 0, hidden: if options & 1 == 1 { .LeftOut } else { .Counted } }
+    let answer = try { c.summary(args, 2, summary, mut left_out)? } catch { Wrong { kind } => wrong(kind) }
+    if options & 2 == 0 || !is_wrong(answer) { return answer }
+    c.summary_without_errors(args, summary, mut left_out)?
+}
+
+fn Calc.summary_without_errors(mut c: Calc, args: Args, summary: Summary, mut left_out: LeftOut) -> bloodsheet.model.Value fails { Wrong } {
+    let end = if summary.takes_place() { args.count - 1 } else { args.count }
+    let (numbers, is_read) = c.right_numbers(args, 2, end, mut left_out)
+    if numbers.len() == 0 { return c.empty_summary(args, summary, is_read && end > 2)? }
+    if summary.takes_place() { return placed_summary(summary, numbers, c.number(args, args.count - 1)?)? }
+    let is_ranked = summary == .Mode || summary == .Sum || summary == .Product
+    summarized(summary, if is_ranked { sorted(numbers) } else { numbers })?
+}
+
+/// What a summary of no numbers at all comes to.
+fn Calc.empty_summary(mut c: Calc, args: Args, summary: Summary, is_read: bool) -> bloodsheet.model.Value fails { Wrong } {
+    if !is_read { fail Wrong { kind: .Div0 } }
+    if summary.takes_place() { fail Wrong { kind: .Num } }
+    for i in 2..args.count { if !c.is_area(c.arg(args, i)) { fail Wrong { kind: .Div0 } } }
+    match summary {
+        .Most | .Least | .Product | .Sum | .Median | .Mode => summarized(summary, [])?
+        _ => fail Wrong { kind: .Div0 }
+    }
+}
+
+/// Whether an argument refers to cells, even if in a way that is wrong.
+fn Calc.is_area(mut c: Calc, place: u32) -> bool {
+    try { c.all_areas(place)? is .Some(_) } catch { Wrong { .. } => true }
+}

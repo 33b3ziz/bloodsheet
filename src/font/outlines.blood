@@ -1,0 +1,281 @@
+/// The outlines of a font, which WOFF2 stores apart: all numbers of points together, all flags,
+/// all distances, and so on. Boxes around outlines are only stored where they are unusual.
+namespace bloodsheet.font
+
+/// The tables `glyf` and `loca`.
+struct Outlines { glyphs: std.bytes.Bytes, index: std.bytes.Bytes }
+
+/// What is stored apart. Each part is read from its start on.
+struct Parts {
+    contours: Stream
+    points: Stream
+    flags: Stream
+    distances: Stream
+    composites: Stream
+    boxes: Stream
+    instructions: Stream
+    /// One bit for each glyph with a box of its own.
+    boxed: Stream
+    /// One bit for each glyph whose contours overlap, or nothing.
+    overlapping: Stream
+    glyphs: u64
+    is_index_long: bool
+}
+
+@derive(Copy)
+struct Point { x: i64, y: i64, is_on_curve: bool }
+
+const PARTS: u64 = 7
+/// The smallest glyph table that is worth its glyphs, for a font of a limited size.
+const ROOM_PER_GLYPH: u64 = 12
+const ROOM_PER_POINT: u64 = 12
+const MOST_POINTS: u64 = 65_536
+
+const EMPTY: u64 = 0
+const COMPOSITE: u64 = 0xffff
+const MOST_CONTOURS: u64 = 32_767
+const BOX_SIZE: u64 = 8
+
+/// Reads the head of the table and finds its parts.
+fn read_parts(bytes: [u8], stored: Stream, limit: u64) -> Parts fails { BadFont } {
+    let s = stored
+    check(s.number(bytes, 2)? == 0)?
+    let options = s.number(bytes, 2)?
+    let glyphs = s.number(bytes, 2)?
+    let index_format = s.number(bytes, 2)?
+    check(options <= 1 && index_format <= 1 && glyphs * ROOM_PER_GLYPH <= limit)?
+    let sizes: Vec<u64> = []
+    for _ in 0..PARTS { sizes.push(s.number(bytes, 4)?) }
+    let contours = s.take(sizes[0])?
+    let points = s.take(sizes[1])?
+    let flags = s.take(sizes[2])?
+    let distances = s.take(sizes[3])?
+    let composites = s.take(sizes[4])?
+    let boxes = s.take(sizes[5])?
+    let instructions = s.take(sizes[6])?
+    let boxed = boxes.take((glyphs + 31) / 32 * 4)?
+    let overlapping = s.take(if options == 1 { (glyphs + 7) / 8 } else { 0 })?
+    check(s.left() == 0 && contours.left() == glyphs * 2)?
+    Parts { contours, points, flags, distances, composites, boxes, instructions, boxed, overlapping, glyphs, is_index_long: index_format == 1 }
+}
+
+fn Parts.is_used_up(p: Parts) -> bool {
+    p.points.left() + p.flags.left() + p.distances.left() + p.composites.left() + p.boxes.left() + p.instructions.left() == 0
+}
+
+/// Whether the bit of a glyph is set.
+fn is_marked(bytes: [u8], bits: Stream, glyph: u64) -> bool {
+    let at = bits.at + glyph / 8
+    at < bits.end && bytes[at].to_u64() & (128 >> (glyph % 8)) != 0
+}
+
+/// Puts the outlines together. They may have as many points as `declared`, the size that the table
+/// is said to have, and take `limit` bytes.
+fn rebuild_outlines(bytes: [u8], stored: Stream, declared: u64, limit: u64) -> Outlines fails { BadFont } {
+    let parts = read_parts(bytes, stored, limit)?
+    let outlines = Outlines { glyphs: std.bytes.Bytes.new(), index: std.bytes.Bytes.new() }
+    let all_points: u64 = 0
+    for glyph in 0..parts.glyphs {
+        outlines.note_start(parts.is_index_long)
+        let contours = parts.contours.number(bytes, 2)?
+        let has_box = is_marked(bytes, parts.boxed, glyph)
+        if contours == COMPOSITE && has_box {
+            write_composite(bytes, mut parts, limit, mut outlines.glyphs)?
+        } else if contours == EMPTY && !has_box {
+        } else {
+            check(contours != EMPTY && contours <= MOST_CONTOURS)?
+            all_points += write_simple(bytes, mut parts, SimpleGlyph { contours, has_box, overlaps: is_marked(bytes, parts.overlapping, glyph) }, limit, mut outlines.glyphs)?
+            check(all_points <= declared)?
+        }
+        pad_to_four(mut outlines.glyphs)
+        check(outlines.glyphs.len() <= limit)?
+    }
+    outlines.note_start(parts.is_index_long)
+    check(parts.is_used_up())?
+    outlines
+}
+
+/// Adds where the next glyph starts to the index. Short ones hold half of it.
+fn Outlines.note_start(mut outlines: Outlines, is_long: bool) {
+    let start = outlines.glyphs.len()
+    if is_long { outlines.index.push_u32_be(start.to_u32()) } else { outlines.index.push_u16_be(((start / 2) & 0xffff).to_u16()) }
+}
+
+const HAS_WORDS: u64 = 1
+const HAS_SCALE: u64 = 8
+const MORE_FOLLOW: u64 = 32
+const HAS_TWO_SCALES: u64 = 64
+const HAS_MATRIX: u64 = 128
+const HAS_INSTRUCTIONS: u64 = 256
+
+/// Skips the description of a glyph made of others, and tells whether it has instructions.
+fn skip_components(bytes: [u8], mut composites: Stream) -> bool fails { BadFont } {
+    let has_instructions = false
+    let flags = MORE_FOLLOW
+    while flags & MORE_FOLLOW != 0 {
+        flags = composites.number(bytes, 2)?
+        if flags & HAS_INSTRUCTIONS != 0 { has_instructions = true }
+        let offsets: u64 = if flags & HAS_WORDS != 0 { 4 } else { 2 }
+        let scales: u64 = if flags & HAS_SCALE != 0 { 2 } else if flags & HAS_TWO_SCALES != 0 { 4 } else if flags & HAS_MATRIX != 0 { 8 } else { 0 }
+        let _ = composites.take(2 + offsets + scales)?
+    }
+    has_instructions
+}
+
+fn write_composite(bytes: [u8], mut parts: Parts, limit: u64, mut out: std.bytes.Bytes) fails { BadFont } {
+    let start = parts.composites.at
+    let has_instructions = skip_components(bytes, mut parts.composites)?
+    let end = parts.composites.at
+    let count = if has_instructions { parts.distances.short(bytes)? } else { 0 }
+    let instructions = parts.instructions.take(count)?
+    let own_box = parts.boxes.take(BOX_SIZE)?
+    check(12 + end - start + count <= limit)?
+    out.push_u16_be(COMPOSITE.to_u16())
+    out.push_bytes(bytes[own_box.at..own_box.end])
+    out.push_bytes(bytes[start..end])
+    if has_instructions {
+        out.push_u16_be(count.to_u16())
+        out.push_bytes(bytes[instructions.at..instructions.end])
+    }
+}
+
+@derive(Copy)
+struct SimpleGlyph { contours: u64, has_box: bool, overlaps: bool }
+
+/// Writes a glyph drawn with contours and gives its number of points.
+fn write_simple(bytes: [u8], mut parts: Parts, glyph: SimpleGlyph, limit: u64, mut out: std.bytes.Bytes) -> u64 fails { BadFont } {
+    let ends: Vec<u64> = []
+    let count: u64 = 0
+    for _ in 0..glyph.contours {
+        count += parts.points.short(bytes)?
+        check(count <= MOST_POINTS)?
+        ends.push(count)
+    }
+    check(count * ROOM_PER_POINT <= limit)?
+    let points = read_points(bytes, parts.flags.take(count)?, mut parts.distances)?
+    let instructions = parts.instructions.take(parts.distances.short(bytes)?)?
+    check(12 + glyph.contours * 2 + count * 5 + instructions.left() <= limit)?
+    out.push_u16_be(glyph.contours.to_u16())
+    if glyph.has_box {
+        let own_box = parts.boxes.take(BOX_SIZE)?
+        out.push_bytes(bytes[own_box.at..own_box.end])
+    } else { write_box(points, mut out) }
+    // Contours tell their last point, and one without points before all others has none.
+    for end in ends { out.push_u16_be(if end == 0 { 0xffff } else { (end - 1).to_u16() }) }
+    out.push_u16_be(instructions.left().to_u16())
+    out.push_bytes(bytes[instructions.at..instructions.end])
+    write_points(points, glyph.overlaps, mut out)
+    count
+}
+
+/// The lowest 16 bits of a number.
+fn low_word(value: i64) -> u16 { (value & 0xffff).to_u16() }
+
+fn write_box(points: Vec<Point>, mut out: std.bytes.Bytes) {
+    let first = points.get(0) ?? Point { x: 0, y: 0, is_on_curve: false }
+    let (left, bottom, right, top) = (first.x, first.y, first.x, first.y)
+    for point in points {
+        left = std.num.min(left, point.x)
+        bottom = std.num.min(bottom, point.y)
+        right = std.num.max(right, point.x)
+        top = std.num.max(top, point.y)
+    }
+    for side in [left, bottom, right, top] { out.push_u16_be(low_word(side)) }
+}
+
+const FARTHEST: i64 = 2_147_483_647
+
+/// Reads where points are. Each is stored as a flag and one to four bytes of distance from the last.
+fn read_points(bytes: [u8], flags: Stream, mut distances: Stream) -> Vec<Point> fails { BadFont } {
+    let points: Vec<Point> = Vec.with_capacity(flags.left())
+    let (x, y): (i64, i64) = (0, 0)
+    for i in flags.at..flags.end {
+        let flag = bytes[i].to_i64()
+        let (right, up) = read_distance(bytes, flag & 127, mut distances)?
+        x += right
+        y += up
+        check(x.abs() <= FARTHEST && y.abs() <= FARTHEST)?
+        points.push(Point { x, y, is_on_curve: flag < 128 })
+    }
+    points
+}
+
+/// Reads how far a point is from the last one. The flag tells how many bytes hold that, which
+/// direction it is and what to add, as section 5.2 of the specification lists.
+fn read_distance(bytes: [u8], flag: i64, mut distances: Stream) -> (i64, i64) fails { BadFont } {
+    if flag < 10 { return (0, signed(flag, ((flag & 14) << 7) + distances.number(bytes, 1)?.to_i64())) }
+    if flag < 20 { return (signed(flag, (((flag - 10) & 14) << 7) + distances.number(bytes, 1)?.to_i64()), 0) }
+    let (across, along) = if flag < 84 {
+        let both = distances.number(bytes, 1)?.to_i64()
+        (1 + ((flag - 20) & 48) + (both >> 4), 1 + (((flag - 20) & 12) << 2) + (both & 15))
+    } else if flag < 120 {
+        let first = distances.number(bytes, 1)?.to_i64()
+        (1 + ((flag - 84) / 12 << 8) + first, 1 + ((flag - 84) % 12 >> 2 << 8) + distances.number(bytes, 1)?.to_i64())
+    } else if flag < 124 {
+        let both = distances.number(bytes, 3)?.to_i64()
+        (both >> 12, both & 4095)
+    } else {
+        let first = distances.number(bytes, 2)?.to_i64()
+        (first, distances.number(bytes, 2)?.to_i64())
+    }
+    (signed(flag, across), signed(flag >> 1, along))
+}
+
+fn signed(flag: i64, distance: i64) -> i64 { if flag & 1 == 1 { distance } else { -distance } }
+
+const ON_CURVE: u8 = 1
+const X_IN_BYTE: u8 = 2
+const Y_IN_BYTE: u8 = 4
+const REPEATED: u8 = 8
+const X_SAME_OR_POSITIVE: u8 = 16
+const Y_SAME_OR_POSITIVE: u8 = 32
+const OVERLAPS: u8 = 64
+const MOST_REPEATS: u8 = 255
+const BYTE_REACH: i64 = 256
+
+/// What a flag tells of one direction: whether the distance fits a byte, and whether it is
+/// positive or, for a distance of none, left out.
+fn direction_flag(distance: i64, in_byte: u8, same_or_positive: u8) -> u8 {
+    if distance == 0 { return same_or_positive }
+    if distance.abs() >= BYTE_REACH { return 0 }
+    if distance > 0 { in_byte | same_or_positive } else { in_byte }
+}
+
+/// Writes points the way fonts store them: all flags, all distances across, all distances along.
+fn write_points(points: Vec<Point>, overlaps: bool, mut out: std.bytes.Bytes) {
+    let across = std.bytes.Bytes.new()
+    let along = std.bytes.Bytes.new()
+    let (x, y): (i64, i64) = (0, 0)
+    let last: Option<u8> = .None
+    let repeats: u8 = 0
+    for point in points {
+        let (right, up) = (point.x - x, point.y - y)
+        let flag = direction_flag(right, X_IN_BYTE, X_SAME_OR_POSITIVE) | direction_flag(up, Y_IN_BYTE, Y_SAME_OR_POSITIVE)
+        if point.is_on_curve { flag = flag | ON_CURVE }
+        if overlaps && last is .None { flag = flag | OVERLAPS }
+        if last == .Some(flag) && repeats < MOST_REPEATS { repeats += 1 } else {
+            write_flag(last, repeats, mut out)
+            repeats = 0
+        }
+        last = .Some(flag)
+        write_distance(right, mut across)
+        write_distance(up, mut along)
+        x = point.x
+        y = point.y
+    }
+    write_flag(last, repeats, mut out)
+    out.push_bytes(across.view_of())
+    out.push_bytes(along.view_of())
+}
+
+fn write_flag(flag: Option<u8>, repeats: u8, mut out: std.bytes.Bytes) {
+    let .Some(own) = flag else { return }
+    if repeats == 0 { return out.push_byte(own) }
+    out.push_byte(own | REPEATED)
+    out.push_byte(repeats)
+}
+
+fn write_distance(distance: i64, mut out: std.bytes.Bytes) {
+    if distance == 0 { return }
+    if distance.abs() < BYTE_REACH { out.push_byte(distance.abs().to_u8()) } else { out.push_u16_be(low_word(distance)) }
+}

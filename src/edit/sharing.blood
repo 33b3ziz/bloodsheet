@@ -1,0 +1,194 @@
+/// Working on a workbook together with others: every change here is told to the shared document,
+/// and what others did is taken from there.
+namespace bloodsheet.edit
+
+const STRUCTURE_IS_FIXED: str = "structural operations are unavailable in collaborative mode"
+const SHEETS_GO_LAST: str = "collaborative sheets can only be added at the end of the workbook"
+const HEADERS_ARE_FIXED: str = "table header edit is unsupported: table header edits are not supported in a shared session"
+const MOST_SHARED_RULES: u64 = 65_536
+
+/// Which way to go through what was done.
+@derive(Copy, Eq)
+pub enum Direction {
+    Back
+    Forward
+}
+
+/// Whether others work on this workbook too.
+pub fn Session.is_shared(s: Session) -> bool { if s.replica is .Some(r) { r.sharing == .Together } else { false } }
+
+/// Starts sharing a workbook that was just read from its file, before anything is worked out.
+pub fn shared_from(book: bloodsheet.model.Workbook, client: u64) -> bloodsheet.live.Replica fails { bloodsheet.live.BadShare } { bloodsheet.live.Replica.start(book, client, .Together)? }
+
+/// Works on `replica` from now on, which was started from what this workbook was at first.
+pub fn Session.share_with(mut s: Session, move replica: bloodsheet.live.Replica) {
+    s.client = replica.client()
+    s.note_keys(replica)
+    s.replica = .Some(replica)
+}
+
+/// Refuses all of `edits` if one of them can't be shared, before any is made.
+fn Session.check_all_shareable(s: Session, edits: Vec<Edit>) fails { BadEdit } {
+    if !s.is_shared() { return }
+    let sheets = s.book.sheets.len()
+    for edit in edits {
+        s.check_shareable(edit, sheets)?
+        if edit is .AddSheet { .. } { sheets += 1 }
+    }
+}
+
+/// Refuses what would move things under the hands of others, when there are `sheets` sheets.
+fn Session.check_shareable(s: Session, edit: Edit, sheets: u64) fails { BadEdit } {
+    match edit {
+        .AddSheet { index, .. } => { if index.to_u64() != sheets { fail BadEdit { reason: SHEETS_GO_LAST } } }
+        .SetName { name, .. } | .RemoveName { name, .. } => { if std.text.ascii_lower_str(name) == std.text.ascii_lower_str(FILTER_NAME) { fail BadEdit { reason: STRUCTURE_IS_FIXED } } }
+        .AddRule { sheet, .. } => {
+            let count: u64 = 0
+            if sheet.to_u64() < s.book.sheets.len() { for format in s.book.sheets[sheet.to_u64()].conditional_formats { count += format.rules.len() } }
+            if count >= MOST_SHARED_RULES { fail BadEdit { reason: "this sheet holds the most conditional formats a collaborative session keeps" } }
+        }
+        .MoveSheet { .. } | .RemoveSheet { .. } | .RenameSheet { .. } | .ShiftCells { .. } | .AddTable { .. } | .RepinChart { .. } | .Internal => { fail BadEdit { reason: STRUCTURE_IS_FIXED } }
+        _ => ()
+    }
+}
+
+/// Keeps how to take a change back. In a shared workbook the document itself knows that, and only
+/// what the last change reached is of interest.
+fn Session.keep_steps(mut s: Session, move steps: Vec<Restore>) {
+    if s.is_shared() { s.undo_steps.clear() }
+    s.undo_steps.push(steps)
+    s.redo_steps.clear()
+}
+
+/// Has the shared document follow the change that `steps` lead back from.
+fn Session.tell_others(mut s: Session, steps: Vec<Restore>, recording: bloodsheet.live.Recording) fails { BadEdit } {
+    let .Some(own) = std.mem.replace(mut s.replica, .None) else { return }
+    let r = own
+    let problem: Option<str> = try {
+        if r.sharing == .Together { s.tell_together(mut r, steps, recording)? } else { s.tell_listener(mut r, steps)? }
+        .None
+    } catch { bloodsheet.live.BadShare { reason, kind } => .Some(bloodsheet.live.BadShare { reason, kind }.message()) }
+    s.replica = .Some(r)
+    if problem is .Some(reason) { fail BadEdit { reason } }
+}
+
+fn Session.tell_together(mut s: Session, mut r: bloodsheet.live.Replica, steps: Vec<Restore>, recording: bloodsheet.live.Recording) fails { bloodsheet.live.BadShare } {
+    let reach = s.reach_of(steps)
+    r.check_edit(s.book, reach)?
+    r.write_edit(s.book, reach, recording)?
+    s.show_shared(r, reach)?
+}
+
+/// Has the workbook look as everyone else sees it, where a change here reached it.
+fn Session.show_shared(mut s: Session, r: bloodsheet.live.Replica, reach: bloodsheet.live.Reach) fails { bloodsheet.live.BadShare } {
+    let has_charts = false
+    let has_names = reach.has_names || reach.added > 0
+    for own in reach.parts {
+        s.show_parts(r, own)?
+        if own.charts { has_charts = true }
+        if own.filter { has_names = true }
+    }
+    if has_charts {
+        let charts = r.all_charts()?
+        for i in 0..charts.len() { s.book.sheets[i].charts = charts[i].clone() }
+    }
+    if has_names { s.book.names = r.names_with_filters(s.book.sheets)? }
+    s.note_keys(r)
+}
+
+/// Has every sheet called what others call it.
+fn Session.note_keys(mut s: Session, r: bloodsheet.live.Replica) { for i in 0..r.keys.len() { if s.book.sheets[i].key != r.keys[i] { s.book.sheets[i].key = r.keys[i].clone() } } }
+
+/// The same for the parts of a sheet that don't depend on others.
+fn Session.show_parts(mut s: Session, r: bloodsheet.live.Replica, own: bloodsheet.live.ReachedParts) fails { bloodsheet.live.BadShare } {
+    let place = own.sheet.to_u64()
+    let key = r.keys[place].clone()
+    if own.pane { s.book.sheets[place].frozen = r.pane(key)? }
+    if own.merges { s.book.sheets[place].merges = r.merges(key)? }
+    if own.links { s.book.sheets[place].hyperlinks = r.links(key)? }
+    if own.rules { s.book.sheets[place].conditional_formats = r.rules(key, mut s.book.styles)? }
+    if own.filter { s.book.sheets[place].auto_filter = r.filter(key)? }
+}
+
+/// Someone who isn't there to be told now can still ask later.
+fn Session.tell_listener(mut s: Session, mut r: bloodsheet.live.Replica, steps: Vec<Restore>) fails { bloodsheet.live.BadShare } {
+    if !r.has_listener() || r.is_behind { r.is_behind = true; return }
+    let is_simple = !s.has_moved_sheets(steps)
+    for step in steps { if step is .Structure { .. } | .Tables { .. } | .TakeSheet { .. } { is_simple = false } }
+    if is_simple { r.write_edit(s.book, s.reach_of(steps), .Lasting)? } else { r.write_whole(s.book)? }
+}
+
+/// Tells those who listen to a workbook of one's own what became different when a change was taken
+/// back or made again.
+fn Session.tell_step(mut s: Session, steps: Vec<Restore>) {
+    try { s.tell_others(steps, .Lasting)? } catch { BadEdit { .. } => {
+        // The next one who asks for the document has it brought up to date, and hears what is wrong.
+        if s.replica is .Some(own) { s.replica = .Some(own.fallen_behind()) }
+    } }
+}
+
+/// The shared document of this workbook as it is now.
+pub fn Session.shared_copy(mut s: Session) -> bloodsheet.live.Replica fails { bloodsheet.live.BadShare } {
+    let r = match std.mem.replace(mut s.replica, .None) {
+        .Some(own) => own
+        .None => {
+            let book = try { bloodsheet.read.read_workbook(s.source.view_of())? } catch { bloodsheet.read.BadWorkbook { reason } => { fail bloodsheet.live.BadShare { reason } } }
+            let own = bloodsheet.live.Replica.start(book, s.client, .Alone)?
+            own.is_behind = s.is_touched
+            own
+        }
+    }
+    if r.is_behind {
+        r.write_whole(s.book)?
+        r.is_behind = false
+    }
+    s.replica = .Some(r.clone())
+    r
+}
+
+/// Keeps what is told to others from now on, until someone asks for it.
+pub fn Session.start_news(mut s: Session) fails { bloodsheet.live.BadShare } {
+    let r = s.shared_copy()?
+    r.start_news()
+    s.replica = .Some(r)
+}
+
+pub fn Session.stop_news(mut s: Session) {
+    let .Some(own) = std.mem.replace(mut s.replica, .None) else { return }
+    let r = own
+    r.stop_news()
+    s.replica = .Some(r)
+}
+
+/// The oldest thing that wasn't told yet, or nothing.
+pub fn Session.next_news(mut s: Session) -> Vec<u8> fails { bloodsheet.live.BadShare } {
+    let .Some(own) = std.mem.replace(mut s.replica, .None) else { return [] }
+    let r = own
+    let event = try { r.next_news()? } catch { bloodsheet.live.BadShare { reason, kind } => {
+        s.replica = .Some(r)
+        fail bloodsheet.live.BadShare { reason, kind }
+    } }
+    s.replica = .Some(r)
+    event
+}
+
+/// Goes one change back or forward, and tells whether there was one.
+pub fn Session.step(mut s: Session, direction: Direction) -> bool fails { BadEdit } {
+    if !s.is_shared() { return if direction == .Back { s.undo() } else { s.redo() } }
+    try { s.step_together(direction)? } catch { bloodsheet.live.BadShare { reason, kind } => { fail BadEdit { reason: bloodsheet.live.BadShare { reason, kind }.message() } } }
+}
+
+fn Session.step_together(mut s: Session, direction: Direction) -> bool fails { bloodsheet.live.BadShare } {
+    let .Some(before) = s.replica.clone() else { return false }
+    let r = before.clone()
+    let stepped = try { r.step(if direction == .Back { .Back } else { .Forward })? } catch { bloodsheet.live.BadShare { reason, kind } => {
+        // What can't be taken back isn't tried again.
+        s.replica = .Some(r)
+        fail bloodsheet.live.BadShare { reason, kind }
+    } }
+    let .Some(touched) = stepped else { s.replica = .Some(r); return false }
+    let changed = Changed {}
+    s.adopt(r, before, .Some(touched), .Here, mut changed)?
+    s.report.changed = changed.list()
+    true
+}

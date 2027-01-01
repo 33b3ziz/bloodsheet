@@ -1,0 +1,125 @@
+/// What has to be known and put right before a chart is drawn.
+namespace bloodsheet.chart
+
+fn PlotKind.words(kind: PlotKind) -> str {
+    match kind {
+        .Bar => "bar chart"
+        .Line => "line chart"
+        .Pie | .PieOfPie => "pie chart"
+        .Doughnut => "doughnut chart"
+        .Area => "area chart"
+        .Scatter => "scatter chart"
+        .Bubble => "bubble chart"
+        .Radar => "radar chart"
+        .Stock => "stock chart"
+        .Surface => "surface chart"
+        .Column => "column chart"
+    }
+}
+
+/// The chart in words, for those who can't see it.
+pub fn ChartSpace.label(space: ChartSpace) -> str {
+    let kind = if space.groups.len() > 1 { "combo chart" } else if space.groups.len() == 1 { space.groups[0].kind.words() } else { PlotKind.Column.words() }
+    let series: u64 = 0
+    let categories: u64 = 0
+    for group in space.groups {
+        series += group.series.len()
+        for own in group.series { categories = std.num.max(categories, std.num.max(own.categories.len(), own.values.len())) }
+    }
+    let title = if space.has_chart_title() { space.title.clone() ?? "" } else { "Untitled chart" }
+    "$title, $kind, $series series, $categories categories"
+}
+
+/// Whether the chart has more than one set of axes, stacks its values or uses logarithms. Then it
+/// has to be clear which axis belongs to what.
+fn ChartSpace.needs_clear_axes(space: ChartSpace) -> bool {
+    for group in space.groups { if group.stacking != .Apart { return true } }
+    for axis in space.axes { if axis.log_base is .Some(_) { return true } }
+    !space.has_plain_point_axes() && space.has_several_axes()
+}
+
+fn ChartSpace.has_several_axes(space: ChartSpace) -> bool {
+    let values: u64 = 0
+    let categories: u64 = 0
+    for axis in space.axes {
+        if axis.kind == .Value { values += 1 }
+        if axis.kind == .Category || axis.kind == .Date { categories += 1 }
+    }
+    if values > 1 || categories > 1 { return true }
+    let first: Option<u64> = .None
+    for i in 0..space.groups.len() {
+        if space.groups[i].axis_ids.len() == 0 { continue }
+        if first is .Some(at) && space.groups[at].axis_ids != space.groups[i].axis_ids { return true }
+        if first is .None { first = .Some(i) }
+    }
+    false
+}
+
+/// Whether it only has the two axes that points need.
+fn ChartSpace.has_plain_point_axes(space: ChartSpace) -> bool {
+    if space.axes.len() != 2 || space.groups.len() != 1 || !space.groups[0].has_points() { return false }
+    let across: Option<u64> = .None
+    let up: Option<u64> = .None
+    for i in 0..2 {
+        if space.axes[i].kind != .Value { return false }
+        let .Some(side) = space.axes[i].side else { continue }
+        if side is (.Bottom | .Top) { if across is .None { across = .Some(i) } } else if up is .None { up = .Some(i) }
+    }
+    let .Some(x) = across else { return false }
+    let .Some(y) = up else { return false }
+    let x_id = space.axes[x].id.clone() ?? ""
+    let y_id = space.axes[y].id.clone() ?? ""
+    if x_id == "" || y_id == "" || x_id == y_id || space.axes[x].crossed_id != .Some(y_id.clone()) || space.axes[y].crossed_id != .Some(x_id.clone()) { return false }
+    let ids = space.groups[0].axis_ids.view_of()
+    ids.len() == 2 && ((ids[0] == x_id && ids[1] == y_id) || (ids[0] == y_id && ids[1] == x_id))
+}
+
+/// Whether it can be drawn without guessing which axis belongs to what.
+pub fn ChartSpace.can_be_drawn(space: ChartSpace) -> bool {
+    if !space.needs_clear_axes() { return true }
+    let names: Vec<AxisName> = [AxisName.of(axis.id.clone() ?? "") for axis in space.axes if axis.id is .Some(_)]
+    for group in space.groups {
+        let ids: Vec<AxisName> = [AxisName.of(id) for id in group.axis_ids]
+        for i in 0..ids.len() {
+            for j in 0..i { if ids[j] == ids[i] { return false } }
+            let matches: u64 = 0
+            for name in names { if name == ids[i] { matches += 1 } }
+            if matches != 1 { return false }
+        }
+    }
+    true
+}
+
+/// Names axes the same everywhere, and gives points without a horizontal place one.
+pub fn ChartSpace.prepare(mut space: ChartSpace) {
+    if space.needs_clear_axes() { space.unify_axis_ids() }
+    for i in 0..space.groups.len() {
+        if !space.groups[i].has_points() { continue }
+        if space.groups[i].axis_ids.len() == 2 && space.stands(space.groups[i].axis_ids[0]) {
+            let first = space.groups[i].axis_ids[0].clone()
+            space.groups[i].axis_ids[0] = space.groups[i].axis_ids[1].clone()
+            space.groups[i].axis_ids[1] = first
+        }
+        if space.groups[i].kind == .Scatter { for series in mut space.groups[i].series { series.number_points() } }
+    }
+}
+
+fn ChartSpace.unify_axis_ids(mut space: ChartSpace) {
+    for i in 0..space.groups.len() {
+        for j in 0..space.groups[i].axis_ids.len() {
+            let name = AxisName.of(space.groups[i].axis_ids[j])
+            for axis in space.axes { if axis.id is .Some(id) && AxisName.of(id) == name { space.groups[i].axis_ids[j] = id.clone() } }
+        }
+    }
+}
+
+/// Whether an axis called `id` is at the left or the right.
+fn ChartSpace.stands(space: ChartSpace, id: str) -> bool {
+    for axis in space.axes { if axis.id is .Some(own) && own == id && axis.side is .Some(side) && side is (.Left | .Right) { return true } }
+    false
+}
+
+fn Series.number_points(mut s: Series) {
+    for x in s.x_values { if x.is_finite() { return } }
+    s.x_values = [(i + 1).to_f64() for i in 0..std.num.min(s.values.len(), MOST_SCANNED)]
+}

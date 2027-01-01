@@ -1,0 +1,209 @@
+/// The outlines of gears and of arrows that go round.
+namespace bloodsheet.chart
+
+/// The angle of a place on the edge that lies in the direction `angle`, in the parts the format counts.
+fn units_of(angle: f64) -> f64 { angle * HALF_TURN_UNITS / HALF_CIRCLE }
+
+fn edge_angle(radii: (f64, f64), units: f64) -> f64 { units_of(bloodsheet.maths.atan2(radii.1 * bloodsheet.maths.sin(turned(units)), radii.0 * bloodsheet.maths.cos(turned(units)))) }
+
+fn edge_place(frame: ShapeFrame, radii: (f64, f64), units: f64) -> (f64, f64) {
+    let sin = bloodsheet.maths.sin(turned(units))
+    let cos = bloodsheet.maths.cos(turned(units))
+    let reach = ratio(radii.0 * radii.1, bloodsheet.maths.hypot(radii.1 * cos, radii.0 * sin))
+    (frame.w / 2.0 + reach * cos, frame.h / 2.0 + reach * sin)
+}
+
+/// A gear with `teeth` as high as `height`, whose sides lean in by `lean`. One tooth points up.
+fn gear_shape(frame: ShapeFrame, teeth: u64, height: f64, lean: f64) -> Vec<bloodsheet.draw.Step> {
+    let radii = (frame.w / 2.0 - height, frame.h / 2.0 - height)
+    let half = units_of(bloodsheet.maths.atan2((height + lean) / 2.0, std.f64.min(radii.0, radii.1)))
+    let step = WHOLE_TURN_UNITS / teeth.to_f64()
+    let path = path_in(frame)
+    for i in 0..teeth {
+        let middle = THREE_QUARTERS_UNITS + step * (i + 1).to_f64()
+        let begin = edge_angle(radii, middle - half)
+        let end = edge_angle(radii, middle + half)
+        let from = edge_place(frame, radii, begin)
+        let to = edge_place(frame, radii, end)
+        let across = bloodsheet.maths.atan2(from.0 - to.0, from.1 - to.1)
+        let (sin, cos) = (bloodsheet.maths.sin(across), bloodsheet.maths.cos(across))
+        let top_from = (from.0 - lean * sin - height * cos, from.1 - lean * cos + height * sin)
+        let top_to = (to.0 + lean * sin - height * cos, to.1 + lean * cos + height * sin)
+        if i == 0 { path.start(from.0, from.1) }
+        path.lines([top_from, top_to, to])
+        let next = edge_angle(radii, middle + step - half)
+        path.arc(radii.0, radii.1, turned(end), turned(std.f64.rem_euclid(next - end, WHOLE_TURN_UNITS)))
+    }
+    path.close()
+    path.steps
+}
+
+const THREE_QUARTERS_UNITS: f64 = 16200000.0
+
+/// An arrow that goes round: a ring, open somewhere, with a head at the open end.
+struct Ring {
+    frame: ShapeFrame
+    middle: (f64, f64)
+    /// The radii of its outer edge, of its inner edge and of the line between both.
+    outer: (f64, f64)
+    inner: (f64, f64)
+    between: (f64, f64)
+    /// Half the width of the head.
+    head: f64
+}
+
+/// Where the parts of the head of a ring are.
+struct RingHead {
+    tip: (f64, f64)
+    /// The corners of the head outside and inside the ring.
+    outside: (f64, f64)
+    inside: (f64, f64)
+    /// Where the edges of the ring reach the head.
+    outer_end: (f64, f64)
+    inner_end: (f64, f64)
+}
+
+fn ring_in(frame: ShapeFrame) -> Ring {
+    let head = part(0.125)
+    let width = part(0.125)
+    let middle = (frame.w / 2.0, frame.h / 2.0)
+    let outer = (middle.0 + width / 2.0 - head, middle.1 + width / 2.0 - head)
+    let inner = (outer.0 - width, outer.1 - width)
+    Ring { frame, middle, outer, inner, between: (inner.0 + width / 2.0, inner.1 + width / 2.0), head }
+}
+
+/// The angle within one turn.
+fn positive_units(units: f64) -> f64 { if units > 0.0 { units } else { units + WHOLE_TURN_UNITS } }
+
+fn Ring.place(ring: Ring, radii: (f64, f64), units: f64) -> (f64, f64) {
+    let (x, y) = elliptical_point(turned(units), radii.0, radii.1, ring.frame)
+    (ring.middle.0 + x, ring.middle.1 + y)
+}
+
+fn Ring.angle_of(ring: Ring, place: (f64, f64)) -> f64 { positive_units(units_of(bloodsheet.maths.atan2(place.1 - ring.middle.1, place.0 - ring.middle.0))) }
+
+/// How far the head may reach beyond `end` before it would touch the hole of the ring.
+fn Ring.longest_head(ring: Ring, end: f64) -> f64 {
+    let (x, y) = elliptical_point(turned(end), ring.between.0, ring.between.1, ring.frame)
+    let hole = std.f64.min(ring.inner.0, ring.inner.1)
+    let beside = x * x - hole * hole
+    let below = y * y - hole * hole
+    let left = std.f64.max(1.0 - ratio(ratio(beside * below, x * x), y * y), 0.0).sqrt()
+    let touch = positive_units(units_of(bloodsheet.maths.atan2(ratio(1.0 + left, ratio(ratio(beside, x), y)), 1.0)))
+    let ahead = positive_units(touch - end)
+    (if ahead > HALF_TURN_UNITS { ahead - WHOLE_TURN_UNITS } else { ahead }).abs()
+}
+
+/// Where the line through two places crosses an edge of the ring: of both crossings the nearer to `near`.
+fn Ring.crossing(ring: Ring, radii: (f64, f64), line: ((f64, f64), (f64, f64)), near: (f64, f64)) -> (f64, f64) {
+    let round = std.f64.min(radii.0, radii.1)
+    let (from, to) = (ring.rounded(line.0, radii), ring.rounded(line.1, radii))
+    let goal = ring.rounded(near, radii)
+    let (x, y) = (to.0 - from.0, to.1 - from.1)
+    let turn = from.0 * to.1 - to.0 * from.1
+    let length = bloodsheet.maths.hypot(x, y)
+    let square = length * length
+    let reach = std.f64.max(round * round * square - turn * turn, 0.0).sqrt()
+    let side = if -y > 0.0 { -1.0 } else { 1.0 }
+    let first = (ratio(turn * y + side * x * reach, square), ratio(-turn * x + y.abs() * reach, square))
+    let second = (ratio(turn * y - side * x * reach, square), ratio(-turn * x - y.abs() * reach, square))
+    let is_first = bloodsheet.maths.hypot(goal.0 - second.0, goal.1 - second.1) > bloodsheet.maths.hypot(goal.0 - first.0, goal.1 - first.1)
+    let own = if is_first { first } else { second }
+    (ring.middle.0 + ratio(own.0 * radii.0, round), ring.middle.1 + ratio(own.1 * radii.1, round))
+}
+
+/// A place as it would be if the ring weren't stretched.
+fn Ring.rounded(ring: Ring, place: (f64, f64), radii: (f64, f64)) -> (f64, f64) {
+    let round = std.f64.min(radii.0, radii.1)
+    (ratio((place.0 - ring.middle.0) * round, radii.0), ratio((place.1 - ring.middle.1) * round, radii.1))
+}
+
+/// The head at `end` whose tip is `ahead` further.
+fn Ring.head_at(ring: Ring, end: f64, ahead: f64) -> RingHead {
+    let foot = ring.place(ring.between, end)
+    let reach = (ring.head * bloodsheet.maths.cos(turned(end + ahead)), ring.head * bloodsheet.maths.sin(turned(end + ahead)))
+    let outside = (foot.0 + reach.0, foot.1 + reach.1)
+    let inside = (foot.0 - reach.0, foot.1 - reach.1)
+    let head = RingHead {
+        tip: ring.place(ring.between, end + ahead)
+        outside
+        inside
+        outer_end: ring.crossing(ring.outer, (inside, outside), outside)
+        inner_end: ring.crossing(ring.inner, (inside, outside), inside)
+    }
+    if ring.is_wider_than_head(head) {
+        head.outside = head.outer_end
+        head.inside = head.inner_end
+    }
+    head
+}
+
+fn Ring.is_wider_than_head(ring: Ring, head: RingHead) -> bool { bloodsheet.maths.hypot(head.outer_end.0 - head.inner_end.0, head.outer_end.1 - head.inner_end.1) / 2.0 > ring.head }
+
+const HEAD_ANGLE: f64 = 1142319.0
+const RIGHT_END: f64 = 20457681.0
+const RING_BEGIN: f64 = 10800000.0
+const BOTH_BEGIN: f64 = 11942319.0
+
+fn circular_arrow_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let ring = ring_in(frame)
+    let head = ring.head_at(RIGHT_END, std.f64.min(HEAD_ANGLE, ring.longest_head(RIGHT_END)))
+    let begin = ring.place(ring.outer, RING_BEGIN)
+    let back = ring.angle_of(head.inner_end)
+    let path = path_in(frame)
+    path.start(begin.0, begin.1)
+    path.arc(ring.outer.0, ring.outer.1, turned(RING_BEGIN), turned(positive_units(ring.angle_of(head.outer_end) - RING_BEGIN)))
+    path.lines([head.outside, head.tip, head.inside, head.inner_end])
+    path.arc(ring.inner.0, ring.inner.1, turned(back), turned(negative_units(RING_BEGIN - back)))
+    path.close()
+    path.steps
+}
+
+/// The angle within one turn back.
+fn negative_units(units: f64) -> f64 { if units > 0.0 { units - WHOLE_TURN_UNITS } else { units } }
+
+fn left_circular_arrow_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let ring = ring_in(frame)
+    let head = ring.head_at(HEAD_ANGLE, -std.f64.min(HEAD_ANGLE, ring.longest_head(HEAD_ANGLE)))
+    let back = ring.angle_of(head.inner_end)
+    let inner_sweep = positive_units(RING_BEGIN - back)
+    let outer_sweep = negative_units(ring.angle_of(head.outer_end) - RING_BEGIN)
+    let path = path_in(frame)
+    path.corners([ring.place(ring.outer, RING_BEGIN), ring.place(ring.inner, RING_BEGIN)])
+    path.arc(ring.inner.0, ring.inner.1, turned(back + inner_sweep), turned(-inner_sweep))
+    path.lines([head.inside, head.tip, head.outside, head.outer_end])
+    path.arc(ring.outer.0, ring.outer.1, turned(RING_BEGIN + outer_sweep), turned(-outer_sweep))
+    path.close()
+    path.steps
+}
+
+/// The arrow with a head at both ends. The second is as far from its end as the first.
+fn left_right_circular_arrow_shape(frame: ShapeFrame) -> Vec<bloodsheet.draw.Step> {
+    let ring = ring_in(frame)
+    let ahead = std.f64.min(HEAD_ANGLE, ring.longest_head(RIGHT_END))
+    let head = ring.head_at(RIGHT_END, ahead)
+    let (outer_to, inner_from) = (ring.angle_of(head.outer_end), ring.angle_of(head.inner_end))
+    let outer_from = positive_units(BOTH_BEGIN - positive_units(outer_to - RIGHT_END))
+    let inner_to = {
+        let far = BOTH_BEGIN - negative_units(inner_from - RIGHT_END)
+        if far > WHOLE_TURN_UNITS { far - WHOLE_TURN_UNITS } else { far }
+    }
+    let outer_begin = ring.place(ring.outer, outer_from)
+    let inner_end = ring.place(ring.inner, inner_to)
+    let foot = ring.place(ring.between, BOTH_BEGIN)
+    let reach = (ring.head * bloodsheet.maths.cos(turned(BOTH_BEGIN - ahead)), ring.head * bloodsheet.maths.sin(turned(BOTH_BEGIN - ahead)))
+    let is_wide = ring.is_wider_than_head(head)
+    let path = path_in(frame)
+    path.corners([
+        ring.place(ring.between, BOTH_BEGIN - ahead),
+        if is_wide { outer_begin } else { (foot.0 + reach.0, foot.1 + reach.1) },
+        outer_begin,
+    ])
+    path.arc(ring.outer.0, ring.outer.1, turned(outer_from), turned(positive_units(outer_to - outer_from)))
+    path.lines([head.outside, head.tip, head.inside, head.inner_end])
+    path.arc(ring.inner.0, ring.inner.1, turned(inner_from), turned(negative_units(inner_to - inner_from)))
+    let inside = if is_wide { inner_end } else { (foot.0 - reach.0, foot.1 - reach.1) }
+    path.line(inside.0, inside.1)
+    path.close()
+    path.steps
+}

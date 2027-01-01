@@ -1,0 +1,14 @@
+/// The engine as a WebAssembly module, for JavaScript.
+Package {
+    name: "bloodsheet_web"
+    version: "0.1.0"
+    src: "src"
+    entry: "bloodsheet_web"
+    ffi: .Some { value: Ffi {
+        symbols: ["bloodsheet_*"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    } }
+    deps: [
+        Dep { name: "bloodsheet", source: .Path { path: ".." } }
+    ]
+}

@@ -1,0 +1,174 @@
+/// Which cells are seen first when a sheet is opened.
+namespace bloodsheet.preflight
+
+/// How much of the sheet is looked at, from its first cell on.
+const WINDOW_ROWS: u64 = 50
+const WINDOW_COLUMNS: u64 = 20
+const WINDOW_CELLS: u64 = 1000
+const LAST_COLUMN: u64 = 16_384
+const LAST_ROW: u64 = 1_048_576
+const LETTERS: u64 = 26
+
+/// A place counted from 0.
+@derive(Copy, Eq)
+struct Spot { row: u64, column: u64 }
+
+fn Spot.is_in_window(spot: Spot) -> bool { spot.row < WINDOW_ROWS && spot.column < WINDOW_COLUMNS }
+
+fn Spot.place(spot: Spot) -> u64 { spot.row * WINDOW_COLUMNS + spot.column }
+
+/// What is known about the first cells, each list by place.
+struct Window {
+    hidden_rows: Vec<bool> = Vec.filled(WINDOW_ROWS, false)
+    hidden_columns: Vec<bool> = Vec.filled(WINDOW_COLUMNS, false)
+    /// Cells that others are merged into, and those others.
+    anchors: Vec<bool> = Vec.filled(WINDOW_CELLS, false)
+    covered: Vec<bool> = Vec.filled(WINDOW_CELLS, false)
+    cells: Vec<Option<u64>> = Vec.filled(WINDOW_CELLS, .None)
+}
+
+/// Reads an address like `B12`, in capital letters and without `$`.
+fn spot_of(address: str) -> Option<Spot> {
+    let bytes: [u8] = address
+    let column: u64 = 0
+    let row: u64 = 0
+    let has_digits = false
+    for i in 0..bytes.len() {
+        let byte = bytes[i]
+        if byte >= 'A' && byte <= 'Z' && !has_digits { column = column * LETTERS + (byte - 'A').to_u64() + 1 } else if byte >= '0' && byte <= '9' {
+            has_digits = true
+            row = row * 10 + (byte - '0').to_u64()
+        } else { return .None }
+        if column > LAST_COLUMN || row > LAST_ROW { return .None }
+    }
+    if row == 0 || column == 0 { .None } else { .Some(Spot { row: row - 1, column: column - 1 }) }
+}
+
+fn Part.number(part: Part, at: u64, name: str) -> Option<f64> {
+    if part.attribute(at, name) is .Some(value) { bloodsheet.read.any_number(value) } else { .None }
+}
+
+fn Survey.window(mut s: Survey, sheet: Part) -> Window {
+    let window = Window {}
+    if sheet.child(sheet.root, "cols") is .Some(columns) { for own in sheet.nodes[columns].children { s.hide_columns(sheet, own, mut window) } }
+    if sheet.child(sheet.root, "mergeCells") is .Some(merges) { s.read_merges(sheet, merges, mut window) }
+    if sheet.child(sheet.root, "sheetData") is .Some(data) { s.read_rows(sheet, data, mut window) }
+    window
+}
+
+fn Survey.hide_columns(mut s: Survey, sheet: Part, at: u64, mut window: Window) {
+    let first = std.num.max(s.whole(sheet, at, "min") ?? 1, 1) - 1
+    let end = std.num.min(s.whole(sheet, at, "max") ?? 0, WINDOW_COLUMNS)
+    let is_hidden = sheet.flag(at, "hidden") || sheet.number(at, "width") == .Some(0.0)
+    for column in first..end { window.hidden_columns[column] = is_hidden }
+}
+
+fn Survey.read_merges(mut s: Survey, sheet: Part, merges: u64, mut window: Window) {
+    let count: u64 = 0
+    for own in sheet.nodes[merges].children {
+        let .Some((from, to)) = corners_of(sheet.attribute(own, "ref") ?? "") else {
+            s.doubt()
+            continue
+        }
+        if !from.is_in_window() { continue }
+        if count == MOST_LOOKS {
+            s.doubt()
+            return
+        }
+        count += 1
+        window.merge(from, to)
+    }
+}
+
+fn corners_of(reference: str) -> Option<(Spot, Spot)> {
+    let colon = std.text.find(reference, ":") ?? return .None
+    .Some((spot_of(reference[0..colon])?, spot_of(reference[colon + 1..])?))
+}
+
+fn Window.merge(mut window: Window, from: Spot, to: Spot) {
+    if from != to { window.anchors[from.place()] = true }
+    for row in from.row..std.num.min(to.row + 1, WINDOW_ROWS) {
+        for column in from.column..std.num.min(to.column + 1, WINDOW_COLUMNS) {
+            let spot = Spot { row, column }
+            if spot != from { window.covered[spot.place()] = true }
+        }
+    }
+}
+
+fn Survey.read_rows(mut s: Survey, sheet: Part, data: u64, mut window: Window) {
+    let has_row_looks = sheet.has_shared_looks(sheet.root)
+    let next: Option<u64> = .Some(0)
+    for row in sheet.nodes[data].children {
+        if sheet.name(row) != "row" { continue }
+        let index = if sheet.has(row, "r") { one_less(s.whole(sheet, row, "r") ?? 1) } else { next }
+        next = if index is .Some(own) { .Some(own + 1) } else { .None }
+        if index is .Some(own) { if own < WINDOW_ROWS { window.note_height(sheet, row, own) } } else { s.doubt() }
+        s.read_cells(sheet, row, index, has_row_looks, mut window)
+    }
+}
+
+fn one_less(number: u64) -> Option<u64> { if number == 0 { .None } else { .Some(number - 1) } }
+
+fn Window.note_height(mut window: Window, sheet: Part, row: u64, index: u64) {
+    let height = sheet.number(row, "ht")
+    if sheet.flag(row, "hidden") || height == .Some(0.0) { window.hidden_rows[index] = true } else if height is .Some(_) { window.hidden_rows[index] = false }
+}
+
+fn Survey.read_cells(mut s: Survey, sheet: Part, row: u64, index: Option<u64>, has_row_looks: bool, mut window: Window) {
+    let next_column: u64 = 0
+    for cell in sheet.nodes[row].children {
+        if sheet.name(cell) != "c" { continue }
+        let found: Option<Spot> = if sheet.attribute(cell, "r") is .Some(address) { spot_of(address) } else if index is .Some(own) { .Some(Spot { row: own, column: next_column }) } else { .None }
+        let .Some(spot) = found else {
+            s.doubt()
+            continue
+        }
+        next_column = spot.column + 1
+        if !spot.is_in_window() { continue }
+        let is_kept = if window.cells[spot.place()] is .Some(_) { s.replaces_another(sheet, cell, has_row_looks) } else { sheet.has_something(cell) }
+        if is_kept { window.cells[spot.place()] = .Some(cell) }
+    }
+}
+
+fn is_blank(text: str) -> bool { std.text.trim(text) == "" }
+
+/// Whether a cell isn't just an empty place.
+fn Part.has_something(sheet: Part, cell: u64) -> bool {
+    if sheet.has(cell, "s") || sheet.child(cell, "f") is .Some(_) || (sheet.attribute(cell, "t") ?? "n") != "n" { return true }
+    if sheet.child(cell, "v") is .Some(value) { !is_blank(sheet.nodes[value].text) } else { false }
+}
+
+/// Whether a cell takes the place of an earlier one with the same address.
+fn Survey.replaces_another(mut s: Survey, sheet: Part, cell: u64, has_row_looks: bool) -> bool {
+    let is_kept = sheet.is_kept(cell, has_row_looks)
+    if is_kept is .None { s.doubt() }
+    is_kept ?? false
+}
+
+/// Whether a workbook keeps a cell, if that can be told.
+fn Part.is_kept(sheet: Part, cell: u64, has_row_looks: bool) -> Option<bool> {
+    let value: Option<str> = if sheet.last_child(cell, "v") is .Some(at) { .Some(std.text.trim(sheet.nodes[at].text)) } else { .None }
+    let has_value: Option<bool> = match sheet.attribute(cell, "t") ?? "n" {
+        "s" => if value is .Some(own) && bloodsheet.read.whole_number(own) is .Some(_) { .None } else { .Some(false) }
+        "inlineStr" => .Some(sheet.child(cell, "is") is .Some(_))
+        "str" | "b" | "e" => .Some(true)
+        _ => {
+            let own = value ?? ""
+            if own != "" && bloodsheet.read.any_number(own) is .None { return .None }
+            .Some(own != "")
+        }
+    }
+    let has_look = if sheet.attribute(cell, "s") is .Some(look) { bloodsheet.read.whole_number(look) is .Some(_) } else { false }
+    if has_value == .Some(true) || has_look || sheet.child(cell, "f") is .Some(_) { .Some(true) } else if has_row_looks { .None } else { has_value }
+}
+
+/// Whether a row or column gives its cells a look.
+fn Part.has_shared_looks(sheet: Part, at: u64) -> bool {
+    let look: Option<str> = match sheet.name(at) {
+        "row" => if sheet.flag(at, "customFormat") { sheet.attribute(at, "s") } else { .None }
+        "col" => sheet.attribute(at, "style")
+        _ => .None
+    }
+    if look is .Some(own) && (bloodsheet.read.whole_number(own) ?? 0) != 0 { return true }
+    sheet.nodes[at].children.any({ child => sheet.has_shared_looks(child) })
+}

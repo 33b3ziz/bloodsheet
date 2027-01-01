@@ -1,0 +1,1054 @@
+/// The functions formulas can call. Made from the original's tables.
+namespace bloodsheet.calc
+
+@derive(Copy, Eq, Show)
+pub enum Func {
+    /// Several ranges in one pair of parentheses.
+    Union
+    /// Not a function this engine knows.
+    Unknown
+    Abs
+    AccrInt
+    AccrIntM
+    Acos
+    Acosh
+    Acot
+    Acoth
+    Address
+    Aggregate
+    AmorDegrc
+    AmorLinc
+    Anchorarray
+    And
+    Arabic
+    Areas
+    ArrayToText
+    Asc
+    Asin
+    Asinh
+    Atan
+    Atan2
+    Atanh
+    AveDev
+    Average
+    AverageA
+    AverageIf
+    AverageIfs
+    BahtText
+    Base
+    BesselI
+    BesselJ
+    BesselK
+    BesselY
+    BetaDist
+    BetaDistOld
+    BetaInv
+    Bin2Dec
+    Bin2Hex
+    Bin2Oct
+    BinomDist
+    BinomDistRange
+    BinomInv
+    BitAnd
+    BitLshift
+    BitOr
+    BitRshift
+    BitXor
+    Bycol
+    Byrow
+    Ceiling
+    CeilingMath
+    CeilingPrecise
+    Cell
+    Char
+    ChisqDist
+    ChisqDistRt
+    ChisqInv
+    ChisqInvRt
+    ChisqTest
+    Choose
+    Choosecols
+    Chooserows
+    Clean
+    Code
+    Column
+    Columns
+    Combin
+    Combina
+    Complex
+    Concat
+    ConfidenceNorm
+    ConfidenceT
+    Convert
+    Correl
+    Cos
+    Cosh
+    Cot
+    Coth
+    Count
+    CountA
+    CountBlank
+    CountIf
+    CountIfs
+    CoupDayBs
+    CoupDays
+    CoupDaysNc
+    CoupNcd
+    CoupNum
+    CoupPcd
+    CovarianceP
+    CovarianceS
+    Csc
+    Csch
+    CumIpmt
+    CumPrinc
+    DAverage
+    DCount
+    DCountA
+    DGet
+    DMax
+    DMin
+    DProduct
+    DStdev
+    DStdevP
+    DSum
+    DVar
+    DVarP
+    Date
+    DateDif
+    DateValue
+    Day
+    Days
+    Days360
+    Db
+    Ddb
+    Dec2Bin
+    Dec2Hex
+    Dec2Oct
+    Decimal
+    Degrees
+    Delta
+    DevSq
+    Disc
+    Dollar
+    DollarDe
+    DollarFr
+    Drop
+    Duration
+    Edate
+    Effect
+    EncodeUrl
+    Eomonth
+    Erf
+    ErfPrecise
+    Erfc
+    ErrorType
+    EuroConvert
+    Even
+    Exact
+    Exp
+    Expand
+    ExponDist
+    FDist
+    FDistRt
+    FInv
+    FInvRt
+    FTest
+    Fact
+    FactDouble
+    False
+    Filter
+    Find
+    Fisher
+    FisherInv
+    Fixed
+    Floor
+    FloorMath
+    FloorPrecise
+    Forecast
+    FormulaText
+    Frequency
+    Fv
+    FvSchedule
+    Gamma
+    GammaDist
+    GammaInv
+    GammaLn
+    Gauss
+    Gcd
+    GeStep
+    GeoMean
+    Groupby
+    Growth
+    HarMean
+    Hex2Bin
+    Hex2Dec
+    Hex2Oct
+    Hlookup
+    Hour
+    Hstack
+    HypGeomDist
+    HypGeomDistOld
+    Hyperlink
+    If
+    IfError
+    IfNa
+    Ifs
+    ImAbs
+    ImArgument
+    ImConjugate
+    ImCos
+    ImCosh
+    ImCot
+    ImCsc
+    ImCsch
+    ImDiv
+    ImExp
+    ImLn
+    ImLog10
+    ImLog2
+    ImPower
+    ImProduct
+    ImReal
+    ImSec
+    ImSech
+    ImSin
+    ImSinh
+    ImSqrt
+    ImSub
+    ImSum
+    ImTan
+    Imaginary
+    Index
+    Indirect
+    Info
+    Int
+    IntRate
+    Intercept
+    Ipmt
+    Irr
+    IsBlank
+    IsErr
+    IsError
+    IsEven
+    IsFormula
+    IsLogical
+    IsNa
+    IsNonText
+    IsNumber
+    IsOdd
+    IsOmitted
+    IsRef
+    IsText
+    IsoWeekNum
+    Ispmt
+    Jis
+    Kurt
+    Lambda
+    Large
+    Lcm
+    Left
+    Len
+    Let
+    Linest
+    Ln
+    Log
+    Log10
+    LogNormDist
+    LogNormDistOld
+    LogNormInv
+    Logest
+    LongText
+    Lookup
+    Lower
+    MDuration
+    Makearray
+    Map
+    Match
+    Max
+    MaxA
+    MaxIfs
+    Mdeterm
+    Median
+    Mid
+    Min
+    MinA
+    MinIfs
+    Minute
+    Minverse
+    Mirr
+    Mmult
+    Mod
+    Mode
+    ModeMult
+    Month
+    Mround
+    Multinomial
+    Munit
+    N
+    Na
+    NegBinomDist
+    NegBinomDistOld
+    Networkdays
+    NetworkdaysIntl
+    Nominal
+    NormDist
+    NormInv
+    NormSDist
+    NormSDistOld
+    NormSInv
+    Not
+    Now
+    Nper
+    Npv
+    NumberValue
+    Oct2Bin
+    Oct2Dec
+    Oct2Hex
+    Odd
+    OddFPrice
+    OddFYield
+    OddLPrice
+    OddLYield
+    Offset
+    Or
+    Pduration
+    PercentOf
+    PercentRankExc
+    PercentRankInc
+    Percentile
+    PercentileExc
+    Permut
+    Permutationa
+    Phi
+    Phonetic
+    Pi
+    Pivotby
+    Pmt
+    PoissonDist
+    Power
+    Ppmt
+    Price
+    PriceDisc
+    PriceMat
+    Prob
+    Product
+    Proper
+    Pv
+    Quartile
+    QuartileExc
+    Quotient
+    Radians
+    Rand
+    Randarray
+    Randbetween
+    Rank
+    RankAvg
+    Rate
+    Received
+    Reduce
+    Replace
+    Rept
+    Right
+    Roman
+    Round
+    RoundDown
+    RoundUp
+    Row
+    Rows
+    Rri
+    Rsq
+    Scan
+    Search
+    Sec
+    Sech
+    Second
+    Sequence
+    SeriesSum
+    Sheet
+    Sheets
+    Sign
+    Sin
+    Sinh
+    Skew
+    SkewP
+    Sln
+    Slope
+    Small
+    Sort
+    Sortby
+    Sqrt
+    SqrtPi
+    Standardize
+    StdevA
+    StdevP
+    StdevPA
+    StdevS
+    Steyx
+    Substitute
+    Subtotal
+    Sum
+    SumIf
+    SumIfs
+    SumProduct
+    SumSq
+    SumX2My2
+    SumX2Py2
+    SumXMy2
+    Switch
+    Syd
+    T
+    TDist
+    TDist2T
+    TDistOld
+    TDistRt
+    TInv
+    TInv2T
+    TTest
+    Take
+    Tan
+    Tanh
+    TbillEq
+    TbillPrice
+    TbillYield
+    Text
+    TextAfter
+    TextBefore
+    TextJoin
+    Textsplit
+    Time
+    TimeValue
+    Tocol
+    Today
+    Torow
+    Transpose
+    Trend
+    Trim
+    TrimMean
+    Trimrange
+    TroAll
+    TroLeading
+    TroTrailing
+    True
+    Trunc
+    Type
+    Unichar
+    Unicode
+    Unique
+    Upper
+    Value
+    ValueToText
+    VarA
+    VarP
+    VarPA
+    VarS
+    Vdb
+    Vlookup
+    Vstack
+    WeekNum
+    Weekday
+    WeibullDist
+    Workday
+    WorkdayIntl
+    Wrapcols
+    Wraprows
+    XMatch
+    Xirr
+    Xlookup
+    Xnpv
+    Xor
+    Year
+    YearFrac
+    Yield
+    YieldDisc
+    YieldMat
+    ZTest
+}
+
+/// Each name a function goes by in formulas, in capitals.
+const FUNCTION_NAMES: [(str, Func); 503] = [
+    ("(UNION)", Func.Union)
+    ("ABS", Func.Abs)
+    ("ACCRINT", Func.AccrInt)
+    ("ACCRINTM", Func.AccrIntM)
+    ("ACOS", Func.Acos)
+    ("ACOSH", Func.Acosh)
+    ("ACOT", Func.Acot)
+    ("ACOTH", Func.Acoth)
+    ("ADDRESS", Func.Address)
+    ("AGGREGATE", Func.Aggregate)
+    ("AMORDEGRC", Func.AmorDegrc)
+    ("AMORLINC", Func.AmorLinc)
+    ("ANCHORARRAY", Func.Anchorarray)
+    ("AND", Func.And)
+    ("ARABIC", Func.Arabic)
+    ("AREAS", Func.Areas)
+    ("ARRAYTOTEXT", Func.ArrayToText)
+    ("ASC", Func.Asc)
+    ("ASIN", Func.Asin)
+    ("ASINH", Func.Asinh)
+    ("ATAN", Func.Atan)
+    ("ATAN2", Func.Atan2)
+    ("ATANH", Func.Atanh)
+    ("AVEDEV", Func.AveDev)
+    ("AVERAGE", Func.Average)
+    ("AVERAGEA", Func.AverageA)
+    ("AVERAGEIF", Func.AverageIf)
+    ("AVERAGEIFS", Func.AverageIfs)
+    ("BAHTTEXT", Func.BahtText)
+    ("BASE", Func.Base)
+    ("BESSELI", Func.BesselI)
+    ("BESSELJ", Func.BesselJ)
+    ("BESSELK", Func.BesselK)
+    ("BESSELY", Func.BesselY)
+    ("BETA.DIST", Func.BetaDist)
+    ("BETA.INV", Func.BetaInv)
+    ("BETADIST", Func.BetaDistOld)
+    ("BETAINV", Func.BetaInv)
+    ("BIN2DEC", Func.Bin2Dec)
+    ("BIN2HEX", Func.Bin2Hex)
+    ("BIN2OCT", Func.Bin2Oct)
+    ("BINOM.DIST", Func.BinomDist)
+    ("BINOM.DIST.RANGE", Func.BinomDistRange)
+    ("BINOM.INV", Func.BinomInv)
+    ("BINOMDIST", Func.BinomDist)
+    ("BITAND", Func.BitAnd)
+    ("BITLSHIFT", Func.BitLshift)
+    ("BITOR", Func.BitOr)
+    ("BITRSHIFT", Func.BitRshift)
+    ("BITXOR", Func.BitXor)
+    ("BYCOL", Func.Bycol)
+    ("BYROW", Func.Byrow)
+    ("CEILING", Func.Ceiling)
+    ("CEILING.MATH", Func.CeilingMath)
+    ("CEILING.PRECISE", Func.CeilingPrecise)
+    ("CELL", Func.Cell)
+    ("CHAR", Func.Char)
+    ("CHIDIST", Func.ChisqDistRt)
+    ("CHIINV", Func.ChisqInvRt)
+    ("CHISQ.DIST", Func.ChisqDist)
+    ("CHISQ.DIST.RT", Func.ChisqDistRt)
+    ("CHISQ.INV", Func.ChisqInv)
+    ("CHISQ.INV.RT", Func.ChisqInvRt)
+    ("CHISQ.TEST", Func.ChisqTest)
+    ("CHITEST", Func.ChisqTest)
+    ("CHOOSE", Func.Choose)
+    ("CHOOSECOLS", Func.Choosecols)
+    ("CHOOSEROWS", Func.Chooserows)
+    ("CLEAN", Func.Clean)
+    ("CODE", Func.Code)
+    ("COLUMN", Func.Column)
+    ("COLUMNS", Func.Columns)
+    ("COMBIN", Func.Combin)
+    ("COMBINA", Func.Combina)
+    ("COMPLEX", Func.Complex)
+    ("CONCAT", Func.Concat)
+    ("CONCATENATE", Func.Concat)
+    ("CONFIDENCE", Func.ConfidenceNorm)
+    ("CONFIDENCE.NORM", Func.ConfidenceNorm)
+    ("CONFIDENCE.T", Func.ConfidenceT)
+    ("CONVERT", Func.Convert)
+    ("CORREL", Func.Correl)
+    ("COS", Func.Cos)
+    ("COSH", Func.Cosh)
+    ("COT", Func.Cot)
+    ("COTH", Func.Coth)
+    ("COUNT", Func.Count)
+    ("COUNTA", Func.CountA)
+    ("COUNTBLANK", Func.CountBlank)
+    ("COUNTIF", Func.CountIf)
+    ("COUNTIFS", Func.CountIfs)
+    ("COUPDAYBS", Func.CoupDayBs)
+    ("COUPDAYS", Func.CoupDays)
+    ("COUPDAYSNC", Func.CoupDaysNc)
+    ("COUPNCD", Func.CoupNcd)
+    ("COUPNUM", Func.CoupNum)
+    ("COUPPCD", Func.CoupPcd)
+    ("COVAR", Func.CovarianceP)
+    ("COVARIANCE.P", Func.CovarianceP)
+    ("COVARIANCE.S", Func.CovarianceS)
+    ("CRITBINOM", Func.BinomInv)
+    ("CSC", Func.Csc)
+    ("CSCH", Func.Csch)
+    ("CUMIPMT", Func.CumIpmt)
+    ("CUMPRINC", Func.CumPrinc)
+    ("DATE", Func.Date)
+    ("DATEDIF", Func.DateDif)
+    ("DATEVALUE", Func.DateValue)
+    ("DAVERAGE", Func.DAverage)
+    ("DAY", Func.Day)
+    ("DAYS", Func.Days)
+    ("DAYS360", Func.Days360)
+    ("DB", Func.Db)
+    ("DBCS", Func.Jis)
+    ("DCOUNT", Func.DCount)
+    ("DCOUNTA", Func.DCountA)
+    ("DDB", Func.Ddb)
+    ("DEC2BIN", Func.Dec2Bin)
+    ("DEC2HEX", Func.Dec2Hex)
+    ("DEC2OCT", Func.Dec2Oct)
+    ("DECIMAL", Func.Decimal)
+    ("DEGREES", Func.Degrees)
+    ("DELTA", Func.Delta)
+    ("DEVSQ", Func.DevSq)
+    ("DGET", Func.DGet)
+    ("DISC", Func.Disc)
+    ("DMAX", Func.DMax)
+    ("DMIN", Func.DMin)
+    ("DOLLAR", Func.Dollar)
+    ("DOLLARDE", Func.DollarDe)
+    ("DOLLARFR", Func.DollarFr)
+    ("DPRODUCT", Func.DProduct)
+    ("DROP", Func.Drop)
+    ("DSTDEV", Func.DStdev)
+    ("DSTDEVP", Func.DStdevP)
+    ("DSUM", Func.DSum)
+    ("DURATION", Func.Duration)
+    ("DVAR", Func.DVar)
+    ("DVARP", Func.DVarP)
+    ("EDATE", Func.Edate)
+    ("EFFECT", Func.Effect)
+    ("ENCODEURL", Func.EncodeUrl)
+    ("EOMONTH", Func.Eomonth)
+    ("ERF", Func.Erf)
+    ("ERF.PRECISE", Func.ErfPrecise)
+    ("ERFC", Func.Erfc)
+    ("ERFC.PRECISE", Func.Erfc)
+    ("ERROR.TYPE", Func.ErrorType)
+    ("EUROCONVERT", Func.EuroConvert)
+    ("EVEN", Func.Even)
+    ("EXACT", Func.Exact)
+    ("EXP", Func.Exp)
+    ("EXPAND", Func.Expand)
+    ("EXPON.DIST", Func.ExponDist)
+    ("EXPONDIST", Func.ExponDist)
+    ("F.DIST", Func.FDist)
+    ("F.DIST.RT", Func.FDistRt)
+    ("F.INV", Func.FInv)
+    ("F.INV.RT", Func.FInvRt)
+    ("F.TEST", Func.FTest)
+    ("FACT", Func.Fact)
+    ("FACTDOUBLE", Func.FactDouble)
+    ("FALSE", Func.False)
+    ("FDIST", Func.FDistRt)
+    ("FILTER", Func.Filter)
+    ("FIND", Func.Find)
+    ("FINDB", Func.Find)
+    ("FINV", Func.FInvRt)
+    ("FISHER", Func.Fisher)
+    ("FISHERINV", Func.FisherInv)
+    ("FIXED", Func.Fixed)
+    ("FLOOR", Func.Floor)
+    ("FLOOR.MATH", Func.FloorMath)
+    ("FLOOR.PRECISE", Func.FloorPrecise)
+    ("FORECAST", Func.Forecast)
+    ("FORECAST.LINEAR", Func.Forecast)
+    ("FORMULATEXT", Func.FormulaText)
+    ("FREQUENCY", Func.Frequency)
+    ("FTEST", Func.FTest)
+    ("FV", Func.Fv)
+    ("FVSCHEDULE", Func.FvSchedule)
+    ("GAMMA", Func.Gamma)
+    ("GAMMA.DIST", Func.GammaDist)
+    ("GAMMA.INV", Func.GammaInv)
+    ("GAMMADIST", Func.GammaDist)
+    ("GAMMAINV", Func.GammaInv)
+    ("GAMMALN", Func.GammaLn)
+    ("GAMMALN.PRECISE", Func.GammaLn)
+    ("GAUSS", Func.Gauss)
+    ("GCD", Func.Gcd)
+    ("GEOMEAN", Func.GeoMean)
+    ("GESTEP", Func.GeStep)
+    ("GROUPBY", Func.Groupby)
+    ("GROWTH", Func.Growth)
+    ("HARMEAN", Func.HarMean)
+    ("HEX2BIN", Func.Hex2Bin)
+    ("HEX2DEC", Func.Hex2Dec)
+    ("HEX2OCT", Func.Hex2Oct)
+    ("HLOOKUP", Func.Hlookup)
+    ("HOUR", Func.Hour)
+    ("HSTACK", Func.Hstack)
+    ("HYPERLINK", Func.Hyperlink)
+    ("HYPGEOM.DIST", Func.HypGeomDist)
+    ("HYPGEOMDIST", Func.HypGeomDistOld)
+    ("IF", Func.If)
+    ("IFERROR", Func.IfError)
+    ("IFNA", Func.IfNa)
+    ("IFS", Func.Ifs)
+    ("IMABS", Func.ImAbs)
+    ("IMAGINARY", Func.Imaginary)
+    ("IMARGUMENT", Func.ImArgument)
+    ("IMCONJUGATE", Func.ImConjugate)
+    ("IMCOS", Func.ImCos)
+    ("IMCOSH", Func.ImCosh)
+    ("IMCOT", Func.ImCot)
+    ("IMCSC", Func.ImCsc)
+    ("IMCSCH", Func.ImCsch)
+    ("IMDIV", Func.ImDiv)
+    ("IMEXP", Func.ImExp)
+    ("IMLN", Func.ImLn)
+    ("IMLOG10", Func.ImLog10)
+    ("IMLOG2", Func.ImLog2)
+    ("IMPOWER", Func.ImPower)
+    ("IMPRODUCT", Func.ImProduct)
+    ("IMREAL", Func.ImReal)
+    ("IMSEC", Func.ImSec)
+    ("IMSECH", Func.ImSech)
+    ("IMSIN", Func.ImSin)
+    ("IMSINH", Func.ImSinh)
+    ("IMSQRT", Func.ImSqrt)
+    ("IMSUB", Func.ImSub)
+    ("IMSUM", Func.ImSum)
+    ("IMTAN", Func.ImTan)
+    ("INDEX", Func.Index)
+    ("INDIRECT", Func.Indirect)
+    ("INFO", Func.Info)
+    ("INT", Func.Int)
+    ("INTERCEPT", Func.Intercept)
+    ("INTRATE", Func.IntRate)
+    ("IPMT", Func.Ipmt)
+    ("IRR", Func.Irr)
+    ("ISBLANK", Func.IsBlank)
+    ("ISERR", Func.IsErr)
+    ("ISERROR", Func.IsError)
+    ("ISEVEN", Func.IsEven)
+    ("ISFORMULA", Func.IsFormula)
+    ("ISLOGICAL", Func.IsLogical)
+    ("ISNA", Func.IsNa)
+    ("ISNONTEXT", Func.IsNonText)
+    ("ISNUMBER", Func.IsNumber)
+    ("ISO.CEILING", Func.CeilingPrecise)
+    ("ISODD", Func.IsOdd)
+    ("ISOMITTED", Func.IsOmitted)
+    ("ISOWEEKNUM", Func.IsoWeekNum)
+    ("ISPMT", Func.Ispmt)
+    ("ISREF", Func.IsRef)
+    ("ISTEXT", Func.IsText)
+    ("JIS", Func.Jis)
+    ("KURT", Func.Kurt)
+    ("LAMBDA", Func.Lambda)
+    ("LARGE", Func.Large)
+    ("LCM", Func.Lcm)
+    ("LEFT", Func.Left)
+    ("LEFTB", Func.Left)
+    ("LEN", Func.Len)
+    ("LENB", Func.Len)
+    ("LET", Func.Let)
+    ("LINEST", Func.Linest)
+    ("LN", Func.Ln)
+    ("LOG", Func.Log)
+    ("LOG10", Func.Log10)
+    ("LOGEST", Func.Logest)
+    ("LOGINV", Func.LogNormInv)
+    ("LOGNORM.DIST", Func.LogNormDist)
+    ("LOGNORM.INV", Func.LogNormInv)
+    ("LOGNORMDIST", Func.LogNormDistOld)
+    ("LOOKUP", Func.Lookup)
+    ("LOWER", Func.Lower)
+    ("MAKEARRAY", Func.Makearray)
+    ("MAP", Func.Map)
+    ("MATCH", Func.Match)
+    ("MAX", Func.Max)
+    ("MAXA", Func.MaxA)
+    ("MAXIFS", Func.MaxIfs)
+    ("MDETERM", Func.Mdeterm)
+    ("MDURATION", Func.MDuration)
+    ("MEDIAN", Func.Median)
+    ("MID", Func.Mid)
+    ("MIDB", Func.Mid)
+    ("MIN", Func.Min)
+    ("MINA", Func.MinA)
+    ("MINIFS", Func.MinIfs)
+    ("MINUTE", Func.Minute)
+    ("MINVERSE", Func.Minverse)
+    ("MIRR", Func.Mirr)
+    ("MMULT", Func.Mmult)
+    ("MOD", Func.Mod)
+    ("MODE", Func.Mode)
+    ("MODE.MULT", Func.ModeMult)
+    ("MODE.SNGL", Func.Mode)
+    ("MONTH", Func.Month)
+    ("MROUND", Func.Mround)
+    ("MULTINOMIAL", Func.Multinomial)
+    ("MUNIT", Func.Munit)
+    ("N", Func.N)
+    ("NA", Func.Na)
+    ("NEGBINOM.DIST", Func.NegBinomDist)
+    ("NEGBINOMDIST", Func.NegBinomDistOld)
+    ("NETWORKDAYS", Func.Networkdays)
+    ("NETWORKDAYS.INTL", Func.NetworkdaysIntl)
+    ("NOMINAL", Func.Nominal)
+    ("NORM.DIST", Func.NormDist)
+    ("NORM.INV", Func.NormInv)
+    ("NORM.S.DIST", Func.NormSDist)
+    ("NORM.S.INV", Func.NormSInv)
+    ("NORMDIST", Func.NormDist)
+    ("NORMINV", Func.NormInv)
+    ("NORMSDIST", Func.NormSDistOld)
+    ("NORMSINV", Func.NormSInv)
+    ("NOT", Func.Not)
+    ("NOW", Func.Now)
+    ("NPER", Func.Nper)
+    ("NPV", Func.Npv)
+    ("NUMBERVALUE", Func.NumberValue)
+    ("OCT2BIN", Func.Oct2Bin)
+    ("OCT2DEC", Func.Oct2Dec)
+    ("OCT2HEX", Func.Oct2Hex)
+    ("ODD", Func.Odd)
+    ("ODDFPRICE", Func.OddFPrice)
+    ("ODDFYIELD", Func.OddFYield)
+    ("ODDLPRICE", Func.OddLPrice)
+    ("ODDLYIELD", Func.OddLYield)
+    ("OFFSET", Func.Offset)
+    ("OR", Func.Or)
+    ("PDURATION", Func.Pduration)
+    ("PEARSON", Func.Correl)
+    ("PERCENTILE", Func.Percentile)
+    ("PERCENTILE.EXC", Func.PercentileExc)
+    ("PERCENTILE.INC", Func.Percentile)
+    ("PERCENTOF", Func.PercentOf)
+    ("PERCENTRANK", Func.PercentRankInc)
+    ("PERCENTRANK.EXC", Func.PercentRankExc)
+    ("PERCENTRANK.INC", Func.PercentRankInc)
+    ("PERMUT", Func.Permut)
+    ("PERMUTATIONA", Func.Permutationa)
+    ("PHI", Func.Phi)
+    ("PHONETIC", Func.Phonetic)
+    ("PI", Func.Pi)
+    ("PIVOTBY", Func.Pivotby)
+    ("PMT", Func.Pmt)
+    ("POISSON", Func.PoissonDist)
+    ("POISSON.DIST", Func.PoissonDist)
+    ("POWER", Func.Power)
+    ("PPMT", Func.Ppmt)
+    ("PRICE", Func.Price)
+    ("PRICEDISC", Func.PriceDisc)
+    ("PRICEMAT", Func.PriceMat)
+    ("PROB", Func.Prob)
+    ("PRODUCT", Func.Product)
+    ("PROPER", Func.Proper)
+    ("PV", Func.Pv)
+    ("QUARTILE", Func.Quartile)
+    ("QUARTILE.EXC", Func.QuartileExc)
+    ("QUARTILE.INC", Func.Quartile)
+    ("QUOTIENT", Func.Quotient)
+    ("RADIANS", Func.Radians)
+    ("RAND", Func.Rand)
+    ("RANDARRAY", Func.Randarray)
+    ("RANDBETWEEN", Func.Randbetween)
+    ("RANK", Func.Rank)
+    ("RANK.AVG", Func.RankAvg)
+    ("RANK.EQ", Func.Rank)
+    ("RATE", Func.Rate)
+    ("RECEIVED", Func.Received)
+    ("REDUCE", Func.Reduce)
+    ("REPLACE", Func.Replace)
+    ("REPLACEB", Func.Replace)
+    ("REPT", Func.Rept)
+    ("RIGHT", Func.Right)
+    ("RIGHTB", Func.Right)
+    ("ROMAN", Func.Roman)
+    ("ROUND", Func.Round)
+    ("ROUNDDOWN", Func.RoundDown)
+    ("ROUNDUP", Func.RoundUp)
+    ("ROW", Func.Row)
+    ("ROWS", Func.Rows)
+    ("RRI", Func.Rri)
+    ("RSQ", Func.Rsq)
+    ("SCAN", Func.Scan)
+    ("SEARCH", Func.Search)
+    ("SEARCHB", Func.Search)
+    ("SEC", Func.Sec)
+    ("SECH", Func.Sech)
+    ("SECOND", Func.Second)
+    ("SEQUENCE", Func.Sequence)
+    ("SERIESSUM", Func.SeriesSum)
+    ("SHEET", Func.Sheet)
+    ("SHEETS", Func.Sheets)
+    ("SIGN", Func.Sign)
+    ("SIN", Func.Sin)
+    ("SINH", Func.Sinh)
+    ("SKEW", Func.Skew)
+    ("SKEW.P", Func.SkewP)
+    ("SLN", Func.Sln)
+    ("SLOPE", Func.Slope)
+    ("SMALL", Func.Small)
+    ("SORT", Func.Sort)
+    ("SORTBY", Func.Sortby)
+    ("SQRT", Func.Sqrt)
+    ("SQRTPI", Func.SqrtPi)
+    ("STANDARDIZE", Func.Standardize)
+    ("STDEV", Func.StdevS)
+    ("STDEV.P", Func.StdevP)
+    ("STDEV.S", Func.StdevS)
+    ("STDEVA", Func.StdevA)
+    ("STDEVP", Func.StdevP)
+    ("STDEVPA", Func.StdevPA)
+    ("STEYX", Func.Steyx)
+    ("SUBSTITUTE", Func.Substitute)
+    ("SUBTOTAL", Func.Subtotal)
+    ("SUM", Func.Sum)
+    ("SUMIF", Func.SumIf)
+    ("SUMIFS", Func.SumIfs)
+    ("SUMPRODUCT", Func.SumProduct)
+    ("SUMSQ", Func.SumSq)
+    ("SUMX2MY2", Func.SumX2My2)
+    ("SUMX2PY2", Func.SumX2Py2)
+    ("SUMXMY2", Func.SumXMy2)
+    ("SWITCH", Func.Switch)
+    ("SYD", Func.Syd)
+    ("T", Func.T)
+    ("T.DIST", Func.TDist)
+    ("T.DIST.2T", Func.TDist2T)
+    ("T.DIST.RT", Func.TDistRt)
+    ("T.INV", Func.TInv)
+    ("T.INV.2T", Func.TInv2T)
+    ("T.TEST", Func.TTest)
+    ("TAKE", Func.Take)
+    ("TAN", Func.Tan)
+    ("TANH", Func.Tanh)
+    ("TBILLEQ", Func.TbillEq)
+    ("TBILLPRICE", Func.TbillPrice)
+    ("TBILLYIELD", Func.TbillYield)
+    ("TDIST", Func.TDistOld)
+    ("TEXT", Func.Text)
+    ("TEXTAFTER", Func.TextAfter)
+    ("TEXTBEFORE", Func.TextBefore)
+    ("TEXTJOIN", Func.TextJoin)
+    ("TEXTSPLIT", Func.Textsplit)
+    ("TIME", Func.Time)
+    ("TIMEVALUE", Func.TimeValue)
+    ("TINV", Func.TInv2T)
+    ("TOCOL", Func.Tocol)
+    ("TODAY", Func.Today)
+    ("TOROW", Func.Torow)
+    ("TRANSPOSE", Func.Transpose)
+    ("TREND", Func.Trend)
+    ("TRIM", Func.Trim)
+    ("TRIMMEAN", Func.TrimMean)
+    ("TRIMRANGE", Func.Trimrange)
+    ("TRUE", Func.True)
+    ("TRUNC", Func.Trunc)
+    ("TTEST", Func.TTest)
+    ("TYPE", Func.Type)
+    ("UNICHAR", Func.Unichar)
+    ("UNICODE", Func.Unicode)
+    ("UNIQUE", Func.Unique)
+    ("UPPER", Func.Upper)
+    ("VALUE", Func.Value)
+    ("VALUETOTEXT", Func.ValueToText)
+    ("VAR", Func.VarS)
+    ("VAR.P", Func.VarP)
+    ("VAR.S", Func.VarS)
+    ("VARA", Func.VarA)
+    ("VARP", Func.VarP)
+    ("VARPA", Func.VarPA)
+    ("VDB", Func.Vdb)
+    ("VLOOKUP", Func.Vlookup)
+    ("VSTACK", Func.Vstack)
+    ("WEEKDAY", Func.Weekday)
+    ("WEEKNUM", Func.WeekNum)
+    ("WEIBULL", Func.WeibullDist)
+    ("WEIBULL.DIST", Func.WeibullDist)
+    ("WORKDAY", Func.Workday)
+    ("WORKDAY.INTL", Func.WorkdayIntl)
+    ("WRAPCOLS", Func.Wrapcols)
+    ("WRAPROWS", Func.Wraprows)
+    ("XIRR", Func.Xirr)
+    ("XLOOKUP", Func.Xlookup)
+    ("XMATCH", Func.XMatch)
+    ("XNPV", Func.Xnpv)
+    ("XOR", Func.Xor)
+    ("YEAR", Func.Year)
+    ("YEARFRAC", Func.YearFrac)
+    ("YIELD", Func.Yield)
+    ("YIELDDISC", Func.YieldDisc)
+    ("YIELDMAT", Func.YieldMat)
+    ("Z.TEST", Func.ZTest)
+    ("ZTEST", Func.ZTest)
+    ("_LONGTEXT", Func.LongText)
+    ("_TRO_ALL", Func.TroAll)
+    ("_TRO_LEADING", Func.TroLeading)
+    ("_TRO_TRAILING", Func.TroTrailing)
+]
+
+/// Functions with their own way of working on whole blocks.
+pub fn Func.takes_blocks(f: Func) -> bool {
+    match f {
+        .Anchorarray | .Average | .Bycol | .Byrow | .Choosecols | .Chooserows | .Column | .Columns | .Concat | .Count
+            | .CountA | .Drop | .Expand | .Filter | .Frequency | .Groupby | .Growth | .Hstack | .If | .IfError | .IfNa
+            | .Index | .Lambda | .Let | .Linest | .Logest | .Makearray | .Map | .Match | .Max | .Min | .Minverse
+            | .Mmult | .ModeMult | .Munit | .Pivotby | .Product | .Randarray | .Reduce | .Row | .Rows | .Scan
+            | .Sequence | .Sort | .Sortby | .Sum | .SumProduct | .Take | .TextJoin | .Textsplit | .Tocol | .Torow
+            | .Transpose | .Trend | .Trimrange | .TroAll | .TroLeading | .TroTrailing | .Unique | .Vstack | .Wrapcols
+            | .Wraprows | .XMatch | .Xlookup => true
+        _ => false
+    }
+}
+
+/// Functions that answer once for each cell of the blocks they are given.
+pub fn Func.repeats(f: Func) -> bool {
+    match f {
+        .Abs | .AccrInt | .AccrIntM | .Acos | .Acosh | .Acot | .Acoth | .AmorDegrc | .AmorLinc | .Arabic | .Asc
+            | .Asin | .Asinh | .Atan | .Atan2 | .Atanh | .BahtText | .Base | .BesselI | .BesselJ | .BesselK | .BesselY
+            | .BetaDist | .BetaDistOld | .BetaInv | .Bin2Dec | .Bin2Hex | .Bin2Oct | .BinomDist | .BinomDistRange
+            | .BinomInv | .BitAnd | .BitLshift | .BitOr | .BitRshift | .BitXor | .Ceiling | .CeilingMath
+            | .CeilingPrecise | .Char | .ChisqDist | .ChisqDistRt | .ChisqInv | .ChisqInvRt | .Clean | .Code | .Combin
+            | .Combina | .Complex | .ConfidenceNorm | .ConfidenceT | .Cos | .Cosh | .Cot | .Coth | .CoupDayBs
+            | .CoupDays | .CoupDaysNc | .CoupNcd | .CoupNum | .CoupPcd | .Csc | .Csch | .CumIpmt | .CumPrinc | .Date
+            | .DateDif | .Day | .Days360 | .Db | .Ddb | .Dec2Bin | .Dec2Hex | .Dec2Oct | .Decimal | .Degrees | .Delta
+            | .Disc | .Dollar | .DollarDe | .DollarFr | .Duration | .Edate | .Effect | .EncodeUrl | .Eomonth | .Erf
+            | .ErfPrecise | .Erfc | .ErrorType | .Even | .Exact | .Exp | .ExponDist | .FDist | .FDistRt | .FInv
+            | .FInvRt | .Fact | .FactDouble | .Find | .Fisher | .FisherInv | .Fixed | .Floor | .FloorMath
+            | .FloorPrecise | .Gamma | .GammaDist | .GammaInv | .GammaLn | .Gauss | .GeStep | .Hex2Bin | .Hex2Dec
+            | .Hex2Oct | .Hour | .HypGeomDist | .HypGeomDistOld | .Ifs | .ImAbs | .ImArgument | .ImConjugate | .ImCos
+            | .ImCosh | .ImCot | .ImCsc | .ImCsch | .ImDiv | .ImExp | .ImLn | .ImLog10 | .ImLog2 | .ImPower | .ImReal
+            | .ImSec | .ImSech | .ImSin | .ImSinh | .ImSqrt | .ImSub | .ImTan | .Imaginary | .Info | .Int | .IntRate
+            | .Ipmt | .IsBlank | .IsErr | .IsError | .IsEven | .IsLogical | .IsNa | .IsNonText | .IsNumber | .IsOdd
+            | .IsText | .IsoWeekNum | .Ispmt | .Jis | .Left | .Len | .Ln | .Log | .Log10 | .LogNormDist
+            | .LogNormDistOld | .LogNormInv | .LongText | .Lower | .MDuration | .Mid | .Minute | .Mod | .Month
+            | .Mround | .N | .NegBinomDist | .NegBinomDistOld | .Nominal | .NormInv | .NormSDist | .NormSDistOld
+            | .NormSInv | .Not | .NumberValue | .Oct2Bin | .Oct2Dec | .Oct2Hex | .Odd | .OddFPrice | .OddFYield
+            | .OddLPrice | .OddLYield | .Pduration | .Permut | .Permutationa | .Phi | .PoissonDist | .Power | .Ppmt
+            | .Price | .PriceDisc | .PriceMat | .Proper | .Quotient | .Radians | .Rate | .Received | .Replace | .Rept
+            | .Right | .Roman | .Round | .RoundDown | .RoundUp | .Rri | .Search | .Sec | .Sech | .Second | .Sign
+            | .Sin | .Sinh | .Sln | .Sqrt | .SqrtPi | .Standardize | .Substitute | .Syd | .T | .TDist | .TDist2T
+            | .TDistOld | .TDistRt | .TInv | .TInv2T | .Tan | .Tanh | .TbillEq | .TbillPrice | .TbillYield | .Text
+            | .TextAfter | .TextBefore | .Time | .Trim | .Trunc | .Unichar | .Unicode | .Upper | .Value | .ValueToText
+            | .Vdb | .WeekNum | .Weekday | .WeibullDist | .Year | .Yield | .YieldDisc | .YieldMat => true
+        _ => false
+    }
+}
+
+/// Whether a block given as this argument, counted from 0, makes the function answer once per cell.
+pub fn Func.is_repeated_place(f: Func, place: u64) -> bool {
+    match f {
+        .Cell | .Forecast | .FvSchedule | .Hlookup | .Match | .Rank | .RankAvg | .Vlookup | .XMatch | .Xlookup | .Xnpv => place == 0
+        .AverageIf | .CountIf | .DAverage | .DCount | .DCountA | .DGet | .DMax | .DMin | .DProduct | .DStdev
+            | .DStdevP | .DSum | .DVar | .DVarP | .Irr | .Large | .Percentile | .PercentileExc | .Quartile
+            | .QuartileExc | .Small | .SumIf => place == 1
+        .Mirr | .PercentRankExc | .PercentRankInc | .ZTest => place == 1 || place == 2
+        .CountIfs => place == 1 || place == 3 || place == 5 || place == 7 || place == 9
+        .Xirr => place == 2
+        .Prob | .TTest => place == 2 || place == 3
+        .AverageIfs | .MaxIfs | .MinIfs | .SumIfs => place == 2 || place == 4 || place == 6 || place == 8 || place == 10
+        _ => false
+    }
+}
+
+/// Whether blocks as some of its arguments make the function answer once per cell.
+pub fn Func.has_repeated_place(f: Func) -> bool {
+    for place in 0..MOST_REPEATED_PLACES { if f.is_repeated_place(place) { return true } }
+    false
+}
+
+const MOST_REPEATED_PLACES: u64 = 11
+
+/// Functions that have no way of answering without looking at whole blocks.
+pub fn Func.is_only_for_blocks(f: Func) -> bool {
+    match f {
+        .Average | .Column | .Columns | .Concat | .Count | .CountA | .If | .IfError | .IfNa | .Index | .Match | .Max | .Min
+            | .Mmult | .Product | .Row | .Rows | .Sum | .SumProduct | .TextJoin | .Transpose | .Xlookup | .XMatch => false
+        _ => f.takes_blocks()
+    }
+}

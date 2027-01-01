@@ -1,0 +1,41 @@
+/// What would be lost if a change was taken back.
+namespace bloodsheet.share
+
+/// Whether the change at `step` put the current entry `key` into `map`.
+pub fn Doc.put_by(d: Doc, step: u64, map: u32, key: str) -> bool {
+    let at = d.head(map, key)
+    at != NONE && step < d.undo_steps.len() && d.undo_steps[step].made.holds(d.block(at).id)
+}
+
+/// Takes changes back until one had an effect, but not the first `kept` ones.
+pub fn Doc.step_back_to(mut d: Doc, kept: u64) -> Option<Vec<Touch>> {
+    while d.undo_steps.len() > kept {
+        let step = d.undo_steps.pop() ?? break
+        d.begin()
+        let has_effect = d.reverse(step)
+        let touched = d.commit(.Undoing)
+        if has_effect { return .Some(touched) }
+    }
+    .None
+}
+
+/// Forgets how to take the last change back.
+pub fn Doc.drop_last_step(mut d: Doc) {
+    let step = d.undo_steps.pop() ?? return
+    d.keep(step.removed, .Over)
+}
+
+/// Whether taking `entries` out of their maps takes something along that the last change that can
+/// be taken back didn't make.
+pub fn Doc.would_lose(d: Doc, entries: Vec<(u32, str)>) -> bool {
+    let .Some(step) = d.last_step() else { return false }
+    let copied = d.clone()
+    copied.begin()
+    for (map, key) in entries { copied.unset(map, key) }
+    for peer in 0..copied.change.removed.by_peer.len() {
+        for span in copied.change.removed.by_peer[peer] {
+            for clock in span.start..span.end { if !step.made.holds(Id { peer: peer.to_u32(), clock }) { return true } }
+        }
+    }
+    false
+}

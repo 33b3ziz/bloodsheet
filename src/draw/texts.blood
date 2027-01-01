@@ -1,0 +1,288 @@
+/// The text in cells.
+namespace bloodsheet.draw
+
+/// In points.
+const USUAL_SIZE: f32 = 11.0
+/// How far letters reach above and below their line, in parts of their size.
+const ASCENT: f32 = 0.7
+const DESCENT: f32 = 0.2
+/// The gaps between text and the edges of its cell on paper, in dots of the printer.
+const LEFT_GAP: f32 = 3.0
+const RIGHT_GAP: f32 = 2.0
+
+fn pixels(points: f32) -> f32 { points * bloodsheet.layout.PIXELS_PER_POINT.to_f32() }
+
+/// The gaps between text and the edges of its cell.
+@derive(Copy)
+struct Gaps {
+    left: f32
+    right: f32
+    both: f32
+    /// What indentation adds to either.
+    left_indent: f32 = 0.0
+    right_indent: f32 = 0.0
+}
+
+// Everything is taken off one after another. Adding up the gaps first would round differently.
+
+fn Gaps.start_in(gaps: Gaps, room: CellBox) -> f32 { room.x + gaps.left + gaps.left_indent }
+
+fn Gaps.end_in(gaps: Gaps, room: CellBox) -> f32 { room.x + room.w - gaps.right - gaps.right_indent }
+
+fn Gaps.width_in(gaps: Gaps, room: CellBox) -> f32 { std.f32.max(room.w - gaps.both - gaps.left_indent - gaps.right_indent, 0.0) }
+
+fn gaps_for(paper: Option<Paper>) -> Gaps {
+    let .Some(own) = paper else { return Gaps { left: bloodsheet.layout.TEXT_GAP, right: bloodsheet.layout.TEXT_GAP, both: 2.0 * bloodsheet.layout.TEXT_GAP } }
+    Gaps { left: LEFT_GAP * SCREEN_DPI / own.metrics.dpi, right: RIGHT_GAP * SCREEN_DPI / own.metrics.dpi, both: (LEFT_GAP + RIGHT_GAP) * SCREEN_DPI / own.metrics.dpi }
+}
+
+fn height_of(down: Option<bloodsheet.model.Down>) -> Height {
+    let .Some(own) = down else { return .Bottom }
+    match own {
+        .Top => .Top
+        .Center | .Justify | .Distributed => .Center
+        .Bottom => .Bottom
+    }
+}
+
+fn align_of(across: Option<bloodsheet.model.Across>, value: bloodsheet.model.Value) -> Align {
+    match across ?? .General {
+        .Left | .Fill | .Justify => .Left
+        .Right => .Right
+        .Center | .CenterContinuous | .Distributed => .Center
+        .General => match value {
+            .Number { .. } => .Right
+            .Bool { .. } => .Center
+            _ => .Left
+        }
+    }
+}
+
+/// Where the line is that the letters stand on.
+fn baseline(room: CellBox, size: f32, height: Height, paper: Option<Paper>) -> f32 {
+    if paper is .Some(own) {
+        let ratio = size / own.metrics.points * SCREEN_DPI / own.metrics.dpi
+        let above = own.metrics.ascent * ratio
+        let below = own.metrics.descent * ratio
+        return match height {
+            .Top => room.y + above
+            .Center => room.y + (room.h + above - below) / 2.0
+            .Bottom => room.y + room.h - below
+        }
+    }
+    let own = pixels(size)
+    match height {
+        .Top => room.y + bloodsheet.layout.TEXT_GAP + own * ASCENT
+        .Center => room.y + (room.h + own * (ASCENT - DESCENT)) / 2.0
+        .Bottom => room.y + room.h - bloodsheet.layout.TEXT_GAP - own * DESCENT
+    }
+}
+
+const LINE_RATIO: f32 = 1.2
+const DEGREE: f32 = std.f32.PI / 180.0
+/// Turned by less than this, text counts as straight along a side.
+const NO_TURN: f32 = 0.000_001
+
+/// How long a turned line of text can be within a cell.
+fn turned_length(width: f32, height: f32, degrees: f32, size: f32) -> f32 {
+    let line = pixels(size) * LINE_RATIO
+    let angle = degrees.abs() * DEGREE
+    let across = std.f32.cos(angle).abs()
+    let up = std.f32.sin(angle).abs()
+    let room = std.f32.INFINITY
+    if across > NO_TURN { room = std.f32.min(room, (width - line * up) / across) }
+    if up > NO_TURN { room = std.f32.min(room, (height - line * across) / up) }
+    std.f32.max(if room.is_finite() { room } else { std.f32.max(width, height) }, 0.0)
+}
+
+/// What a cell says and in which color.
+struct Wording {
+    text: str
+    color: u32
+    marks: Vec<bloodsheet.format.Mark>
+    /// Set when there is nothing in the cell but the name of its link.
+    is_link_name: bool = false
+}
+
+fn Frame.link_at(f: Frame, at: bloodsheet.model.CellRef) -> Option<u64> { if f.links.ranges.len() == 0 { .None } else { f.links.at(f.rows.track_of(at.row), at) } }
+
+/// The name of the link that begins at a cell.
+fn Frame.link_name(f: Frame, book: bloodsheet.model.Workbook, at: bloodsheet.model.CellRef) -> Option<str> {
+    let link = book.sheets[f.sheet].hyperlinks[f.link_at(at)?]
+    let name = link.display.clone()?
+    if link.range.start == at && !name.is_empty() { .Some(name) } else { .None }
+}
+
+fn Frame.wording(mut f: Frame, book: bloodsheet.model.Workbook, anchor: Anchor, chosen: Option<u32>) -> Option<Wording> {
+    let look = f.looks.list[anchor.look.to_u64()]
+    let shown = f.display.shown(book, anchor.cell.value, look.format)
+    if shown.text.is_empty() && shown.marks.len() == 0 { return .Some(Wording { text: f.link_name(book, anchor.at)?, color: f.link_color, marks: [], is_link_name: true }) }
+    let own: Option<u32> = if look.font is .Some(font) { font.color } else { .None }
+    let color = if chosen is .Some(_) { chosen } else { own }
+    if shown.color is .Some(name) { color = .Some((bloodsheet.model.parse_rgb(std.text.strip_prefix(name, "#") ?? name) ?? TEXT_COLOR) | IN_CAPITALS) }
+    .Some(Wording { text: shown.text, color: color ?? TEXT_COLOR, marks: shown.marks })
+}
+
+fn Frame.cell_text(mut f: Frame, book: bloodsheet.model.Workbook, anchor: Anchor) {
+    let effect = f.effects.get_cloned((anchor.at.row, anchor.at.col)) ?? bloodsheet.model.StyleChange {}
+    let .Some(wording) = f.wording(book, anchor, effect.text_color) else { return }
+    let look = f.looks.list[anchor.look.to_u64()].clone()
+    let is_text = anchor.cell.value is .Text { .. }
+    let is_link = f.link_at(anchor.at) is .Some(_) && !names_font(book.styles, anchor.cell.style)
+    let lettering = f.lettering(look, effect, if is_link { f.link_color } else { wording.color })
+    lettering.is_underlined = lettering.is_underlined || is_link || wording.is_link_name
+    let text = if is_text && wording.marks.len() == 0 { drawn_text(wording.text, lettering.family ?? "") } else { wording.text }
+    let turn: bloodsheet.layout.Turn = if wording.is_link_name { .Straight } else { look.turn }
+    let label = Label { x: 0.0, y: 0.0, text, look: lettering, clip: anchor.room.clip, align: align_of(look.across, anchor.cell.value) }
+    let layout = if is_text && !wording.is_link_name && wording.marks.len() == 0 { f.run_layout(book, anchor, look, label, is_link) } else { RunLayout { line_size: label.look.size } }
+    f.place(book, anchor, look, turn, layout.line_size, mut label)
+    let gaps = f.text_gaps(look)
+    let fills_cell = has_fill(wording.marks)
+    label.number = f.number_room(book, anchor, look.format, gaps, wording.marks)
+    let width = gaps.width_in(anchor.room)
+    if look.wraps && is_text && turn == .Straight && !fills_cell {
+        label.wrap = .Some(f.wrap_for(anchor.room, layout, height_of(look.down), width))
+        label.number = .None
+    }
+    if turn == .Stacked && !(anchor.cell.value is .Number { .. }) { label.number = .None }
+    if turn is .By { degrees } && label.number is .Some(number) && label.turned is .Some(turned) {
+        label.number = .Some(NumberRoom { left: 0.0, width: turned_length(turned.room.w, turned.room.h, degrees, label.look.size), marks: number.marks.clone(), general: number.general, overflows: number.overflows })
+    }
+    label.runs = std.mem.replace(mut layout.runs, [])
+    f.canvas.label(label)
+}
+
+fn has_fill(marks: Vec<bloodsheet.format.Mark>) -> bool {
+    for mark in marks { if mark.is_fill { return true } }
+    false
+}
+
+fn names_font(styles: bloodsheet.model.Styles, style: Option<u32>) -> bool { styles.own_style(.Some(style ?? 0)).font is .Some(id) && id.to_u64() < styles.fonts.len() }
+
+/// The gaps around a cell's text, with its indentation.
+fn Frame.text_gaps(f: Frame, look: CellLook) -> Gaps {
+    let gaps = gaps_for(f.paper)
+    let indent = look.indent.to_f32() * f.indent
+    if look.across == .Some(.Left) { gaps.left_indent = indent }
+    if look.across == .Some(.Right) { gaps.right_indent = indent }
+    gaps
+}
+
+fn Frame.lettering(f: Frame, look: CellLook, effect: bloodsheet.model.StyleChange, color: u32) -> Lettering {
+    let font = if look.font is .Some(own) { own.clone() } else { CellFont {} }
+    let has_usual_underline = font.underline == .None || font.underline == .Single
+    let underline: Option<bloodsheet.model.Underline> = if has_usual_underline { .None } else { .Some(font.underline) }
+    Lettering {
+        size: font.points ?? f.usual_size()
+        color
+        family: .Some(font.family ?? f.family.clone())
+        is_bold: effect.is_bold ?? font.is_bold
+        is_italic: effect.is_italic ?? font.is_italic
+        is_underlined: font.underline != .None
+        underline
+        is_struck: font.is_struck
+    }
+}
+
+fn Frame.usual_size(f: Frame) -> f32 { if f.paper is .Some(paper) { paper.metrics.points } else { USUAL_SIZE } }
+
+/// Finds the place for a text within its cell, or beyond it where the cells beside it are blank.
+fn Frame.place(mut f: Frame, book: bloodsheet.model.Workbook, anchor: Anchor, look: CellLook, turn: bloodsheet.layout.Turn, line_size: f32, mut label: Label) {
+    let room = anchor.room
+    let is_text = anchor.cell.value is .Text { .. }
+    let height = height_of(look.down)
+    let is_upright = turn == .By { degrees: 90.0 } && is_text
+    let gaps = f.text_gaps(look)
+    label.x = match label.align {
+        .Left => gaps.start_in(room)
+        .Right => gaps.end_in(room)
+        .Center => room.x + room.w / 2.0
+    }
+    label.y = baseline(room, line_size, height, f.paper)
+    if is_upright && (look.across ?? .General) == .General { label.align = .Right }
+    let is_stacked = turn == .Stacked && !(anchor.cell.value is .Number { .. })
+    if turn is .By { .. } || is_stacked {
+        label.x = room.x + room.w / 2.0
+        label.y = room.y + room.h / 2.0
+        label.turned = .Some(Turned { turn, room: f.turned_room(room, is_upright, height), height })
+    } else if !(anchor.merge is .Some(_)) && is_text && !look.is_kept_in { label.clip = f.spilled(book, anchor.at, room.clip, label.align) }
+}
+
+/// The room for turned text. Upright text keeps away from the edges.
+priv fn Frame.turned_room(f: Frame, room: CellBox, is_upright: bool, height: Height) -> Rect {
+    let own = Rect { x: room.x, y: room.y, w: room.w, h: room.h }
+    if !is_upright { return own }
+    let gaps = gaps_for(f.paper)
+    let side = std.f32.min(gaps.right, own.w / 2.0)
+    own.x += side
+    own.w -= 2.0 * side
+    if height == .Bottom { own.h = std.f32.max(own.h - gaps.left, 0.0) }
+    own
+}
+
+fn Frame.number_room(mut f: Frame, book: bloodsheet.model.Workbook, anchor: Anchor, format: u32, gaps: Gaps, move marks: Vec<bloodsheet.format.Mark>) -> Option<NumberRoom> {
+    let general: Option<f64> = .None
+    let is_number = false
+    if anchor.cell.value is .Number { value } {
+        is_number = true
+        if value.is_finite() && f.display.is_general(book.styles, value, format) { general = .Some(value) }
+    }
+    if !is_number && marks.len() == 0 { return .None }
+    .Some(NumberRoom { left: gaps.start_in(anchor.room), width: gaps.width_in(anchor.room), marks, general, overflows: is_number })
+}
+
+/// Room above the last line that doesn't count when lines are fitted into a cell.
+const SPARE_HEIGHT: f32 = 1.0
+
+fn Frame.line_height(f: Frame, size: f32) -> f32 { bloodsheet.layout.line_height(size.to_f64(), if f.paper is .Some(paper) { .Some(paper.metrics.dpi.to_f64()) } else { .None }) }
+
+fn Frame.wrap_for(f: Frame, room: CellBox, layout: RunLayout, height: Height, width: f32) -> Wrap {
+    let line_height = f.line_height(layout.line_size)
+    if layout.is_uneven { return Wrap { width, line_height: if line_height == 0.0 { pixels(layout.line_size) } else { line_height }, height, most_lines: .None } }
+    Wrap { width, line_height, height, most_lines: bloodsheet.layout.lines_with_room(room.whole_height + SPARE_HEIGHT, line_height, layout.line_size) }
+}
+
+/// How far text can be seen that is wider than its cell: over the blank cells beside it.
+fn Frame.spilled(mut f: Frame, book: bloodsheet.model.Workbook, at: bloodsheet.model.CellRef, clip: Rect, align: Align) -> Rect {
+    let .Some(own) = f.cols.track_of(at.col) else { return clip }
+    let is_frozen = f.cols.tracks[own].is_frozen
+    let first = own
+    let last = own
+    if align != .Left { while first > 0 && f.cols.tracks[first - 1].is_frozen == is_frozen && f.is_blank(book, at.row, f.cols.tracks[first - 1].index) { first -= 1 } }
+    if align != .Right { while last + 1 < f.cols.tracks.len() && f.cols.tracks[last + 1].is_frozen == is_frozen && f.is_blank(book, at.row, f.cols.tracks[last + 1].index) { last += 1 } }
+    if first == own && last == own { return clip }
+    let .Some(col) = f.cols.stretch(f.grid.cols, f.cols.tracks[first].index, f.cols.tracks[last].index) else { return clip }
+    Rect { x: col.start, y: clip.y, w: col.end - col.start, h: clip.h }
+}
+
+/// Whether text from another cell may run over a cell.
+fn Frame.is_blank(mut f: Frame, book: bloodsheet.model.Workbook, row: u32, col: u32) -> bool {
+    let at = bloodsheet.model.CellRef { row, col }
+    if f.merge_at(at) is .Some(_) { return false }
+    if book.sheets[f.sheet].cell(row, col) is .Some(cell) && !f.display.hides(book, cell.value, book.styles.format_id(cell.style)) { return false }
+    f.link_name(book, at) is .None
+}
+
+/// Names the links whose cells aren't there.
+fn Frame.link_labels(mut f: Frame, book: bloodsheet.model.Workbook) {
+    let sheet = book.sheets[f.sheet]
+    for link in sheet.hyperlinks {
+        let at = link.range.start
+        if sheet.cell(at.row, at.col) is .Some(_) { continue }
+        let .Some(text) = link.display else { continue }
+        if text.is_empty() { continue }
+        let merge = f.merge_at(at)
+        let is_scrolled = if merge is .Some(index) { f.merges.ranges[index].start == at && f.scrolled.contains(index) } else { false }
+        if f.paper is .None && !f.is_in_window(at) && !is_scrolled { continue }
+        let .Some(room) = f.room_at(at, merge) else { continue }
+        let size = f.usual_size()
+        f.canvas.label(Label {
+            x: room.x + gaps_for(f.paper).left
+            y: baseline(room, size, .Bottom, f.paper)
+            text: text.clone()
+            look: Lettering { size, color: f.link_color, family: .Some(f.family.clone()), is_underlined: true }
+            clip: room.clip
+            align: .Left
+        })
+    }
+}

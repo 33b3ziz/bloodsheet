@@ -1,0 +1,264 @@
+/// Decides in which order formulas are worked out.
+///
+/// Formulas come after everything they refer to. References that only show up while a formula is
+/// worked out send it back until the cells it asked for are done. Formulas that wait for each
+/// other in a circle come out as 0.
+namespace bloodsheet.calc
+
+@derive(Copy, bind.Pack)
+pub struct CalcOptions {
+    /// What NOW gives, as days counted from 1900.
+    pub now: Option<f64> = .None
+    /// Where random numbers start.
+    pub seed: Option<u32> = .None
+    /// Whether formulas wait for cells that they only turn out to need while they are worked
+    /// out. The engine this one was ported from uses what those hold at the time.
+    pub waits: bool = true
+}
+
+/// Works out every formula of a workbook.
+pub fn calculate(move book: bloodsheet.model.Workbook, options: CalcOptions) -> Calculated { provide { bloodsheet.model.Patience.Alone } { calculate_awaited(book, options) } }
+
+/// The same while someone waits for it.
+pub fn calculate_awaited(move book: bloodsheet.model.Workbook, options: CalcOptions) -> Calculated needs { bloodsheet.model.Patience } {
+    let engine = Engine {}
+    let report = engine.calculate_awaited(mut book, options)
+    Calculated { book, report, engine }
+}
+
+fn Calc.prepare(mut c: Calc) {
+    for i in 0..c.book.names.len() {
+        let sheet = if c.book.names[i].sheet is .Some(own) { "$own" } else { EVERYWHERE }
+        let key = name_key(sheet, c.book.names[i].name)
+        if !c.names.contains_str(key) { let _ = c.names.put(key, i) }
+    }
+    for sheet in c.book.sheets { let _ = c.script.sheets.put(sheet.name.lower(), true) }
+    for name in c.book.names { let _ = c.script.names.put(name.name.lower(), true) }
+    for _ in 0..c.book.formulas.len() { c.cells.push(FormulaCell {}) }
+    for sheet in 0..c.book.sheets.len() {
+        let _ = c.sheets.put(c.book.sheets[sheet].name.lower(), sheet.to_u32())
+        c.columns.push([])
+        for row in c.book.sheets[sheet].rows {
+            for cell in row.cells {
+                let .Some(formula) = cell.formula else { continue }
+                if c.place_formula(NewFormula { sheet: sheet.to_u32(), row: row.row, col: cell.col, formula }) { c.placed.push(formula) }
+            }
+        }
+    }
+}
+
+/// Reads the formula of a cell and notes where it is. False if it can't be read.
+fn Calc.place_formula(mut c: Calc, new: NewFormula) -> bool {
+    let id = new.formula.to_u64()
+    let source = c.book.formulas[id].clone()
+    c.cells[id].root = c.script.read(std.text.strip_prefix(source, "=") ?? source)
+    c.cells[id].sheet = new.sheet
+    c.cells[id].row = new.row
+    c.cells[id].col = new.col
+    c.cells[id].authored = c.book.sheets[new.sheet.to_u64()].arrays.get_cloned((new.row, new.col))
+    if c.cells[id].root is .None {
+        // What can't be read keeps its value, and nothing has to wait for it.
+        c.cells[id].progress = .Done
+        return false
+    }
+    c.cells[id].is_placed = true
+    note_formula(mut c.columns[new.sheet.to_u64()], new)
+    true
+}
+
+/// How far the sheet is used. That is only found out when a formula asks, as it takes a look at
+/// every row.
+fn Calc.used_size(mut c: Calc, sheet: u32) -> (u32, u32) {
+    if c.used[sheet.to_u64()] is .Some(known) { return known }
+    let size = used_size(c.book.sheets[sheet.to_u64()])
+    c.used[sheet.to_u64()] = .Some(size)
+    size
+}
+
+fn Calc.forget_used(mut c: Calc) { c.used = std.Vec.filled(c.book.sheets.len(), .None) }
+
+
+/// How many rows and columns of a sheet anything is in.
+fn used_size(sheet: bloodsheet.model.Sheet) -> (u32, u32) {
+    let rows: u32 = 0
+    let cols: u32 = 0
+    for row in sheet.rows {
+        if row.cells.len() == 0 { continue }
+        rows = std.num.max(rows, row.row + 1)
+        cols = std.num.max(cols, row.cells[row.cells.len() - 1].col + 1)
+    }
+    for link in sheet.hyperlinks {
+        rows = std.num.max(rows, link.range.end.row + 1)
+        cols = std.num.max(cols, link.range.end.col + 1)
+    }
+    for merge in sheet.merges {
+        rows = std.num.max(rows, merge.end.row + 1)
+        cols = std.num.max(cols, merge.end.col + 1)
+    }
+    (rows, cols)
+}
+
+/// Where the first of `columns` from `col` on is.
+fn column_from(columns: Vec<FormulaColumn>, col: u32) -> u64 {
+    let low: u64 = 0
+    let high = columns.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if columns[middle].col < col { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+fn note_formula(mut columns: Vec<FormulaColumn>, new: NewFormula) {
+    let at = column_from(columns, new.col)
+    if at == columns.len() || columns[at].col != new.col { columns.insert(at, FormulaColumn { col: new.col }) ?? () }
+    let place = columns[at].first_from(new.row)
+    columns[at].rows.insert(place, new.row) ?? ()
+    columns[at].formulas.insert(place, new.formula) ?? ()
+}
+
+/// Where the first formula from `row` on is.
+fn FormulaColumn.first_from(column: FormulaColumn, row: u32) -> u64 {
+    let low: u64 = 0
+    let high = column.rows.len()
+    if high == 0 || column.rows[high - 1] < row { return high }
+    while low < high {
+        let middle = (low + high) / 2
+        if column.rows[middle] < row { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// The first formula at `start` or below that isn't done.
+fn FormulaColumn.next_open(mut column: FormulaColumn, start: u64) -> u64 {
+    let end = column.next.len()
+    let at = start
+    while at < end && column.next[at].to_u64() != at { at = column.next[at].to_u64() }
+    // Later searches from here go straight there.
+    let behind = start
+    while behind < at {
+        let after = column.next[behind].to_u64()
+        column.next[behind] = at.to_u32()
+        behind = after
+    }
+    at
+}
+
+/// Stands for more than one formula that fills the same cell.
+const SEVERAL: u32 = 0xffff_ffff
+
+/// Notes which cells array formulas fill.
+fn Calc.note_fills(mut c: Calc) {
+    c.fills.clear()
+    c.filled_by = std.Map.new()
+    c.moved.clear()
+    for i in 0..c.book.sheets.len() {
+        let fills: Vec<Fill> = []
+        let sheet = i.to_u32()
+        for (place, range) in c.book.sheets[i].arrays.entries_cloned() {
+            let (row, col) = place
+            let area = area_of(sheet, range)
+            if area.count() == 1 { continue }
+            let .Some(cell) = c.book.sheets[i].cell(row, col) else { continue }
+            let .Some(formula) = cell.formula else { continue }
+            fills.push(Fill { formula, area })
+            for at in area.row..area.last_row() + 1 {
+                for k in area.col..area.last_col() + 1 {
+                    let key = place_key(sheet, at, k)
+                    let _ = c.filled_by.put(key, if c.filled_by.contains(key) { SEVERAL } else { formula })
+                }
+            }
+        }
+        std.slice.sort_by(mut fills, { a, b => compare_counts(place_key(0, a.area.row, a.area.col), place_key(0, b.area.row, b.area.col)) })
+        c.fills.push(fills)
+    }
+}
+
+/// Notes which formulas have yet to be worked out.
+fn Calc.note_open(mut c: Calc) {
+    for i in 0..c.columns.len() {
+        for k in 0..c.columns[i].len() {
+            let next: Vec<u32> = []
+            for at in 0..c.columns[i][k].formulas.len() {
+                let is_done = c.cells[c.columns[i][k].formulas[at].to_u64()].progress == .Done
+                next.push(at.to_u32() + (if is_done { 1 } else { 0 }))
+            }
+            c.columns[i][k].next = next
+        }
+    }
+}
+
+fn Calc.close(mut c: Calc, formula: u32) {
+    let cell = c.cells[formula.to_u64()]
+    let sheet = cell.sheet.to_u64()
+    let at = column_from(c.columns[sheet], cell.col)
+    let place = c.columns[sheet][at].first_from(cell.row)
+    c.columns[sheet][at].next[place] = place.to_u32() + 1
+}
+
+/// A formula to wait for, and which cell asks for that.
+@derive(Copy)
+struct Awaited {
+    formula: u32
+    place: u64
+}
+
+/// The first formula, going row by row, whose value or cells in `area` have to be waited for.
+fn Calc.first_awaited(mut c: Calc, area: Area) -> Option<Awaited> {
+    let found: Option<Awaited> = .None
+    let place: u64 = std.u64.MAX
+    let sheet = area.sheet.to_u64()
+    let column = column_from(c.columns[sheet], area.col)
+    while column < c.columns[sheet].len() && c.columns[sheet][column].col <= area.last_col() {
+        let at = c.columns[sheet][column].first_from(area.row)
+        loop {
+            at = c.columns[sheet][column].next_open(at)
+            if at >= c.columns[sheet][column].rows.len() || c.columns[sheet][column].rows[at] > area.last_row() { break }
+            let formula = c.columns[sheet][column].formulas[at]
+            let own = place_key(0, c.columns[sheet][column].rows[at], c.columns[sheet][column].col)
+            if c.awaits(formula) {
+                if own < place {
+                    found = .Some(Awaited { formula, place: own })
+                    place = own
+                }
+                break
+            }
+            at += 1
+        }
+        column += 1
+    }
+    for fill in c.fills[sheet] {
+        if !fill.area.overlaps(area) || !c.awaits_fill(fill.formula) { continue }
+        let own = place_key(0, std.num.max(area.row, fill.area.row), std.num.max(area.col, fill.area.col))
+        if own < place {
+            found = .Some(Awaited { formula: fill.formula, place: own })
+            place = own
+        }
+    }
+    found
+}
+
+/// Whether the formula at hand has to wait for another one, which may be itself.
+fn Calc.awaits(c: Calc, formula: u32) -> bool {
+    if c.cells[formula.to_u64()].progress == .Done { return false }
+    c.waits || (c.group != NO_GROUP && c.cells[formula.to_u64()].group == c.group)
+}
+
+/// The same for a cell another formula fills.
+fn Calc.awaits_fill(c: Calc, formula: u32) -> bool { c.awaits(formula) && (formula != c.current || c.group != NO_GROUP) }
+
+/// The formulas in `area`, column by column.
+fn Calc.formulas_in(c: Calc, area: Area) -> Vec<u32> {
+    let found: Vec<u32> = []
+    let sheet = area.sheet.to_u64()
+    let at = column_from(c.columns[sheet], area.col)
+    while at < c.columns[sheet].len() && c.columns[sheet][at].col <= area.last_col() {
+        let place = c.columns[sheet][at].first_from(area.row)
+        while place < c.columns[sheet][at].rows.len() && c.columns[sheet][at].rows[place] <= area.last_row() {
+            found.push(c.columns[sheet][at].formulas[place])
+            place += 1
+        }
+        at += 1
+    }
+    found
+}

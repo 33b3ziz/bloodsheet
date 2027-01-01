@@ -1,0 +1,535 @@
+/// Calls the functions formulas name.
+namespace bloodsheet.calc
+
+/// The single value a function answers with.
+fn Calc.run(mut c: Calc, function: Func, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    match function {
+        // Logic
+        .If => c.if_value(args)?
+        .IfError => c.caught(args, true)?
+        .IfNa => c.caught(args, false)?
+        .Ifs => c.ifs(args)?
+        .Switch => c.switch(args)?
+        .And => c.joint(args, .And)?
+        .Or => c.joint(args, .Or)?
+        .Xor => c.joint(args, .Xor)?
+        .Not => c.not(args)?
+        .True => bare(args, flag(true))?
+        .False => bare(args, flag(false))?
+        // What values are
+        .IsBlank => c.is_kind(args, { value => value is .Empty })?
+        .IsNumber => c.is_kind(args, { value => value is .Number { .. } })?
+        .IsText => c.is_kind(args, { value => value is .Text { .. } })?
+        .IsLogical => c.is_kind(args, { value => value is .Bool { .. } })?
+        .IsError => c.is_kind(args, { value => is_wrong(value) })?
+        .IsErr => c.is_kind(args, { value => is_wrong(value) && !is_caught(value, false) })?
+        .IsNa => c.is_kind(args, { value => is_caught(value, false) })?
+        .IsEven => c.is_parity(args, false)?
+        .IsOdd => c.is_parity(args, true)?
+        .Na => bare(args, wrong(.NotAvailable))?
+        .N => c.as_number(args)?
+        // Totals
+        .Sum => c.total_of(args, .Sum)?
+        .Product => c.total_of(args, .Product)?
+        .Average => c.total_of(args, .Average)?
+        .Min => c.total_of(args, .Least)?
+        .Max => c.total_of(args, .Most)?
+        .Count => c.count_numbers(args)?
+        .CountA => c.count_filled(args, false)?
+        .SumSq => num(sum_of_squares(c.numbers(args)?))
+        // Arithmetic
+        .Abs => num(c.only_number(args)?.abs())
+        .Sign => num(sign_of(c.only_number(args)?))
+        .Sqrt => c.square_root(args)?
+        .Exp => num(bloodsheet.maths.exp(c.only_number(args)?))
+        .Ln => num(bloodsheet.maths.ln(c.positive_number(args)?))
+        .Log10 => num(bloodsheet.maths.log10(c.positive_number(args)?))
+        .Log => c.log(args)?
+        .Pi => bare(args, num(PI))?
+        .Power => c.power(args)?
+        .Mod => c.modulo(args)?
+        .Quotient => c.quotient(args)?
+        .Int => num(c.only_number(args)?.floor())
+        .Round => c.round(args)?
+        .RoundUp => c.round_one_way(args, true)?
+        .RoundDown | .Trunc => c.round_one_way(args, false)?
+        .Mround => c.round_to_step(args)?
+        .Ceiling => c.to_multiple(args, true)?
+        .Floor => c.to_multiple(args, false)?
+        .Even => c.to_parity(args, false)?
+        .Odd => c.to_parity(args, true)?
+        .Sin => num(bloodsheet.maths.sin(c.only_number(args)?))
+        .Cos => num(bloodsheet.maths.cos(c.only_number(args)?))
+        .Tan => num(bloodsheet.maths.tan(c.only_number(args)?))
+        .Sinh => num(bloodsheet.maths.sinh(c.only_number(args)?))
+        .Cosh => num(bloodsheet.maths.cosh(c.only_number(args)?))
+        .Tanh => num(bloodsheet.maths.tanh(c.only_number(args)?))
+        .Asin => num(bloodsheet.maths.asin(c.only_number(args)?))
+        .Acos => num(bloodsheet.maths.acos(c.only_number(args)?))
+        .Atan => num(bloodsheet.maths.atan(c.only_number(args)?))
+        .Atan2 => c.angle_of(args)?
+        .Degrees => num(c.only_number(args)? * (180.0 / PI))
+        .Radians => num(c.only_number(args)? * (PI / 180.0))
+        .Rand => bare(args, num(c.next_random()))?
+        .Randbetween => c.random_between(args)?
+        .Gcd => c.greatest_divisor(args)?
+        .Lcm => c.least_multiple(args)?
+        .Fact => c.factorial_of(args)?
+        .Combin => c.combinations(args)?
+        .SeriesSum => c.series_sum(args, false)?
+        .Acosh => {
+            let x = c.only_number(args)?
+            num(bloodsheet.maths.acosh(in_range(x, x >= 1.0)?))
+        }
+        .Asinh => num(bloodsheet.maths.asinh(c.only_number(args)?))
+        .Atanh => {
+            let x = c.only_number(args)?
+            num(bloodsheet.maths.atanh(in_range(x, x.abs() < 1.0)?))
+        }
+        .Acot => num(bloodsheet.maths.atan2(1.0, c.only_number(args)?))
+        .Acoth => {
+            let x = c.only_number(args)?
+            num(inverse_coth(in_range(x, x.abs() > 1.0)?))
+        }
+        .Cot => num(1.0 / bloodsheet.maths.tan(c.angle(args, true)?))
+        .Coth => num(1.0 / bloodsheet.maths.tanh(c.angle(args, true)?))
+        .Csc => num(1.0 / bloodsheet.maths.sin(c.angle(args, true)?))
+        .Csch => num(hyperbolic_cosecant(c.angle(args, true)?))
+        .Sec => num(1.0 / bloodsheet.maths.cos(c.angle(args, false)?))
+        .Sech => num(hyperbolic_secant(c.angle(args, false)?))
+        .Arabic => c.from_roman(args)?
+        .Roman => c.to_roman(args)?
+        .Base => c.to_base(args)?
+        .Decimal => c.from_base(args)?
+        .CeilingMath => c.to_step_by_mode(args, true)?
+        .FloorMath => c.to_step_by_mode(args, false)?
+        .CeilingPrecise => c.to_step_always(args, true)?
+        .FloorPrecise => c.to_step_always(args, false)?
+        .Combina => c.repeating_combinations(args)?
+        .FactDouble => c.double_factorial(args)?
+        .Multinomial => c.multinomial(args)?
+        .SqrtPi => {
+            let x = c.only_number(args)?
+            num(in_range(x, x >= 0.0)?.sqrt() * ROOT_PI)
+        }
+        .SumX2My2 => c.sum_of_pairs(args, { x, y => difference_of_squares(x, y) })?
+        .SumX2Py2 => c.sum_of_pairs(args, { x, y => x * x + y * y })?
+        .SumXMy2 => c.sum_of_pairs(args, { x, y => (x - y) * (x - y) })?
+        .PercentOf => c.share_of(args)?
+        .Mdeterm => c.determinant(args)?
+        .Mmult => c.product_corner(args, false)?
+        .SumProduct => c.sum_product(args)?
+        .SumIf => c.sum_if(args)?
+        .SumIfs => c.total_ifs(args, .Sum)?
+        .AverageIf => c.average_if(args)?
+        .AverageIfs => c.total_ifs(args, .Average)?
+        .MaxIfs => c.total_ifs(args, .Most)?
+        .MinIfs => c.total_ifs(args, .Least)?
+        .CountIf => {
+            check_count(args, 2, 2)?
+            c.count_ifs(args)?
+        }
+        .CountIfs => c.count_ifs(args)?
+        .CountBlank => c.count_blank(args)?
+        .Days360 => c.days_360(args)?
+        .Convert => c.convert(args)?
+        // Dates
+        .Date => c.date(args)?
+        .Year => c.part_of_day(args, .Year)?
+        .Month => c.part_of_day(args, .Month)?
+        .Day => c.part_of_day(args, .Day)?
+        .WeekNum => c.week_number(args)?
+        .IsoWeekNum => c.iso_week_number(args)?
+        .Weekday => c.weekday(args)?
+        .Edate => c.other_month(args, false)?
+        .Eomonth => c.other_month(args, true)?
+        .Now => c.now_value(args, true)?
+        .Today => c.now_value(args, false)?
+        .Hour => c.part_of_time(args, .Hour)?
+        .Minute => c.part_of_time(args, .Minute)?
+        .Second => c.part_of_time(args, .Second)?
+        .Time => c.time(args)?
+        .DateDif => c.date_difference(args)?
+        .DateValue => c.date_value(args)?
+        .TimeValue => c.time_value(args)?
+        .Days => c.days(args)?
+        .YearFrac => c.year_part(args)?
+        .Networkdays => c.work_days(args, false)?
+        .NetworkdaysIntl => c.work_days(args, true)?
+        .Workday => c.work_day(args, false)?
+        .WorkdayIntl => c.work_day(args, true)?
+        // Places
+        .Index => c.index_value(args)?
+        .Offset => {
+            let area = c.offset_area(args)?
+            if area.count() == 1 { c.read(area.sheet, area.row, area.col) } else { wrong(.Value) }
+        }
+        .Indirect => {
+            let area = c.indirect_area(args)?
+            c.read(area.sheet, area.row, area.col)
+        }
+        .Row => c.line_number(args, true)?
+        .Column => c.line_number(args, false)?
+        .Rows => c.line_count(args, true)?
+        .Columns => c.line_count(args, false)?
+        .Vlookup => c.table_lookup(args, true)?
+        .Hlookup => c.table_lookup(args, false)?
+        .Match => c.match_value(args)?
+        .XMatch => c.xmatch_value(args)?
+        .Xlookup => c.xlookup_value(args)?
+        .Lookup => c.lookup(args)?
+        .Choose => c.choose(args)?
+        .Areas => c.area_count(args)?
+        .Transpose => c.transposed_value(args)?
+        .Address => c.address(args)?
+        .Hyperlink => c.hyperlink(args)?
+        .FormulaText => c.formula_text(args)?
+        .Union => wrong(.Value)
+        // Texts
+        .Fixed => c.fixed(args)?
+        .Dollar => c.dollar(args)?
+        .Len => count(std.text.char_count(c.only_phrase(args)?))
+        .Left => c.text_end(args, true)?
+        .Right => c.text_end(args, false)?
+        .Mid => c.middle(args)?
+        .Find => c.locate(args, true)?
+        .Search => c.locate(args, false)?
+        .Substitute => c.substitute(args)?
+        .Replace => c.replace_part(args)?
+        .Trim => c.changed_text(args, { text => single_spaced(text) })?
+        .Upper => c.changed_text(args, { text => text.upper() })?
+        .Lower => c.changed_text(args, { text => text.lower() })?
+        .Proper => c.changed_text(args, { text => capitalized(text) })?
+        .Clean => c.changed_text(args, { text => without_controls(text) })?
+        .Asc => c.changed_text(args, { text => half_width(text) })?
+        .Jis => c.changed_text(args, { text => full_width(text) })?
+        .EncodeUrl => c.changed_text(args, { text => url_encoded(text) })?
+        .Rept => c.repeat_text(args)?
+        .Exact => c.is_exact(args)?
+        .T => c.text_only(args)?
+        .Char => c.letter_of(args)?
+        .Unichar => c.unicode_letter(args)?
+        .Code => num(windows_code(c.first_letter(args)?).to_f64())
+        .Unicode => num(c.first_letter(args)?.to_f64())
+        .Value => c.number_in_text(args)?
+        .NumberValue => c.number_value(args)?
+        .Text => c.formatted(args)?
+        .TextJoin => c.join_texts(args)?
+        .Concat => c.concatenate(args)?
+        .LongText => c.long_text(args)?
+        .TextBefore => c.beside_mark(args, true)?
+        .TextAfter => c.beside_mark(args, false)?
+        .ValueToText => c.value_to_text(args)?
+        .ArrayToText => c.array_to_text(args)?
+        .BahtText => c.baht(args)?
+        .Phonetic => c.typed_texts(args)?
+        // About cells
+        .ErrorType => c.error_type(args)?
+        .Info => c.environment(args)?
+        .IsFormula => c.is_formula(args)?
+        .IsNonText => c.is_kind(args, { value => !(value is .Text { .. }) })?
+        .IsOmitted => {
+            check_count(args, 1, 1)?
+            flag(c.is_omitted(args, 0))
+        }
+        .IsRef => c.is_place(args)?
+        .Sheet => c.sheet_number(args)?
+        .Sheets => c.sheet_count(args)?
+        .Type => c.type_number(args)?
+        .Cell => c.cell_fact(args)?
+        // Statistics
+        .Correl => num(c.only_moments(args)?.correlation()?)
+        .Rsq => c.shared_variance(args)?
+        .Slope => {
+            let m = c.only_moments(args)?
+            num(share(m.xy, m.xx)?)
+        }
+        .Intercept => c.intercept(args)?
+        .Forecast => c.forecast(args)?
+        .CovarianceP => c.covariance(args, .Population)?
+        .CovarianceS => c.covariance(args, .Sample)?
+        .Steyx => c.standard_error(args)?
+        .Prob => c.probability(args)?
+        .Percentile => c.percentile(args, false)?
+        .PercentileExc => c.percentile(args, true)?
+        .Quartile => c.quartile(args, false)?
+        .QuartileExc => c.quartile(args, true)?
+        .Median => num(median_of(c.numbers(args)?)?)
+        .Mode => num(modes(c.numbers(args)?)?[0])
+        .Large => c.nth_number(args, true)?
+        .Small => c.nth_number(args, false)?
+        .Rank => c.rank(args, false)?
+        .RankAvg => c.rank(args, true)?
+        .PercentRankInc => c.percent_rank(args, false)?
+        .PercentRankExc => c.percent_rank(args, true)?
+        .StdevS => num(c.variance(args, .Sample, false)?.sqrt())
+        .StdevP => num(c.variance(args, .Population, false)?.sqrt())
+        .VarS => num(c.variance(args, .Sample, false)?)
+        .VarP => num(c.variance(args, .Population, false)?)
+        .StdevA => num(c.variance(args, .Sample, true)?.sqrt())
+        .StdevPA => num(c.variance(args, .Population, true)?.sqrt())
+        .VarA => num(c.variance(args, .Sample, true)?)
+        .VarPA => num(c.variance(args, .Population, true)?)
+        .AverageA => reduced(.Average, c.numbers_of_any_kind(args)?)
+        .MaxA => reduced(.Most, c.numbers_of_any_kind(args)?)
+        .MinA => reduced(.Least, c.numbers_of_any_kind(args)?)
+        .GeoMean => c.geometric_mean(args)?
+        .HarMean => c.harmonic_mean(args)?
+        .AveDev => c.mean_distance(args)?
+        .DevSq => c.all_distances(args)?
+        .Skew => c.skewness(args, .Sample)?
+        .SkewP => c.skewness(args, .Population)?
+        .Kurt => c.kurtosis(args)?
+        .TrimMean => c.trimmed_mean(args)?
+        .Standardize => c.standardized(args)?
+        .Subtotal => c.subtotal(args)?
+        .Aggregate => c.aggregate(args)?
+        // Money
+        .Fv => c.future_value(args)?
+        .Pmt => c.payment(args)?
+        .Pv => c.present_value(args)?
+        .Nper => c.period_count(args)?
+        .Npv => c.net_value(args)?
+        .Rate => c.loan_rate(args)?
+        .Ipmt => c.payment_part(args, true)?
+        .Ppmt => c.payment_part(args, false)?
+        .CumIpmt => c.payment_parts(args, true)?
+        .CumPrinc => c.payment_parts(args, false)?
+        .Ispmt => c.even_interest(args)?
+        .Irr => c.rate_of_return(args)?
+        .Mirr => c.modified_return(args)?
+        .Xnpv => c.dated_worth(args)?
+        .Xirr => c.dated_return(args)?
+        .Effect => c.yearly_rate(args, true)?
+        .Nominal => c.yearly_rate(args, false)?
+        .Pduration => c.periods_to_reach(args)?
+        .Rri => c.rate_to_reach(args)?
+        .FvSchedule => c.grown_by_rates(args)?
+        .DollarDe => c.fraction_price(args, true)?
+        .DollarFr => c.fraction_price(args, false)?
+        .Sln => c.straight_line(args)?
+        .Syd => c.sum_of_years(args)?
+        .Db => c.fixed_declining(args)?
+        .Ddb => c.double_declining(args)?
+        .Vdb => c.variable_declining(args)?
+        .CoupDayBs => num(c.coupon(args)?.held)
+        .CoupDays => num(c.coupon(args)?.length)
+        .CoupDaysNc => num(c.coupon(args)?.left)
+        .CoupNum => whole(c.coupon_period(args)?.remaining)
+        .CoupNcd => c.payment_day(args, true)?
+        .CoupPcd => c.payment_day(args, false)?
+        .AccrInt => c.interest_due(args)?
+        .AccrIntM => c.interest_at_end(args)?
+        .Price => c.bond_price(args)?
+        .Yield => c.bond_yield(args)?
+        .Duration => c.bond_duration(args, false)?
+        .MDuration => c.bond_duration(args, true)?
+        .PriceDisc => c.discount_price(args)?
+        .Disc => c.discount_rate(args)?
+        .IntRate => c.invested_rate(args)?
+        .Received => c.received(args)?
+        .YieldDisc => c.discount_yield(args)?
+        .PriceMat => c.price_until_end(args)?
+        .YieldMat => c.yield_until_end(args)?
+        .TbillPrice => c.bill_price(args)?
+        .TbillYield => c.bill_yield(args)?
+        .TbillEq => c.bill_as_bond(args)?
+        .OddFPrice => c.odd_first_price(args)?
+        .OddFYield => c.odd_first_yield(args)?
+        .OddLPrice => c.odd_last_price(args)?
+        .OddLYield => c.odd_last_yield(args)?
+        .AmorLinc => c.french_even(args)?
+        .AmorDegrc => c.french_declining(args)?
+        .EuroConvert => c.euro_convert(args)?
+        // Bits and complex numbers
+        .Bin2Dec => c.from_radix(args, BINARY)?
+        .Dec2Bin => c.to_radix(args, BINARY)?
+        .Bin2Oct => c.change_radix(args, BINARY, OCTAL)?
+        .Bin2Hex => c.change_radix(args, BINARY, HEXADECIMAL)?
+        .Oct2Dec => c.from_radix(args, OCTAL)?
+        .Dec2Oct => c.to_radix(args, OCTAL)?
+        .Oct2Bin => c.change_radix(args, OCTAL, BINARY)?
+        .Oct2Hex => c.change_radix(args, OCTAL, HEXADECIMAL)?
+        .Hex2Dec => c.from_radix(args, HEXADECIMAL)?
+        .Dec2Hex => c.to_radix(args, HEXADECIMAL)?
+        .Hex2Bin => c.change_radix(args, HEXADECIMAL, BINARY)?
+        .Hex2Oct => c.change_radix(args, HEXADECIMAL, OCTAL)?
+        .BitAnd => c.bitwise(args, { a, b => a & b })?
+        .BitOr => c.bitwise(args, { a, b => a | b })?
+        .BitXor => c.bitwise(args, { a, b => a ^ b })?
+        .BitLshift => c.shifted_bits(args, true)?
+        .BitRshift => c.shifted_bits(args, false)?
+        .Delta => c.compared(args, { a, b => a == b })?
+        .GeStep => c.compared(args, { a, b => a >= b })?
+        .Complex => c.made_complex(args)?
+        .ImAbs => c.complex_part(args, { z => z.size() })?
+        .ImReal => c.complex_part(args, { z => z.re })?
+        .Imaginary => c.complex_part(args, { z => z.im })?
+        .ImArgument => c.complex_angle(args)?
+        .ImConjugate => c.complex_changed(args, { z => .Some(Complex { re: z.re, im: -z.im }) })?
+        .ImSin => c.complex_changed(args, { z => .Some(z.sine()) })?
+        .ImCos => c.complex_changed(args, { z => .Some(z.cosine()) })?
+        .ImSinh => c.complex_changed(args, { z => .Some(z.hyperbolic_sine()) })?
+        .ImCosh => c.complex_changed(args, { z => .Some(z.hyperbolic_cosine()) })?
+        .ImTan => c.complex_changed(args, { z => z.tangent(.Cosine) })?
+        .ImCot => c.complex_changed(args, { z => z.tangent(.Sine) })?
+        .ImSec => c.complex_changed(args, { z => z.inverse_of(.Cosine) })?
+        .ImCsc => c.complex_changed(args, { z => z.inverse_of(.Sine) })?
+        .ImSech => c.complex_changed(args, { z => z.hyperbolic_secant() })?
+        .ImCsch => c.complex_changed(args, { z => z.hyperbolic_cosecant() })?
+        .ImExp => c.complex_changed(args, { z => .Some(z.exponential()) })?
+        .ImLn => c.complex_changed(args, { z => .Some(z.log()) })?
+        .ImLog2 => c.complex_changed(args, { z => .Some(z.log2()) })?
+        .ImLog10 => c.complex_changed(args, { z => .Some(z.log10()) })?
+        .ImSqrt => c.complex_changed(args, { z => .Some(z.root()) })?
+        .ImDiv => c.complex_pair(args, { a, b => a.over(b) })?
+        .ImSub => c.complex_pair(args, { a, b => .Some(a.minus(b)) })?
+        .ImPower => c.complex_power(args)?
+        .ImSum => c.complex_total(args, COMPLEX_ZERO, { a, b => a.plus(b) })?
+        .ImProduct => c.complex_total(args, COMPLEX_ONE, { a, b => a.times(b) })?
+        .BesselI => c.bessel_i(args)?
+        .BesselJ => c.bessel_j(args)?
+        .BesselK => c.bessel_k(args)?
+        .BesselY => c.bessel_y(args)?
+        // Records
+        .DAverage => c.database_summary(args, .Average)?
+        .DMax => c.database_summary(args, .Most)?
+        .DMin => c.database_summary(args, .Least)?
+        .DProduct => c.database_summary(args, .Product)?
+        .DStdev => c.database_summary(args, .SampleDeviation)?
+        .DStdevP => c.database_summary(args, .Deviation)?
+        .DSum => c.database_summary(args, .Sum)?
+        .DVar => c.database_summary(args, .SampleVariance)?
+        .DVarP => c.database_summary(args, .Variance)?
+        .DCount => c.database_count(args, true)?
+        .DCountA => c.database_count(args, false)?
+        .DGet => c.database_value(args)?
+        // Distributions
+        .Gamma => c.gamma_of(args)?
+        .GammaLn => c.gamma_log(args)?
+        .GammaDist => c.gamma_distribution(args)?
+        .GammaInv => c.gamma_inverse(args)?
+        .BetaDist => c.beta_distribution(args, false)?
+        .BetaDistOld => c.beta_distribution(args, true)?
+        .BetaInv => c.beta_inverse(args)?
+        .Erf => c.error_function(args)?
+        .ErfPrecise => c.on_curve(args, { mut effort, x => error_share(mut effort, x) })?
+        .Erfc => c.on_curve(args, { mut effort, x => error_rest(mut effort, x) })?
+        .NormDist => c.normal_distribution(args)?
+        .NormInv => c.normal_inverse(args, false)?
+        .NormSDist => c.standard_normal(args)?
+        .NormSDistOld => c.on_curve(args, { mut effort, z => normal_share(mut effort, z) })?
+        .NormSInv => c.standard_normal_inverse(args)?
+        .Phi => num(normal_height(c.only_number(args)?))
+        .Gauss => c.on_curve(args, { mut effort, z => 0.5 * error_share(mut effort, z * HALF_ROOT) })?
+        .LogNormDist => c.log_normal(args, false)?
+        .LogNormDistOld => c.log_normal(args, true)?
+        .LogNormInv => c.normal_inverse(args, true)?
+        .ChisqDist => c.chi_squared(args)?
+        .ChisqDistRt => c.chi_squared_tail(args)?
+        .ChisqInv => c.chi_squared_inverse(args, false)?
+        .ChisqInvRt => c.chi_squared_inverse(args, true)?
+        .ChisqTest => c.chi_squared_test(args)?
+        .TDist => c.student(args)?
+        .TDistRt => c.student_tails(args, false)?
+        .TDist2T => c.student_tails(args, true)?
+        .TDistOld => c.old_student(args)?
+        .TInv => c.student_inverse(args)?
+        .TInv2T => c.student_inverse_both(args)?
+        .TTest => c.student_test(args)?
+        .FDist => c.fisher(args)?
+        .FDistRt => c.fisher_tail(args)?
+        .FInv => c.fisher_inverse(args, false)?
+        .FInvRt => c.fisher_inverse(args, true)?
+        .FTest => c.fisher_test(args)?
+        .ZTest => c.normal_test(args)?
+        .ConfidenceNorm => c.confidence(args, true)?
+        .ConfidenceT => c.confidence(args, false)?
+        .ExponDist => c.exponential(args)?
+        .WeibullDist => c.weibull(args)?
+        .Fisher => {
+            let x = c.only_number(args)?
+            num(bloodsheet.maths.atanh(in_range(x, x.abs() < 1.0)?))
+        }
+        .FisherInv => num(bloodsheet.maths.tanh(c.only_number(args)?))
+        .BinomDist => c.binomial(args)?
+        .BinomDistRange => c.binomial_range(args)?
+        .BinomInv => c.binomial_inverse(args)?
+        .NegBinomDist => c.waiting(args, false)?
+        .NegBinomDistOld => c.waiting(args, true)?
+        .HypGeomDist => c.drawing(args, false)?
+        .HypGeomDistOld => c.drawing(args, true)?
+        .PoissonDist => c.poisson(args)?
+        .Permut => c.permutations(args)?
+        .Permutationa => c.repeating_permutations(args)?
+        _ => wrong(.Name)
+    }
+}
+
+/// What a function answers with when ranges count as blocks.
+fn Calc.run_block(mut c: Calc, function: Func, args: Args) -> Answer fails { Wrong } {
+    match function {
+        .If => c.if_answer(args)?
+        .IfError => c.caught_answer(args, true)?
+        .IfNa => c.caught_answer(args, false)?
+        .Let => c.let_answer(args)?
+        .Lambda => c.lambda_answer(args)?
+        .Anchorarray => c.anchor_answer(args)?
+        .Groupby => c.group_by(args)?
+        .Pivotby => c.pivot_by(args)?
+        .Byrow => c.by_line(args, true)?
+        .Bycol => c.by_line(args, false)?
+        .Map => c.map_answer(args)?
+        .Reduce => c.folded(args, false)?
+        .Scan => c.folded(args, true)?
+        .Makearray => c.made_array(args)?
+        .Sum => one(c.block_total(args, .Sum)?)
+        .Product => one(c.block_total(args, .Product)?)
+        .Average => one(c.block_total(args, .Average)?)
+        .Min => one(c.block_total(args, .Least)?)
+        .Max => one(c.block_total(args, .Most)?)
+        .Count => one(c.block_total(args, .Count)?)
+        .CountA => one(c.count_filled(args, true)?)
+        .Match => c.match_block(args)?
+        .XMatch => c.xmatch_block(args)?
+        .Xlookup => c.xlookup_block(args)?
+        .Mmult => c.product_block(args)?
+        .Minverse => c.inverse(args)?
+        .Munit => c.unit_matrix(args)?
+        .Randarray => c.random_block(args)?
+        .SumProduct => one(c.sum_product_block(args)?)
+        .Filter => c.filter(args)?
+        .Sort => c.sort(args)?
+        .Sortby => c.sort_by(args)?
+        .Wraprows => c.wrapped(args, true)?
+        .Wrapcols => c.wrapped(args, false)?
+        .Unique => c.unique(args)?
+        .Sequence => c.sequence(args)?
+        .Chooserows => c.chosen_lines(args, true)?
+        .Choosecols => c.chosen_lines(args, false)?
+        .Hstack => c.stacked(args, false)?
+        .Vstack => c.stacked(args, true)?
+        .Tocol => c.flattened(args, false)?
+        .Torow => c.flattened(args, true)?
+        .Expand => c.expanded(args)?
+        .Take => c.sliced(args, false)?
+        .Drop => c.sliced(args, true)?
+        .Transpose => c.transposed(args)?
+        .Rows => c.dimension(args, true)?
+        .Columns => c.dimension(args, false)?
+        .Row => c.line_numbers(args, true)?
+        .Column => c.line_numbers(args, false)?
+        .Index => c.index_answer(args)?.0
+        .Trimrange | .TroAll | .TroLeading | .TroTrailing => c.trimmed(function, args)?
+        .TextJoin => one(c.join_blocks(args)?)
+        .Concat => one(c.concatenate_blocks(args)?)
+        .Textsplit => c.split_text(args)?
+        .Linest => c.fit_answer(args, false)?
+        .Logest => c.fit_answer(args, true)?
+        .Trend => c.projection(args, false)?
+        .Growth => c.projection(args, true)?
+        .ModeMult => c.all_modes(args)?
+        .Frequency => c.frequency(args)?
+        _ => one(wrong(.Name))
+    }
+}

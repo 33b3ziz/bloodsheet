@@ -1,0 +1,205 @@
+/// Calls that change a workbook. Each answers with what became of it.
+namespace bloodsheet.api
+
+fn refused_edit(reason: str) -> BadRequest { BadRequest { reason: reason.clone() } }
+
+const ALONE_ONLY: str = "malformed request: protectedSheets allow requires a standalone agent workbook"
+
+/// Nobody ignores protection where others work too.
+fn Document.check_protection(d: Document, protection: bloodsheet.edit.Protection) fails { BadRequest } { if protection == .Ignored && d.session.is_shared() { fail refused_edit(ALONE_ONLY) } }
+
+fn protection_field(json: std.json.Value) -> bloodsheet.edit.Protection fails { BadRequest } {
+    let .Some(value) = json.get_view("protectedSheets") else { return .Respected }
+    match value.as_str() ?? "" {
+        "refuse" => .Respected
+        "allow" => .Ignored
+        _ => fail refused_edit("malformed request: protectedSheets must be refuse or allow")
+    }
+}
+
+/// What came of the last change, if there was one since the workbook had been changed
+/// `changes_before` times. Cells in `edited` aren't told again.
+fn Document.outcome(mut d: Document, changes_before: u64, edited: Vec<bloodsheet.calc.CellPlace>) -> str {
+    let json = JsonWriter {}
+    json.open('{')
+    d.outcome_facts(changes_before, edited, mut json)
+    json.close('}')
+    json.text_of()
+}
+
+fn Document.outcome_facts(mut d: Document, changes_before: u64, edited: Vec<bloodsheet.calc.CellPlace>, mut json: JsonWriter) {
+    let was_applied = d.session.changes != changes_before
+    if was_applied { d.note_changes() }
+    d.outcome_told(was_applied, edited, mut json)
+}
+
+/// The same once the document knows of the change.
+fn Document.outcome_told(mut d: Document, was_applied: bool, edited: Vec<bloodsheet.calc.CellPlace>, mut json: JsonWriter) {
+    let content = d.content(d.session.book.active_sheet)
+    json.key("applied"); json.flag(was_applied)
+    json.key("sheetInfo"); json.sheet_info(d.session.book, d.session.book.active_sheet, content)
+    json.key("changed"); json.texts(if was_applied { [d.address(place) for place in d.session.report.changed if !is_among(edited, place)] } else { [] })
+    json.key("limitedCells"); json.texts(if was_applied { [d.address(place) for place in d.session.report.limited] } else { [] })
+}
+
+fn is_among(places: Vec<bloodsheet.calc.CellPlace>, wanted: bloodsheet.calc.CellPlace) -> bool {
+    for place in places { if place == wanted { return true } }
+    false
+}
+
+fn Document.edit_cell(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
+    let .Typing { sheet, locale, entry, protection } = read_typed_work(args)? else { fail bad("missing field `input`") }
+    d.type_in(locale, sheet, [entry], protection)?
+}
+
+fn Document.edit_cells(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
+    let .Some(list) = args.get_view("edits") else { fail bad("missing field `edits`") }
+    let protection = protection_field(args)?
+    let entries: Vec<bloodsheet.edit.Entry> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(item) { entries.push(read_entry(item)?) } }
+    d.type_in(bloodsheet.format.Locale {}, whole_field(args, "sheet")?, entries, protection)?
+}
+
+/// Text for a cell. A formula copied from another cell moves along.
+fn read_entry(json: std.json.Value) -> bloodsheet.edit.Entry fails { BadRequest } {
+    let at = place_field(json)?
+    let text = text_field(json, "input")?
+    let .Some(origin) = json.get_view("copyFrom") else { return bloodsheet.edit.Entry { at, text } }
+    if origin.is_null() || !text.starts_with("=") { return bloodsheet.edit.Entry { at, text } }
+    bloodsheet.edit.Entry { at, text: "=${translated(text[1..].clone(), place_field(origin)?, at)?}", is_copied: true }
+}
+
+/// `formula` as it is after it is copied from one cell to another.
+fn translated(formula: str, from: bloodsheet.model.CellRef, to: bloodsheet.model.CellRef) -> str fails { BadRequest } {
+    if from.row >= bloodsheet.model.MAX_ROWS || from.col >= bloodsheet.model.MAX_COLS { fail refused_edit("bad edit args: copy origin is outside the grid") }
+    let moved = bloodsheet.read.moved_formula(formula, to.row.to_i64() - from.row.to_i64(), to.col.to_i64() - from.col.to_i64())
+    if std.num.max(formula.len(), moved.len()) > LONGEST_TRANSLATED { fail refused_edit("formula exceeds the length limit") }
+    moved
+}
+
+const LONGEST_TRANSLATED: u64 = 8_192
+
+fn Document.type_in(mut d: Document, locale: bloodsheet.format.Locale, sheet: u32, entries: Vec<bloodsheet.edit.Entry>, protection: bloodsheet.edit.Protection) -> str fails { BadRequest } {
+    d.check_protection(protection)?
+    let before = d.session.changes
+    try { d.session.enter_in(locale, sheet, entries, protection)? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_edit(reason) } }
+    let was_applied = d.session.changes != before
+    if was_applied { d.note_typing() }
+    let json = JsonWriter {}
+    json.open('{')
+    d.outcome_told(was_applied, [bloodsheet.calc.CellPlace { sheet, row: entry.at.row, col: entry.at.col } for entry in entries], mut json)
+    json.close('}')
+    json.text_of()
+}
+
+/// Typing mostly leaves the sheets laid out as they were.
+fn Document.note_typing(mut d: Document) {
+    let .Some(typed) = d.session.typed_places() else { d.note_changes(); return }
+    for place in d.session.report.changed { typed.push(place) }
+    d.note_new_contents(typed)
+}
+
+fn Document.make(mut d: Document, edits: Vec<bloodsheet.edit.Edit>) -> str fails { BadRequest } {
+    let before = d.session.changes
+    try { d.session.apply(edits)? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_edit(reason) } }
+    d.outcome(before, [])
+}
+
+fn Document.apply_edits(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
+    let .Some(list) = args.get_view("ops") else { fail bad("missing field `ops`") }
+    d.make(read_edits(list)?)?
+}
+
+fn Document.fill_range(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
+    let sheet = whole_field(args, "sheet")?
+    let source = typed_range_at(args, "source")?
+    let target = typed_range_at(args, "destination")?
+    try { d.session.check_fill(sheet, source, target)? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_edit(reason) } }
+    d.make([.Fill { sheet, source, target }])?
+}
+
+fn Document.move_range(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
+    let sheet = whole_field(args, "sheet")?
+    let source = typed_range_at(args, "source")?
+    let destination = text_field(args, "destination")?
+    let target = try { bloodsheet.model.CellRef.parse(destination)? } catch { problem => { fail BadRequest { reason: "bad move destination: ${problem.reason()}" } } }
+    try { d.session.check_move(sheet, source, target)? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_edit(reason) } }
+    d.make([.MoveCells { sheet, source, target }])?
+}
+
+/// Whether the looks of a range can be changed at once.
+fn Document.check_looks(d: Document, args: std.json.Value, sheet: u32, range: bloodsheet.model.CellRange) fails { BadRequest } {
+    let protection = protection_field(args)?
+    d.check_protection(protection)?
+    try {
+        d.session.check_area(sheet, range)?
+        if protection == .Respected { d.session.check_formattable(sheet)? }
+    } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_edit(reason) } }
+}
+
+fn Document.patch_style(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
+    let sheet = whole_field(args, "sheet")?
+    let range = typed_range(args)?
+    let patch = read_patch(args)?
+    d.check_looks(args, sheet, range)?
+    d.make([.ChangeLook { sheet, range, patch }])?
+}
+
+fn Document.set_number_format(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
+    let sheet = whole_field(args, "sheet")?
+    let range = typed_range(args)?
+    let choice = read_choice(args)?
+    d.check_looks(args, sheet, range)?
+    d.make([.ChangeFormat { sheet, range, choice }])?
+}
+
+fn Document.apply_format(mut d: Document, args: std.json.Value) -> str fails { BadRequest } {
+    let sheet = whole_field(args, "sheet")?
+    let range = typed_range(args)?
+    let looks = read_copied_looks(args)?
+    d.check_looks(args, sheet, range)?
+    d.make([.CopyLooks { sheet, range, looks }])?
+}
+
+fn Document.step(mut d: Document, direction: bloodsheet.edit.Direction) -> str fails { BadRequest } {
+    let before = d.session.changes
+    try { let _ = d.session.step(direction)? } catch { bloodsheet.edit.BadEdit { reason } => { fail refused_edit(reason) } }
+    d.outcome(before, [])
+}
+
+/// Shows another sheet.
+fn Document.set_active_sheet(mut d: Document, sheet: u32) -> str fails { BadRequest } {
+    let _ = d.sheet_at(sheet)?
+    d.session.book.active_sheet = sheet
+    "null"
+}
+
+fn Document.recalculate(mut d: Document) -> str needs { bloodsheet.model.Patience } {
+    d.session.recalculate()
+    d.note_changes()
+    d.calculation_status()
+}
+
+/// Tells what formulas are after they are copied from one cell to another.
+fn translate_formulas(moves: std.json.Value) -> str fails { BadRequest } {
+    let json = JsonWriter {}
+    json.open('[')
+    for i in 0..moves.len() {
+        let .Some(item) = moves.at_view(i) else { break }
+        let formula = text_field(item, "formula")?
+        let from = cell_field(item, "from")?
+        let to = cell_field(item, "to")?
+        json.open('{')
+        try {
+            let moved = translated(formula, from, to)?
+            json.key("ok"); json.flag(true)
+            json.key("formula"); json.text(moved)
+        } catch { BadRequest { reason } => {
+            json.key("ok"); json.flag(false)
+            json.key("error"); json.text(reason)
+        } }
+        json.close('}')
+    }
+    json.close(']')
+    json.text_of()
+}

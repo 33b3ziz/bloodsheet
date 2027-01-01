@@ -1,0 +1,53 @@
+/// Parts of a workbook as values of a shared document.
+namespace bloodsheet.live
+
+fn whole(number: i64) -> bloodsheet.share.Any { .Whole(number) }
+
+fn count(number: u32) -> bloodsheet.share.Any { .Number(number.to_f64()) }
+
+fn shared_value(value: bloodsheet.model.Value, texts: Vec<str>) -> bloodsheet.share.Any {
+    match value {
+        .Empty => .List([whole(0)])
+        .Number { value: number } => .List([whole(1), .Number(number)])
+        .Text { id } => .List([whole(2), .Text(texts[id.to_u64()].clone())])
+        .Bool { value: is_true } => .List([whole(3), .Flag(is_true)])
+        .Error { kind } => .List([whole(4), .Text(kind.text())])
+    }
+}
+
+/// What a cell holds, or nothing if it is empty.
+fn shared_content(cell: bloodsheet.model.Cell, book: bloodsheet.model.Workbook) -> Option<bloodsheet.share.Any> {
+    let value = shared_value(cell.value, book.texts)
+    if cell.formula is .Some(formula) { return .Some(.List([whole(1), .Text(book.formulas[formula.to_u64()].clone()), value])) }
+    if cell.value is .Empty { .None } else { .Some(.List([whole(0), value])) }
+}
+
+fn shared_range(range: bloodsheet.model.CellRange) -> bloodsheet.share.Any {
+    .List([
+        count(range.start.row), count(range.start.col), .Flag(range.start.is_row_fixed), .Flag(range.start.is_col_fixed)
+        count(range.end.row), count(range.end.col), .Flag(range.end.is_row_fixed), .Flag(range.end.is_col_fixed)
+    ])
+}
+
+fn shared_merges(merges: Vec<bloodsheet.model.CellRange>) -> bloodsheet.share.Any {
+    let shared: Vec<bloodsheet.share.Any> = []
+    for merge in merges { shared.push(shared_range(merge)) }
+    .List(shared)
+}
+
+fn shared_pane(pane: Option<bloodsheet.model.FrozenPane>) -> bloodsheet.share.Any {
+    let .Some(own) = pane else { return .Null }
+    .List([count(own.rows), count(own.cols), count(own.top_left.row), count(own.top_left.col), .Flag(own.top_left.is_row_fixed), .Flag(own.top_left.is_col_fixed)])
+}
+
+fn shared_row_styles(rows: std.BTreeMap<u32, u32>) -> bloodsheet.share.Any {
+    let shared: Vec<bloodsheet.share.Any> = []
+    for (row, style) in rows.entries_cloned() { shared.push(.List([count(row), count(style)])) }
+    .List(shared)
+}
+
+fn shared_col_styles(runs: Vec<bloodsheet.model.ColumnStyle>) -> bloodsheet.share.Any {
+    let shared: Vec<bloodsheet.share.Any> = []
+    for run in runs { shared.push(.List([count(run.first), count(run.last), count(run.style)])) }
+    .List(shared)
+}

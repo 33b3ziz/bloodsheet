@@ -1,0 +1,159 @@
+/// Copies of an open workbook: to go on with after a crash, or in another place at once.
+namespace bloodsheet.api
+
+/// A copy starts with this, a version number and a digest of all that comes after the digest.
+const CHECKPOINT_MAGIC: str = "XLSXRECV"
+const CHECKPOINT_VERSION: u8 = 8
+const DIGEST_START: u64 = 9
+const DIGEST_SIZE: u64 = 32
+const BODY_START: u64 = DIGEST_START + DIGEST_SIZE
+/// The first byte of the body tells whether others work on the same workbook.
+const WORKS_ALONE: u8 = 0
+const WORKS_TOGETHER: u8 = 1
+const WRITTEN_BY: str = "bloodsheet 0.1.0"
+
+const UNKNOWN_CHECKPOINT: str = "Unsupported workbook recovery codec"
+const DAMAGED_CHECKPOINT: str = "Corrupt workbook recovery checkpoint"
+
+/// The most memory that a copy may take when it is opened again.
+const LARGEST_CHECKPOINT: u64 = 0xffff_ffff
+
+/// Everything about the workbook as it is now. `place` is given back to `Document.restore`, which
+/// refuses the copy if it was made at another one.
+pub fn Document.checkpoint(d: Document, place: u64, history: bloodsheet.edit.History) -> Vec<u8> {
+    let body: buf<u8> = std.buf.new()
+    body.push(if d.session.is_shared() { WORKS_TOGETHER } else { WORKS_ALONE })
+    bind.Pack.pack(WRITTEN_BY, mut body)
+    bind.Pack.pack(place, mut body)
+    bind.pack_u8_vec(d.session.source, mut body)
+    d.pack_state(history, mut body)
+    let out = std.bytes.Bytes.with_capacity(BODY_START + body.len())
+    out.push_bytes(CHECKPOINT_MAGIC)
+    out.push_byte(CHECKPOINT_VERSION)
+    let digest = digest_of(body.view_of())
+    out.push_bytes(digest[0..DIGEST_SIZE])
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+/// Answers a call for a copy: at which place it is made, and `true` if changes can be taken back in it.
+pub fn Document.checkpoint_for(d: Document, call: Call) -> Vec<u8> fails { BadRequest } {
+    let place = std.text.parse_u64(call.text(1)?) ?? fail BadRequest { reason: "Invalid recovery sequence" }
+    if d.session.is_shared() && call.text(2)? == "true" { fail BadRequest { reason: "History recovery requires a standalone workbook" } }
+    d.checkpoint(place, if call.text(2)? == "true" { .Kept } else { .Dropped })
+}
+
+fn digest_of(bytes: [u8]) -> [u8; 32] {
+    let hasher = std.hash.Blake3.new()
+    hasher.update(bytes)
+    hasher.finish()
+}
+
+/// Opens a copy that was made at `place`.
+pub fn Document.restore(bytes: [u8], place: u64) -> Document fails { BadRequest } {
+    let (document, made_at) = read_checkpoint(bytes)?
+    if made_at != place { fail BadRequest { reason: "Recovery checkpoint sequence mismatch" } }
+    document
+}
+
+fn is_marked(bytes: [u8]) -> bool {
+    for i in 0..CHECKPOINT_MAGIC.len() { if bytes[i] != CHECKPOINT_MAGIC.byte(i) { return false } }
+    true
+}
+
+fn read_checkpoint(bytes: [u8]) -> (Document, u64) fails { BadRequest } {
+    if bytes.len() <= BODY_START || !is_marked(bytes) || bytes[CHECKPOINT_MAGIC.len()] != CHECKPOINT_VERSION { fail BadRequest { reason: UNKNOWN_CHECKPOINT } }
+    let digest = digest_of(bytes[BODY_START..])
+    if bytes[DIGEST_START..BODY_START] != digest[0..DIGEST_SIZE] { fail BadRequest { reason: DAMAGED_CHECKPOINT } }
+    try { unpack_checkpoint(bytes[BODY_START..])? } catch {
+        BadRequest { reason } => { fail BadRequest { reason } }
+        _ => { fail BadRequest { reason: DAMAGED_CHECKPOINT } }
+    }
+}
+
+fn unpack_checkpoint(bytes: [u8]) -> (Document, u64) fails { BadRequest, std.Malformed, bind.TooLarge } {
+    let body = bytes[1..]
+    let r = bind.reader_with_limit(body, LARGEST_CHECKPOINT)?
+    let writer: str = bind.Pack.unpack(body, mut r)?
+    if writer != WRITTEN_BY { fail BadRequest { reason: "Workbook recovery engine version mismatch" } }
+    let place: u64 = bind.Pack.unpack(body, mut r)?
+    let source = bind.unpack_u8_vec(body, mut r)?
+    let document = unpack_all(source, body, r)?
+    if bytes[0] == WORKS_TOGETHER { document.share_again()? }
+    (document, place)
+}
+
+/// Goes on working together with others.
+fn Document.share_again(mut d: Document) fails { BadRequest } { try { d.session.share_again()? } catch { bloodsheet.live.BadShare { reason, kind } => { fail unshared(bloodsheet.live.BadShare { reason, kind }) } } }
+
+/// The document in what `r` has yet to read.
+fn unpack_all(move source: Vec<u8>, bytes: [u8], r: bind.Reader) -> Document fails { std.Malformed } {
+    let own = r
+    let document = Document.unpack_state(source, bytes, mut own)?
+    bind.finished(bytes, own)?
+    document
+}
+
+/// All but the file it was read from.
+fn Document.pack_state(d: Document, history: bloodsheet.edit.History, mut out: buf<u8>) {
+    bind.Pack.pack(d.id, mut out)
+    bind.Pack.pack(d.context, mut out)
+    bind.Pack.pack(d.was_calculated, mut out)
+    d.session.pack_state(history, mut out)
+}
+
+fn Document.unpack_state(move source: Vec<u8>, bytes: [u8], mut r: bind.Reader) -> Document fails { std.Malformed } {
+    let id: str = bind.Pack.unpack(bytes, mut r)?
+    let context: Option<bloodsheet.calc.CalcOptions> = bind.Pack.unpack(bytes, mut r)?
+    let was_calculated: bool = bind.Pack.unpack(bytes, mut r)?
+    let session = bloodsheet.edit.Session.unpack_state(source, context ?? bloodsheet.calc.CalcOptions { waits: false }, bytes, mut r)?
+    let document = Document.start(session, id)
+    document.was_calculated = was_calculated
+    document.set_context(context)
+    document
+}
+
+/// What another copy of the same file needs to be the same workbook.
+fn Document.peer_hydration(d: Document) -> str fails { BadRequest } {
+    if d.session.is_touched || d.session.proposals.len() > 0 { fail BadRequest { reason: "Peer hydration requires an unedited workbook without proposals" } }
+    let state: buf<u8> = std.buf.new()
+    d.pack_state(.Dropped, mut state)
+    let file = digest_of(d.session.source.view_of())
+    let json = JsonWriter {}
+    json.open('{')
+    json.key("workbook")
+    json.open('{')
+    json.key("rand_seed"); json.whole_or_nothing(if d.context is .Some(own) { own.seed } else { .None })
+    json.key("proposal_id_counter"); json.long(d.session.proposals_made)
+    json.key("source"); json.text(std.enc.base64_str(file[0..DIGEST_SIZE], .Standard))
+    json.key("state"); json.text(std.enc.base64_str(state.view_of(), .Standard))
+    json.close('}')
+    json.key("calculation_context")
+    if d.context is .Some(own) {
+        json.open('{')
+        json.key("now_serial"); json.number_or_nothing(own.now)
+        json.close('}')
+    } else { json.nothing() }
+    json.close('}')
+    json.text_of()
+}
+
+/// Opens a file as the workbook that `peer_hydration` was asked of.
+pub fn Document.open_as_peer(move file: Vec<u8>, hydration: str) -> Document fails { BadRequest } {
+    try {
+        let state = read_hydration(file.view_of(), hydration)?
+        unpack_all(file, state.view_of(), bind.reader_with_limit(state.view_of(), LARGEST_CHECKPOINT)?)?
+    } catch {
+        BadRequest { reason } => { fail BadRequest { reason: "bad peer hydration: $reason" } }
+        _ => { fail BadRequest { reason: "bad peer hydration: the state is damaged" } }
+    }
+}
+
+/// The state in `hydration`, if that was made for `file`.
+fn read_hydration(file: [u8], hydration: str) -> Vec<u8> fails { BadRequest } {
+    let json = parsed(hydration)?
+    let .Some(workbook) = json.get_view("workbook") else { fail bad("missing field `workbook`") }
+    let digest = digest_of(file)
+    if text_field(workbook, "source")? != std.enc.base64_str(digest[0..DIGEST_SIZE], .Standard) { fail bad("it belongs to another file") }
+    std.enc.base64_decode_vec(text_field(workbook, "state")?, .Standard) ?? fail bad("the state is damaged")
+}

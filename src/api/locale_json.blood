@@ -1,0 +1,47 @@
+/// Reads how people of a country write numbers and dates.
+namespace bloodsheet.api
+
+const FORMAT_CONVENTIONS: str = "formatConventions"
+
+/// The usual way, unless the request names another.
+fn read_locale(request: std.json.Value) -> bloodsheet.format.Locale fails { BadRequest } {
+    let .Some(json) = request.get_view(FORMAT_CONVENTIONS) else { return bloodsheet.format.Locale {} }
+    if !(json is .Object { .. }) { fail bad("$FORMAT_CONVENTIONS isn't an object") }
+    let dates: Option<bloodsheet.format.DateWords> = .None
+    if field_if(json, "dates") is .Some(own) { dates = .Some(read_date_words(own)?) }
+    bloodsheet.format.Locale { decimal: letter_field(json, "decimal")?, group: letter_field(json, "group")?, dates }
+}
+
+fn letter_field(json: std.json.Value, key: str) -> str fails { BadRequest } {
+    let text = text_field(json, key)?
+    if std.text.char_count(text) != 1 { fail bad("$key isn't a single character") }
+    text
+}
+
+const MONTHS_IN_YEAR: u64 = 12
+const DAYS_IN_WEEK: u64 = 7
+
+fn read_date_words(json: std.json.Value) -> bloodsheet.format.DateWords fails { BadRequest } {
+    bloodsheet.format.DateWords {
+        language: text_field(json, "language")?
+        short_date: text_field(json, "shortDate")?
+        long_date: text_field(json, "longDate")?
+        time: text_field(json, "time")?
+        months: names_field(json, "months", MONTHS_IN_YEAR)?
+        months_by_day: names_field(json, "monthsGenitive", MONTHS_IN_YEAR)?
+        short_months: names_field(json, "monthsShort", MONTHS_IN_YEAR)?
+        weekdays: names_field(json, "weekdays", DAYS_IN_WEEK)?
+        short_weekdays: names_field(json, "weekdaysShort", DAYS_IN_WEEK)?
+    }
+}
+
+fn names_field(json: std.json.Value, key: str, count: u64) -> Option<Vec<str>> fails { BadRequest } {
+    let .Some(list) = field_if(json, key) else { return .None }
+    if list.len() != count { fail bad("$key doesn't have $count names") }
+    let names: Vec<str> = []
+    for i in 0..count {
+        let .Some(own) = list.at_view(i) else { fail bad("$key isn't a list") }
+        names.push(own.as_str() ?? fail bad("$key has something in it that isn't a text"))
+    }
+    .Some(names)
+}

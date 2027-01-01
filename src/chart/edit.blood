@@ -1,0 +1,227 @@
+/// Changes the title and the series of a chart, and nothing else about it.
+namespace bloodsheet.chart
+
+pub enum NewName {
+    Text { text: str }
+    Reference { formula: str }
+}
+
+pub enum ChartEdit {
+    /// None takes the title away.
+    SetTitle { title: Option<str> }
+    /// What is None stays as it is.
+    SetSeries { series: u64, name: Option<NewName>, categories: Option<str>, values: Option<str> }
+}
+
+/// Where a chart that is changed is.
+const LONGEST_LABEL: u64 = 32_767
+
+fn unsupported(reason: str) -> BadChart { BadChart { reason: "unsupported edit: $reason" } }
+
+fn check_length(text: str, field: str) fails { BadChart } { if std.text.char_count(text) > LONGEST_LABEL { fail unsupported("$field must contain at most $LONGEST_LABEL XML text characters") } }
+
+/// The chart in `text`, which is on `sheet`, with a change.
+pub fn edited_text(text: str, edit: ChartEdit, book: bloodsheet.model.Workbook, sheet: u64) -> str fails { BadChart } {
+    let tree = broken_or(tree_of(text))?
+    let _ = chart_in(tree)?
+    match edit {
+        .SetTitle { title } => titled(tree, title)?
+        .SetSeries { series, name, categories, values } => {
+            if has_foreign_references(tree) {
+                fail unsupported("chart edits require a classic chart without pivot, external data or filtered series references")
+            }
+            if name is .None && categories is .None && values is .None { fail unsupported("set_series needs at least one field: name, categories, values") }
+            let out = text.clone()
+            if name is .Some(own) { out = with_name(out, series, own, book, sheet)? }
+            if categories is .Some(own) { out = with_data(out, series, .Categories, own, book, sheet)? }
+            if values is .Some(own) { out = with_data(out, series, .Values, own, book, sheet)? }
+            out
+        }
+    }
+}
+
+fn broken_or(move tree: Option<bloodsheet.read.Tree>) -> bloodsheet.read.Tree fails { BadChart } { tree ?? fail BadChart { reason: "the chart's XML is broken" } }
+
+fn replaced(tree: bloodsheet.read.Tree, at: u64, content: str) -> str { tree.spliced([bloodsheet.read.Splice { start: tree.elements[at].start, end: tree.elements[at].end, content: content.clone() }]) }
+
+fn inserted(tree: bloodsheet.read.Tree, at: u64, content: str) -> str { tree.spliced([bloodsheet.read.Splice { start: at, end: at, content: content.clone() }]) }
+
+/// Puts something first into an element.
+fn put_first(tree: bloodsheet.read.Tree, parent: u64, content: str) -> str { if tree.elements[parent].is_empty_tag { replaced(tree, parent, tree.markup_with(parent, content)) } else { inserted(tree, tree.elements[parent].inside, content) } }
+
+const BODY_START: str = "<a:bodyPr xmlns:a=\"$TEXT_NAMES\"/><a:lstStyle xmlns:a=\"$TEXT_NAMES\"/>"
+
+fn titled(tree: bloodsheet.read.Tree, title: Option<str>) -> str fails { BadChart } {
+    let chart = chart_in(tree)?
+    let old = chart_child(tree, chart, "title")
+    let out = tree.source.clone()
+    if title is .Some(text) {
+        if !bloodsheet.write.is_xml_text(text) { fail unsupported("title must contain at most $LONGEST_LABEL XML text characters") }
+        check_length(text, "title")?
+        out = with_title(tree, chart, old, text)
+    } else if old is .Some(own) { out = replaced(tree, own, "") }
+    with_title_flag(broken_or(tree_of(out))?, title is .None)?
+}
+
+fn with_title(tree: bloodsheet.read.Tree, chart: u64, old: Option<u64>, text: str) -> str {
+    let p = if old is .Some(own) { tree.elements[own].prefix.clone() } else { tree.elements[chart].prefix.clone() }
+    let whole = "<${p}tx><${p}rich>$BODY_START<a:p xmlns:a=\"$TEXT_NAMES\"><a:r><a:t>${bloodsheet.write.plain_markup(text)}</a:t></a:r></a:p></${p}rich></${p}tx>"
+    let .Some(own) = old else { return put_first(tree, chart, "<${p}title>$whole<${p}overlay val=\"0\"/></${p}title>") }
+    let .Some(holder) = chart_child(tree, own, "tx") else { return put_first(tree, own, whole) }
+    let .Some(rich) = chart_child(tree, holder, "rich") else { return replaced(tree, holder, whole) }
+    let content = in_one_piece(tree, rich, text)
+    if !tree.elements[rich].is_empty_tag { return replaced(tree, rich, tree.markup_with(rich, content)) }
+    replaced(tree, holder, "<${p}tx><${p}rich>$BODY_START$content</${p}rich></${p}tx>")
+}
+
+fn markup_of(tree: bloodsheet.read.Tree, at: u64, name: str) -> str { if tree.child_from(at, TEXT_NAMES, name) is .Some(own) { tree.markup(own) } else { "" } }
+
+/// What is in a formatted text, with `text` in place of all its paragraphs, in the look of its
+/// first piece.
+fn in_one_piece(tree: bloodsheet.read.Tree, rich: u64, text: str) -> str {
+    let paragraph = tree.child_from(rich, TEXT_NAMES, "p")
+    let piece: Option<u64> = if paragraph is .Some(own) { tree.child_from(own, TEXT_NAMES, "r") } else { .None }
+    let written = bloodsheet.write.plain_markup(text)
+    let own_piece = "<a:r xmlns:a=\"$TEXT_NAMES\"><a:t>$written</a:t></a:r>"
+    if piece is .Some(own) && !tree.elements[own].is_empty_tag {
+        let declaration = if tree.elements[own].prefix == "a:" { "" } else { " xmlns:a=\"$TEXT_NAMES\"" }
+        own_piece = tree.markup_with(own, "${markup_of(tree, own, "rPr")}<a:t$declaration>$written</a:t>")
+    }
+    let own_paragraph = "<a:p xmlns:a=\"$TEXT_NAMES\">$own_piece</a:p>"
+    if paragraph is .Some(own) && !tree.elements[own].is_empty_tag { own_paragraph = tree.markup_with(own, "${markup_of(tree, own, "pPr")}$own_piece${markup_of(tree, own, "endParaRPr")}") }
+    let out = ""
+    let is_done = false
+    for at in tree.children(rich) {
+        if !tree.is(at, TEXT_NAMES, "p") { out.push(tree.markup(at)); continue }
+        if !is_done { out.push(own_paragraph) }
+        is_done = true
+    }
+    if is_done { out } else { "$out$own_paragraph" }
+}
+
+/// Tells Excel whether to come up with a title by itself.
+fn with_title_flag(tree: bloodsheet.read.Tree, is_gone: bool) -> str fails { BadChart } {
+    let chart = chart_in(tree)?
+    let value = if is_gone { "1" } else { "0" }
+    let p = tree.elements[chart].prefix
+    let markup = "<${p}autoTitleDeleted val=\"$value\"/>"
+    if chart_child(tree, chart, "autoTitleDeleted") is .Some(flag) {
+        if tree.attribute(flag, "val") is .Some(own) && own == value { return tree.source.clone() }
+        return replaced(tree, flag, with_value(tree, flag, value))
+    }
+    if chart_child(tree, chart, "title") is .Some(title) && !tree.elements[chart].is_empty_tag { return inserted(tree, tree.elements[title].end, markup) }
+    put_first(tree, chart, markup)
+}
+
+/// An element with another `val`.
+fn with_value(tree: bloodsheet.read.Tree, at: u64, value: str) -> str {
+    let element = tree.elements[at]
+    "${bloodsheet.write.tag_with(tree.source[element.start..element.inside], "val", value)}${tree.source[element.inside..element.end]}"
+}
+
+@derive(Copy, Eq)
+enum SeriesData {
+    Categories
+    Values
+}
+
+fn SeriesData.field(data: SeriesData) -> str { if data == .Categories { "categories" } else { "values" } }
+
+/// A series in a chart that is being changed.
+struct SeriesPlace {
+    tree: bloodsheet.read.Tree
+    series: u64
+    plot: u64
+}
+
+fn series_at(text: str, index: u64) -> SeriesPlace fails { BadChart } {
+    let tree = broken_or(tree_of(text))?
+    let all = series_in(tree, chart_in(tree)?)
+    if index >= all.len() { fail unsupported("series $index is out of range; valid series indices: ${std.text.join(["$i" for i in 0..all.len()], ", ")}") }
+    let (series, plot) = all[index]
+    SeriesPlace { tree, series, plot }
+}
+
+/// What comes before a name, before categories and before values in a series.
+const BEFORE_NAME: [str; 2] = ["idx", "order"]
+const AFTER_VALUES: [str; 5] = ["shape", "bubbleSize", "bubble3D", "smooth", "extLst"]
+
+fn is_one_of(name: str, names: [str]) -> bool {
+    for own in names { if own == name { return true } }
+    false
+}
+
+/// Puts `content` into the slot `name` of the series, which is made if it isn't there.
+fn SeriesPlace.with_slot(own: SeriesPlace, name: str, content: str) -> str {
+    let tree = own.tree
+    if chart_child(tree, own.series, name) is .Some(old) { return replaced(tree, old, tree.markup_with(old, content)) }
+    let p = tree.elements[own.series].prefix
+    let markup = "<$p$name>$content</$p$name>"
+    if tree.elements[own.series].is_empty_tag { return put_first(tree, own.series, markup) }
+    for at in tree.children(own.series) {
+        let other = tree.elements[at].name
+        let comes_later = match name {
+            "tx" => !is_one_of(other, BEFORE_NAME)
+            "cat" | "xVal" => other == "val" || other == "yVal" || is_one_of(other, AFTER_VALUES)
+            _ => is_one_of(other, AFTER_VALUES)
+        }
+        if comes_later { return inserted(tree, tree.elements[at].start, markup) }
+    }
+    inserted(tree, tree.elements[own.series].inside_end, markup)
+}
+
+fn with_name(text: str, series: u64, name: NewName, book: bloodsheet.model.Workbook, sheet: u64) -> str fails { BadChart } {
+    let own = series_at(text, series)?
+    let old = chart_child(own.tree, own.series, "tx")
+    let content = match name {
+        .Text { text: words } => {
+            check_length(words, "name.text")?
+            let p = own.prefix_for(old)
+            "<${p}v>${bloodsheet.write.content_markup(words)}</${p}v>"
+        }
+        .Reference { formula } => own.reference(old, clean_reference(formula, "name.ref", book, sheet)?, false, book, sheet)
+    }
+    own.with_slot("tx", content)
+}
+
+fn SeriesPlace.prefix_for(own: SeriesPlace, slot: Option<u64>) -> str { own.tree.elements[slot ?? own.series].prefix.clone() }
+
+const VALUE_SOURCES: [str; 5] = ["strRef", "numRef", "strLit", "numLit", "multiLvlStrRef"]
+
+fn with_data(text: str, series: u64, data: SeriesData, formula: str, book: bloodsheet.model.Workbook, sheet: u64) -> str fails { BadChart } {
+    let own = series_at(text, series)?
+    let tree = own.tree
+    let plot = tree.elements[own.plot].name
+    let is_scattered = plot == "scatterChart" || plot == "bubbleChart" || chart_child(tree, own.series, if data == .Values { "yVal" } else { "xVal" }) is .Some(_)
+    let slot = if data == .Values { if is_scattered { "yVal" } else { "val" } } else if is_scattered { "xVal" } else { "cat" }
+    let has_numbers = is_scattered || data == .Values
+    if !has_numbers && chart_child(tree, own.series, "cat") is .Some(cat) { has_numbers = chart_child(tree, cat, "numRef") is .Some(_) || chart_child(tree, cat, "numLit") is .Some(_) }
+    let old = chart_child(tree, own.series, slot)
+    let content = own.reference(old, clean_reference(formula, data.field(), book, sheet)?, has_numbers, book, sheet)
+    if old is .Some(at) { for child in tree.children(at) { if !(tree.is_from(child, bloodsheet.read.CHART_NAMES) && is_one_of(tree.elements[child].name, VALUE_SOURCES)) { content.push(tree.markup(child)) } } }
+    own.with_slot(slot, content)
+}
+
+/// A reference to `formula` with a cache for it, in the shape of the one that is in `slot`.
+fn SeriesPlace.reference(own: SeriesPlace, slot: Option<u64>, formula: str, has_numbers: bool, book: bloodsheet.model.Workbook, sheet: u64) -> str {
+    let tree = own.tree
+    let (tag, cache_tag) = if has_numbers { ("numRef", "numCache") } else { ("strRef", "strCache") }
+    let holder: Option<u64> = if slot is .Some(at) { chart_child(tree, at, tag) } else { .None }
+    let p = own.prefix_for(if holder is .Some(_) { holder } else { slot })
+    let format: Option<str> = .None
+    if holder is .Some(at) && chart_child(tree, at, cache_tag) is .Some(cache) && chart_child(tree, cache, "formatCode") is .Some(code) { format = .Some(bloodsheet.read.without_x_escapes(tree.text(code))) }
+    let content = "<${p}f>${bloodsheet.write.plain_markup(formula)}</${p}f>${new_cache(formula, cache_tag, p, format, book, sheet)}"
+    let .Some(at) = holder else { return "<$p$tag>$content</$p$tag>" }
+    for child in tree.children(at) { if !(tree.is_from(child, bloodsheet.read.CHART_NAMES) && is_reference_part(tree.elements[child].name)) { content.push(tree.markup(child)) } }
+    tree.markup_with(at, content)
+}
+
+fn is_reference_part(name: str) -> bool { name == "f" || name == "numCache" || name == "strCache" || name == "multiLvlStrCache" }
+
+fn new_cache(formula: str, tag: str, prefix: str, format_code: Option<str>, book: bloodsheet.model.Workbook, sheet: u64) -> str {
+    let cache = bloodsheet.read.ChartCache { name: tag.clone(), is_numeric: tag == "numCache", prefix: prefix.clone(), span: .None, format_code: format_code.clone(), has_more: false, has_point_formats: false, points: 0, is_made: false }
+    let maker = CacheMaker { use: .Saving, room: MOST_SAVED }
+    let .Some(cells) = maker.cells(formula, book, sheet) else { return "" }
+    let .Some(content) = maker.content(cache, cells, CacheOrder { keeps_known: false }, book) else { return "" }
+    "<$prefix$tag>$content</$prefix$tag>"
+}
