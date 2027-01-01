@@ -66,3 +66,13 @@ test "another copy of the same file can take over what a workbook came to" {
     assert everything_about(mut peer)? == everything_about(mut document)?
     assert answer(mut peer, "[\"peerHydrationJson\"]")? == hydration
 }
+
+test "a copy has everything worked out at its first change, as it may hold older results" {
+    let document = chart_document()?
+    let _ = proposal_answer(mut document, "editCellJson", "{'sheet':0,'row':20,'col':5,'input':'=1+1'}")?
+    let _ = document.session.book.sheets[0].set_value(20, 5, .Number { value: 7.0 })
+    let restored = bloodsheet.api.Document.restore(document.checkpoint(PLACE, .Kept).view_of(), PLACE)?
+    assert number_at(restored.session.book, 20, 5) == 7.0
+    let _ = proposal_answer(mut restored, "applyOpsJson", "{'ops':[{'type':'setCell','sheet':0,'at':{'row':30,'col':5},'cell':{'value':{'kind':'number','value':1}}}]}")?
+    assert number_at(restored.session.book, 20, 5) == 2.0
+}

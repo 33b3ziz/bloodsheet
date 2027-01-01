@@ -62,6 +62,8 @@ struct FormulaCell {
     group: u32 = NO_GROUP
     /// Whether what it refers to can only be told by working it out.
     is_loose: bool = false
+    /// Whether it may see something else than the cells it is known to refer to.
+    is_vague: bool = false
     /// Whether it kept its value for want of anything better.
     is_kept: bool = false
     /// What it held before anything was worked out, once that is overwritten.
@@ -150,6 +152,10 @@ pub struct Calc {
     all_reads_left: u64 = MOST_READS_IN_ALL
     /// Whether a formula was turned away because all of them together read too much.
     is_exhausted: bool = false
+    /// Whether a date without a year took that of today.
+    has_asked_year: bool = false
+    /// Whether any formula was found to be vague since this was last reset.
+    has_met_vague: bool = false
     text_left: u64 = MOST_TEXT
     is_spent: bool = false
     spent_errors: u64 = 0

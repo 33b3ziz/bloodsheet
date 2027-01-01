@@ -145,16 +145,15 @@ pub fn Session.keep_batch(mut s: Session, move batch: Batch, recording: Recordin
         s.drop_batch(batch)
         fail BadEdit { reason }
     } }
-    let effect = Effect.None
-    let has_sizes = false
-    for step in batch.steps {
-        effect = effect.or(s.effect_of(step))
-        if step is .Frame { .. } && s.effect_of(step) == .Values { has_sizes = true }
-    }
-    s.note_effect(effect, batch.steps)
+    let wake = s.wake_of(batch.steps)
+    s.tell_engine(wake)
     if recording == .Undoable { s.keep_steps(batch.steps) }
     s.count_change()
-    if is_far || has_sizes || effect == .References { s.calculate() } else { s.report = s.engine.follow(mut s.book, seeds, s.calculation) }
+    if is_far || wake.is_far || wake.effect == .References { s.calculate() } else {
+        s.follow_cells(seeds)
+        // What counts as other contents is up to whoever made the batch.
+        s.engine.doubt()
+    }
 }
 
 /// The sheets on which the batch had formulas follow a column that is called differently now.

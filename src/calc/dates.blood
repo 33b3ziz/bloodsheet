@@ -330,6 +330,7 @@ fn Calc.this_year(mut c: Calc) -> Option<i64> {
         c.unsupported += 1
         return .None
     }
+    c.has_asked_year = true
     .Some(day_parts(day_of(now))?.year)
 }
 

@@ -63,26 +63,75 @@ fn Session.changes_extent(s: Session, step: Restore) -> bool {
     }
 }
 
+/// What a change asks for.
+struct Wake {
+    effect: Effect
+    /// The cells that hold something else now.
+    touched: Vec<bloodsheet.calc.CellPlace> = []
+    /// Those among them that got or lost formulas.
+    rewritten: Vec<bloodsheet.calc.CellPlace> = []
+    /// Whether formulas may see it that refer to none of those cells.
+    is_far: bool = false
+    /// Whether it left a formula without its result.
+    has_gaps: bool = false
+}
+
+/// What the change that `steps` lead back from asks for.
+fn Session.wake_of(s: Session, steps: Vec<Restore>) -> Wake {
+    if s.has_moved_sheets(steps) { return Wake { effect: .References } }
+    let wake = Wake { effect: .None }
+    for step in steps {
+        let own = s.effect_of(step)
+        wake.effect = wake.effect.or(own)
+        if own == .References { break }
+        let .Cell { sheet, row, col, .. } = step else {
+            wake.is_far = wake.is_far || own != .None
+            continue
+        }
+        let place = bloodsheet.calc.CellPlace { sheet, row, col }
+        if own != .None { wake.touched.push(place) } else if s.lacks_result(place) { wake.has_gaps = true }
+        if own == .Formulas { wake.rewritten.push(place) }
+    }
+    wake
+}
+
+fn Session.lacks_result(s: Session, place: bloodsheet.calc.CellPlace) -> bool {
+    let .Some(cell) = s.book.sheets[place.sheet.to_u64()].cell(place.row, place.col) else { return false }
+    cell.formula is .Some(_) && cell.value is .Empty
+}
+
+/// Whether the used part of a sheet ends elsewhere than in `ends` because of `steps`. Looking for
+/// the ends takes a while, so that is only done once.
+fn Session.has_other_ends(s: Session, steps: Vec<Restore>, ends: Vec<Option<bloodsheet.model.CellRef>>) -> bool {
+    for step in steps { if s.changes_extent(step) { return ends != s.used_ends() } }
+    false
+}
+
+/// What leads back from the last change, or forward again if it was one back. Only to be looked at,
+/// as a copy may take as much room as the workbook.
+fn Session.last_steps(s: Session, was_undone: bool) -> view Vec<Restore> from { s } { if was_undone { s.redo_steps[s.redo_steps.len() - 1] } else { s.undo_steps[s.undo_steps.len() - 1] } }
+
 /// Works out what the last change asks for, whichever way it went. The used parts of the sheets
 /// ended at `ends` before.
 fn Session.catch_up_with(mut s: Session, was_undone: bool, ends: Vec<Option<bloodsheet.model.CellRef>>) {
-    let steps = if was_undone { s.redo_steps } else { s.undo_steps }
-    let last = steps[steps.len() - 1]
-    let effect: Effect = if s.has_moved_sheets(last) { .References } else { .None }
-    for step in last {
-        if effect == .References { break }
-        effect = effect.or(s.effect_of(step))
-        if effect == .None && s.changes_extent(step) && ends != s.used_ends() { effect = .Values }
-    }
-    s.note_effect(effect, last)
-    if effect != .None || s.engine.has_new_money(s.book) { s.calculate() } else { s.report.changed.clear() }
+    let wake = s.wake_of(s.last_steps(was_undone))
+    let is_seen = wake.effect != .None || s.has_other_ends(s.last_steps(was_undone), ends)
+    s.tell_engine(wake)
+    let has_new_money = s.engine.has_new_money(s.book)
+    if !is_seen && !has_new_money { s.report.changed.clear() }
+    else if has_new_money || !s.engine.can_follow(s.book) { s.calculate() }
+    else { s.follow_cells(wake.touched) }
 }
 
-/// Tells the engine what `steps`, the way back from the last change, mean for it.
-fn Session.note_effect(mut s: Session, effect: Effect, steps: Vec<Restore>) {
-    if effect == .Formulas { for step in steps { if step is .Cell { sheet, row, col, .. } { s.engine.note_new_formula(bloodsheet.calc.CellPlace { sheet, row, col }) } } }
-    if effect == .References { s.engine.forget() }
+/// Tells the engine what a change means for what it knows.
+fn Session.tell_engine(mut s: Session, wake: Wake) {
+    for place in wake.rewritten { s.engine.note_new_formula(place) }
+    if wake.effect == .References { s.engine.forget() }
+    if wake.effect == .References || wake.is_far || wake.has_gaps { s.engine.doubt() }
 }
+
+/// Works out what depends on the cells in `touched`.
+fn Session.follow_cells(mut s: Session, touched: Vec<bloodsheet.calc.CellPlace>) { s.report = s.engine.follow(mut s.book, touched, s.calculation) }
 
 /// The cells that were just typed into, if everything else is as it was.
 pub fn Session.typed_places(s: Session) -> Option<Vec<bloodsheet.calc.CellPlace>> {
@@ -97,14 +146,7 @@ pub fn Session.typed_places(s: Session) -> Option<Vec<bloodsheet.calc.CellPlace>
 
 /// Works out what depends on the cells of the last change.
 fn Session.follow_entries(mut s: Session) {
-    let effect = Effect.None
-    let touched: Vec<bloodsheet.calc.CellPlace> = []
-    let last = s.undo_steps[s.undo_steps.len() - 1]
-    for step in last {
-        let own = s.effect_of(step)
-        effect = effect.or(own)
-        if own != .None && step is .Cell { sheet, row, col, .. } { touched.push(bloodsheet.calc.CellPlace { sheet, row, col }) }
-    }
-    s.note_effect(effect, last)
-    if effect == .References { s.calculate() } else { s.report = s.engine.follow(mut s.book, touched, s.calculation) }
+    let wake = s.wake_of(s.last_steps(false))
+    s.tell_engine(wake)
+    if wake.effect == .References { s.calculate() } else { s.follow_cells(wake.touched) }
 }
