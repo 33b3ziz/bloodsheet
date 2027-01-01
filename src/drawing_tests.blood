@@ -229,3 +229,52 @@ test "whatever is done and taken back, sheets look as if they were laid out anew
         for sheet in 0u32..2 { assert looks_of(mut document, sheet)? == looks_anew(document, sheet)? }
     }
 }
+
+fn printer(dpi: u32, family: str) -> str { "{'dpi':$dpi,'maxDigitWidth':${dpi * 7 / 96},'defaultRowHeightPt':15,'defaultColumnWidth':null,'fontSizePt':11,'fontFamily':'$family','fontAscent':11,'fontDescent':3}" }
+
+/// A printed page, or why there is none.
+fn page_of(mut document: bloodsheet.api.Document, sheet: u32, range: str, metrics: str) -> str fails { std.json.Bad } {
+    try { proposal_answer(mut document, "printDisplayListJson", "{'sheet':$sheet,'range':'$range','metrics':$metrics,'gridlines':true}")? } catch {
+        bloodsheet.api.BadRequest { reason } => reason
+        _ => ?
+    }
+}
+
+/// Gives the sheet that was printed last a row that only this very layout has.
+fn mark_printed(mut document: bloodsheet.api.Document) {
+    let printed = std.mem.replace(mut document.printed, .None) ?? return
+    printed.grid.rows.add(MARKED_ROW, MARK)
+    document.printed = .Some(printed)
+}
+
+fn has_marked_print(document: bloodsheet.api.Document) -> bool { if document.printed is .Some(printed) { printed.grid.rows.size(MARKED_ROW) == MARK } else { false } }
+
+const PAGES: [str; 4] = ["A1:D4", "B5:H9", "A1:ZZ9999", "A2:C6"]
+
+test "all pages of a sheet are laid out at once, unless the printer or the workbook changes" {
+    for has_rules in [true, false] {
+        let document = document_of("rect")?
+        let _ = step(mut document, changed_by("'type':'addSheet','index':1,'name':'More'"))?
+        let _ = step(mut document, typed(4, 1, LONG_TEXT))?
+        let own_rows = std.Set.new<u32>()
+        let _ = own_rows.insert(1)
+        let rules: Option<bloodsheet.layout.RowRules> = if has_rules { .Some(bloodsheet.layout.RowRules { family: "Calibri", custom_rows: own_rows }) } else { .None }
+        document.printing = [bloodsheet.api.KnownPrinting { sheet: 0, rules }]
+        for change in [styled("B5", "'textWrapping':'wrap'"), changed_by("'type':'setRowHeight','sheet':0,'row':1,'height':40"), BACK, FORTH, styled("C3", "'fontSize':30"), typed(5, 2, "7"), BACK] {
+            let _ = step(mut document, change)?
+            assert document.printed is .None
+            for metrics in [printer(96, "Calibri"), printer(600, "Calibri"), printer(96, "Arial")] {
+                for range in PAGES {
+                    let other = document.clone()
+                    other.printed = .None
+                    assert has_marked_print(document) == (range != PAGES[0])
+                    assert page_of(mut document, 0, range, metrics)? == page_of(mut other, 0, range, metrics)?
+                    if range == PAGES[0] { mark_printed(mut document) }
+                }
+                assert has_marked_print(document)
+                assert page_of(mut document, 1, PAGES[0], metrics)? == page_of(mut document.clone(), 1, PAGES[0], metrics)?
+                assert !has_marked_print(document)
+            }
+        }
+    }
+}

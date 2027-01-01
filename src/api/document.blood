@@ -21,6 +21,8 @@ pub struct Document {
     laid_out: Vec<LaidOut> = []
     charts: bloodsheet.draw.ChartKeeper = bloodsheet.draw.ChartKeeper {}
     printing: Vec<KnownPrinting> = []
+    /// The sheet that was printed last.
+    printed: Option<PrintedSheet> = .None
     hashes: bloodsheet.export.KnownHashes = bloodsheet.export.KnownHashes {}
     /// Whether opening the workbook worked its formulas out anew.
     was_calculated: bool = true
@@ -286,6 +288,7 @@ fn Document.note_changes(mut d: Document) {
 }
 
 fn Document.forget_drawings(mut d: Document) {
+    d.printed = .None
     d.charts.clear()
     d.session.engine.note_changes()
 }
