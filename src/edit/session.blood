@@ -98,6 +98,8 @@ pub struct Session {
     pub replica: Option<bloodsheet.live.Replica> = .None
     /// Updates of others that build on what isn't here yet.
     waiting: Vec<Vec<u8>> = []
+    /// What `changes` was when all of those were tried last.
+    tried_at: u64 = 0
     /// The shared document as bytes, between `unpack_state` and `share_again`.
     shared: Vec<u8> = []
     /// What the shared document calls whoever works here.

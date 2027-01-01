@@ -36,16 +36,16 @@ pub fn Session.apply_update(mut s: Session, bytes: [u8]) -> Arrival fails { bloo
     if s.replica is .Some(own) && own.is_other_start(bytes) { fail bloodsheet.live.BadShare { kind: .Structure, reason: bloodsheet.live.STRUCTURE_CHANGED } }
     let update = bloodsheet.live.read_share(bytes)?
     // Updates that waited for this one may undo what it does.
-    let first: Vec<bloodsheet.model.Sheet> = if s.waiting.len() > 0 && s.idle_outcome(update) is .None { s.book.sheets.clone() } else { [] }
+    let first: Vec<bloodsheet.model.Sheet> = if s.waiting.len() > 0 && (s.changes != s.tried_at || s.idle_outcome(update) is .None) { s.book.sheets.clone() } else { [] }
     let place: u64 = 0
     while place < s.waiting.len() && s.waiting[place].view_of() != bytes { place += 1 }
     let is_listed = place < s.waiting.len()
     let taken = s.take_update(update, bytes.len(), is_listed, mut changed)?
     if taken.is_complete && is_listed { let _ = s.waiting.remove(place) ?? [] }
     if !taken.is_complete && !is_listed { s.waiting.push(bytes.to_vec()) }
-    // What waits needs something new to go on with.
-    if !taken.is_applied { return .Nothing }
-    s.retry_waiting(mut changed)
+    // What waits comes to the same again as long as nothing at all was changed.
+    let is_applied = (s.changes != s.tried_at && s.retry_waiting(mut changed)) || taken.is_applied
+    if !is_applied { return .Nothing }
     if first.len() == s.book.sheets.len() { s.keep_different(first, mut changed) }
     s.report.changed = changed.list()
     .Applied
@@ -118,14 +118,20 @@ fn Session.check_waiting(s: Session, size: u64) fails { bloodsheet.live.BadShare
 
 /// Tries all that waits again, from the start after each success. Whatever turns out to be wrong
 /// is dropped.
-fn Session.retry_waiting(mut s: Session, mut changed: Changed) {
+fn Session.retry_waiting(mut s: Session, mut changed: Changed) -> bool {
+    let is_applied = false
     let place: u64 = 0
     while place < s.waiting.len() {
         let size = s.waiting[place].len()
         let taken = try { s.take_update(bloodsheet.live.read_share(s.waiting[place].view_of())?, size, true, mut changed)? } catch { bloodsheet.live.BadShare { .. } => Taken { is_applied: false, is_complete: true } }
         if taken.is_complete { let _ = s.waiting.remove(place) ?? [] }
-        if taken.is_applied { place = 0 } else if !taken.is_complete { place += 1 }
+        if taken.is_applied {
+            is_applied = true
+            place = 0
+        } else if !taken.is_complete { place += 1 }
     }
+    s.tried_at = s.changes
+    is_applied
 }
 
 /// Goes on with `r`, in which `touched` is different from the document so far, or anything if `r`
