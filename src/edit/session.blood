@@ -292,9 +292,14 @@ fn Session.put_one_back(mut s: Session, move step: Restore) -> Restore {
     match move step {
         .Cell { sheet, row, col, cell } => s.swap_cell(sheet, row, col, cell)
         .Frame { sheet, frame } => {
-            let other = frame.taken()
-            s.book.change_sheet(sheet.to_u64()) { mut own => swap_frame(mut own, mut other) }
-            .Frame { sheet, frame: Apart.of(other) }
+            let old = frame_of(s.book.sheets[sheet.to_u64()])
+            let rows = std.mem.take(mut s.book.sheets[sheet.to_u64()].rows)
+            // What array formulas fill goes with the cells, not with how the sheet looks.
+            let arrays = std.mem.take(mut s.book.sheets[sheet.to_u64()].arrays)
+            s.book.sheets[sheet.to_u64()] = frame.taken()
+            s.book.sheets[sheet.to_u64()].rows = rows
+            s.book.sheets[sheet.to_u64()].arrays = arrays
+            .Frame { sheet, frame: Apart.of(old) }
         }
         .Names { names } => .Names { names: std.mem.replace(mut s.book.names, names) }
         .Tables { tables } => .Tables { tables: std.mem.replace(mut s.book.tables, tables) }
@@ -325,15 +330,6 @@ fn Session.put_one_back(mut s: Session, move step: Restore) -> Restore {
             .Proposals { kept: current, turn: turn.inverse() }
         }
     }
-}
-
-/// Has a sheet look like `other`, which then looks like the sheet did.
-fn swap_frame(mut sheet: bloodsheet.model.Sheet, mut other: bloodsheet.model.Sheet) {
-    let old = frame_of(sheet)
-    other.rows = std.mem.take(mut sheet.rows)
-    // What array formulas fill goes with the cells, not with how the sheet looks.
-    other.arrays = std.mem.take(mut sheet.arrays)
-    sheet = std.mem.replace(mut other, old)
 }
 
 /// A copy of a sheet without its cells.
@@ -405,6 +401,6 @@ fn is_same_frame(a: bloodsheet.model.Sheet, b: bloodsheet.model.Sheet) -> bool {
 /// Puts a cell in place, or takes it out, and gives the way back.
 fn Session.swap_cell(mut s: Session, sheet: u32, row: u32, col: u32, cell: Option<bloodsheet.model.Cell>) -> Restore {
     let old = s.book.sheets[sheet.to_u64()].cell(row, col)
-    if cell is .Some(own) && !own.is_blank() { s.book.set_cell(sheet.to_u64(), row, own) } else { s.book.remove_cell(sheet.to_u64(), row, col) }
+    if cell is .Some(own) && !own.is_blank() { s.book.sheets[sheet.to_u64()].set_cell(row, own) } else { s.book.sheets[sheet.to_u64()].remove_cell(row, col) }
     .Cell { sheet, row, col, cell: old }
 }

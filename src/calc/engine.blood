@@ -79,7 +79,7 @@ fn Engine.filled_from(e: Engine, touched: Vec<CellPlace>) -> Vec<Area> {
 
 fn Engine.begin(mut e: Engine, mut book: bloodsheet.model.Workbook, options: CalcOptions) {
     e.note_changes()
-    e.calc.book = std.mem.replace(mut book, bloodsheet.model.Workbook.of([]))
+    e.calc.book = std.mem.replace(mut book, bloodsheet.model.Workbook {})
     e.calc.now = options.now
     e.calc.seed = options.seed
     e.calc.waits = options.waits
@@ -89,7 +89,7 @@ fn Engine.begin(mut e: Engine, mut book: bloodsheet.model.Workbook, options: Cal
 
 fn Engine.finish(mut e: Engine, mut book: bloodsheet.model.Workbook) -> Report {
     let report = e.calc.finished_report()
-    book = std.mem.replace(mut e.calc.book, bloodsheet.model.Workbook.of([]))
+    book = std.mem.replace(mut e.calc.book, bloodsheet.model.Workbook {})
     report
 }
 

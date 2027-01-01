@@ -37,7 +37,7 @@ fn layout_of(book: bloodsheet.model.Workbook) -> Layout {
 fn Session.swap_layout(mut s: Session, move layout: Layout) -> Layout {
     let removal: Option<Removal> = if layout.removal is .Some(own) { .Some(own.turned(s.book.active_sheet)) } else { .None }
     let old = Layout {
-        sheets: s.book.swap_sheets(layout.sheets), names: std.mem.replace(mut s.book.names, layout.names)
+        sheets: std.mem.replace(mut s.book.sheets, layout.sheets), names: std.mem.replace(mut s.book.names, layout.names)
         tables: std.mem.replace(mut s.book.tables, layout.tables), moves: std.mem.replace(mut s.book.moves, layout.moves), removal
     }
     if layout.removal is .Some(own) { s.book.active_sheet = s.active_around(own) }
@@ -72,25 +72,22 @@ fn Session.follow(mut s: Session, change: bloodsheet.model.Move) {
                 if bloodsheet.formula.followed(s.book.formulas[id.to_u64()], own_change, .Some(owner.clone()), sheets) is .Some(formula) {
                     let own = s.add_formula(formula)
                     s.engine.note_followed(id, own)
-                    s.book.set_formula(i, j, k, own)
+                    s.book.sheets[i].rows[j].cells[k].formula = .Some(own)
                 }
             }
         }
-        for j in 0..s.book.sheets[i].hyperlinks.len() {
-            let location = followed_location(s.book.sheets[i].hyperlinks[j].location, change, owner, sheets)
-            s.book.change_sheet(i) { mut sheet => sheet.hyperlinks[j].location = location.clone() }
-        }
+        for j in 0..s.book.sheets[i].hyperlinks.len() { s.book.sheets[i].hyperlinks[j].location = followed_location(s.book.sheets[i].hyperlinks[j].location, change, owner, sheets) }
         for j in 0..s.book.sheets[i].charts.len() {
             for k in 0..s.book.sheets[i].charts[j].references.len() {
                 let formula = s.book.sheets[i].charts[j].references[k].formula.clone()
-                if bloodsheet.formula.followed(formula, change, .Some(owner.clone()), sheets) is .Some(own) { s.book.change_sheet(i) { mut sheet => sheet.charts[j].references[k].formula = own.clone() } }
+                if bloodsheet.formula.followed(formula, change, .Some(owner.clone()), sheets) is .Some(own) { s.book.sheets[i].charts[j].references[k].formula = own }
             }
         }
         for j in 0..s.book.sheets[i].conditional_formats.len() {
             for k in 0..s.book.sheets[i].conditional_formats[j].rules.len() {
                 for l in 0..s.book.sheets[i].conditional_formats[j].rules[k].formulas.len() {
                     let formula = s.book.sheets[i].conditional_formats[j].rules[k].formulas[l].clone()
-                    if bloodsheet.formula.followed(formula, change, .Some(owner.clone()), sheets) is .Some(own) { s.book.change_sheet(i) { mut sheet => sheet.conditional_formats[j].rules[k].formulas[l] = own.clone() } }
+                    if bloodsheet.formula.followed(formula, change, .Some(owner.clone()), sheets) is .Some(own) { s.book.sheets[i].conditional_formats[j].rules[k].formulas[l] = own }
                 }
             }
         }
@@ -179,7 +176,7 @@ fn Session.shift(mut s: Session, sheet: u32, shift: bloodsheet.model.Shift, mut 
     steps.push(.Structure { layout: Apart.of(layout_of(s.book)) })
     s.follow(.Shifted { sheet: s.book.sheets[place].name.clone(), origin: s.book.sheets[place].origin, shift })
     s.book.tables = tables
-    s.book.change_sheet(place) { mut shifted => shift_sheet(mut shifted, shift) }
+    shift_sheet(mut s.book.sheets[place], shift)
 }
 
 fn no_room(shift: bloodsheet.model.Shift) -> BadEdit { BadEdit { reason: "${if shift.is_row { "row" } else { "column" }} insertion would discard content at the sheet boundary" } }
@@ -339,7 +336,7 @@ fn Session.rename_sheet(mut s: Session, sheet: u32, name: str, mut steps: Vec<Re
     if old.lower() != name.lower() { s.check_sheet_name(name)? }
     steps.push(.Structure { layout: Apart.of(layout_of(s.book)) })
     s.follow(.Renamed { from: old, to: name.clone() })
-    s.book.change_sheet(sheet.to_u64()) { mut renamed => renamed.name = name.clone() }
+    s.book.sheets[sheet.to_u64()].name = name.clone()
     s.check_followed_names(name)?
 }
 

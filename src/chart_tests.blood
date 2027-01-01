@@ -11,9 +11,8 @@ fn tied_drawing() -> str {
     "${DRAWING[0..start]}$TIED_ANCHOR$rest"
 }
 
-fn chart_document() -> bloodsheet.api.Document fails { zip.Error, bloodsheet.read.BadWorkbook } { document_with(file_with(tied_drawing(), "rect")?)? }
-
-fn document_with(move file: Vec<u8>) -> bloodsheet.api.Document fails { bloodsheet.read.BadWorkbook } {
+fn chart_document() -> bloodsheet.api.Document fails { zip.Error, bloodsheet.read.BadWorkbook } {
+    let file = file_with(tied_drawing(), "rect")?
     let opened = bloodsheet.api.open_workbook(file.view_of(), bloodsheet.api.OpenOptions {})?
     bloodsheet.api.Document.start(bloodsheet.edit.Session.start(opened, file, bloodsheet.calc.CalcOptions { now: .Some(45_292.0) }), "test")
 }
@@ -53,21 +52,4 @@ test "charts and what they refer to follow new rows" {
     assert charts.contains("\"anchorRange\":\"D7:G12\"")
     assert charts.contains("Data!$$A$$3:$$A$$4")
     assert saved_part(document, "xl/drawings/drawing1.xml")?.contains("<xdr:row>6</xdr:row>")
-}
-
-/// What the chart's file says its cells hold, which isn't what they do.
-const OLD_NUMBERS: str = "<c:numCache><c:formatCode>0.0</c:formatCode><c:ptCount val=\"2\"/><c:pt idx=\"0\"><c:v>71</c:v></c:pt></c:numCache>"
-const OLD_NAMES: str = "<c:cat><c:strRef><c:f>Data!$$B$$1:$$B$$2</c:f><c:strCache><c:ptCount val=\"1\"/><c:pt idx=\"0\"><c:v>old</c:v></c:pt></c:strCache></c:strRef></c:cat>"
-const NAMES: str = "<c r=\"B1\" t=\"inlineStr\"><is><t>North</t></is></c></row>"
-
-test "a chart is saved the same whether or not saving looks at its cells" {
-    let chart = CHART.replace("</c:f></c:numRef>", "</c:f>$OLD_NUMBERS</c:numRef>").replace("<c:val>", "$OLD_NAMES<c:val>")
-    let document = document_with(charted_file(DRAWN_SHEET.replace("</row><row", "$NAMES<row"), tied_drawing(), chart, "rect")?)?
-    answer(mut document, "[\"applyOpsJson\",\"{\\\"ops\\\":[{\\\"type\\\":\\\"addSheet\\\",\\\"index\\\":1,\\\"name\\\":\\\"New\\\"}]}\"]")?
-    assert unchanged_sheets(document.session.book) == 1
-    assert document.saved()? == saved_in_full(document.session)?
-    assert saved_part(document, "xl/charts/chart1.xml")? == chart
-    answer(mut document, "[\"editChartsJson\",\"[{\\\"action\\\":\\\"set_chart_title\\\",\\\"sheet\\\":0,\\\"chart\\\":0,\\\"title\\\":\\\"Sales\\\"}]\"]")?
-    assert unchanged_sheets(document.session.book) == 1
-    assert document.saved()? == saved_in_full(document.session)?
 }

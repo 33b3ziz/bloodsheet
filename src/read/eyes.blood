@@ -15,7 +15,7 @@ pub struct Eyes {
 }
 
 /// The workbook with the sizes that earlier releases read.
-pub fn read_with_old_sizes(file: [u8]) -> bloodsheet.model.Workbook fails { BadWorkbook } { read_workbook_with(file, Eyes { has_old_sizes: true }, bloodsheet.model.AsRead.nothing())? }
+pub fn read_with_old_sizes(file: [u8]) -> bloodsheet.model.Workbook fails { BadWorkbook } { read_workbook_with(file, Eyes { has_old_sizes: true })? }
 
 /// The styles in all the ways releases have read them, the way of today first.
 pub fn old_styles(file: [u8]) -> Vec<bloodsheet.model.Styles> fails { BadWorkbook } {

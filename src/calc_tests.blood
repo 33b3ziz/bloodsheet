@@ -3,15 +3,16 @@ namespace bloodsheet
 
 /// A sheet called Data whose cells hold numbers, or formulas where they start with `=`.
 fn sheet_of(cells: [(str, str)]) -> bloodsheet.model.Workbook fails { bloodsheet.model.BadAddress } {
-    let book = bloodsheet.model.Workbook.of([bloodsheet.model.Sheet { name: "Data" }])
+    let book = bloodsheet.model.Workbook { sheets: [bloodsheet.model.Sheet { name: "Data" }] }
     for i in 0..cells.len() {
         let at = bloodsheet.model.CellRef.parse(cells[i].0)?
         let content = cells[i].1.clone()
         let cell = bloodsheet.model.Cell { col: at.col }
         if content.starts_with("=") {
-            cell.formula = .Some(book.add_formula(content))
+            cell.formula = .Some(book.formulas.len().to_u32())
+            book.formulas.push(content)
         } else { cell.value = .Number { value: std.num.parse_f64(content) ?? 0.0 } }
-        book.set_cell(0, at.row, cell)
+        book.sheets[0].set_cell(at.row, cell)
     }
     book
 }
@@ -47,7 +48,7 @@ test "cells that only OFFSET asks for are waited for" {
 test "array formulas fill their range, and others see that" {
     let book = sheet_of([("A1", "=B2*10"), ("B1", "=SEQUENCE(3)")])?
     let start = bloodsheet.model.CellRef { row: 0, col: 1 }
-    book.set_array(0, (0, 1), bloodsheet.model.CellRange { start, end: start })
+    book.sheets[0].arrays.insert((0, 1), bloodsheet.model.CellRange { start, end: start })
     assert result(book, "A1")? == "20"
 }
 
@@ -59,8 +60,8 @@ test "names stand for what they were given" {
 
 test "a cell with an unknown function keeps its value" {
     let book = sheet_of([("A1", "=CUBEVALUE(1)"), ("A2", "=A1+1")])?
-    let _ = book.set_value(0, 0, 0, .Number { value: 7.0 })
-    let _ = book.set_value(0, 1, 0, .Number { value: 8.0 })
+    let _ = book.sheets[0].set_value(0, 0, .Number { value: 7.0 })
+    let _ = book.sheets[0].set_value(1, 0, .Number { value: 8.0 })
     assert result(book, "A1")? == "7"
 }
 
@@ -73,7 +74,7 @@ fn long_sheet() -> bloodsheet.model.Workbook fails { bloodsheet.model.BadAddress
         ("C1", "=MATCH(150,A1:A200,0)"), ("C2", "=MATCH(151,A1:A200,0)"), ("C3", "=MATCH(1000,A1:A200,0)")
         ("D1", "=SUMIF(A1:A200,7)"), ("D2", "=COUNTIF(A1:A200,8)"), ("D3", "=COUNTIF(A1:A200,\"9\")")
     ])?
-    for row in 0..LONG_COLUMN { book.set_cell(0, row, bloodsheet.model.Cell { col: 0, value: .Number { value: row.to_f64() + 1.0 } }) }
+    for row in 0..LONG_COLUMN { book.sheets[0].set_cell(row, bloodsheet.model.Cell { col: 0, value: .Number { value: row.to_f64() + 1.0 } }) }
     book
 }
 

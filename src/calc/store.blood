@@ -122,7 +122,7 @@ fn Calc.fill(mut c: Calc, formula: u32, range: bloodsheet.model.CellRange, answe
             c.fill_cell(formula, sheet, row, col, value)
         }
     }
-    c.book.set_array(sheet.to_u64(), (at.row, at.col), own_range)
+    c.book.sheets[sheet.to_u64()].arrays.insert((at.row, at.col), own_range)
 }
 
 /// The value for a cell of the filled range. Only single values repeat.
@@ -179,10 +179,11 @@ fn Calc.put_value(mut c: Calc, sheet: u32, row: u32, col: u32, value: bloodsheet
     c.memory.forget(sheet, row, col)
     c.report.changed.push(CellPlace { sheet, row, col })
     if stored is .Text { id } && id >= FIRST_NEW_TEXT {
-        stored = .Text { id: c.book.add_text(c.words(id).to_owned()) }
+        c.book.texts.push(c.words(id).to_owned())
+        stored = .Text { id: c.book.texts.len().to_u32() - 1 }
     }
-    if c.book.set_value(place, row, col, stored) || stored is .Empty { return true }
-    c.book.set_cell(place, row, bloodsheet.model.Cell { col, value: stored })
+    if c.book.sheets[place].set_value(row, col, stored) || stored is .Empty { return true }
+    c.book.sheets[place].set_cell(row, bloodsheet.model.Cell { col, value: stored })
     if c.used[place] is .Some((rows, cols)) { c.used[place] = .Some((std.num.max(rows, row + 1), std.num.max(cols, col + 1))) }
     true
 }

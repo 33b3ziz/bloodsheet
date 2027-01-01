@@ -17,18 +17,16 @@ fn one_relation(id: str, kind: str, target: str) -> str { "$PACKAGE_RELATIONS<Re
 /// A file with a color scale on A1:A2 and a round chart of both, with a shape over all of it.
 fn drawn_file(preset: str) -> Vec<u8> fails { zip.Error } { file_with(DRAWING, preset)? }
 
-fn file_with(drawing: str, preset: str) -> Vec<u8> fails { zip.Error } { charted_file(DRAWN_SHEET, drawing, CHART, preset)? }
-
-fn charted_file(sheet: str, drawing: str, chart: str, preset: str) -> Vec<u8> fails { zip.Error } {
+fn file_with(drawing: str, preset: str) -> Vec<u8> fails { zip.Error } {
     let archive = zip.Archive.new()
     archive.put("[Content_Types].xml", TYPES, .Stored)?
     archive.put("xl/workbook.xml", BOOK, .Stored)?
     archive.put("xl/_rels/workbook.xml.rels", RELATIONS, .Stored)?
-    archive.put("xl/worksheets/sheet1.xml", sheet, .Stored)?
+    archive.put("xl/worksheets/sheet1.xml", DRAWN_SHEET, .Stored)?
     archive.put("xl/worksheets/_rels/sheet1.xml.rels", one_relation("d1", "drawing", "../drawings/drawing1.xml"), .Stored)?
     archive.put("xl/drawings/drawing1.xml", drawing, .Stored)?
     archive.put("xl/drawings/_rels/drawing1.xml.rels", one_relation("rId1", "chart", "../charts/chart1.xml"), .Stored)?
-    archive.put("xl/charts/chart1.xml", chart, .Stored)?
+    archive.put("xl/charts/chart1.xml", CHART, .Stored)?
     archive.put("xl/charts/_rels/chart1.xml.rels", one_relation("rId1", "chartUserShapes", "../drawings/shapes1.xml"), .Stored)?
     archive.put("xl/drawings/shapes1.xml", shape_in(preset), .Stored)?
     archive.to_bytes()
