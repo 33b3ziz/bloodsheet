@@ -1,0 +1,225 @@
+/// Ranges whose numbers are remembered in order, for functions that a whole column of formulas asks
+/// about the same range: MEDIAN, PERCENTILE, LARGE, RANK, STDEV and MATCH.
+///
+/// As with the rest of what is remembered, only ranges whose formulas are done count, and the first
+/// change to a cell of one of them forgets it all.
+namespace bloodsheet.calc
+
+/// How much room numbers in order and climbs may take together. When there is no room for the
+/// next one, the others go.
+const MOST_KEPT_BYTES: u64 = 16_777_216
+/// Which time the same range is asked for it gets remembered. A formula often asks twice, as in
+/// `IF(ISNA(MATCH(…)),"",MATCH(…))`, and that is no sign that others will.
+const USES_BEFORE_KEPT: u64 = 3
+/// How many ranges are known to have been asked for, and how many have their distances kept.
+const MOST_KEPT_RANGES: u64 = 16_384
+
+/// The numbers of a range from the smallest to the largest, and the first error among its cells.
+struct Ranking {
+    numbers: Vec<f64> = []
+    error: Option<bloodsheet.model.ErrorKind> = .None
+}
+
+/// A value that is past all those of its kind before it, and where the last of these is.
+@derive(Copy)
+struct ClimbStep {
+    value: bloodsheet.model.Value
+    before: u32
+}
+
+/// The steps in which the values of a range go up, or down, and where the last value of the kind is.
+struct Climb {
+    steps: Vec<ClimbStep> = []
+    last: u32 = NO_CANDIDATE
+}
+
+struct Orders {
+    rankings: Vec<Ranking> = []
+    /// Where among them the one of a range is.
+    ranking_places: std.Map<(u64, u64), u64> = std.Map.new()
+    climbs: std.Map<(u64, u64), Climb> = std.Map.new()
+    /// How far numbers are from their mean, up to the first error.
+    distances: std.Map<(u64, u64), (Distances, Option<bloodsheet.model.ErrorKind>)> = std.Map.new()
+    /// How often ranges were asked for that aren't remembered.
+    uses: std.Map<(u64, u64), u64> = std.Map.new()
+    /// The room that rankings and climbs take.
+    bytes: u64 = 0
+}
+
+fn Orders.clear(mut o: Orders) {
+    o.clear_large()
+    o.distances.clear()
+}
+
+fn Orders.clear_large(mut o: Orders) {
+    o.rankings.clear()
+    o.ranking_places.clear()
+    o.climbs.clear()
+    o.bytes = 0
+}
+
+/// Takes the room for `bytes` more.
+fn Orders.make_room(mut o: Orders, bytes: u64) {
+    if o.bytes + bytes > MOST_KEPT_BYTES { o.clear_large() }
+    o.bytes += bytes
+}
+
+/// Notes that a range was asked for, and tells whether that was often enough to remember it. Where
+/// each formula looks at the rows above it, for example, all ranges differ and none is worth it.
+fn Orders.is_worth_keeping(mut o: Orders, key: (u64, u64)) -> bool {
+    if o.uses.len() >= MOST_KEPT_RANGES { o.uses.clear() }
+    let uses = (o.uses.get_cloned(key) ?? 0) + 1
+    let _ = o.uses.put(key, uses)
+    uses >= USES_BEFORE_KEPT
+}
+
+/// The lowest bits of a key tell what is remembered about the range.
+const PURPOSE_BITS: u32 = 3
+const RANKING: u64 = 0
+const DISTANCES: u64 = 1
+const FIRST_CLIMB: u64 = 2
+
+fn kept_key(area: Area, purpose: u64) -> (u64, u64) { (place_key(area.sheet, area.row, area.col), (extent_of(area) << PURPOSE_BITS) | purpose) }
+
+fn climb_key(area: Area, target: bloodsheet.model.Value, is_rising: bool) -> (u64, u64) { kept_key(area, FIRST_CLIMB + kind_rank(target) * 2 + (if is_rising { 1 } else { 0 })) }
+
+/// A walk over an area that is bounded, done and counted as read.
+fn Calc.walk_again(c: Calc, area: Area) -> Walk {
+    let sheet = c.book.sheets[area.sheet.to_u64()]
+    Walk { area, at: sheet.first_row_from(area.row), end: sheet.rows.len() }
+}
+
+// Numbers in order
+
+/// The numbers of an argument from the smallest to the largest: remembered ones, or its own.
+enum Ranked {
+    Remembered { area: Area }
+    Own { numbers: Vec<f64> }
+}
+
+/// The range an argument names, if its numbers are remembered in order.
+fn Calc.ranked_area(mut c: Calc, place: u32) -> Option<Area> fails { Wrong } {
+    let area = c.bounded(c.plain_area(place) ?? return .None)
+    if !c.may_remember(area) { return .None }
+    let key = kept_key(area, RANKING)
+    if c.memory.orders.ranking_places.contains(key) {
+        c.must_spend_part(area.count(), 1)?
+        return .Some(area)
+    }
+    if !c.memory.orders.is_worth_keeping(key) { return .None }
+    c.must_spend(area.count())?
+    let _ = c.ranking_of(area)
+    .Some(area)
+}
+
+/// Where the ranking of `area` is, which is made if there is none yet.
+fn Calc.ranking_of(mut c: Calc, area: Area) -> u64 {
+    let key = kept_key(area, RANKING)
+    if c.memory.orders.ranking_places.get_cloned(key) is .Some(known) { return known }
+    let ranking = Ranking {}
+    let walk = c.walk_again(area)
+    while walk.next(mut c) is .Some(found) {
+        if found.value is .Number { value } { ranking.numbers.push(value) }
+        if found.value is .Error { kind } && ranking.error is .None { ranking.error = .Some(kind) }
+    }
+    ranking.numbers = sorted(ranking.numbers)
+    c.memory.orders.make_room(std.mem.size_of<Ranking>() + ranking.numbers.len() * std.mem.size_of<f64>())
+    c.memory.cover(area)
+    let place = c.memory.orders.rankings.len()
+    let _ = c.memory.orders.ranking_places.put(key, place)
+    c.memory.orders.rankings.push(ranking)
+    place
+}
+
+/// The numbers of argument `i` in order. Fails if there is an error among its cells.
+fn Calc.ranked_numbers(mut c: Calc, args: Args, i: u32) -> Ranked fails { Wrong } {
+    let .Some(area) = c.ranked_area(c.arg(args, i))? else { return .Own { numbers: sorted(c.numbers_in(args, i)?) } }
+    let place = c.ranking_of(area)
+    if c.memory.orders.rankings[place].error is .Some(kind) { fail Wrong { kind } }
+    .Remembered { area }
+}
+
+/// The list itself. What was worked out since may have taken its room, and then it is made again.
+fn Calc.in_order(mut c: Calc, ranked: Ranked) -> [f64] {
+    match ranked {
+        .Own { numbers } => numbers.view_of()
+        .Remembered { area } => {
+            let place = c.ranking_of(area)
+            c.memory.orders.rankings[place].numbers.view_of()
+        }
+    }
+}
+
+// Spreads
+
+/// How far the numbers of an argument are from their mean, if that is remembered.
+fn Calc.remembered_distances(mut c: Calc, place: u32) -> Option<Distances> fails { Wrong } {
+    let area = c.bounded(c.plain_area(place) ?? return .None)
+    if !c.may_remember(area) { return .None }
+    let key = kept_key(area, DISTANCES)
+    let known = c.memory.orders.distances.get_cloned(key)
+    if known is .None && !c.memory.orders.is_worth_keeping(key) { return .None }
+    c.must_spend_part(area.count(), if known is .None { area.count() } else { 1 })?
+    let (distances, error) = known ?? c.measure(area)
+    if error is .Some(kind) { fail Wrong { kind } }
+    .Some(distances)
+}
+
+/// Remembers the same for the numbers of `area` up to the first error, and that error.
+fn Calc.measure(mut c: Calc, area: Area) -> (Distances, Option<bloodsheet.model.ErrorKind>) {
+    let numbers: Vec<f64> = []
+    let walk = c.walk_again(area)
+    let error: Option<bloodsheet.model.ErrorKind> = try {
+        while walk.next(mut c) is .Some(found) { add_found(mut numbers, found.value)? }
+        .None
+    } catch { Wrong { kind } => .Some(kind) }
+    let own = (distances_of(numbers), error)
+    if c.memory.orders.distances.len() >= MOST_KEPT_RANGES { c.memory.orders.distances.clear() }
+    let _ = c.memory.orders.distances.put(kept_key(area, DISTANCES), own)
+    c.memory.cover(area)
+    own
+}
+
+// Nearest values
+
+fn is_past(order: std.Ordering, is_rising: bool) -> bool { if is_rising { order is .Greater } else { order is .Less } }
+
+/// Where MATCH finds the last value before the first that is past `target`, if the area is worth
+/// remembering. The outer value is missing otherwise.
+///
+/// The first value past `target` is past everything before it as well, so it is among the steps,
+/// whether the cells are in order or not.
+fn Calc.remembered_match(mut c: Calc, area: Area, target: bloodsheet.model.Value, is_rising: bool) -> Option<Option<u64>> fails { Wrong } {
+    if !c.may_remember(area) { return .None }
+    let key = climb_key(area, target, is_rising)
+    if c.memory.orders.climbs.contains(key) { c.must_spend_part(area.count(), 1)? } else {
+        if !c.memory.orders.is_worth_keeping(key) { return .None }
+        c.must_spend(area.count())?
+        let climb = c.climb_of(area, target, is_rising)
+        c.memory.orders.make_room(std.mem.size_of<Climb>() + climb.steps.len() * std.mem.size_of<ClimbStep>())
+        let _ = c.memory.orders.climbs.put(key, climb)
+        c.memory.cover(area)
+    }
+    let .Some(climb) = c.memory.orders.climbs.get_view(key) else { return .None }
+    let place = c.place_before(climb, target, is_rising)
+    .Some(if place == NO_CANDIDATE { .None } else { .Some(place.to_u64()) })
+}
+
+/// The steps among the values of `area` that can be compared with `target`.
+fn Calc.climb_of(mut c: Calc, area: Area, target: bloodsheet.model.Value, is_rising: bool) -> Climb {
+    let climb = Climb {}
+    let walk = c.walk_again(area)
+    while walk.next(mut c) is .Some(found) {
+        if !is_comparable(found.value, target) { continue }
+        let count = climb.steps.len()
+        if count == 0 || is_past(c.compare(found.value, climb.steps[count - 1].value), is_rising) { climb.steps.push(ClimbStep { value: found.value, before: climb.last }) }
+        climb.last = (found.row * area.cols + found.col).to_u32()
+    }
+    climb
+}
+
+/// Where the last value before the first step past `target` is.
+fn Calc.place_before(c: Calc, climb: Climb, target: bloodsheet.model.Value, is_rising: bool) -> u32 {
+    let at = std.slice.partition_point(climb.steps, { step => !is_past(c.compare(step.value, target), is_rising) })
+    if at < climb.steps.len() { climb.steps[at].before } else { climb.last }
+}

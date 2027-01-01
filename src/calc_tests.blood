@@ -89,6 +89,117 @@ test "ranges asked for again come to the same" {
     assert result(long_sheet()?, "D3")? == "1"
 }
 
+/// Column A has numbers out of order with some twice, and texts, truth values and gaps between them.
+/// B comes to the same but for an error far down, and C are formulas.
+fn mixed_sheet() -> bloodsheet.model.Workbook fails { bloodsheet.model.BadAddress } {
+    let book = sheet_of([])?
+    book.texts = ["pear", "Apple", "12"]
+    for row in 0..LONG_COLUMN {
+        let value: bloodsheet.model.Value = match row % 9 {
+            3 => .Text { id: row % 3 }
+            4 => .Text { id: (row / 9) % 3 }
+            5 => .Bool { value: row % 2 == 0 }
+            7 => continue
+            _ => .Number { value: ((row * 37) % 101).to_f64() * 0.1 - 2.0 }
+        }
+        book.sheets[0].set_cell(row, bloodsheet.model.Cell { col: 0, value })
+        book.sheets[0].set_cell(row, bloodsheet.model.Cell { col: 1, value: if row == 180 { .Error { kind: .Div0 } } else { value } })
+        add_formula(mut book, row, 2, "=IF(ISNUMBER(A${row + 1}),A${row + 1}*3,A${row + 1})")
+    }
+    book
+}
+
+fn add_formula(mut book: bloodsheet.model.Workbook, row: u32, col: u32, move formula: str) {
+    book.sheets[0].set_cell(row, bloodsheet.model.Cell { col, formula: .Some(book.formulas.len().to_u32()) })
+    book.formulas.push(formula)
+}
+
+/// What formulas in column E come to next to each other.
+fn side_by_side(move book: bloodsheet.model.Workbook, formulas: [str]) -> Vec<bloodsheet.model.Value> {
+    for i in 0..formulas.len() { add_formula(mut book, i.to_u32(), 4, formulas[i].clone()) }
+    let done = bloodsheet.calc.calculate(book, bloodsheet.calc.CalcOptions {}).book
+    [if done.sheets[0].cell(i.to_u32(), 4) is .Some(cell) { cell.value } else { .Empty } for i in 0..formulas.len()]
+}
+
+const REPEATS: u64 = 3
+
+/// The first formula that comes to something else when others asked for the same ranges before.
+fn first_disagreement(formulas: Vec<str>) -> Option<str> fails { bloodsheet.model.BadAddress } {
+    let repeated: Vec<str> = []
+    for _ in 0..REPEATS { for formula in formulas { repeated.push(formula.clone()) } }
+    let together = side_by_side(mixed_sheet()?, repeated)
+    for i in 0..formulas.len() {
+        let alone = side_by_side(mixed_sheet()?, [formulas[i].clone()])[0]
+        for time in 0..REPEATS { if together[time * formulas.len() + i] != alone { return .Some(formulas[i].clone()) } }
+    }
+    .None
+}
+
+const MIXED_RANGES: [str; 5] = ["A1:A200", "B1:B200", "C1:C200", "A:A", "A2:C190"]
+
+test "numbers remembered in order come to the same as sorting them again" {
+    let formulas: Vec<str> = []
+    for range in MIXED_RANGES {
+        for call in ["MEDIAN($range)", "STDEV($range)", "VARP($range)", "SMALL($range,1)", "LARGE($range,3)", "LARGE($range,0)", "SMALL($range,1000)"] { formulas.push("=$call") }
+        for call in ["PERCENTILE($range,0.37)", "PERCENTILE($range,1.1)", "_xlfn.PERCENTILE.EXC($range,0.001)", "QUARTILE($range,3)", "PERCENTRANK($range,1.95)"] { formulas.push("=$call") }
+        for target in ["A1", "A2", "-2", "99", "3.05"] { for way in ["", ",1"] { for name in ["RANK", "_xlfn.RANK.AVG"] { formulas.push("=$name($target,$range$way)") } } }
+        formulas.push("=PERCENTILE($range,PERCENTILE(C1:C200,0.5)/100)")
+        formulas.push("=LARGE($range,NA())")
+    }
+    assert first_disagreement(formulas)? == .None
+}
+
+test "nearest values come to the same as going from the first to the last" {
+    let formulas: Vec<str> = []
+    for range in MIXED_RANGES { for target in ["-9", "-2", "1.3", "99", "\"Banana\"", "\"APPLE\"", "\"zoo\"", "TRUE", "FALSE", "A8", "NA()"] { for kind in [1i64, -1] { formulas.push("=MATCH($target,$range,$kind)") } } }
+    assert first_disagreement(formulas)? == .None
+}
+
+test "what was remembered is forgotten when an array formula fills more cells" {
+    let book = sheet_of([("B5", "=SEQUENCE(150)")])?
+    let start = bloodsheet.model.CellRef { row: 4, col: 1 }
+    book.sheets[0].arrays.insert((4, 1), bloodsheet.model.CellRange { start, end: start })
+    // These are worked out before B5, as nobody knows yet that it reaches their range.
+    for row in 0u32..4 {
+        add_formula(mut book, row, 2, "=MEDIAN(B6:B204)")
+        add_formula(mut book, row, 3, "=STDEV(B6:B204)")
+        add_formula(mut book, row, 4, "=MATCH(99.5,B6:B204,1)")
+    }
+    for at in ["C1", "C4"] { assert result(book.clone(), at)? == "76" }
+    for at in ["D1", "D4"] { assert result(book.clone(), at)? == "43.156691254" }
+    for at in ["E1", "E4"] { assert result(book.clone(), at)? == "98" }
+}
+
+test "ranges whose formulas aren't done yet are waited for" {
+    let book = mixed_sheet()?
+    // Only working D1 out tells that it needs the cells below it, which need all of column C.
+    add_formula(mut book, 0, 3, "=SUM(OFFSET(D1,1,0,4,1))")
+    for row in 1u32..5 { add_formula(mut book, row, 3, "=LARGE(C1:C200,$row)") }
+    let expected = side_by_side(mixed_sheet()?, ["=LARGE(C1:C200,1)+LARGE(C1:C200,2)+LARGE(C1:C200,3)+LARGE(C1:C200,4)"])[0]
+    let done = bloodsheet.calc.calculate(book, bloodsheet.calc.CalcOptions {}).book
+    assert (done.sheets[0].cell(0, 3) ?? bloodsheet.model.Cell { col: 0 }).value == expected
+}
+
+test "formulas in a range they ask about come to 0 and the others count" {
+    let book = long_sheet()?
+    add_formula(mut book, 9, 0, "=MEDIAN(A1:A200)+5")
+    for row in 0u32..4 { add_formula(mut book, row, 4, "=RANK(A200,A1:A200)+SMALL(A1:A200,1)*1000") }
+    for at in ["E1", "E4"] { assert result(book.clone(), at)? == "1" }
+}
+
+/// More than going over the column a few times takes.
+const MANY_READS: u64 = 2_000
+
+test "a column of formulas about one range doesn't read it again each time" {
+    for call in ["MEDIAN(A1:A200)", "PERCENTILE(A1:A200,0.9)", "LARGE(A1:A200,5)", "RANK(A7,A1:A200)", "STDEV(A1:A200)", "MATCH(A7,A1:A200,1)"] {
+        let book = long_sheet()?
+        for row in 0..LONG_COLUMN { add_formula(mut book, row, 4, "=$call") }
+        let before = bloodsheet.calc.calculate(long_sheet()?, bloodsheet.calc.CalcOptions {}).engine.calc.all_reads_left
+        let after = bloodsheet.calc.calculate(book, bloodsheet.calc.CalcOptions {}).engine.calc.all_reads_left
+        assert before - after < MANY_READS
+    }
+}
+
 test "numbers too large to count with give an answer all the same" {
     assert result(sheet_of([("A1", "=ROUND(12.5,-1E+300)")])?, "A1")? == "0"
     assert result(sheet_of([("A1", "=DATE(5,-9.3E+18,1)")])?, "A1")? == "#NUM!"

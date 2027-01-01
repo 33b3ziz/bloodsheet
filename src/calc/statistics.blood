@@ -24,10 +24,21 @@ enum Spread {
     Population
 }
 
-fn variance_of(numbers: Vec<f64>, spread: Spread) -> f64 fails { Wrong } {
+fn variance_of(numbers: Vec<f64>, spread: Spread) -> f64 fails { Wrong } { distances_of(numbers).variance(spread)? }
+
+/// How far some numbers are from their mean, squared and added up.
+@derive(Copy)
+struct Distances {
+    squares: f64
+    count: u64
+}
+
+fn distances_of(numbers: Vec<f64>) -> Distances { Distances { squares: squared_distances(numbers, mean_of(numbers)), count: numbers.len() } }
+
+fn Distances.variance(own: Distances, spread: Spread) -> f64 fails { Wrong } {
     let lost: u64 = if spread == .Sample { 1 } else { 0 }
-    if numbers.len() <= lost { fail Wrong { kind: .Div0 } }
-    squared_distances(numbers, mean_of(numbers)) / (numbers.len() - lost).to_f64()
+    if own.count <= lost { fail Wrong { kind: .Div0 } }
+    own.squares / (own.count - lost).to_f64()
 }
 
 // Pairs
@@ -168,7 +179,7 @@ const CHANCE_ERROR: f64 = 1e-9
 // Places in order
 
 /// The number `along` of the way from the smallest to the largest.
-fn percentile_of(numbers: Vec<f64>, along: f64) -> f64 fails { Wrong } {
+fn percentile_of(numbers: [f64], along: f64) -> f64 fails { Wrong } {
     if numbers.len() == 0 || !(along >= 0.0 && along <= 1.0) { fail Wrong { kind: .Num } }
     let place = along * (numbers.len() - 1).to_f64()
     let below = numbers[place.floor().to_u64()]
@@ -176,7 +187,7 @@ fn percentile_of(numbers: Vec<f64>, along: f64) -> f64 fails { Wrong } {
 }
 
 /// The same, where the smallest and largest numbers aren't at the very ends.
-fn inner_percentile_of(numbers: Vec<f64>, along: f64) -> f64 fails { Wrong } {
+fn inner_percentile_of(numbers: [f64], along: f64) -> f64 fails { Wrong } {
     let count = numbers.len().to_f64()
     let rank = along * (count + 1.0)
     if along <= 0.0 || along >= 1.0 || rank < 1.0 || rank > count { fail Wrong { kind: .Num } }
@@ -186,34 +197,44 @@ fn inner_percentile_of(numbers: Vec<f64>, along: f64) -> f64 fails { Wrong } {
     below + (rank - rank.floor()) * (numbers[place] - below)
 }
 
-fn percentile_by(numbers: Vec<f64>, along: f64, is_inner: bool) -> f64 fails { Wrong } {
+fn percentile_by(numbers: [f64], along: f64, is_inner: bool) -> f64 fails { Wrong } {
     if is_inner { inner_percentile_of(numbers, along)? } else { percentile_of(numbers, along)? }
 }
 
 /// The numbers of the first argument in order. The inner kind of functions needs at least one.
-fn Calc.ranked(mut c: Calc, args: Args, is_inner: bool) -> Vec<f64> fails { Wrong } {
-    let numbers = sorted(c.numbers_in(args, 0)?)
-    if is_inner && numbers.len() == 0 { fail Wrong { kind: .Num } }
-    numbers
+fn Calc.ranked(mut c: Calc, args: Args, is_inner: bool) -> Ranked fails { Wrong } {
+    let ranked = c.ranked_numbers(args, 0)?
+    if is_inner && c.in_order(ranked).len() == 0 { fail Wrong { kind: .Num } }
+    ranked
 }
 
 fn Calc.percentile(mut c: Calc, args: Args, is_inner: bool) -> bloodsheet.model.Value fails { Wrong } {
     check_count(args, 2, 2)?
-    let numbers = c.ranked(args, is_inner)?
-    num(percentile_by(numbers, c.number(args, 1)?, is_inner)?)
+    let ranked = c.ranked(args, is_inner)?
+    let along = c.number(args, 1)?
+    num(percentile_by(c.in_order(ranked), along, is_inner)?)
 }
 
 const QUARTERS: f64 = 4.0
 
 fn Calc.quartile(mut c: Calc, args: Args, is_inner: bool) -> bloodsheet.model.Value fails { Wrong } {
     check_count(args, 2, 2)?
-    let numbers = c.ranked(args, is_inner)?
-    num(percentile_by(numbers, c.number(args, 1)?.trunc() / QUARTERS, is_inner)?)
+    let ranked = c.ranked(args, is_inner)?
+    let along = c.number(args, 1)?.trunc() / QUARTERS
+    num(percentile_by(c.in_order(ranked), along, is_inner)?)
 }
 
-fn median_of(numbers: Vec<f64>) -> f64 fails { Wrong } {
-    if numbers.len() == 0 { fail Wrong { kind: .Num } }
-    let ranked = sorted(numbers)
+fn Calc.median(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
+    if args.count != 1 { return num(median_of(c.numbers(args)?)?) }
+    let ranked = c.ranked_numbers(args, 0)?
+    num(middle_of(c.in_order(ranked))?)
+}
+
+fn median_of(numbers: Vec<f64>) -> f64 fails { Wrong } { middle_of(sorted(numbers))? }
+
+/// The number in the middle of some that are in order.
+fn middle_of(ranked: [f64]) -> f64 fails { Wrong } {
+    if ranked.len() == 0 { fail Wrong { kind: .Num } }
     let middle = ranked.len() / 2
     if ranked.len() % 2 == 1 { ranked[middle] } else { (ranked[middle - 1] + ranked[middle]) / 2.0 }
 }
@@ -252,7 +273,7 @@ fn Calc.all_modes(mut c: Calc, args: Args) -> Answer fails { Wrong } {
 }
 
 /// The `k`th number from the start or the end of `numbers` in order.
-fn nth_of(numbers: Vec<f64>, k: f64, is_from_end: bool) -> f64 fails { Wrong } {
+fn nth_of(numbers: [f64], k: f64, is_from_end: bool) -> f64 fails { Wrong } {
     let place = k.trunc()
     if place < 1.0 || place > numbers.len().to_f64() { fail Wrong { kind: .Num } }
     numbers[if is_from_end { numbers.len() - place.to_u64() } else { place.to_u64() - 1 }]
@@ -261,9 +282,9 @@ fn nth_of(numbers: Vec<f64>, k: f64, is_from_end: bool) -> f64 fails { Wrong } {
 /// LARGE and SMALL.
 fn Calc.nth_number(mut c: Calc, args: Args, is_from_end: bool) -> bloodsheet.model.Value fails { Wrong } {
     check_count(args, 2, 2)?
-    let numbers = c.numbers_in(args, 0)?
+    let ranked = c.ranked_numbers(args, 0)?
     let k = c.number(args, 1)?
-    num(nth_of(sorted(numbers), k, is_from_end)?)
+    num(nth_of(c.in_order(ranked), k, is_from_end)?)
 }
 
 /// The numbers in the cells of an argument, which has to refer to some.
@@ -277,18 +298,39 @@ fn Calc.cell_numbers(mut c: Calc, place: u32) -> Vec<f64> fails { Wrong } {
     numbers
 }
 
+/// How many of some numbers are less than, the same as and more than another one.
+@derive(Copy)
+struct Standing {
+    below: u64
+    same: u64
+    above: u64
+}
+
+/// Where `target` stands among the numbers in the cells of an argument.
+fn Calc.standing(mut c: Calc, place: u32, target: f64) -> Standing fails { Wrong } {
+    if c.ranked_area(place)? is .Some(area) {
+        let ranked = Ranked.Remembered { area }
+        let numbers = c.in_order(ranked)
+        let below = count_below(numbers, target)
+        let through = count_through(numbers, target)
+        return Standing { below, same: through - below, above: numbers.len() - through }
+    }
+    let numbers = c.cell_numbers(place)?
+    let below: u64 = 0
+    let same: u64 = 0
+    for x in numbers { if x == target { same += 1 } else if x < target { below += 1 } }
+    Standing { below, same, above: numbers.len() - below - same }
+}
+
 fn Calc.rank(mut c: Calc, args: Args, is_average: bool) -> bloodsheet.model.Value fails { Wrong } {
     check_count(args, 2, 3)?
     let target = c.number(args, 0)?
     let _ = c.all_areas(c.arg(args, 1))? ?? fail Wrong { kind: .Value }
     let is_upwards = args.count == 3 && c.number(args, 2)? != 0.0
-    let same: u64 = 0
-    let better: u64 = 0
-    for x in c.cell_numbers(c.arg(args, 1))? {
-        if x == target { same += 1 } else if (x < target) == is_upwards { better += 1 }
-    }
-    if same == 0 { fail Wrong { kind: .NotAvailable } }
-    num(if is_average { better.to_f64() + (same.to_f64() + 1.0) / 2.0 } else { better.to_f64() + 1.0 })
+    let standing = c.standing(c.arg(args, 1), target)?
+    if standing.same == 0 { fail Wrong { kind: .NotAvailable } }
+    let better = (if is_upwards { standing.below } else { standing.above }).to_f64()
+    num(if is_average { better + (standing.same.to_f64() + 1.0) / 2.0 } else { better + 1.0 })
 }
 
 const RANK_DIGITS: f64 = 3.0
@@ -305,22 +347,18 @@ fn cut_digits(x: f64, digits: f64) -> f64 {
 }
 
 /// How many of the ranked numbers are smaller than `x`.
-fn count_below(ranked: Vec<f64>, x: f64) -> u64 {
-    let low: u64 = 0
-    let high = ranked.len()
-    while low < high {
-        let middle = low + (high - low) / 2
-        if ranked[middle] < x { low = middle + 1 } else { high = middle }
-    }
-    low
-}
+fn count_below(ranked: [f64], x: f64) -> u64 { std.slice.partition_point(ranked, { own => own < x }) }
+
+/// How many of them are `x` or smaller.
+fn count_through(ranked: [f64], x: f64) -> u64 { std.slice.partition_point(ranked, { own => own <= x }) }
 
 fn Calc.percent_rank(mut c: Calc, args: Args, is_inner: bool) -> bloodsheet.model.Value fails { Wrong } {
     check_count(args, 2, 3)?
-    let ranked = c.ranked(args, true)?
+    let own = c.ranked(args, true)?
     let x = c.number(args, 1)?
     let digits = c.number_or(args, 2, RANK_DIGITS)?.trunc()
     if digits < 1.0 { fail Wrong { kind: .Num } }
+    let ranked = c.in_order(own)
     let last = ranked.len() - 1
     if x < ranked[0] || x > ranked[last] { fail Wrong { kind: .NotAvailable } }
     let below = count_below(ranked, x)
@@ -420,6 +458,7 @@ fn Calc.trimmed_mean(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { 
 
 /// The variance, with true, false and texts counted as numbers if asked for.
 fn Calc.variance(mut c: Calc, args: Args, spread: Spread, takes_any: bool) -> f64 fails { Wrong } {
+    if args.count == 1 && !takes_any && c.remembered_distances(c.arg(args, 0))? is .Some(known) { return known.variance(spread)? }
     variance_of(if takes_any { c.numbers_of_any_kind(args)? } else { c.numbers(args)? }, spread)?
 }
 
