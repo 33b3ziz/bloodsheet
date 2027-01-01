@@ -76,8 +76,10 @@ enum Restore {
 
 pub struct Session {
     pub book: bloodsheet.model.Workbook
-    /// The file it was read from.
-    pub source: Vec<u8>
+    /// The file it was read from. This never changes, which `file` counts on.
+    priv source: Vec<u8>
+    /// What the file says, kept from when the workbook was saved.
+    file: Option<bloodsheet.model.Workbook> = .None
     pub calculation: bloodsheet.calc.CalcOptions
     /// What came of the last calculation.
     pub report: bloodsheet.calc.Report = bloodsheet.calc.Report {}
@@ -115,6 +117,17 @@ pub fn Session.start(move opened: bloodsheet.calc.Calculated, move source: Vec<u
 pub fn Session.save(s: Session) -> Vec<u8> fails { bloodsheet.read.BadWorkbook, bloodsheet.write.CantSave } {
     if !s.is_touched && s.book.active_sheet == s.first_sheet { return s.source.clone() }
     bloodsheet.write.save_workbook(s.source.view_of(), s.book)?
+}
+
+/// The same, but reads the file only the first time.
+pub fn Session.save_again(mut s: Session) -> Vec<u8> fails { bloodsheet.read.BadWorkbook, bloodsheet.write.CantSave } {
+    if !s.is_touched && s.book.active_sheet == s.first_sheet { return s.source.clone() }
+    let file = std.mem.take(mut s.file) ?? bloodsheet.read.read_workbook(s.source.view_of())?
+    // What others call the sheets isn't in the file, and is no difference.
+    for sheet in s.book.sheets { if sheet.origin is .Some(own) { file.sheets[own.to_u64()].key = sheet.key.clone() } }
+    let saved = bloodsheet.write.save_compared(s.source.view_of(), file, s.book)?
+    s.file = .Some(file)
+    saved
 }
 
 fn Session.count_change(mut s: Session) {

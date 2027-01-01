@@ -242,8 +242,8 @@ fn Document.answer_program(mut d: Document, call: Call) -> str fails { BadReques
 fn as_text(bytes: Vec<u8>) -> str { "\"${std.enc.base64_str(bytes, .Standard)}\"" }
 
 /// The workbook as a file.
-pub fn Document.saved(d: Document) -> Vec<u8> fails { BadRequest } {
-    try { d.session.save()? } catch {
+pub fn Document.saved(mut d: Document) -> Vec<u8> fails { BadRequest } {
+    try { d.session.save_again()? } catch {
         bloodsheet.read.BadWorkbook { reason } => { fail BadRequest { reason } }
         bloodsheet.write.CantSave { reason } => { fail BadRequest { reason } }
     }
