@@ -45,6 +45,7 @@ blood lint
 blood test src/engine_tests.blood
 blood test src/calc_tests.blood
 blood test src/spill_tests.blood
+blood test src/limit_tests.blood
 blood test src/edit_tests.blood
 blood test src/looks_tests.blood
 blood test src/drawing_tests.blood
@@ -151,6 +152,9 @@ node parity/benchmark.mjs build/package/dist $REFERENCE/node_modules/@betteroffi
   held before. `bloodsheet recalculate` does the same as the original.
 - The original stops after reading 10 million cells and answers `#NUM!` from there on. This engine
   stops after a billion, and doesn't count what it remembers.
+- Both stop a single formula after about a million reads. The original counts a whole range each time
+  a value is looked up in it, so that `SUMPRODUCT(1/COUNTIF(C1:C2000,C1:C2000))` comes to `#NUM!`.
+  This engine counts the range once and then only what an index leaves to be read.
 - Places past 4,294,967,295 are out of reach here. The original starts over at 0 there, so that
   `INDEX(A1:C3,4294967297,1)` gives it the first row.
 - RAND and the like draw other numbers.
