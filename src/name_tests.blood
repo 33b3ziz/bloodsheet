@@ -11,6 +11,9 @@ const OTHER_NAMES: [(str, str); 10] = [
     ("Again", "Fixed"), ("Several", "(Data!$$A$$1:$$A$$70,Data!$$C$$1:$$C$$70)"), ("Broken", "#REF!"), ("Cut", "Data!#REF!"), ("Lost", "Gone!$$A$$1:$$A$$90")
     ("Drawn", "OFFSET(Data!$$A$$1,0,0,RANDBETWEEN(66,90),1)"), ("Growing", "OFFSET(Data!$$A$$1,0,0,COUNTA(Data!$$A:$$A),1)"), ("Around", "Around"), ("Five", "5"), ("Doubled", "Data!$$A$$1:$$A$$90*2")
 ]
+/// Calls a function nobody knows, and what that comes to.
+const CALL_NOBODY_KNOWS: str = "=NOBODYKNOWS(1)"
+const ANSWER_NOBODY_KNOWS: str = "=#NAME?"
 /// `@` stands for a name.
 const ABOUT_NAMES: [str; 17] = [
     "=PRODUCT(@)", "=SUM((@,$$C$$1:$$C$$70))", "=COUNT(($$C$$1:$$C$$70,@))"
@@ -29,8 +32,9 @@ fn NameDice.below(mut dice: NameDice, count: u64) -> u64 {
 
 fn set_name(name: str, formula: str, sheet: Option<u32>) -> bloodsheet.edit.Edit { .SetName { name: name.clone(), formula: formula.clone(), sheet, is_hidden: .None } }
 
-/// What makes `name` stand for a range. If it `goes_long_way` that is the range from itself to itself,
-/// and as only working that out tells where it is, nothing is remembered.
+/// What makes `name` stand for a range. If it `goes_long_way` that is the range from itself to itself.
+/// Only working that out tells where it is, so it isn't remembered while anything depends on a
+/// function nobody knows.
 fn naming(name: str, range: str, sheet: Option<u32>, goes_long_way: bool) -> Vec<bloodsheet.edit.Edit> {
     if !goes_long_way { return [set_name(name, range, sheet)] }
     [set_name("${name}_itself", range, sheet), set_name(name, "${name}_itself:${name}_itself", sheet)]
@@ -44,6 +48,8 @@ fn named_session(goes_long_way: bool) -> bloodsheet.edit.Session fails { zip.Err
     for (name, range) in NAMED_RANGES { session.apply(naming(name, range, .None, goes_long_way))? }
     for (name, formula) in OTHER_NAMES { session.apply([set_name(name, formula, .None)])? }
     session.apply(naming("Fixed", "Two!$$B$$1:$$B$$85", .Some(1), goes_long_way))?
+    session.apply([.AddSheet { index: 2, name: "Three" }])?
+    session.enter(2, [entry(0, 0, if goes_long_way { CALL_NOBODY_KNOWS } else { ANSWER_NOBODY_KNOWS })], .Respected)?
     session
 }
 

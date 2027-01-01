@@ -58,6 +58,7 @@ blood test src/request_tests.blood
 blood test src/checkpoint_tests.blood
 blood test src/font_tests.blood
 blood test src/name_tests.blood
+blood test src/moving_tests.blood
 blood test src/preflight_tests.blood
 blood test src/share_tests.blood
 blood test src/together_tests.blood

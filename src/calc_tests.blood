@@ -483,6 +483,9 @@ fn text_in(mut book: bloodsheet.model.Workbook, move text: str) -> bloodsheet.mo
     .Text { id: book.texts.len().to_u32() - 1 }
 }
 
+/// Away from all columns that tests use.
+const UNKNOWN_COLUMN: u32 = 30
+
 /// Values of all kinds in column A that compare in different ways, two kinds of keys in column B,
 /// and numbers in column C whose sum depends on the order they are added in.
 fn sheet_to_search() -> bloodsheet.model.Workbook {
@@ -506,6 +509,8 @@ fn sheet_to_search() -> bloodsheet.model.Workbook {
         book.sheets[0].set_cell(row, bloodsheet.model.Cell { col: 1, value: key })
         book.sheets[0].set_cell(row, bloodsheet.model.Cell { col: 2, value: .Number { value: if row % 5 == 0 { 1.0e15 } else { 0.1 * number - 3.3 } } })
     }
+    // With a function nobody knows, what ranges that move lead to is never remembered either.
+    put_formula(mut book, 0, UNKNOWN_COLUMN, "=NOBODYKNOWS(1)")
     book
 }
 

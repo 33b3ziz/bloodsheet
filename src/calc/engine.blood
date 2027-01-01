@@ -146,6 +146,7 @@ fn Calc.refresh(mut c: Calc) {
     c.memory = Memory {}
     c.all_moved.clear()
     c.early.clear()
+    c.has_gaps = false
     c.report = Report {}
     c.remembers = true
     c.all_reads_left = MOST_READS_IN_ALL
@@ -153,6 +154,7 @@ fn Calc.refresh(mut c: Calc) {
     c.has_asked_year = false
     for formula in c.placed {
         let i = formula.to_u64()
+        c.has_gaps = c.has_gaps || c.cells[i].missing.len() > 0
         c.cells[i].progress = .Done
         c.cells[i].before = .None
         c.cells[i].is_answered = if c.cells[i].answer is .Some(value) { c.is_same(value, c.own_value(formula)) } else { false }

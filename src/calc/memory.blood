@@ -138,11 +138,19 @@ fn Memory.forget(mut m: Memory, sheet: u32, row: u32, col: u32) {
     m.orders = Orders {}
 }
 
+/// Which time the same cells are searched formulas whose ranges move get an index. Each of them may
+/// ask for other cells, and making an index takes as long as searching several times.
+const USES_BEFORE_MOVING_INDEX: u64 = 64
+
+/// Whether only working out the formula at hand tells which cells it reads.
+fn Calc.is_moving(c: Calc) -> bool { !c.is_apart && c.cells[c.current.to_u64()].is_loose }
+
 /// Whether what was read from `area`, which is bounded, may be remembered.
 fn Calc.may_remember(mut c: Calc, area: Area) -> bool {
     if area.count() < FEWEST_REMEMBERED || c.group != NO_GROUP { return false }
     if c.is_apart { return true }
-    if c.cells[c.current.to_u64()].is_loose { return false }
+    // Such a formula has to note which cells it reads too early, and which depend on unknown functions.
+    if c.is_moving() { return !c.has_gaps && c.is_all_done(area) }
     c.first_awaited(area) is .None
 }
 
@@ -152,8 +160,10 @@ fn Calc.must_spend_part(mut c: Calc, cells: u64, done: u64) fails { Wrong } {
     c.all_reads_left += cells - std.num.min(cells, done)
 }
 
-/// Whether the formula at hand asked about `area` before. From then on there is an index of it.
+/// Whether the formula at hand asked about `area` before. From then on there is an index of it,
+/// unless its ranges move: whether there is one then depends on other formulas.
 fn Calc.asks_again(mut c: Calc, area: Area, matching: Matching) -> bool {
+    if c.is_moving() { return false }
     let key = finder_key(area, matching)
     if c.asked.contains(key) { return true }
     if c.asked.len() < MOST_ASKED { c.asked.push(key) }
@@ -292,11 +302,11 @@ fn Calc.make_finder(mut c: Calc, area: Area, matching: Matching) -> u64 {
 }
 
 /// Whether all of `area` was gone over before for want of an index.
-fn Memory.is_used_again(mut m: Memory, area: Area, matching: Matching) -> bool {
+fn Calc.is_used_again(mut c: Calc, area: Area, matching: Matching) -> bool {
     let key = (place_key(area.sheet, area.row, area.col), (extent_of(area) << 1) | (if matching == .Lookup { 0 } else { 1 }))
-    let uses = (m.uses.get_cloned(key) ?? 0) + 1
-    let _ = m.uses.put(key, uses)
-    uses >= USES_BEFORE_INDEX
+    let uses = (c.memory.uses.get_cloned(key) ?? 0) + 1
+    let _ = c.memory.uses.put(key, uses)
+    uses >= (if c.is_moving() { USES_BEFORE_MOVING_INDEX } else { USES_BEFORE_INDEX })
 }
 
 /// The place of the index for conditions on `area`, if there is one that reaches far enough down or
@@ -361,7 +371,7 @@ fn Calc.indexed_hit(mut c: Calc, area: Area, target: bloodsheet.model.Value, is_
     let is_again = c.asks_again(area, .Lookup)
     if !c.may_remember(area) { return .None }
     let known = c.memory.finder_places.get_cloned(finder_key(area, .Lookup))
-    if known is .None && !c.memory.is_used_again(area, .Lookup) { return .None }
+    if known is .None && !c.is_used_again(area, .Lookup) { return .None }
     let finder = known ?? c.make_finder(area, .Lookup)
     let (hit, looks) = c.looked_up(finder, area, target, is_reverse)
     c.must_spend_looks(cells, looks, is_again)?
@@ -466,7 +476,7 @@ fn Calc.most_saving(c: Calc, picking: Picking, fewest: Option<u64>) -> Option<Un
 
 /// Whether to make the index that is missing. `fewest` is how many cells another condition leaves.
 fn Calc.is_finder_worth_it(mut c: Calc, own: Unindexed, fewest: Option<u64>) -> bool {
-    if fewest is .None && c.memory.is_used_again(own.area, .Condition) { return true }
+    if fewest is .None && c.is_used_again(own.area, .Condition) { return true }
     c.is_worth_it(finder_key(own.area, .Condition), own.saved, c.cost_to_index(own.area))
 }
 
