@@ -1,0 +1,238 @@
+/// Saving again, which passes over sheets that hold what the file says, against saving for the
+/// first time, which looks into all of them.
+namespace bloodsheet
+
+/// Numbers that look random and are the same every time.
+@derive(Copy)
+struct Dice { state: u64 }
+
+const DICE_FACTOR: u64 = 48_271
+const DICE_LIMIT: u64 = 2_147_483_647
+
+/// One of the numbers below `count`.
+fn Dice.roll(mut dice: Dice, count: u32) -> u32 {
+    dice.state = dice.state * DICE_FACTOR % DICE_LIMIT
+    (dice.state / 7 % count.to_u64()).to_u32()
+}
+
+fn Dice.place(mut dice: Dice) -> bloodsheet.model.CellRef { bloodsheet.model.CellRef { row: dice.roll(8), col: dice.roll(6) } }
+
+fn Dice.range(mut dice: Dice) -> bloodsheet.model.CellRange {
+    let start = dice.place()
+    cells_from((start.row, start.col), (start.row + dice.roll(3), start.col + 1 + dice.roll(2)))
+}
+
+const MAIN_SPACES: str = "xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
+const SHEETS_IN_FILE: u32 = 4
+const TEXTS_IN_FILE: u32 = 3
+const STYLES: str = "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts count=\"1\"><font><sz val=\"11\"/></font></fonts><fills count=\"1\"><fill><patternFill patternType=\"none\"/></fill></fills><borders count=\"1\"><border/></borders><cellXfs count=\"2\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/><xf numFmtId=\"10\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellXfs></styleSheet>"
+const TABLE: str = "<table xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" id=\"1\" name=\"Sales\" displayName=\"Sales\" ref=\"H1:I3\"><autoFilter ref=\"H1:I3\"/><tableColumns count=\"2\"><tableColumn id=\"1\" name=\"k\"/><tableColumn id=\"2\" name=\"v\"/></tableColumns></table>"
+const NOTES: str = "<comments xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><authors><author>a</author></authors><commentList><comment ref=\"B3\" authorId=\"0\"><text><t>note</t></text></comment></commentList></comments>"
+/// What the chart's file says A1:A2 hold, which isn't what they do.
+const OLD_NUMBERS: str = "</c:f><c:numCache><c:ptCount val=\"1\"/><c:pt idx=\"0\"><c:v>71</c:v></c:pt></c:numCache>"
+/// The cells of a table's header, a shared formula without what marks new functions in files, and
+/// one for an array.
+const FIRST_ROW: str = "<c r=\"H1\" t=\"inlineStr\"><is><t>k</t></is></c><c r=\"I1\" t=\"inlineStr\"><is><t>v</t></is></c><c r=\"K1\" t=\"str\"><f t=\"shared\" ref=\"K1:K2\" si=\"0\">CONCAT(H1)</f><v>k</v></c></row>"
+const SECOND_ROW: str = "<c r=\"H2\" t=\"inlineStr\"><is><t>x</t></is></c><c r=\"K2\" t=\"str\"><f t=\"shared\" si=\"0\"/><v>x</v></c><c r=\"L2\"><f t=\"array\" ref=\"L2:L3\">{1;2}*2</f><v>2</v></c></row>"
+const THIRD_ROW: str = "<c r=\"L3\"><v>4</v></c></row>"
+
+priv fn cell_in_file(mut dice: Dice, place: str, is_styled: bool, has_formulas: bool) -> str {
+    let style = if is_styled && dice.roll(3) == 0 { " s=\"1\"" } else { "" }
+    match dice.roll(if has_formulas { 9 } else { 7 }) {
+        0 => ""
+        1 => "<c r=\"$place\"$style t=\"b\"><v>1</v></c>"
+        // Some texts aren't among the shared ones.
+        2 => "<c r=\"$place\"$style t=\"s\"><v>${dice.roll(TEXTS_IN_FILE + 2)}</v></c>"
+        3 => "<c r=\"$place\"$style t=\"inlineStr\"><is><t>own ${dice.roll(3)}</t></is></c>"
+        7 => "<c r=\"$place\"$style><f>Data!A${1 + dice.roll(8)}+1</f><v>0</v></c>"
+        8 => "<c r=\"$place\"$style><f>SUM('Sheet ${2 + dice.roll(SHEETS_IN_FILE - 1)}'!A1:B3)</f></c>"
+        _ => "<c r=\"$place\"$style><v>${dice.roll(50)}</v></c>"
+    }
+}
+
+fn sheet_in_file(mut dice: Dice, number: u32, is_styled: bool) -> str {
+    let rows = ""
+    let has_formulas = dice.roll(3) == 0
+    for row in 1u32..=8 {
+        rows.push("<row r=\"$row\">")
+        for col in 0u32..6 { rows.push(cell_in_file(mut dice, bloodsheet.model.CellRef { row: row - 1, col }.a1(), is_styled, has_formulas)) }
+        rows.push(match row { 1 => FIRST_ROW, 2 => SECOND_ROW, 3 => THIRD_ROW, _ => "</row>" })
+    }
+    let pane = if dice.roll(2) == 0 { "<sheetViews><sheetView workbookViewId=\"0\"><pane ySplit=\"1\" topLeftCell=\"A2\" state=\"frozen\"/></sheetView></sheetViews>" } else { "" }
+    let columns = if dice.roll(2) == 0 { "<cols><col min=\"2\" max=\"3\" width=\"12\" customWidth=\"1\"/></cols>" } else { "" }
+    // Without this only the rule for what may be typed has to follow when something moves in Data.
+    let tested = if dice.roll(2) == 0 { "Data!A1" } else { "A1" }
+    let more = "<autoFilter ref=\"A1:C5\"/><mergeCells count=\"1\"><mergeCell ref=\"E7:F8\"/></mergeCells><conditionalFormatting sqref=\"A1:A4\"><cfRule type=\"expression\" priority=\"1\"><formula>$tested&gt;3</formula></cfRule></conditionalFormatting><dataValidations count=\"1\"><dataValidation type=\"list\" sqref=\"C1\"><formula1>Data!$$A$$1:$$A$$8</formula1></dataValidation></dataValidations><hyperlinks><hyperlink ref=\"D4\" location=\"$tested\"/></hyperlinks>"
+    let parts = if number == 1 { "<drawing r:id=\"d1\"/>" } else if number == 2 { "<tableParts count=\"1\"><tablePart r:id=\"t1\"/></tableParts>" } else { "" }
+    "<worksheet $MAIN_SPACES>$pane$columns<sheetData>$rows</sheetData>$more$parts</worksheet>"
+}
+
+/// A file with something of everything. A sheet has a chart, the next a table and the third a note.
+fn mixed_file(mut dice: Dice, is_styled: bool) -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    let (listed, relations) = ("", PACKAGE_RELATIONS.clone())
+    for i in 1u32..=SHEETS_IN_FILE {
+        listed.push("<sheet name=\"${if i == 1 { "Data" } else { "Sheet $i" }}\" sheetId=\"$i\" r:id=\"rId$i\"/>")
+        relations.push("<Relationship Id=\"rId$i\" Type=\"$OFFICE_RELATIONS/worksheet\" Target=\"worksheets/sheet$i.xml\"/>")
+        archive.put("xl/worksheets/sheet$i.xml", sheet_in_file(mut dice, i, is_styled), .Stored)?
+    }
+    for (id, kind, target) in [("s", "sharedStrings", "sharedStrings.xml"), ("c", "calcChain", "calcChain.xml")] { relations.push("<Relationship Id=\"$id\" Type=\"$OFFICE_RELATIONS/$kind\" Target=\"$target\"/>") }
+    if is_styled {
+        relations.push("<Relationship Id=\"l\" Type=\"$OFFICE_RELATIONS/styles\" Target=\"styles.xml\"/>")
+        archive.put("xl/styles.xml", STYLES, .Stored)?
+    }
+    archive.put("[Content_Types].xml", TYPES, .Stored)?
+    archive.put("xl/workbook.xml", "<workbook $MAIN_SPACES><sheets>$listed</sheets><definedNames><definedName name=\"Rate\">Data!$$A$$1</definedName></definedNames></workbook>", .Stored)?
+    archive.put("xl/_rels/workbook.xml.rels", "$relations</Relationships>", .Stored)?
+    archive.put("xl/sharedStrings.xml", "<sst $MAIN_SPACES><si><t>one</t></si><si><r><rPr><b/></rPr><t>two</t></r></si><si><t/></si></sst>", .Stored)?
+    archive.put("xl/calcChain.xml", "<calcChain $MAIN_SPACES><c r=\"K1\" i=\"1\"/></calcChain>", .Stored)?
+    archive.put("xl/worksheets/_rels/sheet1.xml.rels", one_relation("d1", "drawing", "../drawings/drawing1.xml"), .Stored)?
+    archive.put("xl/drawings/drawing1.xml", tied_drawing(), .Stored)?
+    archive.put("xl/drawings/_rels/drawing1.xml.rels", one_relation("rId1", "chart", "../charts/chart1.xml"), .Stored)?
+    archive.put("xl/charts/chart1.xml", CHART.replace("</c:f>", OLD_NUMBERS), .Stored)?
+    archive.put("xl/worksheets/_rels/sheet2.xml.rels", one_relation("t1", "table", "../tables/table1.xml"), .Stored)?
+    archive.put("xl/tables/table1.xml", TABLE, .Stored)?
+    archive.put("xl/worksheets/_rels/sheet3.xml.rels", one_relation("n1", "comments", "../comments1.xml"), .Stored)?
+    archive.put("xl/comments1.xml", NOTES, .Stored)?
+    archive.to_bytes()
+}
+
+fn session_of(file: Vec<u8>) -> bloodsheet.edit.Session fails { bloodsheet.read.BadWorkbook } {
+    bloodsheet.edit.Session.start(bloodsheet.api.open_workbook(file.view_of(), bloodsheet.api.OpenOptions {})?, file.clone(), bloodsheet.calc.CalcOptions { now: .Some(45_292.0) })
+}
+
+const TYPED: [str; 12] = ["", "0", "-0", "7", "7.5", "one", "own 1", "TRUE", "=Data!A1*2", "=CONCAT(A1,\"x\")", "=RAND()", "=SUM(OFFSET(A1,1,0,2,1))"]
+
+fn random_edit(mut dice: Dice, sheets: u32) -> bloodsheet.edit.Edit {
+    let (sheet, at, range) = (dice.roll(sheets), dice.place(), dice.range())
+    let is_on = dice.roll(2) == 0
+    let size: Option<f64> = if is_on { .Some(5.0 + dice.roll(20).to_f64()) } else { .None }
+    match dice.roll(22) {
+        0 | 1 => .SetCell { sheet, at, content: .Empty, formula: .None, style: .None }
+        2 => .SetCell { sheet, at, content: .Number { value: -0.0 }, formula: .None, style: .None }
+        3 => .SetColumnWidth { sheet, col: at.col, width: size }
+        4 => .SetRowHeight { sheet, row: at.row, height: size }
+        5 => .HideColumn { sheet, col: at.col, is_hidden: is_on }
+        6 => .HideRow { sheet, row: at.row, is_hidden: is_on }
+        7 => .Freeze { sheet, pane: if is_on { .Some(bloodsheet.model.FrozenPane { rows: 2, cols: 1, top_left: bloodsheet.model.CellRef { row: 2, col: 1 } }) } else { .None } }
+        8 => .SetLink { sheet, link: bloodsheet.model.Hyperlink { range, target: if is_on { .Some("https://example.com/") } else { .None }, location: if is_on { .None } else { .Some("Data!A1") }, tooltip: .None, display: .None } }
+        9 => .RemoveLink { sheet, range: cells_from((3, 3), (3, 3)) }
+        10 => .Merge { sheet, range }
+        11 => .Unmerge { sheet, range: cells_from((6, 4), (7, 5)) }
+        12 => .ChangeLook { sheet, range, patch: bloodsheet.edit.LookPatch { is_bold: .Some(is_on) } }
+        13 => .ChangeFormat { sheet, range, choice: .MoreDecimals }
+        14 => .SetName { name: "Rate", formula: "Data!$$A$$${1 + dice.roll(5)}", sheet: .None, is_hidden: .None }
+        15 => .SetFilter { sheet, range: if is_on { .Some(range) } else { .None } }
+        16 => .AddRule { sheet, rule: bloodsheet.edit.NewRule { range, kind: "cellIs", operator: .Some("greaterThan"), formulas: ["5"], look: bloodsheet.edit.RuleLook { is_bold: .Some(true) } } }
+        17 => .RemoveRule { sheet, id: "cf1" }
+        18 => .Fill { sheet, source: range, target: cells_from((range.start.row, range.start.col), (range.end.row + 2, range.end.col)) }
+        19 => .AddSheet { index: dice.roll(sheets + 1), name: "New ${dice.roll(1_000)}" }
+        20 => .MoveSheet { from: sheet, to: dice.roll(sheets) }
+        _ => .AddTable { sheet, table: bloodsheet.edit.NewTable { range: cells_from((9, 0), (11, 1)), name: "T${dice.roll(1_000)}", style: .None, has_header: true, has_totals: false } }
+    }
+}
+
+/// After these every sheet has to follow. Most are about the first cells of the first sheet, which
+/// the others look at.
+fn random_move(mut dice: Dice, sheets: u32) -> bloodsheet.edit.Edit {
+    let (sheet, at) = (if dice.roll(3) == 0 { dice.roll(sheets) } else { 0 }, dice.roll(3))
+    match dice.roll(4) {
+        0 => .RenameSheet { sheet, name: "Name ${dice.roll(1_000)}" }
+        1 => .RemoveSheet { index: sheet }
+        2 => .MoveCells { sheet, source: dice.range(), target: dice.place() }
+        _ => .ShiftCells { sheet, shift: bloodsheet.model.Shift { is_row: dice.roll(2) == 0, is_insert: dice.roll(2) == 0, at, count: 1 } }
+    }
+}
+
+/// Does something random to a workbook. What can't be done changes nothing.
+fn take_step(mut session: bloodsheet.edit.Session, mut dice: Dice, moves_cells: bool) {
+    let sheets = session.book.sheets.len().to_u32()
+    let _ = try { match dice.roll(12) {
+        0 | 1 | 2 => { session.enter(dice.roll(sheets), [bloodsheet.edit.Entry { at: dice.place(), text: TYPED[dice.roll(TYPED.len().to_u32()).to_u64()].clone() }], .Respected)?; true }
+        3 => session.undo()
+        4 | 5 if moves_cells => { session.apply([random_move(mut dice, sheets)])?; true }
+        6 => session.redo()
+        7 => { session.calculate(); true }
+        8 => { session.book.active_sheet = dice.roll(sheets); true }
+        _ => { session.apply([random_edit(mut dice, sheets)])?; true }
+    } } catch { bloodsheet.edit.BadEdit { .. } => false }
+}
+
+const BOOKS: u64 = 30
+const STEPS: u32 = 16
+
+test "saving again gives the same bytes as looking into every sheet" {
+    for seed in 1u64..=BOOKS {
+        let dice = Dice { state: seed * 7_919 }
+        let session = session_of(mixed_file(mut dice, seed % 3 != 0)?)?
+        for step in 0..STEPS {
+            take_step(mut session, mut dice, seed % 2 == 0)
+            let again = session.save_again()?
+            assert (seed, step, again == session.save()?) == (seed, step, true)
+        }
+        while session.undo() { assert session.save_again()? == session.save()? }
+    }
+}
+
+test "saving a shared workbook again gives the same bytes" {
+    let dice = Dice { state: 11 }
+    let file = settled_session()?.source.clone()
+    let (ann, ben) = provide { bloodsheet.model.Patience.Alone } { (bloodsheet.api.Document.open_shared(file.clone(), 11, SHARED_ID, SOME_MOMENT)?, bloodsheet.api.Document.open_shared(file, 22, SHARED_ID, SOME_MOMENT)?) }
+    let _ = (answer(mut ann, "[\"startUpdateObservation\"]")?, answer(mut ben, "[\"startUpdateObservation\"]")?)
+    ann.session.enter(1, [entry(7, 3, "typed")], .Respected)?
+    ann.session.save_again()?
+    assert passed_sheets(ann.session) == SHEETS_IN_FILE - 1
+    for _ in 0..STEPS {
+        take_step(mut ann.session, mut dice, true)
+        take_step(mut ben.session, mut dice, true)
+        pass_on(mut ann, mut ben)?
+        pass_on(mut ben, mut ann)?
+        assert ann.session.save_again()? == ann.session.save()?
+        assert ben.session.save_again()? == ben.session.save()?
+    }
+}
+
+/// How many sheets the next save passes over.
+fn passed_sheets(session: bloodsheet.edit.Session) -> u32 {
+    let .Some(file) = session.file else { return 0 }
+    let passed = 0u32
+    for i in 0u32..SHEETS_IN_FILE {
+        let pair = bloodsheet.write.SheetPair { before: i.to_u64(), after: i.to_u64() }
+        if bloodsheet.write.is_as_in_file(file, session.book, pair, bloodsheet.write.trail_of(session.book.moves, .Some(i))) { passed += 1 }
+    }
+    passed
+}
+
+/// A session with a file in which all formulas have the right results.
+fn settled_session() -> bloodsheet.edit.Session fails { zip.Error, bloodsheet.read.BadWorkbook, bloodsheet.write.CantSave, bloodsheet.edit.BadEdit } {
+    let dice = Dice { state: 1 }
+    let session = session_of(mixed_file(mut dice, true)?)?
+    session.enter(0, [entry(0, 0, "7")], .Respected)?
+    session_of(session.save()?)?
+}
+
+test "only the sheet that was typed in is looked into" {
+    let session = settled_session()?
+    session.enter(1, [entry(7, 3, "typed")], .Respected)?
+    session.save_again()?
+    assert passed_sheets(session) == SHEETS_IN_FILE - 1
+    session.undo()
+    assert passed_sheets(session) == SHEETS_IN_FILE
+}
+
+test "a text that is replaced where it stands is saved" {
+    let session = settled_session()?
+    session.enter(1, [entry(7, 3, "typed")], .Respected)?
+    session.save_again()?
+    for i in 0u64..session.book.texts.len() { session.book.texts[i].push(" more") }
+    assert passed_sheets(session) == 0
+    assert session.save_again()? == session.save()?
+}
+
+test "no copy of the file stands beside one of all cells" {
+    let session = settled_session()?
+    session.enter(1, [entry(7, 3, "typed")], .Respected)?
+    session.save_again()?
+    session.apply([.RenameSheet { sheet: 1, name: "Other" }])?
+    assert session.file is .None
+}
