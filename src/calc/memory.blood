@@ -59,6 +59,7 @@ struct Memory {
     finders: std.Map<(u64, u64), Finder> = std.Map.new()
     uses: std.Map<(u64, u64), u64> = std.Map.new()
     covers: std.Map<u64, Cover> = std.Map.new()
+    surveys: Surveys = Surveys {}
 }
 
 fn Memory.cover(mut m: Memory, area: Area) {
@@ -80,6 +81,7 @@ fn Memory.forget(mut m: Memory, sheet: u32, row: u32, col: u32) {
     m.running.clear()
     m.finders.clear()
     m.covers.clear()
+    m.surveys.clear()
 }
 
 /// Whether what was read from `area`, which is bounded, may be remembered.
