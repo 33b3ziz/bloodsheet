@@ -166,13 +166,12 @@ test "ranges that only one cell of a rule asks for get no index" {
     assert document.session.engine.calc.memory.finders.len() == 0
 }
 
-test "indexes are only kept while they take little room" {
-    let link = bloodsheet.calc.Candidate { place: 0, next: 0 }
+test "what formulas read is only kept while it takes little room" {
     let memory = bloodsheet.calc.Memory {}
     memory.cover(bloodsheet.calc.Area { sheet: 0, row: 0, col: 0, rows: bloodsheet.calc.MOST_KEPT_CELLS / 2, cols: 1 })
     for i in 0..3u64 {
-        let _ = memory.finders.put((i, 0), bloodsheet.calc.Finder { entries: [link] })
-        assert memory.clone().lasting().finders.len() == (if i < 2 { i + 1 } else { 0 })
+        let _ = memory.totals.put((i, 0), bloodsheet.calc.RangeTotals {})
+        assert memory.clone().lasting().totals.len() == (if i < 2 { i + 1 } else { 0 })
     }
 }
 
