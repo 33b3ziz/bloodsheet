@@ -176,6 +176,8 @@ test "an index of several ranges goes when any of them changes" {
         let c = asking(sheet_to_search())
         for _ in 0..MANY_TIMES { let _ = c.joint_finder([area_from(0, 0, LONG_COLUMN, 1), area_from(0, 1, LONG_COLUMN, 1)], LONG_COLUMN.to_u64()) }
         assert has_joint(c)
+        // Cells that are empty or hold an error take no room in it.
+        assert c.memory.finders[0].entries.len() < LONG_COLUMN.to_u64() * 9 / 10
         c.memory.forget(0, 1, col)
         assert c.memory.joints.len() == 0
     }
