@@ -240,8 +240,7 @@ fn put<T>(mut list: Vec<T>, at: u64, move item: T) requires at <= list.len() {
 pub fn Sheet.set_cell(mut sheet: Sheet, row: u32, cell: Cell) {
     let (at, has_row) = sheet.row_place(row)
     if !has_row { put(mut sheet.rows, at, Row { row }) }
-    let (place, has_cell) = sheet.rows[at].place(cell.col)
-    if has_cell { sheet.rows[at].cells[place] = cell } else { put(mut sheet.rows[at].cells, place, cell) }
+    sheet.rows[at].put_cell(cell)
 }
 
 /// Takes the item at `at` out of a list, if there is one.
@@ -253,12 +252,22 @@ pub fn take_out<T>(mut list: Vec<T>, at: u64) -> bool {
     } catch { std.NotFound => false }
 }
 
+/// Puts `cell` into a row, in place of what was there.
+pub fn Row.put_cell(mut row: Row, cell: Cell) {
+    let (place, has_cell) = row.place(cell.col)
+    if has_cell { row.cells[place] = cell } else { put(mut row.cells, place, cell) }
+}
+
+pub fn Row.take_cell(mut row: Row, col: u32) {
+    let (place, has_cell) = row.place(col)
+    if has_cell { let _ = take_out(mut row.cells, place) }
+}
+
 /// Takes a cell out, and its row if that is empty then.
 pub fn Sheet.remove_cell(mut sheet: Sheet, row: u32, col: u32) {
     let (at, has_row) = sheet.row_place(row)
     if !has_row { return }
-    let (place, has_cell) = sheet.rows[at].place(col)
-    if has_cell { let _ = take_out(mut sheet.rows[at].cells, place) }
+    sheet.rows[at].take_cell(col)
     if sheet.rows[at].cells.len() == 0 { let _ = take_out(mut sheet.rows, at) }
 }
 

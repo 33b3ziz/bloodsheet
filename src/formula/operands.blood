@@ -2,7 +2,9 @@
 /// everything around them left as it was written.
 namespace bloodsheet.formula
 
-fn cell_spelled(text: str) -> Option<bloodsheet.model.CellRef> { try { .Some(bloodsheet.model.CellRef.parse(text)?) } catch { bloodsheet.model.BadAddress => .None } }
+fn cell_spelled(text: str) -> Option<bloodsheet.model.CellRef> { cell_in(text) }
+
+fn cell_in(text: [u8]) -> Option<bloodsheet.model.CellRef> { try { .Some(bloodsheet.model.CellRef.parse(text)?) } catch { bloodsheet.model.BadAddress => .None } }
 
 pub fn scalar_length(source: [u8], at: u64) -> u64 {
     let end = at + 1
@@ -18,7 +20,7 @@ pub fn after_space(source: [u8], from: u64) -> u64 {
     at
 }
 
-pub fn is_separator(source: [u8], at: u64) -> bool { is_blank_at(source, at) || std.bytes.find_byte(SEPARATORS, 0, SEPARATORS.len(), source[at]) < SEPARATORS.len() }
+pub fn is_separator(source: [u8], at: u64) -> bool { !std.text.is_ascii_alnum(source[at]) && (is_blank_at(source, at) || std.bytes.find_byte(SEPARATORS, 0, SEPARATORS.len(), source[at]) < SEPARATORS.len()) }
 
 const SEPARATORS: [u8] = b"+-*/^&%=<>(),;{}@#"
 

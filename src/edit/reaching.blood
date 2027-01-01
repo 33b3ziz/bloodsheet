@@ -13,6 +13,8 @@ fn Session.reach_of(s: Session, steps: Vec<Restore>) -> bloodsheet.live.Reach {
             .Structure { layout } => s.reach_layout(mut reach, layout.view())
             // Tables and the order of sheets are never shared, and proposals are beside the workbook.
             .Tables { .. } | .GiveSheet { .. } | .MoveSheet { .. } | .Proposals { .. } => ()
+            // Layouts are only folded once everyone was told.
+            .Folded { .. } => ()
         }
     }
     reach

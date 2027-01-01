@@ -155,6 +155,7 @@ pub fn Session.keep_batch(mut s: Session, move batch: Batch, recording: Recordin
     if recording == .Undoable { s.keep_steps(batch.steps) }
     s.count_change()
     if is_far || has_sizes || effect == .References { s.calculate() } else { s.report = s.engine.follow(mut s.book, seeds, s.calculation) }
+    if recording == .Undoable { s.fold_last(.Back) }
 }
 
 /// The sheets on which the batch had formulas follow a column that is called differently now.

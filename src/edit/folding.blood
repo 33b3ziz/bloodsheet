@@ -1,0 +1,470 @@
+/// Keeps layouts small while they wait to be put back.
+///
+/// Nearly everything about a layout can be told from the one that took its place, once the rows or
+/// columns that came or went are turned around. So only the rest is kept: whatever a layout isn't
+/// as it was `foretold`. Nothing has to be known about why it isn't.
+namespace bloodsheet.edit
+
+/// What tells a layout from the next one, which has one shift of rows or columns more or less.
+@derive(bind.Pack)
+struct FoldedLayout {
+    /// The shift that leads back here.
+    change: bloodsheet.model.Move
+    names: Splice<bloodsheet.model.DefinedName>
+    tables: Splice<bloodsheet.model.Table>
+    moves: Splice<bloodsheet.model.MoveRecord>
+    /// Those that aren't as foretold, by their place.
+    sheets: Vec<(u32, FoldedSheet)>
+    /// Formulas that something else refers to by their place in the workbook's list.
+    known: Vec<(bloodsheet.calc.CellPlace, u32)> = []
+    /// Formulas that are spelled otherwise than foretold.
+    spelled: Vec<(bloodsheet.calc.CellPlace, str)> = []
+    /// What formulas came to, unless that is what they come to in the next layout.
+    values: Vec<(bloodsheet.calc.CellPlace, bloodsheet.model.Value)> = []
+    /// What the engine came to for formulas that depend on unknown functions.
+    answers: Vec<(bloodsheet.calc.CellPlace, bloodsheet.model.Value)> = []
+}
+
+@derive(bind.Pack)
+struct FoldedSheet {
+    hyperlinks: Splice<bloodsheet.model.Hyperlink>
+    conditional_formats: Splice<bloodsheet.model.ConditionalFormat>
+    auto_filter: Splice<bloodsheet.model.AutoFilter>
+    merges: Splice<bloodsheet.model.CellRange>
+    col_widths: Splice<(u32, f64)>
+    row_heights: Splice<(u32, f64)>
+    hidden_col_widths: Splice<(u32, f64)>
+    hidden_row_heights: Splice<(u32, f64)>
+    col_styles: Splice<bloodsheet.model.ColumnStyle>
+    row_styles: Splice<(u32, u32)>
+    charts: Splice<bloodsheet.model.Chart>
+    pictures: Splice<bloodsheet.model.Picture>
+    arrays: FoldedArrays
+    cells: FoldedCells = FoldedCells {}
+}
+
+@derive(bind.Pack)
+struct FoldedArrays {
+    /// Array formulas whose ranges aren't as foretold, or may not be when this is put back. What
+    /// they filled is all kept.
+    kept: Vec<((u32, u32), bloodsheet.model.CellRange)> = []
+    /// Foretold ones that aren't there.
+    absent: Vec<(u32, u32)> = []
+}
+
+@derive(bind.Pack)
+struct FoldedCells {
+    /// Cells that are nowhere in the next layout, or look otherwise there.
+    kept: Vec<bloodsheet.model.Row> = []
+    /// Foretold cells that aren't there, by row and column.
+    absent: Vec<(u32, u32)> = []
+}
+
+/// The shift that is the only thing that happened between `next` and `own`.
+fn shift_between(next: Vec<bloodsheet.model.MoveRecord>, own: Vec<bloodsheet.model.MoveRecord>) -> Option<bloodsheet.model.Move> {
+    let trace = Trace.between(next, own)
+    let .Shifted { sheet, origin, shift } = (trace.record?).change else { return .None }
+    if std.num.max(next.len(), own.len()) - std.num.min(next.len(), own.len()) != 1 { return .None }
+    .Some(.Shifted { sheet: sheet.clone(), origin, shift: if trace.is_undone { shift.opposite() } else { shift } })
+}
+
+/// The shift that leads back to `own` from a layout with these sheets and moves, or none if it can't
+/// be folded.
+fn change_between(sheets: Vec<bloodsheet.model.Sheet>, moves: Vec<bloodsheet.model.MoveRecord>, own: Layout) -> Option<bloodsheet.model.Move> { if has_same_sheets(sheets, own.sheets) { shift_between(moves, own.moves) } else { .None } }
+
+/// Whether the sheets of two layouts are the same but for what folding looks after.
+fn has_same_sheets(a: Vec<bloodsheet.model.Sheet>, b: Vec<bloodsheet.model.Sheet>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].name != b[i].name || a[i].origin != b[i].origin || a[i].key != b[i].key || a[i].frozen != b[i].frozen || a[i].format != b[i].format { return false } }
+    true
+}
+
+/// What a layout that `change` leads to from `next` is like if nothing gets lost on the way. Its
+/// formulas are still those of `next`. Blank cells are left out: array formulas leave some behind
+/// when they shrink, so there may be more of them later than there were at first. So is all that the
+/// arrays at `cleared` fill in each sheet.
+fn foretold(move next: Layout, change: bloodsheet.model.Move, cleared: Vec<Vec<(u32, u32)>>) -> Layout {
+    let .Shifted { sheet: name, shift, .. } = change else { return next }
+    let sheets: Vec<str> = [sheet.name.clone() for sheet in next.sheets]
+    for i in 0..sheets.len() {
+        follow_frame(mut next.sheets[i], change, sheets[i], sheets)
+        clear_fills(mut next.sheets[i], cleared[i], if sheets[i] == name { .Some(shift) } else { .None })
+        drop_blanks(mut next.sheets[i].rows)
+        if sheets[i] != name { continue }
+        shift_sheet(mut next.sheets[i], shift)
+        for table in mut next.tables { if table.sheet.to_u64() == i { table.range = shift.range(table.range) ?? table.range } }
+    }
+    follow_names(mut next.names, change, sheets)
+    next
+}
+
+fn drop_blanks(mut rows: Vec<bloodsheet.model.Row>) {
+    let has_empty_row = false
+    for row in mut rows {
+        let has_blank = false
+        for cell in row.cells { if cell.is_blank() { has_blank = true } }
+        if has_blank { row.cells.retain({ cell => !cell.is_blank() }) }
+        if row.cells.len() == 0 { has_empty_row = true }
+    }
+    if has_empty_row { rows.retain({ row => row.cells.len() > 0 }) }
+}
+
+/// How each step that can be folded is led back to from the layout after it, which is the next one
+/// among `steps` or the workbook as it is now.
+fn Session.shifts_in(s: Session, steps: Vec<Restore>) -> Vec<Option<bloodsheet.model.Move>> {
+    let shifts: Vec<Option<bloodsheet.model.Move>> = std.Vec.filled(steps.len(), .None)
+    let after: Option<u64> = .None
+    for back in 0..steps.len() {
+        let i = steps.len() - 1 - back
+        let .Structure { layout: own } = steps[i] else { continue }
+        shifts[i] = if after is .Some(next) && steps[next] is .Structure { layout } { change_between(layout.view().sheets, layout.view().moves, own.view()) } else { change_between(s.book.sheets, s.book.moves, own.view()) }
+        // Formulas in the layouts before this one may not have the values they would be given.
+        if shifts[i] is .None { break }
+        after = .Some(i)
+    }
+    shifts
+}
+
+/// Folds what was just kept to take a change back, or to make it again. The workbook has to be as
+/// it will be when that is done.
+fn Session.fold_last(mut s: Session, direction: Direction) {
+    let steps = if direction == .Back { s.undo_steps.pop() ?? return } else { s.redo_steps.pop() ?? return }
+    let shifts = s.shifts_in(steps)
+    let has_shift = false
+    for shift in shifts { if shift is .Some(_) { has_shift = true } }
+    if has_shift { steps = s.fold(steps, shifts) }
+    if direction == .Back { s.undo_steps.push(steps) } else { s.redo_steps.push(steps) }
+}
+
+fn Session.fold(mut s: Session, move steps: Vec<Restore>, shifts: Vec<Option<bloodsheet.model.Move>>) -> Vec<Restore> {
+    let is_known = s.known_formulas()
+    for i in 0..steps.len() { if shifts[i] is .None { steps[i].note_formulas(mut is_known) } }
+    let folded: Vec<Restore> = []
+    let next = layout_of(s.book)
+    while steps.len() > 0 {
+        let step = steps.pop() ?? break
+        let .Some(change) = shifts[steps.len()] else { folded.push(step); continue }
+        let own = whole_layout(step) ?? break
+        let rest: Restore = .Folded { layout: Apart.of(s.folded(mut own, next, change, is_known)) }
+        rest.note_formulas(mut is_known)
+        folded.push(rest)
+        next = own
+    }
+    s.note_spare_formulas(is_known)
+    reversed(folded)
+}
+
+fn whole_layout(move step: Restore) -> Option<Layout> {
+    match move step {
+        .Structure { layout } => .Some(layout.taken())
+        _ => .None
+    }
+}
+
+fn reversed(move steps: Vec<Restore>) -> Vec<Restore> {
+    let turned: Vec<Restore> = []
+    while steps.len() > 0 { turned.push(steps.pop() ?? break) }
+    turned
+}
+
+/// Has every layout among `steps` whole again, before they are put back.
+fn Session.unfolded_steps(mut s: Session, move steps: Vec<Restore>) -> Vec<Restore> {
+    let whole: Vec<Restore> = []
+    while steps.len() > 0 {
+        let step = steps.pop() ?? break
+        if step is .Folded { layout } { step = .Structure { layout: Apart.of(s.unfolded(s.layout_after(whole), layout.view())) } }
+        whole.push(step)
+    }
+    reversed(whole)
+}
+
+/// The layout that comes next once those of later steps are put back.
+fn Session.layout_after(s: Session, later: Vec<Restore>) -> Layout {
+    for i in 0..later.len() { if later[later.len() - 1 - i] is .Structure { layout } { return layout.view().to_owned() } }
+    layout_of(s.book)
+}
+
+/// Which formulas are named by their place somewhere besides the cells, or have to stay.
+fn Session.known_formulas(s: Session) -> Vec<bool> {
+    let is_known = std.Vec.filled(s.book.formulas.len(), false)
+    for i in 0..s.fixed_formulas.to_u64() { is_known[i] = true }
+    for steps in s.undo_steps { for step in steps { step.note_formulas(mut is_known) } }
+    for steps in s.redo_steps { for step in steps { step.note_formulas(mut is_known) } }
+    note_proposed(mut is_known, s.proposals)
+    is_known
+}
+
+fn note_formula(mut is_known: Vec<bool>, cell: Option<bloodsheet.model.Cell>) { if cell is .Some(own) && own.formula is .Some(id) { is_known[id.to_u64()] = true } }
+
+fn note_rows(mut is_known: Vec<bool>, rows: Vec<bloodsheet.model.Row>) { for row in rows { for cell in row.cells { note_formula(mut is_known, .Some(cell)) } } }
+
+fn note_proposed(mut is_known: Vec<bool>, proposals: Vec<Proposal>) { for proposal in proposals { for edit in proposal.edits { note_formula(mut is_known, edit.before) } } }
+
+fn Restore.note_formulas(step: Restore, mut is_known: Vec<bool>) {
+    match step {
+        .Cell { cell, .. } => note_formula(mut is_known, cell)
+        .GiveSheet { sheet, .. } => note_rows(mut is_known, sheet.view().rows)
+        .Structure { layout } => { for sheet in layout.view().sheets { note_rows(mut is_known, sheet.rows) } }
+        .Folded { layout } => {
+            for (_, sheet) in layout.view().sheets { note_rows(mut is_known, sheet.cells.kept) }
+            for (_, id) in layout.view().known { is_known[id.to_u64()] = true }
+        }
+        .Proposals { kept, .. } => note_proposed(mut is_known, kept)
+        .Frame { .. } | .Names { .. } | .Tables { .. } | .TakeSheet { .. } | .MoveSheet { .. } => ()
+    }
+}
+
+/// Frees what neither the cells nor anything in `is_known` names any more. Otherwise every shift
+/// would leave all the formulas behind that it changed.
+fn Session.note_spare_formulas(mut s: Session, move is_known: Vec<bool>) {
+    for sheet in s.book.sheets { note_rows(mut is_known, sheet.rows) }
+    s.spare_formulas = [id.to_u32() for id in 0..is_known.len() if !is_known[id]]
+    for id in s.spare_formulas { s.book.formulas[id.to_u64()] = "" }
+    s.engine.drop_formulas(s.spare_formulas)
+}
+
+/// Adds a formula in the place of one that is spare, if there is any.
+fn Session.reuse_formula(mut s: Session, move formula: str) -> u32 {
+    let own = s.spare_formulas.pop() ?? s.add_formula("")
+    s.book.formulas[own.to_u64()] = formula
+    own
+}
+
+/// Adds what formula `old` became because cells moved.
+fn Session.add_followed(mut s: Session, old: u32, move formula: str) -> u32 {
+    let own = s.reuse_formula(formula)
+    s.engine.note_followed(old, own)
+    own
+}
+
+/// What tells `own` from the layout that is foretold from `next`. Formulas in `own` that say the
+/// same in both are given what they came to since, as they will be when it is put back.
+fn Session.folded(s: Session, mut own: Layout, move next: Layout, change: bloodsheet.model.Move, is_known: Vec<bool>) -> FoldedLayout {
+    let arrays = [FoldedArrays.between(arrays_after(next.sheets[i], change), own.sheets[i].arrays) for i in 0..own.sheets.len()]
+    let guess = foretold(next, change, [each.cleared() for each in arrays])
+    let folded = FoldedLayout {
+        change: change.clone(), names: Splice.between(guess.names, own.names), tables: Splice.between(guess.tables, own.tables)
+        moves: Splice.between(guess.moves, own.moves), sheets: []
+    }
+    let names: Vec<str> = [sheet.name.clone() for sheet in own.sheets]
+    for i in 0..own.sheets.len() {
+        let sheet = FoldedSheet.between(guess.sheets[i], own.sheets[i], arrays[i].clone())
+        let follower = bloodsheet.formula.Follower.new(change, .Some(names[i].clone()), names)
+        sheet.cells = s.fold_cells(mut folded, i.to_u32(), mut follower, guess.sheets[i].rows, mut own.sheets[i].rows, is_known)
+        if !sheet.is_empty() { folded.sheets.push((i.to_u32(), sheet)) }
+    }
+    folded
+}
+
+fn Session.fold_cells(s: Session, mut folded: FoldedLayout, sheet: u32, mut follower: bloodsheet.formula.Follower, guess: Vec<bloodsheet.model.Row>, mut own: Vec<bloodsheet.model.Row>, is_known: Vec<bool>) -> FoldedCells {
+    let cells = FoldedCells {}
+    let at: u64 = 0
+    for row in mut own {
+        while at < guess.len() && guess[at].row < row.row { cells.note_absent(guess[at], 0, MAX_PLACE); at += 1 }
+        if at == guess.len() || guess[at].row != row.row { cells.kept.push(row.clone()); continue }
+        let kept: Vec<bloodsheet.model.Cell> = []
+        let k: u64 = 0
+        for cell in mut row.cells {
+            let start = k
+            while k < guess[at].cells.len() && guess[at].cells[k].col < cell.col { k += 1 }
+            cells.note_absent(guess[at], start, k)
+            let has_cell = k < guess[at].cells.len() && guess[at].cells[k].col == cell.col
+            if has_cell && is_foretold(guess[at].cells[k], cell) {
+                if cell.formula == guess[at].cells[k].formula { cell.value = guess[at].cells[k].value }
+                s.fold_formula(mut folded, bloodsheet.calc.CellPlace { sheet, row: row.row, col: cell.col }, mut follower, guess[at].cells[k], cell, is_known)
+            } else { kept.push(cell) }
+            if has_cell { k += 1 }
+        }
+        cells.note_absent(guess[at], k, MAX_PLACE)
+        if kept.len() > 0 { cells.kept.push(bloodsheet.model.Row { row: row.row, cells: kept }) }
+        at += 1
+    }
+    while at < guess.len() { cells.note_absent(guess[at], 0, MAX_PLACE); at += 1 }
+    cells
+}
+
+const MAX_PLACE: u64 = std.u64.MAX
+
+fn FoldedCells.note_absent(mut cells: FoldedCells, row: bloodsheet.model.Row, from: u64, to: u64) { for k in from..std.num.min(to, row.cells.len()) { cells.absent.push((row.row, row.cells[k].col)) } }
+
+/// Whether a cell is as foretold. What formulas say and come to is looked at later.
+fn is_foretold(guess: bloodsheet.model.Cell, own: bloodsheet.model.Cell) -> bool { guess.style == own.style && (guess.formula is .None) == (own.formula is .None) && (own.formula is .Some(_) || guess.value == own.value) }
+
+/// Notes what has to be known to get from the formula in the next layout back to the one in `own`.
+fn Session.fold_formula(s: Session, mut folded: FoldedLayout, place: bloodsheet.calc.CellPlace, mut follower: bloodsheet.formula.Follower, next: bloodsheet.model.Cell, own: bloodsheet.model.Cell, is_known: Vec<bool>) {
+    let .Some(new) = next.formula else { return }
+    let .Some(old) = own.formula else { return }
+    let answer: Option<bloodsheet.model.Value> = if old != new { s.engine.answer_of(old) } else { .None }
+    // What can't be worked out may come to hold something else before this is put back.
+    if old != new && (own.value != next.value || s.engine.has_kept(new) || answer is .Some(_)) { folded.values.push((place, own.value)) }
+    if old != new && is_known[old.to_u64()] { folded.known.push((place, old)); return }
+    let followed = follower.followed(s.book.formulas[new.to_u64()])
+    if answer is .Some(value) { folded.answers.push((place, value)) }
+    if old == new {
+        // It stood still, but would move on the way back.
+        if followed is .Some(_) { folded.known.push((place, old)) }
+        return
+    }
+    let is_spelled_so = if followed is .Some(formula) { formula == s.book.formulas[old.to_u64()] } else { s.book.formulas[new.to_u64()] == s.book.formulas[old.to_u64()] }
+    if !is_spelled_so { folded.spelled.push((place, s.book.formulas[old.to_u64()].clone())) }
+}
+
+/// The layout that `folded` was made from. `next` is the one after it.
+fn Session.unfolded(mut s: Session, move next: Layout, folded: FoldedLayout) -> Layout {
+    let cleared: Vec<Vec<(u32, u32)>> = [[] for _ in next.sheets]
+    for (i, sheet) in folded.sheets { cleared[i.to_u64()] = sheet.arrays.cleared() }
+    let layout = foretold(next, folded.change, cleared)
+    s.unfold_formulas(mut layout.sheets, folded)
+    folded.names.apply(mut layout.names)
+    folded.tables.apply(mut layout.tables)
+    folded.moves.apply(mut layout.moves)
+    for (i, sheet) in folded.sheets { sheet.apply(mut layout.sheets[i.to_u64()]) }
+    layout
+}
+
+fn Session.unfold_formulas(mut s: Session, mut sheets: Vec<bloodsheet.model.Sheet>, folded: FoldedLayout) {
+    let names: Vec<str> = [sheet.name.clone() for sheet in sheets]
+    let known: u64 = 0
+    let spelled: u64 = 0
+    let values: u64 = 0
+    let answers: u64 = 0
+    for i in 0..sheets.len() {
+        let follower = bloodsheet.formula.Follower.new(folded.change, .Some(names[i].clone()), names)
+        for row in mut sheets[i].rows {
+            for cell in mut row.cells {
+                let .Some(id) = cell.formula else { continue }
+                let place = bloodsheet.calc.CellPlace { sheet: i.to_u32(), row: row.row, col: cell.col }
+                if noted_at(folded.values, mut values, place) is .Some(at) { cell.value = folded.values[at].1 }
+                if noted_at(folded.known, mut known, place) is .Some(at) { cell.formula = .Some(folded.known[at].1); continue }
+                let formula: Option<str> = if noted_at(folded.spelled, mut spelled, place) is .Some(at) { .Some(folded.spelled[at].1.clone()) } else { follower.followed(s.book.formulas[id.to_u64()]) }
+                let .Some(own) = formula else { continue }
+                let new = s.reuse_formula(own)
+                cell.formula = .Some(new)
+                if noted_at(folded.answers, mut answers, place) is .Some(at) { s.engine.note_answer(new, folded.answers[at].1) }
+            }
+        }
+    }
+}
+
+/// Where `place` is among `notes`, from `at` on. Both go through the sheets in the same order.
+fn noted_at<T>(notes: Vec<(bloodsheet.calc.CellPlace, T)>, mut at: u64, place: bloodsheet.calc.CellPlace) -> Option<u64> {
+    while at < notes.len() && is_before(notes[at].0, place) { at += 1 }
+    if at < notes.len() && notes[at].0 == place { .Some(at) } else { .None }
+}
+
+fn is_before(a: bloodsheet.calc.CellPlace, b: bloodsheet.calc.CellPlace) -> bool {
+    if a.sheet != b.sheet { return a.sheet < b.sheet }
+    if a.row != b.row { a.row < b.row } else { a.col < b.col }
+}
+
+fn FoldedSheet.between(guess: bloodsheet.model.Sheet, own: bloodsheet.model.Sheet, move arrays: FoldedArrays) -> FoldedSheet {
+    FoldedSheet {
+        hyperlinks: Splice.between(guess.hyperlinks, own.hyperlinks), conditional_formats: Splice.between(guess.conditional_formats, own.conditional_formats)
+        auto_filter: Splice.between(filters_of(guess), filters_of(own)), merges: Splice.between(guess.merges, own.merges)
+        col_widths: Splice.between(guess.col_widths.entries_cloned(), own.col_widths.entries_cloned()), row_heights: Splice.between(guess.row_heights.entries_cloned(), own.row_heights.entries_cloned())
+        hidden_col_widths: Splice.between(guess.hidden_col_widths.entries_cloned(), own.hidden_col_widths.entries_cloned())
+        hidden_row_heights: Splice.between(guess.hidden_row_heights.entries_cloned(), own.hidden_row_heights.entries_cloned())
+        col_styles: Splice.between(guess.col_styles, own.col_styles), row_styles: Splice.between(guess.row_styles.entries_cloned(), own.row_styles.entries_cloned())
+        charts: Splice.between(guess.charts, own.charts), pictures: Splice.between(guess.pictures, own.pictures), arrays
+    }
+}
+
+/// How many cells that array formulas filled are kept for no other reason than that.
+const MOST_KEPT_FILLS: u64 = 1_000
+
+/// Where the arrays of a sheet are after `change`.
+fn arrays_after(sheet: bloodsheet.model.Sheet, change: bloodsheet.model.Move) -> std.BTreeMap<(u32, u32), bloodsheet.model.CellRange> { if change is .Shifted { sheet: name, shift, .. } && name == sheet.name { shifted_arrays(sheet.arrays, shift) } else { sheet.arrays.clone() } }
+
+/// Which arrays of `own` are better kept with all they filled. Formulas that depend on what they
+/// fill themselves can come to fill more each time they are worked out, and don't go back to what
+/// they were when everything else does. Large ones are only taken for that if they just did it.
+fn FoldedArrays.between(guess: std.BTreeMap<(u32, u32), bloodsheet.model.CellRange>, own: std.BTreeMap<(u32, u32), bloodsheet.model.CellRange>) -> FoldedArrays {
+    let arrays = FoldedArrays { absent: [at for at in guess.keys_cloned() if !own.contains(at)] }
+    let room = MOST_KEPT_FILLS
+    for (at, range) in own.entries_cloned() {
+        let is_foretold = guess.get_cloned(at) == .Some(range)
+        if is_foretold && range.area() > room { continue }
+        if is_foretold { room -= range.area() }
+        arrays.kept.push((at, range))
+    }
+    arrays
+}
+
+/// The foretold arrays of which nothing that they fill is taken over.
+fn FoldedArrays.cleared(arrays: FoldedArrays) -> Vec<(u32, u32)> {
+    let places = arrays.absent.clone()
+    for (at, _) in arrays.kept { places.push(at) }
+    places
+}
+
+/// Takes out what some arrays filled: those that `shift` brings to `places`, and those it takes the
+/// formula of. Once the cells have moved, it can't be told any more which those were.
+fn clear_fills(mut sheet: bloodsheet.model.Sheet, places: Vec<(u32, u32)>, shift: Option<bloodsheet.model.Shift>) {
+    if sheet.arrays.len() == 0 { return }
+    let is_cleared: std.BTreeMap<(u32, u32), bool> = std.BTreeMap.new()
+    for place in places { is_cleared.insert(place, true) }
+    for (at, range) in sheet.arrays.entries_cloned() {
+        let cell = bloodsheet.model.CellRef { row: at.0, col: at.1 }
+        let after: Option<bloodsheet.model.CellRef> = if shift is .Some(own) { own.cell(cell) } else { .Some(cell) }
+        if after is .Some(place) && !is_cleared.contains((place.row, place.col)) { continue }
+        let i = sheet.first_row_from(range.start.row)
+        while i < sheet.rows.len() && sheet.rows[i].row <= range.end.row {
+            for cell in mut sheet.rows[i].cells { if cell.formula is .None && cell.col >= range.start.col && cell.col <= range.end.col { cell.value = .Empty } }
+            i += 1
+        }
+    }
+}
+
+fn FoldedSheet.is_empty(sheet: FoldedSheet) -> bool {
+    sheet.cells.kept.len() == 0 && sheet.cells.absent.len() == 0 && sheet.hyperlinks.is_empty() && sheet.conditional_formats.is_empty() && sheet.auto_filter.is_empty() && sheet.merges.is_empty()
+        && sheet.col_widths.is_empty() && sheet.row_heights.is_empty() && sheet.hidden_col_widths.is_empty() && sheet.hidden_row_heights.is_empty() && sheet.col_styles.is_empty() && sheet.row_styles.is_empty()
+        && sheet.arrays.kept.len() == 0 && sheet.arrays.absent.len() == 0 && sheet.charts.is_empty() && sheet.pictures.is_empty()
+}
+
+fn FoldedSheet.apply(folded: FoldedSheet, mut sheet: bloodsheet.model.Sheet) {
+    folded.hyperlinks.apply(mut sheet.hyperlinks)
+    folded.conditional_formats.apply(mut sheet.conditional_formats)
+    let filters = filters_of(sheet)
+    folded.auto_filter.apply(mut filters)
+    sheet.auto_filter = if filters.len() > 0 { .Some(filters[0].clone()) } else { .None }
+    folded.merges.apply(mut sheet.merges)
+    apply_to_map(folded.col_widths, mut sheet.col_widths)
+    apply_to_map(folded.row_heights, mut sheet.row_heights)
+    apply_to_map(folded.hidden_col_widths, mut sheet.hidden_col_widths)
+    apply_to_map(folded.hidden_row_heights, mut sheet.hidden_row_heights)
+    folded.col_styles.apply(mut sheet.col_styles)
+    apply_to_map(folded.row_styles, mut sheet.row_styles)
+    for at in folded.arrays.absent { let _ = sheet.arrays.remove(at) }
+    for (at, range) in folded.arrays.kept { sheet.arrays.insert(at, range) }
+    folded.charts.apply(mut sheet.charts)
+    folded.pictures.apply(mut sheet.pictures)
+    folded.cells.apply(mut sheet.rows)
+}
+
+fn filters_of(sheet: bloodsheet.model.Sheet) -> Vec<bloodsheet.model.AutoFilter> { if sheet.auto_filter is .Some(filter) { [filter.clone()] } else { [] } }
+
+fn apply_to_map<K: std.Ord + std.Clone, V: std.Clone>(splice: Splice<(K, V)>, mut map: std.BTreeMap<K, V>) {
+    for (key, _) in splice.dropped { let _ = map.remove(key) }
+    for (key, value) in splice.added { map.insert(key.clone(), value.clone()) }
+}
+
+fn FoldedCells.apply(cells: FoldedCells, mut rows: Vec<bloodsheet.model.Row>) {
+    if cells.kept.len() == 0 && cells.absent.len() == 0 { return }
+    let whole: Vec<bloodsheet.model.Row> = []
+    let kept: u64 = 0
+    let absent: u64 = 0
+    for row in move std.mem.take(mut rows) {
+        while kept < cells.kept.len() && cells.kept[kept].row < row.row { whole.push(cells.kept[kept].clone()); kept += 1 }
+        while absent < cells.absent.len() && cells.absent[absent].0 <= row.row {
+            if cells.absent[absent].0 == row.row { row.take_cell(cells.absent[absent].1) }
+            absent += 1
+        }
+        if kept < cells.kept.len() && cells.kept[kept].row == row.row {
+            for cell in cells.kept[kept].cells { row.put_cell(cell) }
+            kept += 1
+        }
+        if row.cells.len() > 0 { whole.push(row) }
+    }
+    while kept < cells.kept.len() { whole.push(cells.kept[kept].clone()); kept += 1 }
+    rows = whole
+}

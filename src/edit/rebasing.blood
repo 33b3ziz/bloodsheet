@@ -34,7 +34,7 @@ fn Session.turn_of(s: Session, edit: Edit) -> Option<Turn> {
 fn Turn.inverse(turn: Turn) -> Turn {
     let sheets = turn.sheets.clone()
     match turn.kind {
-        .Shift { sheet, shift } => Turn { kind: .Shift { sheet, shift: bloodsheet.model.Shift { is_insert: !shift.is_insert, ..shift } }, sheets }
+        .Shift { sheet, shift } => Turn { kind: .Shift { sheet, shift: shift.opposite() }, sheets }
         .Add { index, name } => {
             sheets.insert(index.to_u64(), name.clone()) ?? ()
             Turn { kind: .Remove { index }, sheets }

@@ -29,6 +29,9 @@ pub struct MoveRecord {
     pub origins: Vec<Option<u32>>
 }
 
+/// What brings the rows or columns that are left back to where they were.
+pub fn Shift.opposite(shift: Shift) -> Shift { Shift { is_insert: !shift.is_insert, ..shift } }
+
 fn Shift.limit(shift: Shift) -> u32 { if shift.is_row { MAX_ROWS } else { MAX_COLS } }
 
 /// Where row or column `index` goes. None if it is taken out, or leaves the sheet.

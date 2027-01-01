@@ -37,7 +37,7 @@ pub fn Session.unpack_state(move source: Vec<u8>, calculation: bloodsheet.calc.C
     let book: bloodsheet.model.Workbook = bind.Pack.unpack(bytes, mut r)?
     let report: bloodsheet.calc.Report = bind.Pack.unpack(bytes, mut r)?
     let has_run: bool = bind.Pack.unpack(bytes, mut r)?
-    let session = Session { book, source, calculation, report, engine: engine_for(book, has_run, calculation) }
+    let session = Session { fixed_formulas: book.formulas.len().to_u32(), book, source, calculation, report, engine: engine_for(book, has_run, calculation) }
     session.changes = bind.Pack.unpack(bytes, mut r)?
     session.is_touched = bind.Pack.unpack(bytes, mut r)?
     session.first_sheet = bind.Pack.unpack(bytes, mut r)?

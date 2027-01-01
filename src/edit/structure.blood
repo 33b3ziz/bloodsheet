@@ -65,40 +65,36 @@ fn Session.follow(mut s: Session, change: bloodsheet.model.Move) {
     let sheets: Vec<str> = [sheet.name.clone() for sheet in s.book.sheets]
     for i in 0..s.book.sheets.len() {
         let owner = sheets[i].clone()
+        let follower = bloodsheet.formula.Follower.new(change, .Some(owner.clone()), sheets)
         for j in 0..s.book.sheets[i].rows.len() {
             for k in 0..s.book.sheets[i].rows[j].cells.len() {
                 let .Some(id) = s.book.sheets[i].rows[j].cells[k].formula else { continue }
-                let own_change = s.seen_from(change, i.to_u32(), s.book.sheets[i].rows[j].row, s.book.sheets[i].rows[j].cells[k].col)
-                if bloodsheet.formula.followed(s.book.formulas[id.to_u64()], own_change, .Some(owner.clone()), sheets) is .Some(formula) {
-                    let own = s.add_formula(formula)
-                    s.engine.note_followed(id, own)
-                    s.book.sheets[i].rows[j].cells[k].formula = .Some(own)
+                if change is .ColumnRenamed { .. } {
+                    let own_change = s.seen_from(change, i.to_u32(), s.book.sheets[i].rows[j].row, s.book.sheets[i].rows[j].cells[k].col)
+                    follower = bloodsheet.formula.Follower.new(own_change, .Some(owner.clone()), sheets)
+                }
+                if follower.followed(s.book.formulas[id.to_u64()]) is .Some(formula) {
+                    s.book.sheets[i].rows[j].cells[k].formula = .Some(s.add_followed(id, formula))
                 }
             }
         }
-        for j in 0..s.book.sheets[i].hyperlinks.len() { s.book.sheets[i].hyperlinks[j].location = followed_location(s.book.sheets[i].hyperlinks[j].location, change, owner, sheets) }
-        for j in 0..s.book.sheets[i].charts.len() {
-            for k in 0..s.book.sheets[i].charts[j].references.len() {
-                let formula = s.book.sheets[i].charts[j].references[k].formula.clone()
-                if bloodsheet.formula.followed(formula, change, .Some(owner.clone()), sheets) is .Some(own) { s.book.sheets[i].charts[j].references[k].formula = own }
-            }
-        }
-        for j in 0..s.book.sheets[i].conditional_formats.len() {
-            for k in 0..s.book.sheets[i].conditional_formats[j].rules.len() {
-                for l in 0..s.book.sheets[i].conditional_formats[j].rules[k].formulas.len() {
-                    let formula = s.book.sheets[i].conditional_formats[j].rules[k].formulas[l].clone()
-                    if bloodsheet.formula.followed(formula, change, .Some(owner.clone()), sheets) is .Some(own) { s.book.sheets[i].conditional_formats[j].rules[k].formulas[l] = own }
-                }
-            }
-        }
+        follow_frame(mut s.book.sheets[i], change, owner, sheets)
     }
-    for i in 0..s.book.names.len() {
-        let owner = name_owner(s.book.names[i], sheets)
-        if bloodsheet.formula.followed(s.book.names[i].formula, change, owner, sheets) is .Some(formula) { s.book.names[i].formula = formula }
-    }
+    follow_names(mut s.book.names, change, sheets)
     let origins: Vec<Option<u32>> = [sheet.origin for sheet in s.book.sheets]
     s.book.moves.push(bloodsheet.model.MoveRecord { change: change.clone(), sheets, origins })
 }
+
+/// Has what a sheet refers to outside of its cells follow `change`.
+fn follow_frame(mut sheet: bloodsheet.model.Sheet, change: bloodsheet.model.Move, owner: str, sheets: Vec<str>) {
+    for link in mut sheet.hyperlinks { link.location = followed_location(link.location, change, owner, sheets) }
+    for chart in mut sheet.charts { for reference in mut chart.references { follow_in_place(mut reference.formula, change, .Some(owner.clone()), sheets) } }
+    for format in mut sheet.conditional_formats { for rule in mut format.rules { for formula in mut rule.formulas { follow_in_place(mut formula, change, .Some(owner.clone()), sheets) } } }
+}
+
+fn follow_names(mut names: Vec<bloodsheet.model.DefinedName>, change: bloodsheet.model.Move, sheets: Vec<str>) { for name in mut names { follow_in_place(mut name.formula, change, name_owner(name, sheets), sheets) } }
+
+fn follow_in_place(mut formula: str, change: bloodsheet.model.Move, owner: Option<str>, sheets: Vec<str>) { if bloodsheet.formula.followed(formula, change, owner, sheets) is .Some(own) { formula = own } }
 
 /// The change as a formula in one cell has to follow it.
 fn Session.seen_from(s: Session, change: bloodsheet.model.Move, sheet: u32, row: u32, col: u32) -> bloodsheet.model.Move {
@@ -214,7 +210,7 @@ fn Session.shifted_tables(s: Session, sheet: u32, shift: bloodsheet.model.Shift)
 
 fn shift_sheet(mut sheet: bloodsheet.model.Sheet, shift: bloodsheet.model.Shift) {
     shift_cells(mut sheet, shift)
-    shift_arrays(mut sheet, shift)
+    sheet.arrays = shifted_arrays(sheet.arrays, shift)
     if shift.is_row { shift_rows_looks(mut sheet, shift) } else { shift_column_looks(mut sheet, shift) }
     sheet.merges = shifted_merges(sheet.merges, shift)
     let links: Vec<bloodsheet.model.Hyperlink> = []
@@ -233,19 +229,21 @@ fn shift_sheet(mut sheet: bloodsheet.model.Sheet, shift: bloodsheet.model.Shift)
 
 fn shift_cells(mut sheet: bloodsheet.model.Sheet, shift: bloodsheet.model.Shift) {
     let rows: Vec<bloodsheet.model.Row> = []
-    for row in std.mem.take(mut sheet.rows) {
-        let place = if shift.is_row { shift.index(row.row) ?? continue } else { row.row }
-        if shift.is_row { rows.push(bloodsheet.model.Row { row: place, cells: row.cells.clone() }); continue }
-        let cells: Vec<bloodsheet.model.Cell> = []
-        for cell in row.cells { if shift.index(cell.col) is .Some(col) { cells.push(bloodsheet.model.Cell { col, ..cell }) } }
-        if cells.len() > 0 { rows.push(bloodsheet.model.Row { row: place, cells }) }
+    for row in move std.mem.take(mut sheet.rows) {
+        if shift.is_row { row.row = shift.index(row.row) ?? continue }
+        else {
+            row.cells.retain({ cell => shift.index(cell.col) is .Some(_) })
+            for cell in mut row.cells { cell.col = shift.index(cell.col) ?? cell.col }
+            if row.cells.len() == 0 { continue }
+        }
+        rows.push(row)
     }
     sheet.rows = rows
 }
 
-fn shift_arrays(mut sheet: bloodsheet.model.Sheet, shift: bloodsheet.model.Shift) {
+fn shifted_arrays(old: std.BTreeMap<(u32, u32), bloodsheet.model.CellRange>, shift: bloodsheet.model.Shift) -> std.BTreeMap<(u32, u32), bloodsheet.model.CellRange> {
     let arrays: std.BTreeMap<(u32, u32), bloodsheet.model.CellRange> = std.BTreeMap.new()
-    for (at, range) in sheet.arrays.entries_cloned() {
+    for (at, range) in old.entries_cloned() {
         let start = shift.cell(bloodsheet.model.CellRef { row: at.0, col: at.1 }) ?? continue
         let end = bloodsheet.model.CellRef {
             row: std.num.min(start.row + (range.end.row - range.start.row), bloodsheet.model.MAX_ROWS - 1)
@@ -253,7 +251,7 @@ fn shift_arrays(mut sheet: bloodsheet.model.Sheet, shift: bloodsheet.model.Shift
         }
         arrays.insert((start.row, start.col), bloodsheet.model.CellRange { start, end })
     }
-    sheet.arrays = arrays
+    arrays
 }
 
 /// New rows look like the one above them.

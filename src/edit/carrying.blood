@@ -22,7 +22,7 @@ fn Trace.origin(trace: Trace, sheet: u32, at: bloodsheet.model.CellRef) -> Optio
     match record.change {
         .Shifted { sheet: name, shift, .. } => {
             if sheet.to_u64() >= record.sheets.len() || record.sheets[sheet.to_u64()] != name { return .Some((sheet, at)) }
-            let own = if trace.is_undone { shift } else { bloodsheet.model.Shift { is_insert: !shift.is_insert, ..shift } }
+            let own = if trace.is_undone { shift } else { shift.opposite() }
             .Some((sheet, own.cell(at)?))
         }
         .Removed { sheet: name, .. } => {

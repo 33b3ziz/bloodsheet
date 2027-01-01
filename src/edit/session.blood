@@ -72,6 +72,9 @@ enum Restore {
     /// Proposals as they were before a change moved cells or sheets, and the way back for those
     /// that came later.
     Proposals { kept: Vec<Proposal>, turn: Turn }
+    /// A layout as what tells it from the one that came after. Checkpoints know these by their
+    /// place, so that new ones have to come last.
+    Folded { layout: Apart<FoldedLayout> }
 }
 
 pub struct Session {
@@ -88,6 +91,11 @@ pub struct Session {
     pub is_touched: bool = false
     /// The sheet the file shows first.
     first_sheet: u32 = 0
+    /// How many formulas of the workbook, from the first on, always stay what they are. Saving
+    /// knows those of the file by their place.
+    fixed_formulas: u32
+    /// Places among the workbook's formulas that can be used again.
+    spare_formulas: Vec<u32> = []
     undo_steps: Vec<Vec<Restore>> = []
     redo_steps: Vec<Vec<Restore>> = []
     /// Changes that wait to be accepted.
@@ -107,7 +115,7 @@ pub struct Session {
 pub fn Session.start(move opened: bloodsheet.calc.Calculated, move source: Vec<u8>, calculation: bloodsheet.calc.CalcOptions) -> Session {
     let engine = opened.engine
     engine.note_money(opened.book)
-    Session { first_sheet: opened.book.active_sheet, book: opened.book, report: opened.report, engine, source, calculation }
+    Session { first_sheet: opened.book.active_sheet, fixed_formulas: opened.book.formulas.len().to_u32(), book: opened.book, report: opened.report, engine, source, calculation }
 }
 
 /// The workbook as a file: the very one it was read from if nothing was done to it. New results
@@ -163,6 +171,7 @@ pub fn Session.apply_under(mut s: Session, edits: Vec<Edit>, protection: Protect
     } }
     if !s.record(steps, styles)? { return }
     s.catch_up_with(false, ends)
+    s.fold_last(.Back)
 }
 
 /// Types text into cells of a sheet.
@@ -230,7 +239,7 @@ fn Restore.subject(step: Restore) -> (u32, u32, u32, u32) {
         .Names { .. } => (2, 0, 0, 0)
         .Tables { .. } => (3, 0, 0, 0)
         .Proposals { .. } => (4, 0, 0, 0)
-        .TakeSheet { .. } | .GiveSheet { .. } | .MoveSheet { .. } | .Structure { .. } => (5, 0, 0, 0)
+        .TakeSheet { .. } | .GiveSheet { .. } | .MoveSheet { .. } | .Structure { .. } | .Folded { .. } => (5, 0, 0, 0)
     }
 }
 
@@ -262,11 +271,12 @@ fn Session.are_same_cells(s: Session, a: bloodsheet.model.Sheet, b: bloodsheet.m
 pub fn Session.undo(mut s: Session) -> bool {
     let steps = s.undo_steps.pop() ?? return false
     let ends = s.used_ends()
-    let ways = s.put_back(steps)
+    let ways = s.put_back(s.unfolded_steps(steps))
     s.tell_step(ways)
     s.redo_steps.push(ways)
     s.count_change()
     s.catch_up_with(true, ends)
+    s.fold_last(.Forward)
     true
 }
 
@@ -274,11 +284,12 @@ pub fn Session.undo(mut s: Session) -> bool {
 pub fn Session.redo(mut s: Session) -> bool {
     let steps = s.redo_steps.pop() ?? return false
     let ends = s.used_ends()
-    let ways = s.put_back(steps)
+    let ways = s.put_back(s.unfolded_steps(steps))
     s.tell_step(ways)
     s.undo_steps.push(ways)
     s.count_change()
     s.catch_up_with(false, ends)
+    s.fold_last(.Back)
     true
 }
 
@@ -319,6 +330,10 @@ fn Session.put_one_back(mut s: Session, move step: Restore) -> Restore {
             let old = s.swap_layout(layout.taken())
             s.carry_values(old)
             .Structure { layout: Apart.of(old) }
+        }
+        .Folded { layout } => {
+            let whole = s.unfolded(layout_of(s.book), layout.view())
+            s.put_one_back(.Structure { layout: Apart.of(whole) })
         }
         .MoveSheet { from, to } => {
             s.move_sheet(from, to)
@@ -365,6 +380,8 @@ fn Session.changes_something(s: Session, step: Restore) -> bool {
         .Names { names } => names != s.book.names
         .Tables { tables } => tables != s.book.tables
         .Structure { layout } => !s.is_same_layout(layout.view())
+        // Only changes that made a difference are kept, and only those are folded.
+        .Folded { .. } => true
         .MoveSheet { .. } | .TakeSheet { .. } | .GiveSheet { .. } => step.moves_sheets()
         .Proposals { kept, .. } => kept != s.proposals
     }
