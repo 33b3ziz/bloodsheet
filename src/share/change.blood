@@ -37,6 +37,7 @@ pub fn Doc.begin(mut d: Doc) {
 /// Ends what `begin` started, and gives what was touched.
 pub fn Doc.commit(mut d: Doc, history: History) -> Vec<Touch> {
     let change = std.mem.take(mut d.change)
+    d.untold.add_all(change.removed)
     d.note_step(change, history)
     d.forget(change.removed)
     d.tidy_removed(change.removed)

@@ -194,8 +194,3 @@ fn Update.read_removed(mut u: Update, bytes: [u8], mut r: Reader, mut counts: Co
         u.removed.push(NewSpan { client, span: Span { start, end } })
     }
 }
-
-const NO_CHANGES: [u8; 2] = [0, 0]
-
-/// Whether these are the bytes of an update that changes nothing.
-pub fn is_no_change(update: [u8]) -> bool { update == NO_CHANGES[..] }

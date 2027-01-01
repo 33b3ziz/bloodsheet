@@ -84,3 +84,56 @@ test "damaged updates are refused" {
         assert is_refused
     }
 }
+
+fn hear(mut doc: bloodsheet.share.Doc, news: [u8]) fails { bloodsheet.share.BadUpdate } {
+    let update = bloodsheet.share.Update {}
+    update.read(news, .Anyone)?
+    doc.begin()
+    let _ = doc.apply(update)?
+    let _ = doc.commit(.Untracked)
+}
+
+/// No changes of anybody, and no deletions.
+const NOTHING_NEW: [u8; 2] = [0, 0]
+
+/// What is new since the last time this was called, when others knew `known`.
+fn news_of(mut doc: bloodsheet.share.Doc, known: Vec<bloodsheet.share.Known>) -> Vec<u8> {
+    let news = doc.write_news(known)
+    doc.mark_told()
+    news
+}
+
+test "news is as short after many deletions as before, and is enough for whoever hears all of it" {
+    let ann = shared_notes(1)
+    let ben = shared_notes(2)
+    // Ann keeps nothing for undo that Ben doesn't have, so that both can be compared byte for byte.
+    ann.track([])
+    let sizes: Vec<u64> = []
+    for i in 0..40 {
+        let known = ann.known()
+        // Entries in between keep the deletions from becoming a single span.
+        note(mut ann, "color", "$i")
+        note(mut ann, "n${10 + i}", "")
+        let news = news_of(mut ann, known)
+        sizes.push(news.len())
+        hear(mut ben, news.view_of())?
+        assert ben.write_since([]) == ann.write_since([])
+    }
+    assert sizes[39] <= sizes[1] + 8
+    assert ann.write_since(ann.known()).len() > sizes[39]
+}
+
+test "what was removed without anyone being told goes with the next news" {
+    let ann = shared_notes(1)
+    let ben = shared_notes(2)
+    for key in ["color", "size", "shape"] { note(mut ann, key, "old") }
+    hear(mut ben, news_of(mut ann, []).view_of())?
+    for key in ["color", "size"] {
+        ann.begin()
+        ann.unset(ann.root("notes") ?? 0, key)
+        let _ = ann.commit(.Tracked)
+    }
+    hear(mut ben, news_of(mut ann, ann.known()).view_of())?
+    assert noted(ben, "color") == "" && noted(ben, "size") == "" && noted(ben, "shape") == "old"
+    assert news_of(mut ann, ann.known()) == NOTHING_NEW[..].to_vec()
+}

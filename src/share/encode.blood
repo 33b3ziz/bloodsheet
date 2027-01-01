@@ -51,10 +51,30 @@ pub fn Doc.write(d: Doc) -> Vec<u8> { d.write_since([]) }
 
 /// What someone who knows `known` is missing, as an update. It always has everything that was removed.
 pub fn Doc.write_since(d: Doc, known: Vec<Known>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.pool.len())
+    d.write_missing(mut out, known)
+    d.write_removed(mut out, d.all_removed())
+    out
+}
+
+/// What is new to those who know `known` and heard all that was told before. Of what was removed it
+/// only has what nobody was told yet, or else every change would take longer to send the more was
+/// ever removed. Whoever missed something has to ask for what `write_since` gives.
+pub fn Doc.write_news(d: Doc, known: Vec<Known>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    d.write_missing(mut out, known)
+    d.write_removed(mut out, d.untold)
+    out
+}
+
+/// Counts everything that was removed until now as told.
+pub fn Doc.mark_told(mut d: Doc) { d.untold = Ranges {} }
+
+/// Writes the changes that someone who knows `known` is missing.
+fn Doc.write_missing(d: Doc, mut out: Vec<u8>, known: Vec<Known>) {
     let clock_known: Map<u64, u32> = Map.new()
     for entry in known { clock_known.insert(entry.client, entry.clock) }
     let ours = d.known()
-    let out: Vec<u8> = Vec.with_capacity(d.pool.len())
     let missing: Vec<(u32, u32)> = []
     for i in 0..ours.len() {
         let entry = ours[ours.len() - 1 - i]
@@ -63,8 +83,6 @@ pub fn Doc.write_since(d: Doc, known: Vec<Known>) -> Vec<u8> {
     }
     put_number(mut out, missing.len())
     for (peer, clock) in missing { d.write_client(mut out, peer, clock) }
-    d.write_removed(mut out, ours)
-    out
 }
 
 fn Doc.write_client(d: Doc, mut out: Vec<u8>, peer: u32, clock: u32) {
@@ -155,12 +173,16 @@ fn Doc.removed_of(d: Doc, peer: u32) -> Vec<Span> {
     spans
 }
 
-fn Doc.write_removed(d: Doc, mut out: Vec<u8>, ours: Vec<Known>) {
+/// Everything that is deleted by now.
+fn Doc.all_removed(d: Doc) -> Ranges { Ranges { by_peer: [d.removed_of(peer.to_u32()) for peer in 0..d.peers.len()] } }
+
+fn Doc.write_removed(d: Doc, mut out: Vec<u8>, removed: Ranges) {
     let clients: u64 = 0
     let body: Vec<u8> = []
-    for entry in ours {
-        let spans = d.removed_of(d.peer_of.get_cloned(entry.client) ?? continue)
-        if spans.len() == 0 { continue }
+    for entry in d.known() {
+        let peer = (d.peer_of.get_cloned(entry.client) ?? continue).to_u64()
+        if peer >= removed.by_peer.len() || removed.by_peer[peer].len() == 0 { continue }
+        let spans = removed.by_peer[peer].view_of()
         clients += 1
         put_number(mut body, entry.client)
         put_number(mut body, spans.len())

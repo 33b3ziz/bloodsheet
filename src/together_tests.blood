@@ -119,3 +119,94 @@ test "a copy of a shared workbook goes on with the others" {
     assert shown_in(mut restored, 1)?.contains("ann") && shown_in(mut restored, 2)?.contains("more")
     assert restored.share("encodeStateAsUpdate", [])? == ann.share("encodeStateAsUpdate", [])?
 }
+
+/// What this person did since the last time, as the updates that others are sent.
+fn own_events(mut document: bloodsheet.api.Document) -> Vec<Vec<u8>> fails { bloodsheet.api.BadRequest } {
+    let events: Vec<Vec<u8>> = []
+    while true {
+        let event = document.share("drainUpdateEvent", [])?
+        if event.len() == 0 { break }
+        if event[0] == 0 { events.push(event.view_of()[1..].to_vec()) }
+    }
+    events
+}
+
+const MOST_KEYSTROKE_BYTES: u64 = 80
+/// What the deletions before the keystroke take at least.
+const PASTE_BYTES: u64 = 400
+
+test "a keystroke takes few bytes however much was replaced before, and so do undo and redo" {
+    let ann = shared_copy_for(11)?
+    let ben = shared_copy_for(22)?
+    // Replacing only every other cell leaves deletions that can't be told as one.
+    for skip in 1u32..3 {
+        let edits: Vec<str> = []
+        for i in 0u32..400 { if i % skip == 0 { edits.push("{'row':${20 + i},'col':6,'input':'$skip'}") } }
+        let _ = proposal_answer(mut ann, "editCellsJson", "{'sheet':0,'edits':[${std.text.join(edits, ",")}]}")?
+    }
+    pass_on(mut ann, mut ben)?
+    let _ = own_events(mut ben)?
+    for writer in 0u64..2 {
+        let listener = 1 - writer
+        let people = [ann.clone(), ben.clone()]
+        let known = people[writer].share("encodeStateVector", [])?
+        let everything = people[writer].share("encodeDiff", known.view_of())?
+        assert everything.len() > PASTE_BYTES
+        let _ = type_into(mut people[writer], 20, "new")?
+        for call in ["", "undoJson", "redoJson"] {
+            if call != "" { let _ = answer(mut people[writer], "[\"$call\"]")? }
+            let events = own_events(mut people[writer])?
+            assert events.len() == 1 && events[0].len() <= MOST_KEYSTROKE_BYTES
+            let _ = people[listener].apply_update(events[0].view_of(), SOME_MOMENT)?
+            assert shown_in(mut people[listener], 20)? == shown_in(mut people[writer], 20)?
+        }
+        assert people[0].share("encodeStateVector", [])? == people[1].share("encodeStateVector", [])?
+    }
+}
+
+test "three people who change, clear and take back the same cells at once agree, from events as from all there is" {
+    let people = [shared_copy_for(11)?, shared_copy_for(22)?, shared_copy_for(33)?]
+    let inputs = ["1", "", "=G2+1", "word", ""]
+    for round in 0u64..6 {
+        // Nobody hears of the others before all three are done.
+        for i in 0u64..3 {
+            for step in 0u64..3 { let _ = type_into(mut people[i], (1 + (round + i * 2 + step) % 4).to_u32(), inputs[(round * 2 + i + step) % inputs.len()])? }
+            if (round + i) % 3 == 0 { let _ = answer(mut people[i], "[\"undoJson\"]")? }
+            if (round + i) % 6 == 0 { let _ = answer(mut people[i], "[\"redoJson\"]")? }
+        }
+        let told: Vec<Vec<Vec<u8>>> = [own_events(mut people[0])?, own_events(mut people[1])?, own_events(mut people[2])?]
+        for i in 0u64..3 { for from in 0u64..3 { if from != i { for event in told[from] { let _ = people[i].apply_update(event.view_of(), SOME_MOMENT)? } } } }
+        let late = shared_copy_for(44)?
+        let _ = late.apply_update(people[0].share("encodeStateAsUpdate", [])?.view_of(), SOME_MOMENT)?
+        for i in 0u64..3 {
+            assert people[i].share("encodeStateVector", [])? == late.share("encodeStateVector", [])?
+            for row in 1u32..5 { assert shown_in(mut people[i], row)? == shown_in(mut late, row)? }
+        }
+    }
+}
+
+test "a deletion whose event was lost comes back with what is missing, and only then" {
+    let ann = shared_copy_for(11)?
+    let ben = shared_copy_for(22)?
+    let _ = type_into(mut ann, 1, "gone")?
+    pass_on(mut ann, mut ben)?
+    let _ = type_into(mut ann, 1, "")?
+    let _ = own_events(mut ann)?
+    let _ = type_into(mut ann, 2, "next")?
+    pass_on(mut ann, mut ben)?
+    assert shown_in(mut ben, 1)?.contains("gone") && shown_in(mut ben, 2)?.contains("next")
+    // Ben knows all of Ann's changes, so this tells him of nothing but deletions.
+    assert ben.share("encodeStateVector", [])? == ann.share("encodeStateVector", [])?
+    let missing = ann.share("encodeDiff", ben.share("encodeStateVector", [])?.view_of())?
+    let _ = ben.apply_update(missing.view_of(), SOME_MOMENT)?
+    assert !shown_in(mut ben, 1)?.contains("gone")
+    assert ann.share("encodeDiff", ben.share("encodeStateVector", [])?.view_of())? == ben.share("encodeDiff", ann.share("encodeStateVector", [])?.view_of())?
+}
+
+test "whoever listens also hears of changes that the shared document can't tell" {
+    let document = chart_document()?
+    let _ = answer(mut document, "[\"startUpdateObservation\"]")?
+    let table = "{'type':'addTable','sheet':0,'range':{'start':{'row':30,'col':1},'end':{'row':33,'col':2}},'name':'Late','header_row':false,'totals_row':false}"
+    assert proposal_answer(mut document, "applyOpsJson", "{'ops':[$table]}")?.contains("\"applied\":true")
+    assert own_events(mut document)?.len() == 1
+}

@@ -15,13 +15,14 @@ pub enum Origin {
     Everything
 }
 
-/// Keeps what others don't have if they know as much as is `known`.
+/// Keeps what others don't have if they know as much as is `known`, and heard what was told before.
+/// That may be nothing, as after adding a table, which the document has no place for. Whoever only
+/// waits for the workbook to change still hears of it.
 fn Replica.tell(mut r: Replica, known: Vec<bloodsheet.share.Known>, origin: Origin) {
-    let .Some(news) = r.news else { return }
+    let .Some(news) = r.news else { r.doc.mark_told(); return }
     if news.is_over { return }
     let event: Vec<u8> = [if origin == .Elsewhere { 1 } else { 0 }]
-    let update = r.doc.write_since(known)
-    if bloodsheet.share.is_no_change(update) { return }
+    let update = if origin == .Everything { r.doc.write() } else { r.doc.write_news(known) }
     event.push_bytes(update)
     if news.events.len() >= MOST_EVENTS || news.size + event.len() > LARGEST_NEWS {
         r.news = .Some(News { is_over: true })
@@ -31,12 +32,18 @@ fn Replica.tell(mut r: Replica, known: Vec<bloodsheet.share.Known>, origin: Orig
     more.size += event.len()
     more.events.push(event)
     r.news = .Some(more)
+    r.doc.mark_told()
 }
 
 /// Tells what is different from `before`.
-pub fn Replica.tell_since(mut r: Replica, before: Replica, origin: Origin) { r.tell(if origin == .Everything { [] } else { before.doc.known() }, origin) }
+pub fn Replica.tell_since(mut r: Replica, before: Replica, origin: Origin) { r.tell(before.doc.known(), origin) }
 
-pub fn Replica.start_news(mut r: Replica) { if r.news is .None { r.news = .Some(News {}) } }
+/// Only what happens from now on is news. Whoever needs what was before asks for the document.
+pub fn Replica.start_news(mut r: Replica) {
+    if r.news is .Some(_) { return }
+    r.news = .Some(News {})
+    r.doc.mark_told()
+}
 
 pub fn Replica.stop_news(mut r: Replica) { r.news = .None }
 

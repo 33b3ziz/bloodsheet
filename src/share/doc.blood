@@ -96,6 +96,8 @@ pub struct Doc {
     /// The texts of keys and names, and values the way updates store them.
     pool: Vec<u8> = []
     change: Change = Change {}
+    /// What was removed since others were told last.
+    untold: Ranges = Ranges {}
     undo_steps: Vec<Step> = []
     redo_steps: Vec<Step> = []
     /// The outermost lists and maps whose changes can be taken back.
