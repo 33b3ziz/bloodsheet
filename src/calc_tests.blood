@@ -474,6 +474,412 @@ test "numbers too large to count with give an answer all the same" {
     assert result(sheet_of([("A1", "=INDEX(B1:C3,4294967297,1)")])?, "A1")? == "#REF!"
 }
 
+/// How many formulas ask for the same, which is more often than anything takes to be remembered.
+const MANY_TIMES: u32 = 12
+const FORMULA_COLUMN: u32 = 4
+
+fn text_in(mut book: bloodsheet.model.Workbook, move text: str) -> bloodsheet.model.Value {
+    book.texts.push(text)
+    .Text { id: book.texts.len().to_u32() - 1 }
+}
+
+/// Values of all kinds in column A that compare in different ways, two kinds of keys in column B,
+/// and numbers in column C whose sum depends on the order they are added in.
+fn sheet_to_search() -> bloodsheet.model.Workbook {
+    let book = bloodsheet.model.Workbook { sheets: [bloodsheet.model.Sheet { name: "Data" }] }
+    for row in 0..LONG_COLUMN {
+        let number = ((row * 37) % 101).to_f64()
+        let value: bloodsheet.model.Value = match row % 17 {
+            3 => text_in(mut book, "${row % 11}")
+            5 => text_in(mut book, if row % 2 == 0 { "Key" } else { "kEYs" })
+            6 => .Bool { value: row % 4 == 0 }
+            8 => .Error { kind: if row % 3 == 0 { .NotAvailable } else { .Div0 } }
+            9 => .Empty
+            10 => .Number { value: -0.0 }
+            12 => text_in(mut book, "1/2/1900")
+            13 => text_in(mut book, "")
+            14 => .Number { value: 0.5 - number }
+            _ => .Number { value: number }
+        }
+        let key = text_in(mut book, if row % 3 == 0 { "rare" } else { "COMMON" })
+        book.sheets[0].set_cell(row, bloodsheet.model.Cell { col: 0, value })
+        book.sheets[0].set_cell(row, bloodsheet.model.Cell { col: 1, value: key })
+        book.sheets[0].set_cell(row, bloodsheet.model.Cell { col: 2, value: .Number { value: if row % 5 == 0 { 1.0e15 } else { 0.1 * number - 3.3 } } })
+    }
+    book
+}
+
+fn put_formula(mut book: bloodsheet.model.Workbook, row: u32, col: u32, move formula: str) {
+    book.sheets[0].set_cell(row, bloodsheet.model.Cell { col, formula: .Some(book.formulas.len().to_u32()) })
+    book.formulas.push(formula)
+}
+
+const CONDITIONS: [str; 26] = [
+    "\">5\"", "\">=5\"", "\"<5\"", "\"<=5\"", "\">0\"", "\">=0\"", "\"<0\"", "\"<=-0\"", "\">1000\"", "\"<=1/2/1900\"", "\">=TRUE\"", "\">=50%\"", "\">k\""
+    "\"<=\"", "5", "\"5\"", "\"=5\"", "-0", "TRUE", "\"true\"", "\"KEY\"", "\"key*\"", "\"<>5\"", "\"<>\"", "\"\"", "\"#N/A\""
+]
+
+/// `@` stands for a condition, and `[A]` for the rows of column A that are asked about.
+const CONDITIONAL: [str; 11] = [
+    "COUNTIF([A],@)", "SUMIF([A],@,[C])", "AVERAGEIF([A],@,[C])", "COUNTIFS([A],@,[A],\"<=50\")", "COUNTIFS([A],\">=-20\",[A],@,[A],\"<70.5\")"
+    "SUMIFS([C],[B],\"common\",[A],@)", "SUMIFS([C],[A],@,[B],\"rare\")", "AVERAGEIFS([C],[A],@,[B],\"<>rare\")", "MINIFS([C],[A],@,[A],\">3\")"
+    "MAXIFS([C],[B],\"COMMON\",[A],@,[B],\"c*\")", "SUMIFS([C],[A],\">2\",[B],\"common\",[A],@)"
+]
+
+/// A formula about the first `rows` rows. What INDIRECT leads to is never remembered.
+fn conditional(shape: str, condition: str, rows: u32, is_remembered: bool) -> str {
+    let formula = "=$shape".replace("@", condition)
+    for column in ["A", "B", "C"] {
+        let range = "$column$$1:$column$rows"
+        formula = formula.replace("[$column]", if is_remembered { range } else { "INDIRECT(\"$range\")" })
+    }
+    formula
+}
+
+fn bits_of(value: bloodsheet.model.Value) -> str {
+    match value {
+        .Number { value: number } => "${number.to_bits()}"
+        .Error { kind } => kind.text()
+        _ => "something else"
+    }
+}
+
+/// The formulas that don't come to the same, bit by bit, as those right of them.
+fn unlike_neighbours(move book: bloodsheet.model.Workbook) -> str {
+    let done = bloodsheet.calc.calculate(book, bloodsheet.calc.CalcOptions {}).book
+    let unlike = ""
+    for row in done.sheets[0].rows {
+        let .Some(quick) = done.sheets[0].cell(row.row, FORMULA_COLUMN) else { continue }
+        let .Some(slow) = done.sheets[0].cell(row.row, FORMULA_COLUMN + 1) else { continue }
+        if bits_of(quick.value) != bits_of(slow.value) { unlike = "$unlike ${done.formulas[(quick.formula ?? 0).to_u64()]} came to ${bits_of(quick.value)}, not ${bits_of(slow.value)}." }
+    }
+    unlike
+}
+
+test "conditions come to the same with and without what is remembered" {
+    for is_running in [false, true] {
+        for shape in CONDITIONAL {
+            let book = sheet_to_search()
+            let row: u32 = 0
+            for time in 0..MANY_TIMES {
+                for condition in CONDITIONS {
+                    // Both longer and shorter ones than before, with some before the last.
+                    let rows = if is_running { LONG_COLUMN - 5 * (time * 7 % MANY_TIMES) } else { LONG_COLUMN }
+                    put_formula(mut book, row, FORMULA_COLUMN, conditional(shape, condition, rows, true))
+                    // The first and the last time will do.
+                    if time == 0 || time + 1 == MANY_TIMES { put_formula(mut book, row, FORMULA_COLUMN + 1, conditional(shape, condition, rows, false)) }
+                    row += 1
+                }
+            }
+            assert unlike_neighbours(book) == ""
+        }
+    }
+}
+
+/// Adds a formula about the rows of column D from `first` to `last`, and right of it the same
+/// formula without anything remembered.
+fn add_pair(mut book: bloodsheet.model.Workbook, row: u32, first: u32, last: u32) {
+    let range = "D$$${first}:D$last"
+    let source = "=COUNTIF([D],D$last)+SUMIFS([D],[D],\">3\",[D],\"<=90\")/7"
+    put_formula(mut book, row, FORMULA_COLUMN, source.replace("[D]", range))
+    put_formula(mut book, row, FORMULA_COLUMN + 1, source.replace("[D]", "INDIRECT(\"$range\")"))
+}
+
+test "conditions see cells that were worked out in between" {
+    let book = sheet_to_search()
+    put_formula(mut book, 0, 3, "=5")
+    add_pair(mut book, 0, 1, 1)
+    for row in 1..LONG_COLUMN {
+        put_formula(mut book, row, 3, "=MOD(D$row*7+INT(E$row),101)")
+        add_pair(mut book, row, 1, row + 1)
+    }
+    assert unlike_neighbours(book.clone()) == ""
+    put_formula(mut book, 0, 7, "=ISNUMBER(E200)")
+    assert result(book, "H1")? == "TRUE"
+}
+
+test "conditions see what array formulas filled after all" {
+    let book = sheet_to_search()
+    // Its turn comes after the conditions, which can't know yet that it fills what they are about.
+    let start = bloodsheet.model.CellRef { row: MANY_TIMES, col: 3 }
+    put_formula(mut book, start.row, start.col, "=SEQUENCE($LONG_COLUMN)")
+    book.sheets[0].arrays.insert((start.row, start.col), bloodsheet.model.CellRange { start, end: start })
+    for row in 0..MANY_TIMES { add_pair(mut book, row, MANY_TIMES + 2, LONG_COLUMN) }
+    assert unlike_neighbours(book.clone()) == ""
+    put_formula(mut book, MANY_TIMES, FORMULA_COLUMN, "=ROUND(E1,0)")
+    assert result(book, "E13")? == "585"
+}
+
+/// Formulas that ask for one thing alone, so that nothing else hears of a change for it.
+const ASKING_ONCE: [str; 3] = ["=COUNTIF(D$14:D$200,170)", "=COUNTIF(D$14:D$200,\">150\")", "=SUMIFS(D$14:D$200,D$14:D$200,\">150\")"]
+
+test "one index or order is enough to hear of cells that change" {
+    let expected = ["1", "38", "6441"]
+    for i in 0..ASKING_ONCE.len() {
+        let book = sheet_to_search()
+        // Its turn comes after the conditions, which find nothing at first.
+        let start = bloodsheet.model.CellRef { row: MANY_TIMES, col: 3 }
+        put_formula(mut book, start.row, start.col, "=SEQUENCE($LONG_COLUMN)")
+        book.sheets[0].arrays.insert((start.row, start.col), bloodsheet.model.CellRange { start, end: start })
+        for row in 0..MANY_TIMES { put_formula(mut book, row, FORMULA_COLUMN, ASKING_ONCE[i].clone()) }
+        assert result(book, "E12")? == expected[i]
+    }
+}
+
+test "conditions wait for cells that somebody asks about too early" {
+    let expected = ["1", "49", "8575"]
+    for i in 0..ASKING_ONCE.len() {
+        let book = sheet_to_search()
+        for row in 0..LONG_COLUMN { book.sheets[0].set_cell(row, bloodsheet.model.Cell { col: 3, value: .Number { value: row.to_f64() } }) }
+        // Its turn comes first, and only then does it turn out what it needs.
+        put_formula(mut book, 0, 0, "=INDIRECT(\"E1\")")
+        for row in 0..MANY_TIMES { put_formula(mut book, row, FORMULA_COLUMN, ASKING_ONCE[i].clone()) }
+        // All but the last one come to what is there already.
+        for row in 150..171u32 {
+            let held = if row == 170 { 0.0 } else { row.to_f64() }
+            put_formula(mut book, row, 3, "=$row+0*B1000")
+            let _ = book.sheets[0].set_value(row, 3, .Number { value: held })
+        }
+        assert result(book.clone(), "A1")? == expected[i]
+        assert result(book, "E1")? == expected[i]
+    }
+}
+
+test "conditions see cells that wait for each other" {
+    let book = sheet_to_search()
+    for row in 0..LONG_COLUMN { book.sheets[0].set_cell(row, bloodsheet.model.Cell { col: 3, value: .Number { value: (row % 9).to_f64() } }) }
+    put_formula(mut book, 150, 3, "=H1+1")
+    put_formula(mut book, 0, 7, "=COUNTIF(D$1:D$LONG_COLUMN,\">3\")+COUNTIF(D$1:D$LONG_COLUMN,1)")
+    for row in 0..MANY_TIMES { add_pair(mut book, row, 1, LONG_COLUMN) }
+    assert unlike_neighbours(book.clone()) == ""
+    assert result(book.clone(), "D151")? == "0"
+    // There are 23 ones. The others come to 660 without the circle, which has a 0 in place of a 6.
+    put_formula(mut book, MANY_TIMES, FORMULA_COLUMN, "=ROUND((E1-23)*7,6)")
+    assert result(book, "E13")? == "654"
+}
+
+/// A condition on one of the columns of `sheet_to_search`, as if a conditional format asked.
+fn picking_of(c: bloodsheet.calc.Calc, conditions: [(u32, str)]) -> bloodsheet.calc.Picking {
+    let areas = [bloodsheet.calc.Area { sheet: 0, row: 0, col: condition.0, rows: LONG_COLUMN.to_u64(), cols: 1 } for condition in conditions]
+    bloodsheet.calc.Picking { areas: areas.clone(), criteria: [c.criterion_from(condition.1) for condition in conditions], values: areas[0], unread: 0 }
+}
+
+/// How often conditional formats ask before anything is made for them that they may not need.
+const MANY_CELLS: u32 = 400
+
+/// How many cells are still looked at once the conditions were asked about many times.
+fn looked_at(conditions: [(u32, str)]) -> u64 {
+    let c = bloodsheet.calc.Calc { book: sheet_to_search(), is_apart: true }
+    c.prepare()
+    c.note_fills()
+    let picking = picking_of(c, conditions)
+    for _ in 0..MANY_CELLS { let _ = try { c.picked_places(picking)? } catch { bloodsheet.calc.Wrong { .. } => [] } }
+    if c.fewest_candidates(picking) is .Some(places) { places.len() } else { LONG_COLUMN.to_u64() }
+}
+
+test "the condition that leaves the fewest cells is looked up" {
+    let few = looked_at([(0, ">95")])
+    assert few > 0 && few < 10
+    assert looked_at([(1, "common"), (0, ">95")]) == few
+    assert looked_at([(0, ">=-200"), (1, "common"), (0, ">95")]) == few
+    assert looked_at([(1, "common"), (1, "rare")]) == looked_at([(1, "rare")])
+    assert looked_at([(1, "common"), (1, "nowhere")]) == 0
+    assert looked_at([(1, "<>common")]) == LONG_COLUMN.to_u64()
+}
+
+/// How many cells are read to work out one formula in each row, in which `@` is the row.
+fn reads_of(formula: str) -> u64 {
+    let book = sheet_to_search()
+    for row in 0..LONG_COLUMN { put_formula(mut book, row, FORMULA_COLUMN, formula.replace("@", "${row + 1}")) }
+    bloodsheet.calc.MOST_READS_IN_ALL - bloodsheet.calc.calculate(book, bloodsheet.calc.CalcOptions {}).engine.calc.all_reads_left
+}
+
+test "conditions don't read a range again for every formula" {
+    let most = LONG_COLUMN.to_u64() * LONG_COLUMN.to_u64() / 4
+    assert reads_of("=COUNTIF(A$1:A$200,\">\"&C@)") < most
+    assert reads_of("=COUNTIFS(A$1:A$200,\">\"&C@,A$1:A$200,\"<20\")") < most
+    assert reads_of("=COUNTIF(B$1:B@,B@)") < most
+    assert reads_of("=COUNTIFS(B$1:B@,B@,A$1:A@,5)") < most
+}
+
+/// How many indexes and orders were made for `count` formulas, in which `@` is the row.
+fn made_for(formula: str, count: u32) -> (u64, u64) {
+    let book = sheet_to_search()
+    for row in 0..count { put_formula(mut book, row, FORMULA_COLUMN, formula.replace("@", "${row + 1}")) }
+    let memory = bloodsheet.calc.calculate(book, bloodsheet.calc.CalcOptions {}).engine.calc.memory
+    (memory.finders.len(), memory.limit_orders.len())
+}
+
+test "nothing is made for conditions that too few formulas ask about" {
+    assert made_for("=COUNTIF(A$1:A$200,\">\"&C@)", 8) == (0, 0)
+    assert made_for("=COUNTIF(A$1:A$200,\">\"&C@)", 40) == (0, 1)
+    // Most of these leave it to another formula.
+    assert made_for("=IF(@>8,0,COUNTIF(A$1:A$200,\">\"&C@))", 40) == (0, 0)
+    // Nearly all cells are left, so that going over them in a row is quicker.
+    assert made_for("=SUMIF(C$1:C$200,\">-99\")", 40) == (0, 0)
+    assert made_for("=SUMIFS(C$1:C$200,B$1:B$200,\"rare\",C$1:C$200,\">-99\")", 40) == (1, 0)
+}
+
+test "conditions count what they read whether that was remembered or not" {
+    // What one formula may read isn't enough for two columns of these.
+    let cells: Vec<(str, str)> = [("A7", "3"), ("B7", "5")]
+    for row in 1..40 {
+        cells.push(("D$row", "=COUNTIF(A$$1:A$$600000,\">2\")"))
+        cells.push(("E$row", "=COUNTIFS(A$$1:A$$600000,\">2\",A$$1:A$$600000,\"<9\")"))
+        cells.push(("F$row", "=COUNTIFS(A$$1:A$$600000,3,B$$1:B$$600000,5)"))
+        cells.push(("G$row", "=SUMIFS(A$$1:A$$600000,A$$1:A$$600000,\">2\",B$$1:B$$600000,5)"))
+    }
+    let book = sheet_of(cells)?
+    for row in ["1", "39"] {
+        assert result(book.clone(), "D$row")? == "1"
+        for col in ["E", "F", "G"] { assert result(book.clone(), "$col$row")? == "#NUM!" }
+    }
+}
+
+const SEARCHED_BOOKS: u64 = 40
+const SEARCH_STEPS: u64 = 6
+const SEARCHES: u32 = 48
+const SEARCH_COLUMN: u32 = 6
+/// What cells hold that conditions may take for one another.
+const LOOKALIKES: [str; 14] = ["5", "05", "ab", "AB", "a*", "abc", "", "1/5/2024", "50%", "TRUE", "true", "<5", "#N/A", "-0"]
+const LIMITED_TO: [str; 20] = ["5", "0", "-0", "3.3", "7", "45296", "1/5/2024", "50%", "TRUE", "FALSE", "", "ab", "AB", "a*", "?b", "~*", "<5", "#N/A", "#DIV/0!", "1E+300"]
+const SEARCH_TYPED: [str; 16] = ["", "0", "5", "-1.5", "3.3", "45296", "'5", "ab", "TRUE", "#N/A", "1E+15", "=1/0", "=A7", "=G3", "=COUNTIF(C:C,\">2\")", "=SEQUENCE(20)"]
+/// `[1]` and `[2]` stand for columns to search, `[3]` for one to add up and `@` for conditions.
+const SEARCHING: [str; 14] = [
+    "COUNTIF([1],@)", "SUMIF([1],@,[3])", "AVERAGEIF([1],@,[3])", "COUNTIFS([1],@,[1],@)", "COUNTIFS([1],@,[2],@)", "SUMIFS([3],[1],@)", "SUMIFS([3],[1],@,[2],@)"
+    "SUMIFS([3],[2],@,[1],@,[1],@)", "AVERAGEIFS([3],[1],@,[2],@)", "MINIFS([3],[1],@)", "MAXIFS([3],[2],@,[1],@)", "SUMIF([1],@)"
+    // Lookups have indexes of the same kind.
+    "MATCH(A7,[1],0)", "XLOOKUP(B9,[1],[3],-1,0,-1)"
+]
+
+fn one_of(mut chance: std.rand.Rng, from: [str]) -> str { from[chance.below(from.len())].clone() }
+
+/// What ends up in row `row` of a column of some kind: whole numbers, those in order with a few
+/// out of place, keys, all sorts of things, or little.
+fn searched_value(mut chance: std.rand.Rng, mut book: bloodsheet.model.Workbook, kind: u64, row: u32) -> bloodsheet.model.Value {
+    let numbers: [f64; 9] = [0.0, -0.0, 0.1, 3.3, -3.3, 0.5, 1e15, 45_296.0, 5.0]
+    match kind {
+        0 => .Number { value: chance.below(10).to_f64() }
+        1 => .Number { value: if chance.below(40) == 0 { 3.0 } else { (row / 3).to_f64() } }
+        2 => text_in(mut book, one_of(mut chance, LOOKALIKES))
+        3 => match chance.below(8) {
+            0 => .Empty
+            1 => .Bool { value: chance.below(2) == 0 }
+            2 => .Error { kind: if chance.below(2) == 0 { .NotAvailable } else { .Div0 } }
+            3 | 4 => .Number { value: numbers[chance.below(numbers.len())] }
+            _ => searched_value(mut chance, mut book, chance.below(3), row)
+        }
+        _ => if chance.below(9) == 0 { .Number { value: 7.0 } } else { .Empty }
+    }
+}
+
+/// Two sheets with columns A to E of some kinds, in which a few cells are worked out.
+fn searched_book(mut chance: std.rand.Rng, rows: u32) -> bloodsheet.model.Workbook {
+    let book = bloodsheet.model.Workbook { sheets: [bloodsheet.model.Sheet { name: "Data" }, bloodsheet.model.Sheet { name: "Far" }] }
+    for sheet in 0..2u64 {
+        for col in 0..5u32 {
+            let kind = chance.below(5)
+            for row in 0..rows {
+                let cell = bloodsheet.model.Cell { col }
+                if chance.below(60) == 0 {
+                    cell.formula = .Some(book.formulas.len().to_u32())
+                    book.formulas.push("=Data!${one_of(mut chance, ["A", "B", "G"])}${1 + chance.below(rows.to_u64())}")
+                } else { cell.value = searched_value(mut chance, mut book, kind, row) }
+                book.sheets[sheet].set_cell(row, cell)
+            }
+        }
+    }
+    book.names.push(bloodsheet.model.DefinedName { name: "Searched", formula: "Data!$$A$$1:$$A$$$rows", sheet: .None, is_hidden: false })
+    book
+}
+
+/// A condition written out, or one that is in a cell in part.
+fn random_condition(mut chance: std.rand.Rng) -> str {
+    let sign = one_of(mut chance, ["", "", "=", "<>", ">", ">", ">=", "<", "<", "<="])
+    if chance.below(3) == 0 { "\"$sign\"&A${1 + chance.below(60)}" } else { "\"$sign${one_of(mut chance, LIMITED_TO)}\"" }
+}
+
+/// Formulas about the same few ranges, some of which have others that start or end elsewhere.
+fn random_searches(mut chance: std.rand.Rng, rows: u64) -> Vec<str> {
+    let searches: Vec<str> = []
+    let sheets = [one_of(mut chance, ["", "", "Far!"]), one_of(mut chance, ["", "Far!"])]
+    let letters = [one_of(mut chance, ["A", "B", "C"]), one_of(mut chance, ["A", "B", "C", "D"]), one_of(mut chance, ["D", "E"])]
+    let way = chance.below(7)
+    let shapes = [one_of(mut chance, SEARCHING), one_of(mut chance, SEARCHING), one_of(mut chance, SEARCHING)]
+    for i in 0..SEARCHES.to_u64() {
+        let first = if way == 1 { 1 + chance.below(2) } else { 1 }
+        let last = match way {
+            2 => 70 + i % (rows - 70)
+            3 => rows - chance.below(3) * 9
+            _ => rows
+        }
+        let search = shapes[chance.below(shapes.len())].clone()
+        for k in 0..letters.len() {
+            let sheet = if k == 2 { "" } else { sheets[k].clone() }
+            let range = match way {
+                4 => "$sheet${letters[k]}:${letters[k]}"
+                // All ranges of a formula have to be as wide as each other.
+                5 | 6 => "$sheet${["A", "B", "C"][k]}1:${["B", "C", "D", "A", "B", "C"][k + (if way == 6 && i % 2 == 0 { 3 } else { 0 })]}$rows"
+                _ => "$sheet$$${letters[k]}$$$first:$$${letters[k]}$$$last"
+            }
+            if way == 0 && k == 0 && i % 2 == 0 { range = "Searched" }
+            search = search.replace("[${k + 1}]", range)
+        }
+        while bloodsheet.calc.cut(search, "@") is .Some((before, after)) { search = "$before${random_condition(mut chance)}$after" }
+        searches.push("=$search")
+    }
+    searches
+}
+
+/// Takes a change back, makes it again, or types something.
+fn search_change(mut session: bloodsheet.edit.Session, way: u64, sheet: u32, entries: Vec<bloodsheet.edit.Entry>) fails { bloodsheet.edit.BadEdit } {
+    match way {
+        0 => { let _ = session.undo() }
+        1 => { let _ = session.redo() }
+        _ => session.enter(sheet, entries, .Respected)?
+    }
+}
+
+/// What a formula comes to by going over all cells, which are all done. Nothing is remembered of
+/// what is only asked for once.
+fn searched_alone(mut c: bloodsheet.calc.Calc, formula: u32) -> str {
+    c.memory = bloodsheet.calc.Memory {}
+    let answer = c.worked_out(formula).answer
+    if answer is .Some(.One { value }) { bits_of(c.as_stored(0, 0, 0, value)) } else { "something else" }
+}
+
+test "random conditions come to the same as going over all cells, after every change" {
+    let chance = std.rand.seeded(2_027)
+    let numbers: u64 = 0
+    let indexes: u64 = 0
+    let orders: u64 = 0
+    for _ in 0..SEARCHED_BOOKS {
+        let rows = 90 + chance.below(60).to_u32()
+        let source = searched_book(mut chance, rows)
+        let searches = random_searches(mut chance, rows.to_u64())
+        for row in 0..SEARCHES { put_formula(mut source, row, SEARCH_COLUMN, searches[row.to_u64()].clone()) }
+        let session = bloodsheet.edit.Session.start(bloodsheet.calc.calculate(source, bloodsheet.calc.CalcOptions {}), small_file()?, bloodsheet.calc.CalcOptions {})
+        for step in 0..=SEARCH_STEPS {
+            let entries: Vec<bloodsheet.edit.Entry> = [entry(chance.below(rows.to_u64()).to_u32(), chance.below(5).to_u32(), one_of(mut chance, SEARCH_TYPED)), entry(chance.below(60).to_u32(), 0, one_of(mut chance, SEARCH_TYPED))]
+            if step > 0 { search_change(mut session, chance.below(6), chance.below(4).to_u32() / 3, entries)? }
+            indexes += session.engine.calc.memory.finders.len()
+            orders += session.engine.calc.memory.limit_orders.len()
+            session.engine.calc.book = session.book.clone()
+            for row in 0..SEARCHES {
+                let .Some(cell) = session.book.sheets[0].cell(row, SEARCH_COLUMN) else { continue }
+                let formula = cell.formula ?? continue
+                // What waits for itself comes to 0, whatever it asks for.
+                if session.engine.calc.cells[formula.to_u64()].group != bloodsheet.calc.NO_GROUP { continue }
+                if cell.value is .Number { .. } { numbers += 1 }
+                assert "$step ${searches[row.to_u64()]} ${bits_of(cell.value)}" == "$step ${searches[row.to_u64()]} ${searched_alone(mut session.engine.calc, formula)}"
+            }
+        }
+    }
+    // It proves nothing unless most are numbers, and many came from an index or an order.
+    assert numbers > 5_000
+    assert indexes > 100 && orders > 100
+}
+
 const KEYS: [str; 8] = ["=5", "=0", "=\"\"", "=\"Ab\"", "=\"aB\"", "=FALSE", "=\"5\"", "=1/0"]
 const AMOUNTS: [str; 5] = ["0.1", "-2.7", "0", "1200", "33.3"]
 

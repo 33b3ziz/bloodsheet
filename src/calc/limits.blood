@@ -1,0 +1,197 @@
+/// Finding cells by conditions such as `">5"`, with the numbers of a range put in order.
+///
+/// Like everything that is remembered, this never changes what a formula comes to.
+namespace bloodsheet.calc
+
+/// Putting numbers in order takes about as long as looking up this many cells for each of them.
+const LOOKS_PER_ORDERED: u64 = 3
+/// Going over this many numbers in a row takes about as long as looking up one.
+const CELLS_PER_LOOK: u64 = 4
+/// How many cells are looked at to tell how many of a range meet a condition, and out of how many
+/// at least for each.
+const MOST_SAMPLES: u64 = 64
+const CELLS_PER_SAMPLE: u64 = 256
+/// Once this many formulas had a look at a few cells, only every so many-th does.
+const SAMPLED_IN_A_ROW: u64 = 32
+/// How often something has to be missed before that tells how much it will be.
+const FEWEST_MISSED: u64 = 3
+/// How many numbers may be out of their place before they don't count as in order by themselves.
+const MOST_ASTRAY: u64 = 16
+
+/// What a cell counts as in a condition, and where it is.
+@derive(Copy)
+struct Ordered {
+    number: f64
+    place: u32
+}
+
+/// The cells of a range that count as numbers, from the smallest to the largest.
+struct Order {
+    cells: Vec<Ordered> = []
+}
+
+/// Cells of `area` that follow each other in its order.
+@derive(Copy)
+struct Portion {
+    area: Area
+    start: u64
+    end: u64
+}
+
+fn Portion.len(portion: Portion) -> u64 { portion.end - portion.start }
+
+fn order_key(area: Area) -> (u64, u64) { (place_key(area.sheet, area.row, area.col), extent_of(area)) }
+
+/// Whether a condition asks for numbers on one side of another.
+fn Criterion.is_limit(criterion: Criterion) -> bool {
+    match criterion.kind {
+        .Above | .AtLeast | .Below | .AtMost => criterion.number is .Some(_)
+        .Same | .Other => false
+    }
+}
+
+/// About how many cells of `area` meet all conditions for it, by looking at a few.
+fn Calc.expected_within(c: Calc, picking: Picking, area: Area) -> u64 {
+    let step = std.num.max(area.count() / MOST_SAMPLES, CELLS_PER_SAMPLE)
+    let met: u64 = 0
+    let place = step / 2
+    while place < area.count() {
+        let value = c.value_in(area, place)
+        let is_met = true
+        for i in 0..picking.areas.len() { if picking.areas[i] == area && !c.meets(value, picking.criteria[i]) { is_met = false } }
+        if is_met { met += 1 }
+        place += step
+    }
+    met * step
+}
+
+/// About how many of `without` looks would be saved if only cells of `area` were looked up that meet
+/// its conditions. What is missing for that is kept by `key`.
+fn Calc.expected_saving(c: Calc, picking: Picking, area: Area, key: (u64, u64), without: u64) -> u64 {
+    let want = c.memory.wants.get_cloned(key) ?? Want {}
+    if want.uses >= SAMPLED_IN_A_ROW && want.uses % SAMPLED_IN_A_ROW != 0 { return want.looks / want.uses }
+    without - std.num.min(c.expected_within(picking, area), without)
+}
+
+/// Whether to make what is missing once more, when `looks` cells would not have been looked up with
+/// it. Making it takes as long as looking up `cost` cells.
+fn Calc.is_worth_it(mut c: Calc, key: (u64, u64), looks: u64, cost: u64) -> bool {
+    let want = c.memory.wants.get_cloned(key) ?? Want {}
+    want.uses += 1
+    want.looks += looks
+    let _ = c.memory.wants.put(key, want)
+    if want.uses < FEWEST_MISSED { return false }
+    let uses_left = std.num.max(c.askers_left(key), want.uses / TIMES_MISSED)
+    want.looks / want.uses * uses_left >= cost
+}
+
+/// Whether the numbers of `area` are in order, which they get once that is worth it. `looks` is how
+/// many cells would not have been looked up if they had been.
+fn Calc.has_order(mut c: Calc, area: Area, looks: u64) -> bool {
+    if !c.may_remember(area) { return false }
+    let key = order_key(area)
+    if c.memory.limit_orders.contains(key) { return true }
+    let may_sort = c.is_worth_it(key, looks, LOOKS_PER_ORDERED * area.count())
+    let want = c.memory.wants.get_cloned(key) ?? Want {}
+    // Seeing that they are in order by themselves takes no longer than going over them again.
+    let may_try = want.uses > 1 && !want.is_mixed && looks * 2 >= area.count() / CELLS_PER_LOOK
+    if !may_sort && !may_try { return false }
+    let .Some(order) = c.ordered(area, may_sort) else {
+        want.is_mixed = true
+        let _ = c.memory.wants.put(key, want)
+        return false
+    }
+    let _ = c.memory.limit_orders.put(key, order)
+    c.memory.cover(area)
+    true
+}
+
+/// Nothing if the numbers of `area` would have to be sorted and may not be.
+fn Calc.ordered(mut c: Calc, area: Area, may_sort: bool) -> Option<Order> {
+    let cells: Vec<Ordered> = []
+    let astray: u64 = 0
+    let sheet = c.book.sheets[area.sheet.to_u64()]
+    let walk = Walk { area, at: sheet.first_row_from(area.row), end: sheet.rows.len() }
+    while walk.next(mut c) is .Some(found) {
+        let number = c.counted_number(found.value) ?? continue
+        let own = Ordered { number, place: (found.row * area.cols + found.col).to_u32() }
+        if may_sort || cells.len() == 0 || cells[cells.len() - 1].number <= number { cells.push(own); continue }
+        astray += 1
+        if astray > MOST_ASTRAY { return .None }
+        cells.insert(cells_through(cells, number), own) ?? return .None
+    }
+    if may_sort { std.slice.sort_by(mut cells, { a, b => compare_numbers(a.number, b.number) }) }
+    .Some(Order { cells })
+}
+
+/// How many of `cells`, which are in order, are less than `limit`.
+fn cells_below(cells: [Ordered], limit: f64) -> u64 { std.slice.partition_point(cells, { cell => cell.number < limit }) }
+
+/// How many of `cells`, which are in order, aren't more than `limit`.
+fn cells_through(cells: [Ordered], limit: f64) -> u64 { std.slice.partition_point(cells, { cell => cell.number <= limit }) }
+
+/// What is left of the numbers of `area` by all conditions that limit them, if they are in order.
+fn Calc.portion_of(c: Calc, picking: Picking, area: Area) -> Option<Portion> {
+    let .Some(order) = c.memory.limit_orders.get_view(order_key(area)) else { return .None }
+    let start: u64 = 0
+    let end = order.cells.len()
+    for i in 0..picking.areas.len() {
+        if picking.areas[i] != area || !picking.criteria[i].is_limit() { continue }
+        let limit = picking.criteria[i].number ?? continue
+        let below = cells_below(order.cells, limit)
+        let through = cells_through(order.cells, limit)
+        match picking.criteria[i].kind {
+            .Above => { start = std.num.max(start, through) }
+            .AtLeast => { start = std.num.max(start, below) }
+            .Below => { end = std.num.min(end, below) }
+            .AtMost => { end = std.num.min(end, through) }
+            .Same | .Other => {}
+        }
+    }
+    .Some(Portion { area, start, end: std.num.max(start, end) })
+}
+
+/// Whether an earlier condition limits the same range as condition `i`.
+fn Picking.is_limited_before(picking: Picking, i: u64) -> bool {
+    for k in 0..i { if picking.areas[k] == picking.areas[i] && picking.criteria[k].is_limit() { return true } }
+    false
+}
+
+/// The shortest portion that the limits for one of the ranges leave, if looking that up is quicker
+/// than the `fewest` cells known so far, or than going over all of them.
+fn Calc.shortest_portion(mut c: Calc, picking: Picking, fewest: Option<u64>) -> Option<Portion> {
+    if picking.lacks_order { return .None }
+    let shortest: Option<Portion> = .None
+    let most = fewest ?? picking.areas[0].count() / CELLS_PER_LOOK
+    for i in 0..picking.areas.len() {
+        let area = picking.areas[i]
+        if !picking.criteria[i].is_limit() || picking.is_limited_before(i) { continue }
+        if !c.memory.limit_orders.contains(order_key(area)) && !c.has_order(area, c.expected_saving(picking, area, order_key(area), most)) { continue }
+        let own = c.portion_of(picking, area) ?? continue
+        if own.len() >= most { continue }
+        shortest = .Some(own)
+        most = own.len()
+    }
+    shortest
+}
+
+/// The places of a portion the way they follow each other on the sheet, which sums depend on.
+fn Calc.places_in(c: Calc, portion: Portion) -> Option<Vec<u64>> {
+    let .Some(order) = c.memory.limit_orders.get_view(order_key(portion.area)) else { return .None }
+    let places: Vec<u64> = []
+    for i in portion.start..portion.end { places.push(order.cells[i].place.to_u64()) }
+    std.slice.sort_u64(mut places)
+    .Some(places)
+}
+
+/// How many cells meet conditions that do nothing but limit the numbers of one range, if those
+/// are in order.
+fn Calc.counted_by_limits(mut c: Calc, mut picking: Picking) -> Option<u64> fails { Wrong } {
+    let area = picking.areas[0]
+    for i in 0..picking.areas.len() { if picking.areas[i] != area || !picking.criteria[i].is_limit() { return .None } }
+    picking.lacks_order = !c.has_order(area, area.count() / CELLS_PER_LOOK)
+    if picking.lacks_order { return .None }
+    let portion = c.portion_of(picking, area) ?? return .None
+    for own in picking.areas { c.must_spend_part(own.count(), 1)? }
+    .Some(portion.len())
+}

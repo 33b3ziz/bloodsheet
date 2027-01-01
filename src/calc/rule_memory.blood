@@ -65,7 +65,7 @@ fn Memory.lasting(move memory: Memory) -> Memory {
     let tallest: u64 = 0
     for cover in memory.covers.values_view() { tallest = std.num.max(tallest, (cover.bottom - cover.top).to_u64() + 1) }
     if (memory.finders.len() + memory.totals.len()) * tallest > MOST_KEPT_CELLS { return Memory {} }
-    Memory { finders: memory.finders, totals: memory.totals, covers: memory.covers }
+    Memory { finders: memory.finders, finder_places: memory.finder_places, totals: memory.totals, covers: memory.covers }
 }
 
 /// Has to be called for every cell that changes.
