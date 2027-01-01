@@ -263,32 +263,32 @@ test "an array formula that grows by itself doesn't get in its own way" {
 
 /// Numbers that look random and are the same each time.
 @derive(Copy)
-struct Dice { state: u64 }
+struct FoldingDice { state: u64 }
 
-fn Dice.roll(mut dice: Dice, sides: u64) -> u64 {
+fn FoldingDice.roll(mut dice: FoldingDice, sides: u64) -> u64 {
     dice.state = (dice.state * 48_271) % 2_147_483_647
     dice.state % sides
 }
 
-fn Dice.index(mut dice: Dice, sides: u64) -> u32 { dice.roll(sides).to_u32() }
+fn FoldingDice.index(mut dice: FoldingDice, sides: u64) -> u32 { dice.roll(sides).to_u32() }
 
 /// What people type, and formulas that are hard to bring back: with functions nobody knows, about
 /// themselves, and about what others fill.
-const TYPED: [str; 20] = ["3", "x", "", "=A1+1", "=B4*A$$1", "=SUM(B4:B5)", "=SUM(B:B)+ROW()", "=Data!B2&A3", "=SUM(Data!A1:C9)", "=SEQUENCE(3)", "=SEQUENCE(A1)", "=SEQUENCE(1,A2)", "=FOOBAR(1)", "=COUNTA(A1:A9,FOOBAR(1))", "=WEBSERVICE(A1)", "=A5+A6", "=A4+A7", "=OFFSET(A1,2,1)", "=IF(A1>3,WEBSERVICE(1),B2)", "=Limit+SUM(Sales[Price])"]
+const TYPED_BETWEEN_SHIFTS: [str; 20] = ["3", "x", "", "=A1+1", "=B4*A$$1", "=SUM(B4:B5)", "=SUM(B:B)+ROW()", "=Data!B2&A3", "=SUM(Data!A1:C9)", "=SEQUENCE(3)", "=SEQUENCE(A1)", "=SEQUENCE(1,A2)", "=FOOBAR(1)", "=COUNTA(A1:A9,FOOBAR(1))", "=WEBSERVICE(A1)", "=A5+A6", "=A4+A7", "=OFFSET(A1,2,1)", "=IF(A1>3,WEBSERVICE(1),B2)", "=Limit+SUM(Sales[Price])"]
 
 /// How many of the first rows and columns get random changes.
 const AREA: u64 = 12
 
-fn Dice.range(mut dice: Dice) -> bloodsheet.model.CellRange {
+fn FoldingDice.range(mut dice: FoldingDice) -> bloodsheet.model.CellRange {
     let start = bloodsheet.model.CellRef { row: dice.index(AREA), col: dice.index(AREA) }
     bloodsheet.model.CellRange { start, end: bloodsheet.model.CellRef { row: start.row + dice.index(4), col: start.col + dice.index(3) } }
 }
 
-fn Dice.entry(mut dice: Dice) -> bloodsheet.edit.Entry { entry(dice.index(AREA), dice.index(AREA), TYPED[dice.roll(TYPED.len())]) }
+fn FoldingDice.entry(mut dice: FoldingDice) -> bloodsheet.edit.Entry { entry(dice.index(AREA), dice.index(AREA), TYPED_BETWEEN_SHIFTS[dice.roll(TYPED_BETWEEN_SHIFTS.len())]) }
 
-fn Dice.suggestion(mut dice: Dice) -> bloodsheet.edit.Suggestion { bloodsheet.edit.Suggestion { sheet: dice.index(2), at: bloodsheet.model.CellRef { row: dice.index(AREA), col: dice.index(AREA) }, text: "1" } }
+fn FoldingDice.suggestion(mut dice: FoldingDice) -> bloodsheet.edit.Suggestion { bloodsheet.edit.Suggestion { sheet: dice.index(2), at: bloodsheet.model.CellRef { row: dice.index(AREA), col: dice.index(AREA) }, text: "1" } }
 
-fn Dice.edit(mut dice: Dice) -> bloodsheet.edit.Edit {
+fn FoldingDice.edit(mut dice: FoldingDice) -> bloodsheet.edit.Edit {
     let sheet = dice.index(2)
     let index = dice.index(AREA)
     match dice.roll(28) {
@@ -309,7 +309,7 @@ fn Dice.edit(mut dice: Dice) -> bloodsheet.edit.Edit {
 }
 
 /// Does what the dice say, and tells whether that was possible.
-fn bloodsheet.edit.Session.go_on(mut s: bloodsheet.edit.Session, mut dice: Dice) -> bool {
+fn bloodsheet.edit.Session.go_on(mut s: bloodsheet.edit.Session, mut dice: FoldingDice) -> bool {
     try {
         match dice.roll(15) {
             0 | 1 | 2 => s.enter(dice.index(2), [dice.entry()], .Respected)?
@@ -357,9 +357,9 @@ test "layouts that were folded come back as those that stayed whole" {
         let folding = busy_session_with(files[seed % 3])?
         let whole = busy_session_with(files[seed % 3])?
         whole.most_whole_cells = std.u64.MAX
-        let dice = Dice { state: seed }
+        let dice = FoldingDice { state: seed }
         for _ in 0..150 {
-            let same_dice = Dice { state: dice.state }
+            let same_dice = FoldingDice { state: dice.state }
             assert folding.go_on(mut dice) == whole.go_on(mut same_dice)
             assert are_alike(folding, whole)?
         }
