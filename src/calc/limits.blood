@@ -11,6 +11,8 @@ const CELLS_PER_LOOK: u64 = 4
 /// at least for each.
 const MOST_SAMPLES: u64 = 64
 const CELLS_PER_SAMPLE: u64 = 256
+/// Once this many formulas had a look at a few cells, only every so many-th does.
+const SAMPLED_IN_A_ROW: u64 = 32
 /// How often something has to be missed before that tells how much it will be.
 const FEWEST_MISSED: u64 = 3
 /// How many numbers may be out of their place before they don't count as in order by themselves.
@@ -61,6 +63,14 @@ fn Calc.expected_within(c: Calc, picking: Picking, area: Area) -> u64 {
         place += step
     }
     met * step
+}
+
+/// About how many of `without` looks would be saved if only cells of `area` were looked up that meet
+/// its conditions. What is missing for that is kept by `key`.
+fn Calc.expected_saving(c: Calc, picking: Picking, area: Area, key: (u64, u64), without: u64) -> u64 {
+    let want = c.memory.wants.get_cloned(key) ?? Want {}
+    if want.uses >= SAMPLED_IN_A_ROW && want.uses % SAMPLED_IN_A_ROW != 0 { return want.looks / want.uses }
+    without - std.num.min(c.expected_within(picking, area), without)
 }
 
 /// Whether to make what is missing once more, when `looks` cells would not have been looked up with
@@ -156,7 +166,7 @@ fn Calc.shortest_portion(mut c: Calc, picking: Picking, fewest: Option<u64>) -> 
     for i in 0..picking.areas.len() {
         let area = picking.areas[i]
         if !picking.criteria[i].is_limit() || picking.is_limited_before(i) { continue }
-        if !c.memory.limit_orders.contains(order_key(area)) && !c.has_order(area, most - std.num.min(c.expected_within(picking, area), most)) { continue }
+        if !c.memory.limit_orders.contains(order_key(area)) && !c.has_order(area, c.expected_saving(picking, area, order_key(area), most)) { continue }
         let own = c.portion_of(picking, area) ?? continue
         if own.len() >= most { continue }
         shortest = .Some(own)
