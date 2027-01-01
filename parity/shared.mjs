@@ -1,9 +1,6 @@
 // Has our engine and the reference work on the same workbook together with a third copy. Both get
-// the same number, make the same random changes and hear the same updates, so everything they answer
-// has to be the same, and so has every byte of their documents. What they send differs: the
-// reference sends everything that was ever deleted along with each change, and we only what this
-// change deleted. So each of them has somebody who hears nothing but what it sends, both with the
-// reference as their engine. After each event, these two have to know the same, byte for byte.
+// the same number, make the same random changes and hear the same updates, so every byte they send
+// has to be the same, and so has everything they answer.
 //   node shared.mjs FOLDER SEED COUNT FILES…     FOLDER holds engine.js and its .wasm file
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -27,7 +24,7 @@ const Ours = await engineIn(join(folder, 'engine.js'), join(folder, process.env.
 
 const ONLY = process.env.ONLY?.split(',')
 const { at, change } = changeMaker({ random, whole, pick, maybe }, { structureShare: Number(process.env.STRUCTURE ?? 0), only: ONLY })
-const [OURS, OTHERS, LISTENERS] = [22, 11, 33]
+const [OURS, OTHERS] = [22, 11]
 const MOST_COMPLAINTS = Number(process.env.MOST ?? 12)
 /** Our engine makes what the reference can't follow with its rewriting of the file. */
 const CANNOT_REWRITE = /cannot (safely|regenerate|be rewritten|follow)|unsupported edit|rewriting is unsupported/
@@ -35,7 +32,6 @@ const CANNOT_REWRITE = /cannot (safely|regenerate|be rewritten|follow)|unsupport
 const PLAIN_LOOK = /cell-formats@[0-9a-f]{64}<1>w.{4,12}\{"font":\{"name":null,"size_pt":null/
 
 let [compared, wrong, refused] = [0, 0, 0]
-const sent = { theirs: 0, ours: 0 }
 const short = (value) => (value instanceof Uint8Array ? Buffer.from(value).toString('latin1').replace(/[^ -~]/g, (letter) => `<${letter.charCodeAt(0)}>`) : sorted(value))
 
 function around(a, b) {
@@ -57,13 +53,6 @@ function drained(book) {
     if (!event.length) return events
     events.push(event)
   }
-}
-
-/** What a listener learns from an event: everything new, and all that is deleted by then. */
-function learned(listener, event) {
-  const known = listener.encodeStateVector()
-  listener.applyUpdateJson(event.slice(1))
-  return listener.encodeDiff(known)
 }
 
 function make(book, step) {
@@ -126,10 +115,8 @@ function run(file) {
   const mine = attempt(() => Ours.openCollaborative(bytes, OURS))
   if (!mine.value) return check('opening', 'opens', mine.refusal)
   const ours = mine.value
-  const observed = [theirs, ours, other]
-  for (const book of observed) book.startUpdateObservation()
-  const listeners = [theirs, ours].map(() => Theirs.openCollaborative(bytes, LISTENERS))
-  const books = [...observed, ...listeners]
+  const books = [theirs, ours, other]
+  for (const book of books) book.startUpdateObservation()
   const toUs = []
   const toOthers = []
   /** Has the two do the same, and tells whether both made it. */
@@ -146,21 +133,14 @@ function run(file) {
     const events = [theirs, ours].map(drained)
     check(`${what}, events`, events[0].length, events[1].length)
     events[0].forEach((event, i) => {
-      const own = events[1][i]
-      if (!own) return
-      sent.theirs += event.length
-      sent.ours += own.length
-      check(`${what}, origin`, event[0], own[0])
-      const [want, got] = [event, own].map((one, place) => attempt(() => learned(listeners[place], one)))
-      if (want.refusal || got.refusal) return check(`${what}, heard`, want.refusal, got.refusal)
-      if (same(want.value, got.value)) return
+      if (!events[1][i] || same(event, events[1][i])) return
       // Where a step back brings several things back, the reference does so in no particular order.
       // Both go on with the same number for different things then, so they can't be compared any more.
       // The reference tells of one more style for plain cells whenever it has read some, which nothing
       // uses. We don't.
-      if (PLAIN_LOOK.test(short(event)) && !PLAIN_LOOK.test(short(own))) isShuffled = true
-      else if (/undo|redo/.test(what) && Buffer.from(want.value).sort().equals(Buffer.from(got.value).sort())) isShuffled = true
-      else check(`${what}, heard`, want.value, got.value)
+      if (PLAIN_LOOK.test(short(event)) && !PLAIN_LOOK.test(short(events[1][i]))) isShuffled = true
+      else if (/undo|redo/.test(what) && Buffer.from(event).sort().equals(Buffer.from(events[1][i]).sort())) isShuffled = true
+      else check(`${what}, sent`, event, events[1][i])
     })
     toOthers.push(...events[0].filter((event) => event[0] === 0).map((event) => event.slice(1)))
   }
@@ -197,5 +177,4 @@ function run(file) {
 
 for (const file of files) run(file)
 console.log(`${compared - wrong} of ${compared} comparisons the same in ${files.length} files, ${refused} refusals`)
-console.log(`Events took ${sent.theirs} bytes there and ${sent.ours} here`)
 process.exitCode = wrong ? 1 : 0

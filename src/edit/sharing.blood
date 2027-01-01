@@ -146,10 +146,11 @@ pub fn Session.shared_copy(mut s: Session) -> bloodsheet.live.Replica fails { bl
     r
 }
 
-/// Keeps what is told to others from now on, until someone asks for it.
-pub fn Session.start_news(mut s: Session) fails { bloodsheet.live.BadShare } {
+/// Keeps what is told to others from now on, until someone asks for it. If it `is_brief`, it only
+/// has what was deleted lately.
+pub fn Session.start_news(mut s: Session, is_brief: bool) fails { bloodsheet.live.BadShare } {
     let r = s.shared_copy()?
-    r.start_news()
+    r.start_news(is_brief)
     s.replica = .Some(r)
 }
 

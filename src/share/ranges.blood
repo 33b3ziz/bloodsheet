@@ -43,10 +43,7 @@ pub fn Ranges.add(mut r: Ranges, peer: u32, span: Span) {
     add_span(mut r.by_peer[peer.to_u64()], span)
 }
 
-pub fn Ranges.add_all(mut r: Ranges, more: Ranges) {
-    if r.is_empty() { r = more.clone(); return }
-    for peer in 0..more.by_peer.len() { for span in more.by_peer[peer] { r.add(peer.to_u32(), span) } }
-}
+fn Ranges.of(r: Ranges, peer: u32) -> Vec<Span> { if peer.to_u64() < r.by_peer.len() { r.by_peer[peer.to_u64()].clone() } else { [] } }
 
 fn Ranges.holds(r: Ranges, id: Id) -> bool {
     if id.peer.to_u64() >= r.by_peer.len() { return false }

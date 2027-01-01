@@ -1,0 +1,38 @@
+/// Keeps what was removed lately, so that not every update has to have all that ever was.
+namespace bloodsheet.share
+
+/// How many stretches of what was told already are told again, for those who missed it.
+const MOST_REPEATED: u64 = 64
+
+/// What is new to those who know `known`. After `remember_removed` it has what was removed since then
+/// and the last of what was before. Otherwise, and for those who know nothing, it has everything that
+/// was ever removed.
+pub fn Doc.write_news(d: Doc, known: Vec<Known>) -> Vec<u8> {
+    if known.len() == 0 { return d.write() }
+    let .Some(lately) = d.lately else { return d.write_since(known) }
+    let removed = Ranges {}
+    for (peer, span) in lately { removed.add(peer, span) }
+    d.write_update(known, .Some(removed))
+}
+
+/// Notes that others were told all that is removed by now, and keeps only the last of it.
+pub fn Doc.remember_removed(mut d: Doc) {
+    let all = d.lately ?? d.all_removed()
+    d.lately = .Some(all.view_of()[std.u64.saturating_sub(all.len(), MOST_REPEATED)..].to_vec())
+}
+
+/// Has the next news tell everything that was ever removed.
+pub fn Doc.forget_removed(mut d: Doc) { d.lately = .None }
+
+fn Doc.all_removed(d: Doc) -> Vec<(u32, Span)> {
+    let all: Vec<(u32, Span)> = []
+    for peer in 0..d.peers.len().to_u32() { for span in d.removed_of(peer) { all.push((peer, span)) } }
+    all
+}
+
+fn Doc.note_removed(mut d: Doc, removed: Ranges) {
+    let .Some(lately) = std.mem.replace(mut d.lately, .None) else { return }
+    let more = lately
+    for peer in 0..removed.by_peer.len() { for span in removed.by_peer[peer] { more.push((peer.to_u32(), span)) } }
+    d.lately = .Some(more)
+}

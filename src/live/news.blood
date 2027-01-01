@@ -15,37 +15,37 @@ pub enum Origin {
     Everything
 }
 
-/// Keeps what others don't have if they know as much as is `known`, and heard what was told before.
-/// That may be nothing, as after adding a table, which the document has no place for. Whoever only
-/// waits for the workbook to change still hears of it.
+/// Keeps what others don't have if they know as much as is `known`.
 fn Replica.tell(mut r: Replica, known: Vec<bloodsheet.share.Known>, origin: Origin) {
-    let .Some(news) = r.news else { r.doc.mark_told(); return }
+    let .Some(news) = r.news else { return }
     if news.is_over { return }
+    let is_brief = news.is_brief
     let event: Vec<u8> = [if origin == .Elsewhere { 1 } else { 0 }]
-    let update = if origin == .Everything { r.doc.write() } else { r.doc.write_news(known) }
+    let update = r.doc.write_news(known)
+    if bloodsheet.share.is_no_change(update) { return }
     event.push_bytes(update)
     if news.events.len() >= MOST_EVENTS || news.size + event.len() > LARGEST_NEWS {
-        r.news = .Some(News { is_over: true })
+        r.news = .Some(News { is_brief, is_over: true })
+        r.doc.forget_removed()
         return
     }
     let more = news.clone()
     more.size += event.len()
     more.events.push(event)
     r.news = .Some(more)
-    r.doc.mark_told()
+    if is_brief { r.doc.remember_removed() }
 }
 
 /// Tells what is different from `before`.
-pub fn Replica.tell_since(mut r: Replica, before: Replica, origin: Origin) { r.tell(before.doc.known(), origin) }
+pub fn Replica.tell_since(mut r: Replica, before: Replica, origin: Origin) { r.tell(if origin == .Everything { [] } else { before.doc.known() }, origin) }
 
-/// Only what happens from now on is news. Whoever needs what was before asks for the document.
-pub fn Replica.start_news(mut r: Replica) {
-    if r.news is .Some(_) { return }
-    r.news = .Some(News {})
-    r.doc.mark_told()
+/// Only the first of them has everything that was ever removed if they are to be brief.
+pub fn Replica.start_news(mut r: Replica, is_brief: bool) { if r.news is .None { r.news = .Some(News { is_brief }) } }
+
+pub fn Replica.stop_news(mut r: Replica) {
+    r.news = .None
+    r.doc.forget_removed()
 }
-
-pub fn Replica.stop_news(mut r: Replica) { r.news = .None }
 
 pub fn Replica.has_listener(r: Replica) -> bool { r.news is .Some(_) }
 
@@ -53,7 +53,7 @@ pub fn Replica.has_listener(r: Replica) -> bool { r.news is .Some(_) }
 pub fn Replica.next_news(mut r: Replica) -> Vec<u8> fails { BadShare } {
     let .Some(news) = r.news else { return [] }
     if news.is_over {
-        r.news = .Some(News {})
+        r.news = .Some(News { is_brief: news.is_brief })
         fail BadShare { kind: .TooLarge, reason: "xlsx update observation queue exceeded its limit" }
     }
     if news.events.len() == 0 { return [] }

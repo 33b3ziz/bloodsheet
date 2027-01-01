@@ -50,9 +50,12 @@ pub fn Document.apply_update(mut d: Document, update: [u8], moment: Moment) -> s
     d.outcome(before, [])
 }
 
+/// What to call `startUpdateObservation` with for updates without everything that was ever deleted.
+const RECENT_DELETIONS: str = "recent"
+
 /// Starts or stops keeping what `drainUpdateEvent` gives.
-fn Document.observe_updates(mut d: Document) -> str fails { BadRequest } {
-    try { d.session.start_news()? } catch { bloodsheet.live.BadShare { reason, kind } => { fail unshared(bloodsheet.live.BadShare { reason, kind }) } }
+fn Document.observe_updates(mut d: Document, deletions: str) -> str fails { BadRequest } {
+    try { d.session.start_news(deletions == RECENT_DELETIONS)? } catch { bloodsheet.live.BadShare { reason, kind } => { fail unshared(bloodsheet.live.BadShare { reason, kind }) } }
     "null"
 }
 

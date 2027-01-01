@@ -29,7 +29,7 @@ together with others, and saves them.
 | Recovery checkpoints, copies of open workbooks, numbers and dates of other countries | done, checked against the original |
 | Fonts of font packs | done, all of the original's packs come out byte for byte |
 | Font preflight: which fonts a workbook needs before it is opened | done, as a WebAssembly module of its own |
-| Working together on one workbook, over updates that Yjs and the original understand | done, every byte of the documents checked against the original; events are shorter here, see [below](#where-it-differs-on-purpose) |
+| Working together on one workbook, over updates that Yjs and the original understand | done, every byte checked against the original |
 | Shared documents that earlier releases of the original wrote | done, tried with those of 0.0.8 to 0.8.0 |
 | WebAssembly build with the original's JavaScript calls | works, checked with the original's own tests |
 | The JavaScript package around it | done: the original's own TypeScript around this engine, see [below](#the-package) |
@@ -82,6 +82,18 @@ node npm/build.mjs        # after the two WebAssembly builds above; makes build/
 npm install ./build/package
 ```
 
+It has one option that the original doesn't have. Each update of a shared workbook repeats everything
+that was ever deleted in it, as in the original. After a paste over 20,000 cells that is 76 KB for
+every keystroke. `updateDeletions: 'recent'` leaves out all but the last deletions:
+
+```js
+openWorkbook(bytes, { collaborative: true, updateDeletions: 'recent' })
+```
+
+Everyone still ends up with the same. Who misses more than the last deletions gets them with the next
+answer of `encodeStateAsUpdate`, which always has all, and which the package's provider asks for
+whenever it connects.
+
 ## Checking against the original
 
 The scripts in `parity/` open the same files with both engines and compare the answers. They need a
@@ -126,9 +138,8 @@ node parity/random-rules.mjs /tmp/rules 1 100 && node parity/drawings.mjs build/
 node parity/random-charts.mjs /tmp/charts 1 100 && node parity/drawings.mjs build/bloodsheet 1 3 /tmp/charts/*.xlsx
 node parity/named-shapes.mjs build/bloodsheet /tmp/shapes rightArrow star5 cloudCallout
 
-# Several people at once: random changes and updates, answers and documents compared, also those of
-# somebody who hears only the events. GENERATED is the folder with the original's WebAssembly
-# bindings, as its own build makes them.
+# Several people at once: random changes and updates, answers and bytes compared. GENERATED is the
+# folder with the original's WebAssembly bindings, as its own build makes them.
 cp web/engine.js build/bloodsheet.wasm /tmp/ours
 GENERATED=THEIRS WASM=bloodsheet.wasm node parity/shared.mjs /tmp/ours 1 25 /tmp/books/*.xlsx
 
@@ -151,12 +162,6 @@ node parity/benchmark.mjs build/package/dist $REFERENCE/node_modules/@betteroffi
 - RAND and the like draw other numbers.
 - Shared workbooks don't collect one more unused style in the shared document each time a plain cell
   is read, as they do in the original. Everyone still sees the same.
-- The events of shared workbooks (`onUpdate`) have only what the change itself deleted, as those of
-  Yjs do. The original sends everything that was ever deleted along with each of them, so that after
-  a paste over 20,000 cells every later keystroke takes 76 KB there, and less than 60 bytes here.
-  Who hears all events ends up with the same document, byte for byte. Who misses one that only
-  deletes gets that deletion with the next answer of `encodeStateAsUpdate`, which still has all of
-  them, and no longer with the next event. The package's provider asks for that whenever it connects.
 - When a workbook takes over a shared document, results under an array formula that has no room
   (`#SPILL!`) stay hidden, as they were when it was opened. The original shows what the file had
   there, and counts with it.

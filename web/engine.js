@@ -240,8 +240,9 @@ export class XlsxDocument {
     return this.ask('applyUpdateJson', [], undefined, update)
   }
 
-  startUpdateObservation() {
-    this.ask('startUpdateObservation', [])
+  /** With `deletions` as 'recent', updates have only what was deleted lately, and not all that ever was. */
+  startUpdateObservation(deletions = 'all') {
+    this.ask('startUpdateObservation', [deletions])
   }
 
   clearUpdateObservation() {

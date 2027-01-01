@@ -34,7 +34,7 @@ export class XlsxDocument {
   encodeStateAsUpdate(): Uint8Array
   encodeDiff(stateVector: Uint8Array): Uint8Array
   applyUpdateJson(update: Uint8Array): string
-  startUpdateObservation(): void
+  startUpdateObservation(deletions?: 'all' | 'recent'): void
   clearUpdateObservation(): void
   /** The oldest update nobody took yet, after a byte that is 1 if it came from elsewhere. Empty if there is none. */
   drainUpdateEvent(): Uint8Array

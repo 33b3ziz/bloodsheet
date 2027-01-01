@@ -85,6 +85,17 @@ test "damaged updates are refused" {
     }
 }
 
+/// Numbers that look random and are the same each time.
+@derive(Copy)
+struct Dice { state: u64 }
+
+/// Any number below `count`.
+fn Dice.below(mut dice: Dice, count: u64) -> u64 {
+    dice.state = (dice.state * 1_103_515_245 + 12_345) % 2_147_483_648
+    dice.state / 65_536 % count
+}
+
+/// Takes in what somebody tells, as far as it can be used yet.
 fn hear(mut doc: bloodsheet.share.Doc, news: [u8]) fails { bloodsheet.share.BadUpdate } {
     let update = bloodsheet.share.Update {}
     update.read(news, .Anyone)?
@@ -93,47 +104,109 @@ fn hear(mut doc: bloodsheet.share.Doc, news: [u8]) fails { bloodsheet.share.BadU
     let _ = doc.commit(.Untracked)
 }
 
-/// No changes of anybody, and no deletions.
-const NOTHING_NEW: [u8; 2] = [0, 0]
-
-/// What is new since the last time this was called, when others knew `known`.
-fn news_of(mut doc: bloodsheet.share.Doc, known: Vec<bloodsheet.share.Known>) -> Vec<u8> {
+/// What is new since others knew `known`, when each news has only what was removed lately.
+fn brief_news(mut doc: bloodsheet.share.Doc, known: Vec<bloodsheet.share.Known>) -> Vec<u8> {
     let news = doc.write_news(known)
-    doc.mark_told()
+    doc.remember_removed()
     news
 }
 
-test "news is as short after many deletions as before, and is enough for whoever hears all of it" {
-    let ann = shared_notes(1)
-    let ben = shared_notes(2)
-    // Ann keeps nothing for undo that Ben doesn't have, so that both can be compared byte for byte.
-    ann.track([])
-    let sizes: Vec<u64> = []
-    for i in 0..40 {
-        let known = ann.known()
-        // Entries in between keep the deletions from becoming a single span.
-        note(mut ann, "color", "$i")
-        note(mut ann, "n${10 + i}", "")
-        let news = news_of(mut ann, known)
-        sizes.push(news.len())
-        hear(mut ben, news.view_of())?
-        assert ben.write_since([]) == ann.write_since([])
+/// Changes a note or the order in some way, or takes something back.
+fn change_something(mut doc: bloodsheet.share.Doc, mut dice: Dice) {
+    let order = doc.root("order") ?? 0
+    let notes = doc.root("notes") ?? 0
+    let length = doc.items(order).len()
+    let chosen = dice.below(8)
+    if chosen < 2 {
+        let _ = doc.step(if chosen == 0 { .Back } else { .Forward })
+        return
     }
-    assert sizes[39] <= sizes[1] + 8
-    assert ann.write_since(ann.known()).len() > sizes[39]
+    doc.begin()
+    match chosen {
+        2 if length > 0 => doc.remove_item(order, dice.below(length).to_u32())
+        3 => doc.insert(order, dice.below(length + 1).to_u32(), [.Text("item")])
+        4 => doc.unset(notes, "${dice.below(9)}")
+        _ => doc.set(notes, "${dice.below(9)}", .Text("${dice.below(1_000)}"))
+    }
+    let _ = doc.commit(.Tracked)
 }
 
-test "what was removed without anyone being told goes with the next news" {
-    let ann = shared_notes(1)
-    let ben = shared_notes(2)
-    for key in ["color", "size", "shape"] { note(mut ann, key, "old") }
-    hear(mut ben, news_of(mut ann, []).view_of())?
-    for key in ["color", "size"] {
-        ann.begin()
-        ann.unset(ann.root("notes") ?? 0, key)
-        let _ = ann.commit(.Tracked)
+const RANDOM_STEPS: u64 = 400
+
+test "whoever hears only brief news knows the same after each step as whoever is told all" {
+    let dice = Dice { state: 7 }
+    let people = [shared_notes(1), shared_notes(2), shared_notes(3)]
+    let hears_brief = [shared_notes(4), shared_notes(4), shared_notes(4)]
+    let hears_all = [shared_notes(4), shared_notes(4), shared_notes(4)]
+    let shortened: u64 = 0
+    for _ in 0..RANDOM_STEPS {
+        let writer = dice.below(3)
+        let known = people[writer].known()
+        change_something(mut people[writer], mut dice)
+        let told: Vec<(u64, Vec<bloodsheet.share.Known>, Vec<u8>)> = [(writer, known, people[writer].write_since(known))]
+        let other = (writer + 1 + dice.below(2)) % 3
+        if dice.below(2) == 0 {
+            let known_there = people[other].known()
+            hear(mut people[other], people[writer].write().view_of())?
+            told.push((other, known_there, people[other].write_since(known_there)))
+        }
+        for (place, known_before, all) in told {
+            let news = brief_news(mut people[place], known_before)
+            hear(mut hears_brief[place], news.view_of())?
+            hear(mut hears_all[place], all.view_of())?
+            if news != all { shortened += 1 }
+            assert hears_brief[place].write() == hears_all[place].write()
+        }
     }
-    hear(mut ben, news_of(mut ann, ann.known()).view_of())?
-    assert noted(ben, "color") == "" && noted(ben, "size") == "" && noted(ben, "shape") == "old"
-    assert news_of(mut ann, ann.known()) == NOTHING_NEW[..].to_vec()
+    // Otherwise this would have shown nothing.
+    assert shortened > RANDOM_STEPS / 2
+}
+
+test "after lost, doubled and late news, one answer about what is missing makes all the same" {
+    for seed in 1u64..9 {
+        let dice = Dice { state: seed }
+        let people = [shared_notes(1), shared_notes(2), shared_notes(3)]
+        let under_way: [Vec<Vec<u8>>; 3] = [[], [], []]
+        for _ in 0..RANDOM_STEPS / 4 {
+            let writer = dice.below(3)
+            let known = people[writer].known()
+            change_something(mut people[writer], mut dice)
+            let news = brief_news(mut people[writer], known)
+            for other in 0u64..3 {
+                if other == writer { continue }
+                // One in four is lost, and one in four comes twice.
+                let copies = [0u64, 1, 1, 2][dice.below(4)]
+                for _ in 0..copies { under_way[other].push(news.clone()) }
+                while under_way[other].len() > 0 && dice.below(3) > 0 {
+                    let arriving = under_way[other].remove(dice.below(under_way[other].len())) ?? []
+                    hear(mut people[other], arriving.view_of())?
+                }
+            }
+        }
+        let as_they_were = people.clone()
+        for reader in 0u64..3 { for other in 0u64..3 { if other != reader { hear(mut people[reader], as_they_were[other].write_since(people[reader].known()).view_of())? } } }
+        for reader in 1u64..3 {
+            assert people[reader].known() == people[0].known()
+            // Nothing is missing here, so these have all that was removed and nothing else.
+            assert people[reader].write_since(people[0].known()) == people[0].write_since(people[0].known())
+            assert lined_up(people[reader]) == lined_up(people[0])
+            for key in 0u64..9 { assert noted(people[reader], "$key") == noted(people[0], "$key") }
+        }
+    }
+}
+
+test "news has everything that was ever removed until told otherwise, and for those who know nothing" {
+    let ann = shared_notes(1)
+    for i in 0u64..200 {
+        note(mut ann, "color", "$i")
+        note(mut ann, "n$i", "")
+    }
+    let known = ann.known()
+    note(mut ann, "color", "red")
+    assert ann.write_news(known) == ann.write_since(known)
+    ann.remember_removed()
+    assert ann.write_news(known).len() < ann.write_since(known).len()
+    assert ann.write_news([]) == ann.write()
+    ann.forget_removed()
+    assert ann.write_news(known) == ann.write_since(known)
 }

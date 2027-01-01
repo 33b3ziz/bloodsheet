@@ -1,0 +1,61 @@
+diff --git a/packages/xlsx/src/session/client.ts b/packages/xlsx/src/session/client.ts
+index c226312..b8a6b83 100644
+--- a/packages/xlsx/src/session/client.ts
++++ b/packages/xlsx/src/session/client.ts
+@@ -176,6 +176,7 @@ function prepareOpen(bytes: Uint8Array | ArrayBuffer, options: OpenWorkbookSessi
+     clientId: options.clientId,
+     calculation: calculation ? { ...calculation } : undefined,
+     recalculate: options.recalculate,
++    updateDeletions: options.updateDeletions,
+     retainPeerHydration: options.retainPeerHydration,
+     initialViewport: options.initialViewport ? { ...options.initialViewport } : undefined,
+     includeEditState: options.includeEditState,
+diff --git a/packages/xlsx/src/session/host.ts b/packages/xlsx/src/session/host.ts
+index 04a43c7..19f89bf 100644
+--- a/packages/xlsx/src/session/host.ts
++++ b/packages/xlsx/src/session/host.ts
+@@ -477,6 +477,7 @@ export function createWorkbookSessionHost(
+         clientId: input.clientId,
+         calculation,
+         recalculate: input.recalculate,
++        updateDeletions: input.updateDeletions,
+       });
+       collaborative = input.collaborative === true;
+       try {
+diff --git a/packages/xlsx/src/wasm/loader.ts b/packages/xlsx/src/wasm/loader.ts
+index 9e775b5..873ff7a 100644
+--- a/packages/xlsx/src/wasm/loader.ts
++++ b/packages/xlsx/src/wasm/loader.ts
+@@ -415,6 +415,13 @@ export interface OpenWorkbookOptions {
+    * what they reach. Defaults to `'all'`. Unavailable for collaborative workbooks.
+    */
+   recalculate?: 'all' | 'stale';
++  /**
++   * Which deletions the updates of `onUpdate` carry. `'all'` repeats everything that was ever
++   * deleted with each of them. `'recent'` keeps them small: each has its own deletions and the last
++   * of those before. A peer that misses more than that gets it with the next `encodeStateAsUpdate`,
++   * which always has all. Defaults to `'all'`.
++   */
++  updateDeletions?: 'all' | 'recent';
+ }
+ 
+ /**
+@@ -1018,6 +1025,9 @@ function openWorkbookInternal(
+   if (options.recalculate !== undefined && options.recalculate !== 'all' && options.recalculate !== 'stale') {
+     throw new TypeError("recalculate must be 'all' or 'stale'");
+   }
++  if (options.updateDeletions !== undefined && options.updateDeletions !== 'all' && options.updateDeletions !== 'recent') {
++    throw new TypeError("updateDeletions must be 'all' or 'recent'");
++  }
+   if (options.recalculate === 'stale' && options.collaborative === true) {
+     throw new TypeError("recalculate 'stale' is unavailable for collaborative workbooks");
+   }
+@@ -1182,7 +1192,7 @@ function wrapWorkbookDocument(
+ 
+   function ensureUpdateObserver(): void {
+     if (observerInstalled) return;
+-    wasmCall(() => doc.startUpdateObservation());
++    wasmCall(() => doc.startUpdateObservation(options.updateDeletions));
+     observerInstalled = true;
+   }
+ 

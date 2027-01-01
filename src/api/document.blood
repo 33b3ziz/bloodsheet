@@ -210,7 +210,7 @@ fn Document.answer(mut d: Document, call: Call) -> str fails { BadRequest } {
         "undoJson" => d.step(.Back)?
         "redoJson" => d.step(.Forward)?
         "clientId" => "${d.session.client}"
-        "startUpdateObservation" => d.observe_updates()?
+        "startUpdateObservation" => d.observe_updates(if call.args.len() > 0 { call.text(1)? } else { "" })?
         "clearUpdateObservation" => d.ignore_updates()
         "setActiveSheet" => d.set_active_sheet(call.whole(1)?)?
         "recalculateJson" => { provide { bloodsheet.model.Patience.Alone } { d.recalculate() } }

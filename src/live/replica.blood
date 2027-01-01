@@ -33,6 +33,8 @@ pub enum Sharing {
 
 /// A list of things that are only told once.
 struct News {
+    /// Whether each of them has only what was removed lately.
+    is_brief: bool = false
     events: Vec<Vec<u8>> = []
     size: u64 = 0
     /// Whether there were too many of them.

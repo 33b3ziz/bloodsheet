@@ -1,5 +1,5 @@
-// Makes the JavaScript package in build/package: the original's own TypeScript, as it is, around
-// our engine. It is meant to take the place of @betteroffice/xlsx and is not published.
+// Makes the JavaScript package in build/package: the original's own TypeScript around our engine, as
+// it is but for one more option. It is meant to take the place of @betteroffice/xlsx and is not published.
 //   node npm/build.mjs      after building build/bloodsheet.wasm and build/preflight.wasm
 import { execFileSync } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -24,6 +24,8 @@ const preflight = join(root, 'build/preflight.wasm')
 const workshop = join(root, 'build/original')
 const source = join(workshop, 'packages/xlsx')
 const generated = join(source, 'src/wasm/generated')
+/** Adds the option `updateDeletions`, which is off unless someone asks for it. */
+const OPTION = join(root, 'npm/update-deletions.patch')
 const target = join(root, 'build/package')
 
 const run = (folder, program, ...args) => execFileSync(program, args, { cwd: folder, stdio: ['ignore', 'inherit', 'inherit'] })
@@ -51,6 +53,12 @@ function installTools() {
   writeJson(join(workshop, 'package.json'), { private: true, type: 'module', dependencies: { ...FONTS, ...TOOLS } })
   rmSync(join(workshop, 'bun.lock'), { force: true })
   run(workshop, 'npm', 'install', '--ignore-scripts', '--no-audit', '--no-fund', '--silent')
+}
+
+/** Starts from the original's files each time, as they may have the option already. */
+function addOption() {
+  run(workshop, 'git', 'checkout', '--quiet', '--', 'packages/xlsx/src')
+  run(workshop, 'git', 'apply', OPTION)
 }
 
 function putInEngine() {
@@ -83,6 +91,7 @@ function writePackage() {
 checkBuilt()
 fetchOriginal()
 installTools()
+addOption()
 putInEngine()
 run(source, tool('tsup'), '--silent')
 writePackage()
