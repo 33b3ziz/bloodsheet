@@ -251,13 +251,16 @@ fn picking_of(c: bloodsheet.calc.Calc, conditions: [(u32, str)]) -> bloodsheet.c
     bloodsheet.calc.Picking { areas: areas.clone(), criteria: [c.criterion_from(condition.1) for condition in conditions], values: areas[0], unread: 0 }
 }
 
+/// How often conditional formats ask before anything is made for them that they may not need.
+const MANY_CELLS: u32 = 400
+
 /// How many cells are still looked at once the conditions were asked about many times.
 fn looked_at(conditions: [(u32, str)]) -> u64 {
     let c = bloodsheet.calc.Calc { book: sheet_to_search(), is_apart: true }
     c.prepare()
     c.note_fills()
     let picking = picking_of(c, conditions)
-    for _ in 0..MANY_TIMES { let _ = try { c.picked_places(picking)? } catch { bloodsheet.calc.Wrong { .. } => [] } }
+    for _ in 0..MANY_CELLS { let _ = try { c.picked_places(picking)? } catch { bloodsheet.calc.Wrong { .. } => [] } }
     if c.fewest_candidates(picking) is .Some(places) { places.len() } else { LONG_COLUMN.to_u64() }
 }
 

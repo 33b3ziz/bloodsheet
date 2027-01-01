@@ -210,6 +210,8 @@ struct Picking {
     values: Area
     /// How many cells there are past the end of the sheet's used part.
     unread: u64
+    /// Whether the numbers of its one range turned out not to be in order yet.
+    lacks_order: bool = false
 }
 
 /// Reads the ranges and conditions from argument `first` on. `values` is the range the values
@@ -302,7 +304,7 @@ fn Calc.total_ifs(mut c: Calc, args: Args, kind: Total) -> bloodsheet.model.Valu
 
 fn Calc.count_ifs(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
     let picking = c.picking(args, 0, .None)?
-    let found = if c.counted_by_limits(picking)? is .Some(known) { known } else { c.picked_places(picking)?.len() }
+    let found = if c.counted_by_limits(mut picking)? is .Some(known) { known } else { c.picked_places(picking)?.len() }
     let takes_empty = true
     for criterion in picking.criteria { if !c.meets(.Empty, criterion) { takes_empty = false } }
     count(found + (if takes_empty { picking.unread } else { 0 }))
