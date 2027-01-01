@@ -1,6 +1,6 @@
 /// Saving again, which passes over sheets that hold what the file says, against saving for the
 /// first time, which looks into all of them.
-namespace bloodsheet
+namespace bloodsheet.save_tests
 
 /// Numbers that look random and are the same every time.
 @derive(Copy)
@@ -19,7 +19,7 @@ fn Dice.place(mut dice: Dice) -> bloodsheet.model.CellRef { bloodsheet.model.Cel
 
 fn Dice.range(mut dice: Dice) -> bloodsheet.model.CellRange {
     let start = dice.place()
-    cells_from((start.row, start.col), (start.row + dice.roll(3), start.col + 1 + dice.roll(2)))
+    bloodsheet.cells_from((start.row, start.col), (start.row + dice.roll(3), start.col + 1 + dice.roll(2)))
 }
 
 const MAIN_SPACES: str = "xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
@@ -70,29 +70,29 @@ fn sheet_in_file(mut dice: Dice, number: u32, is_styled: bool) -> str {
 /// A file with something of everything. A sheet has a chart, the next a table and the third a note.
 fn mixed_file(mut dice: Dice, is_styled: bool) -> Vec<u8> fails { zip.Error } {
     let archive = zip.Archive.new()
-    let (listed, relations) = ("", PACKAGE_RELATIONS.clone())
+    let (listed, relations) = ("", bloodsheet.PACKAGE_RELATIONS.clone())
     for i in 1u32..=SHEETS_IN_FILE {
         listed.push("<sheet name=\"${if i == 1 { "Data" } else { "Sheet $i" }}\" sheetId=\"$i\" r:id=\"rId$i\"/>")
-        relations.push("<Relationship Id=\"rId$i\" Type=\"$OFFICE_RELATIONS/worksheet\" Target=\"worksheets/sheet$i.xml\"/>")
+        relations.push("<Relationship Id=\"rId$i\" Type=\"${bloodsheet.OFFICE_RELATIONS}/worksheet\" Target=\"worksheets/sheet$i.xml\"/>")
         archive.put("xl/worksheets/sheet$i.xml", sheet_in_file(mut dice, i, is_styled), .Stored)?
     }
-    for (id, kind, target) in [("s", "sharedStrings", "sharedStrings.xml"), ("c", "calcChain", "calcChain.xml")] { relations.push("<Relationship Id=\"$id\" Type=\"$OFFICE_RELATIONS/$kind\" Target=\"$target\"/>") }
+    for (id, kind, target) in [("s", "sharedStrings", "sharedStrings.xml"), ("c", "calcChain", "calcChain.xml")] { relations.push("<Relationship Id=\"$id\" Type=\"${bloodsheet.OFFICE_RELATIONS}/$kind\" Target=\"$target\"/>") }
     if is_styled {
-        relations.push("<Relationship Id=\"l\" Type=\"$OFFICE_RELATIONS/styles\" Target=\"styles.xml\"/>")
+        relations.push("<Relationship Id=\"l\" Type=\"${bloodsheet.OFFICE_RELATIONS}/styles\" Target=\"styles.xml\"/>")
         archive.put("xl/styles.xml", STYLES, .Stored)?
     }
-    archive.put("[Content_Types].xml", TYPES, .Stored)?
+    archive.put("[Content_Types].xml", bloodsheet.TYPES, .Stored)?
     archive.put("xl/workbook.xml", "<workbook $MAIN_SPACES><sheets>$listed</sheets><definedNames><definedName name=\"Rate\">Data!$$A$$1</definedName></definedNames></workbook>", .Stored)?
     archive.put("xl/_rels/workbook.xml.rels", "$relations</Relationships>", .Stored)?
     archive.put("xl/sharedStrings.xml", "<sst $MAIN_SPACES><si><t>one</t></si><si><r><rPr><b/></rPr><t>two</t></r></si><si><t/></si></sst>", .Stored)?
     archive.put("xl/calcChain.xml", "<calcChain $MAIN_SPACES><c r=\"K1\" i=\"1\"/></calcChain>", .Stored)?
-    archive.put("xl/worksheets/_rels/sheet1.xml.rels", one_relation("d1", "drawing", "../drawings/drawing1.xml"), .Stored)?
-    archive.put("xl/drawings/drawing1.xml", tied_drawing(), .Stored)?
-    archive.put("xl/drawings/_rels/drawing1.xml.rels", one_relation("rId1", "chart", "../charts/chart1.xml"), .Stored)?
-    archive.put("xl/charts/chart1.xml", CHART.replace("</c:f>", OLD_NUMBERS), .Stored)?
-    archive.put("xl/worksheets/_rels/sheet2.xml.rels", one_relation("t1", "table", "../tables/table1.xml"), .Stored)?
+    archive.put("xl/worksheets/_rels/sheet1.xml.rels", bloodsheet.one_relation("d1", "drawing", "../drawings/drawing1.xml"), .Stored)?
+    archive.put("xl/drawings/drawing1.xml", bloodsheet.tied_drawing(), .Stored)?
+    archive.put("xl/drawings/_rels/drawing1.xml.rels", bloodsheet.one_relation("rId1", "chart", "../charts/chart1.xml"), .Stored)?
+    archive.put("xl/charts/chart1.xml", bloodsheet.CHART.replace("</c:f>", OLD_NUMBERS), .Stored)?
+    archive.put("xl/worksheets/_rels/sheet2.xml.rels", bloodsheet.one_relation("t1", "table", "../tables/table1.xml"), .Stored)?
     archive.put("xl/tables/table1.xml", TABLE, .Stored)?
-    archive.put("xl/worksheets/_rels/sheet3.xml.rels", one_relation("n1", "comments", "../comments1.xml"), .Stored)?
+    archive.put("xl/worksheets/_rels/sheet3.xml.rels", bloodsheet.one_relation("n1", "comments", "../comments1.xml"), .Stored)?
     archive.put("xl/comments1.xml", NOTES, .Stored)?
     archive.to_bytes()
 }
@@ -116,19 +116,19 @@ fn random_edit(mut dice: Dice, sheets: u32) -> bloodsheet.edit.Edit {
         6 => .HideRow { sheet, row: at.row, is_hidden: is_on }
         7 => .Freeze { sheet, pane: if is_on { .Some(bloodsheet.model.FrozenPane { rows: 2, cols: 1, top_left: bloodsheet.model.CellRef { row: 2, col: 1 } }) } else { .None } }
         8 => .SetLink { sheet, link: bloodsheet.model.Hyperlink { range, target: if is_on { .Some("https://example.com/") } else { .None }, location: if is_on { .None } else { .Some("Data!A1") }, tooltip: .None, display: .None } }
-        9 => .RemoveLink { sheet, range: cells_from((3, 3), (3, 3)) }
+        9 => .RemoveLink { sheet, range: bloodsheet.cells_from((3, 3), (3, 3)) }
         10 => .Merge { sheet, range }
-        11 => .Unmerge { sheet, range: cells_from((6, 4), (7, 5)) }
+        11 => .Unmerge { sheet, range: bloodsheet.cells_from((6, 4), (7, 5)) }
         12 => .ChangeLook { sheet, range, patch: bloodsheet.edit.LookPatch { is_bold: .Some(is_on) } }
         13 => .ChangeFormat { sheet, range, choice: .MoreDecimals }
         14 => .SetName { name: "Rate", formula: "Data!$$A$$${1 + dice.roll(5)}", sheet: .None, is_hidden: .None }
         15 => .SetFilter { sheet, range: if is_on { .Some(range) } else { .None } }
         16 => .AddRule { sheet, rule: bloodsheet.edit.NewRule { range, kind: "cellIs", operator: .Some("greaterThan"), formulas: ["5"], look: bloodsheet.edit.RuleLook { is_bold: .Some(true) } } }
         17 => .RemoveRule { sheet, id: "cf1" }
-        18 => .Fill { sheet, source: range, target: cells_from((range.start.row, range.start.col), (range.end.row + 2, range.end.col)) }
+        18 => .Fill { sheet, source: range, target: bloodsheet.cells_from((range.start.row, range.start.col), (range.end.row + 2, range.end.col)) }
         19 => .AddSheet { index: dice.roll(sheets + 1), name: "New ${dice.roll(1_000)}" }
         20 => .MoveSheet { from: sheet, to: dice.roll(sheets) }
-        _ => .AddTable { sheet, table: bloodsheet.edit.NewTable { range: cells_from((9, 0), (11, 1)), name: "T${dice.roll(1_000)}", style: .None, has_header: true, has_totals: false } }
+        _ => .AddTable { sheet, table: bloodsheet.edit.NewTable { range: bloodsheet.cells_from((9, 0), (11, 1)), name: "T${dice.roll(1_000)}", style: .None, has_header: true, has_totals: false } }
     }
 }
 
@@ -177,16 +177,16 @@ test "saving again gives the same bytes as looking into every sheet" {
 test "saving a shared workbook again gives the same bytes" {
     let dice = Dice { state: 11 }
     let file = settled_session()?.source.clone()
-    let (ann, ben) = provide { bloodsheet.model.Patience.Alone } { (bloodsheet.api.Document.open_shared(file.clone(), 11, SHARED_ID, SOME_MOMENT)?, bloodsheet.api.Document.open_shared(file, 22, SHARED_ID, SOME_MOMENT)?) }
-    let _ = (answer(mut ann, "[\"startUpdateObservation\"]")?, answer(mut ben, "[\"startUpdateObservation\"]")?)
-    ann.session.enter(1, [entry(7, 3, "typed")], .Respected)?
+    let (ann, ben) = provide { bloodsheet.model.Patience.Alone } { (bloodsheet.api.Document.open_shared(file.clone(), 11, bloodsheet.SHARED_ID, bloodsheet.SOME_MOMENT)?, bloodsheet.api.Document.open_shared(file, 22, bloodsheet.SHARED_ID, bloodsheet.SOME_MOMENT)?) }
+    let _ = (bloodsheet.answer(mut ann, "[\"startUpdateObservation\"]")?, bloodsheet.answer(mut ben, "[\"startUpdateObservation\"]")?)
+    ann.session.enter(1, [bloodsheet.entry(7, 3, "typed")], .Respected)?
     ann.session.save_again()?
     assert passed_sheets(ann.session) == SHEETS_IN_FILE - 1
     for _ in 0..STEPS {
         take_step(mut ann.session, mut dice, true)
         take_step(mut ben.session, mut dice, true)
-        pass_on(mut ann, mut ben)?
-        pass_on(mut ben, mut ann)?
+        bloodsheet.pass_on(mut ann, mut ben)?
+        bloodsheet.pass_on(mut ben, mut ann)?
         assert ann.session.save_again()? == ann.session.save()?
         assert ben.session.save_again()? == ben.session.save()?
     }
@@ -207,13 +207,13 @@ fn passed_sheets(session: bloodsheet.edit.Session) -> u32 {
 fn settled_session() -> bloodsheet.edit.Session fails { zip.Error, bloodsheet.read.BadWorkbook, bloodsheet.write.CantSave, bloodsheet.edit.BadEdit } {
     let dice = Dice { state: 1 }
     let session = session_of(mixed_file(mut dice, true)?)?
-    session.enter(0, [entry(0, 0, "7")], .Respected)?
+    session.enter(0, [bloodsheet.entry(0, 0, "7")], .Respected)?
     session_of(session.save()?)?
 }
 
 test "only the sheet that was typed in is looked into" {
     let session = settled_session()?
-    session.enter(1, [entry(7, 3, "typed")], .Respected)?
+    session.enter(1, [bloodsheet.entry(7, 3, "typed")], .Respected)?
     session.save_again()?
     assert passed_sheets(session) == SHEETS_IN_FILE - 1
     session.undo()
@@ -222,7 +222,7 @@ test "only the sheet that was typed in is looked into" {
 
 test "a text that is replaced where it stands is saved" {
     let session = settled_session()?
-    session.enter(1, [entry(7, 3, "typed")], .Respected)?
+    session.enter(1, [bloodsheet.entry(7, 3, "typed")], .Respected)?
     session.save_again()?
     for i in 0u64..session.book.texts.len() { session.book.texts[i].push(" more") }
     assert passed_sheets(session) == 0
@@ -231,7 +231,7 @@ test "a text that is replaced where it stands is saved" {
 
 test "no copy of the file stands beside one of all cells" {
     let session = settled_session()?
-    session.enter(1, [entry(7, 3, "typed")], .Respected)?
+    session.enter(1, [bloodsheet.entry(7, 3, "typed")], .Respected)?
     session.save_again()?
     session.apply([.RenameSheet { sheet: 1, name: "Other" }])?
     assert session.file is .None
