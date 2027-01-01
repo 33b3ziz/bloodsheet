@@ -1,0 +1,378 @@
+/// What conditional formats paint while a workbook changes. What they keep must never show.
+namespace bloodsheet
+
+const RULED_ROWS: u32 = 80
+const RULED_RELATIONS: str = "<Relationship Id=\"rId1\" Type=\"$OFFICE_RELATIONS/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"$OFFICE_RELATIONS/styles\" Target=\"styles.xml\"/></Relationships>"
+const ONE_CHANGE: str = "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts count=\"1\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts><fills count=\"1\"><fill><patternFill patternType=\"none\"/></fill></fills><borders count=\"1\"><border/></borders><cellXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellXfs><dxfs count=\"1\"><dxf><fill><patternFill><bgColor rgb=\"FFFF0000\"/></patternFill></fill></dxf></dxfs></styleSheet>"
+const IN_2024: f64 = 45_292.0
+const IN_2025: f64 = 45_700.0
+const IN_1900: f64 = 50.0
+const IN_1901: f64 = 400.0
+
+/// A workbook with one rule for A1:A80, where the numbers 0 to 8 follow each other, or for B1:B80,
+/// where every row has its number. D80 is what F1 is.
+fn ruled_document(range: str, rule: str) -> bloodsheet.api.Document fails { zip.Error, bloodsheet.read.BadWorkbook } {
+    let rows = ""
+    for row in 1..=RULED_ROWS { rows.push("<row r=\"$row\"><c r=\"A$row\"><v>${row % 9}</v></c><c r=\"B$row\"><v>$row</v></c>${if row == RULED_ROWS { "<c r=\"D$row\"><f>F1</f></c>" } else { "" }}</row>") }
+    let archive = zip.Archive.new()
+    archive.put("[Content_Types].xml", TYPES, .Stored)?
+    archive.put("xl/workbook.xml", BOOK, .Stored)?
+    archive.put("xl/_rels/workbook.xml.rels", "$PACKAGE_RELATIONS$RULED_RELATIONS", .Stored)?
+    archive.put("xl/styles.xml", ONE_CHANGE, .Stored)?
+    archive.put("xl/worksheets/sheet1.xml", "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>$rows</sheetData><conditionalFormatting sqref=\"$range\">$rule</conditionalFormatting></worksheet>", .Stored)?
+    let file = archive.to_bytes()
+    let opened = bloodsheet.api.open_workbook(file.view_of(), bloodsheet.api.OpenOptions {})?
+    bloodsheet.api.Document.start(bloodsheet.edit.Session.start(opened, file, bloodsheet.calc.CalcOptions { now: .Some(IN_2024) }), "test")
+}
+
+fn rule_of(kind: str) -> str { "<cfRule type=\"$kind\" dxfId=\"0\" priority=\"1\"/>" }
+
+/// A rule for the cells where `formula`, which is written for the first of them, holds.
+fn rule_where(formula: str) -> str { "<cfRule type=\"expression\" dxfId=\"0\" priority=\"1\"><formula>${formula.replace("&", "&amp;").replace("<", "&lt;")}</formula></cfRule>" }
+
+/// A call some time after 2024 began. Its arguments have single quotes for double ones.
+struct TimedCall {
+    name: str
+    args: str = ""
+    now: f64 = IN_2024
+}
+
+fn typing(at: str, text: str) -> TimedCall { typing_on(0, at, text) }
+
+fn typing_on(sheet: u32, at: str, text: str) -> TimedCall {
+    let place = try { bloodsheet.model.CellRef.parse(at)? } catch { bloodsheet.model.BadAddress => bloodsheet.model.CellRef { row: 0, col: 0 } }
+    TimedCall { name: "editCellJson", args: "{'sheet':$sheet,'row':${place.row},'col':${place.col},'input':'$text'}" }
+}
+
+fn change_of(operation: str) -> TimedCall { TimedCall { name: "applyOpsJson", args: "{'ops':[$operation]}" } }
+
+fn make_call(mut document: bloodsheet.api.Document, own: TimedCall) -> str fails { bloodsheet.api.BadRequest } {
+    let call = bloodsheet.api.Call { name: own.name.clone(), args: if own.args == "" { [] } else { [own.args.replace("'", "\"")] } }
+    document.call(call, bloodsheet.api.Moment { now: own.now })?
+}
+
+/// Shows columns A to C.
+const FIRST_ROWS: TimedCall = TimedCall { name: "displayListJson", args: "{'x':0,'y':0,'width':190,'height':200}" }
+
+/// What the first rows look like in the beginning and after each of `calls`. If it `forgets`,
+/// everything about the rule is worked out anew each time.
+fn drawings_through(range: str, rule: str, calls: [TimedCall], forgets: bool) -> Vec<str> fails { zip.Error, bloodsheet.read.BadWorkbook, bloodsheet.api.BadRequest } {
+    let document = ruled_document(range, rule)?
+    let drawings: Vec<str> = [make_call(mut document, FIRST_ROWS)?]
+    for call in calls {
+        let _ = make_call(mut document, call)?
+        if forgets { document.session.engine.note_changes() }
+        drawings.push(make_call(mut document, TimedCall { now: call.now, ..FIRST_ROWS })?)
+    }
+    drawings
+}
+
+/// Whether the last of `calls`, which is about cells further down or to the right, makes the rule paint other cells, and
+/// nothing that was remembered gets in the way.
+fn repaints(range: str, rule: str, calls: [TimedCall]) -> bool fails { zip.Error, bloodsheet.read.BadWorkbook, bloodsheet.api.BadRequest } {
+    let drawings = drawings_through(range, rule, calls, false)?
+    drawings == drawings_through(range, rule, calls, true)? && drawings[drawings.len() - 1] != drawings[drawings.len() - 2]
+}
+
+test "rules see every change of the cells they are about" {
+    assert repaints("B1:B80", rule_of("duplicateValues"), [typing("B50", "3")])?
+    assert repaints("B1:B80", rule_of("uniqueValues"), [typing("B50", "3")])?
+    assert repaints("B1:B80", rule_of("aboveAverage"), [typing("B70", "-5000")])?
+    assert repaints("A1:A80", rule_where("COUNTIF($$A$$1:$$A$$80,A1)>8"), [typing("A50", "1")])?
+    assert repaints("A1:A80", rule_where("A1>AVERAGE($$B$$1:$$B$$80)"), [typing("B80", "-5000")])?
+    assert repaints("A1:A80", rule_where("MATCH(A1,$$B$$1:$$B$$80,0)>8"), [typing("B50", "0")])?
+    // One that is worked out.
+    assert repaints("A1:A80", rule_where("A1>AVERAGE($$D$$1:$$D$$80)"), [typing("F1", "100")])?
+    // B1:B80 is what it adds up, whatever it is given.
+    assert repaints("A1:A80", rule_where("A1*100>SUMIF($$A$$1:$$A$$80,1,$$B$$1)"), [typing("B19", "-5000")])?
+}
+
+test "rules see what changes around the cells they are about" {
+    let adds_up_two = "A1>SUM(Two!$$A$$1:$$A$$80)"
+    let adds_sheet = change_of("{'type':'addSheet','index':1,'name':'Two'}")
+    assert repaints("A1:A80", rule_where(adds_up_two), [adds_sheet.clone()])?
+    assert repaints("A1:A80", rule_where(adds_up_two), [adds_sheet, typing_on(1, "A7", "4")])?
+    let names_limit = change_of("{'type':'setDefinedName','name':'limit','refers_to':'5','scope':null,'hidden':null}")
+    assert repaints("A1:A80", rule_where("A1>limit"), [names_limit])?
+    assert repaints("B1:B80", rule_of("duplicateValues"), [typing("B50", "3"), TimedCall { name: "undoJson" }])?
+    assert repaints("B1:B80", rule_of("duplicateValues"), [typing("B50", "3"), change_of("{'type':'deleteRows','sheet':0,'at':49,'count':1}")])?
+    // So many cells count as too much work once the sheet is used that far down.
+    assert repaints("A1:A80", rule_where("A1<SUM($$A:$$Z)"), [typing("AB50000", "1")])?
+    assert repaints("A1:A80", rule_where("A1<SUM($$A:$$Z)"), [typing("AB50000", "1"), typing("AB50000", "")])?
+}
+
+test "rules see the clock and the currencies of a workbook" {
+    assert repaints("A1:A80", rule_where("A1+45500<TODAY()"), [TimedCall { now: IN_2025, ..typing("F1", "1") }])?
+    // A date without a year, which is the number 9 in 1900.
+    assert repaints("A1:A80", rule_where("A1<LARGE($$B$$1:$$B$$80,\"1/9\")"), [TimedCall { now: IN_1900, ..typing("F1", "1") }, TimedCall { now: IN_1901, ..typing("F1", "2") }])?
+    assert repaints("A1:A80", rule_where("A1<COUNTIF($$A$$1:$$A$$80,\"$$5\")"), [typing("F1", "$$7")])?
+}
+
+test "nothing is remembered about a rule when nobody tells what changed" {
+    let document = ruled_document("B1:B80", rule_of("duplicateValues"))?
+    let before = make_call(mut document, FIRST_ROWS)?
+    document.session.enter(0, [entry(49, 1, "3")], .Respected)?
+    assert make_call(mut document, FIRST_ROWS)? != before
+    document.session.enter(0, [entry(49, 1, "50")], .Respected)?
+    // This change is told, but not the one before.
+    let _ = make_call(mut document, typing("Z1", "5"))?
+    assert make_call(mut document, FIRST_ROWS)? == before
+}
+
+test "rules are read again once formulas that nothing uses are thrown away" {
+    let document = ruled_document("A1:A80", rule_where("COUNTIF($$A$$1:$$A$$80,A1)>8"))?
+    let before = make_call(mut document, FIRST_ROWS)?
+    for i in 0..bloodsheet.calc.MOST_STALE_FORMULAS + 9 { let _ = make_call(mut document, typing("Z1", "=ROW()+$i"))? }
+    assert document.session.engine.calc.script.formulas.len() < bloodsheet.calc.MOST_STALE_FORMULAS
+    assert make_call(mut document, FIRST_ROWS)? == before
+}
+
+/// How much reading it took to draw last.
+fn reads_by(document: bloodsheet.api.Document) -> u64 { bloodsheet.calc.MOST_READS_IN_ALL - document.session.engine.calc.all_reads_left }
+
+/// Whether what a rule found out is still there for the next drawing.
+fn knows_totals(document: bloodsheet.api.Document) -> bool { document.session.engine.calc.kept.totals.len() > 0 }
+
+test "what was worked out for a rule is only forgotten when it has to be" {
+    let document = ruled_document("B1:B80", rule_of("duplicateValues"))?
+    let _ = make_call(mut document, change_of("{'type':'addSheet','index':1,'name':'Two'}"))?
+    let _ = make_call(mut document, FIRST_ROWS)?
+    for (call, is_kept) in [(typing("F1", "5"), true), (typing("A7", "=B7*2"), true), (typing("B81", "3"), true), (typing_on(1, "B5", "3"), true), (typing("B80", "3"), false), (TimedCall { name: "undoJson" }, false), (change_of("{'type':'insertCols','sheet':0,'at':5,'count':1}"), false)] {
+        let _ = make_call(mut document, call)?
+        assert knows_totals(document) == is_kept
+        let _ = make_call(mut document, FIRST_ROWS)?
+    }
+}
+
+test "what rules read from large ranges is only read again when it has to be" {
+    let document = ruled_document("A1:A80", rule_where("COUNTIF($$A$$1:$$A$$80,A1)>8"))?
+    let _ = make_call(mut document, FIRST_ROWS)?
+    let all_reads = reads_by(document)
+    for (at, is_kept) in [("F1", true), ("A80", false)] {
+        let _ = make_call(mut document, typing(at, "5"))?
+        // Parts of formulas that are the same for all cells are always worked out anew.
+        assert !knows_totals(document)
+        let _ = make_call(mut document, FIRST_ROWS)?
+        assert (reads_by(document) < all_reads) == is_kept
+    }
+}
+
+test "ranges that only one cell of a rule asks for get no index" {
+    let document = ruled_document("A1:A80", rule_where("COUNTIF(A1:A$$80,A1)>8"))?
+    for text in ["1", "2", "3"] {
+        let _ = make_call(mut document, FIRST_ROWS)?
+        let _ = make_call(mut document, typing("F1", text))?
+    }
+    assert document.session.engine.calc.memory.finders.len() == 0
+}
+
+test "what formulas read is only kept while it takes little room" {
+    let memory = bloodsheet.calc.Memory {}
+    memory.cover(bloodsheet.calc.Area { sheet: 0, row: 0, col: 0, rows: bloodsheet.calc.MOST_KEPT_CELLS / 2, cols: 1 })
+    for i in 0..3u64 {
+        let _ = memory.totals.put((i, 0), bloodsheet.calc.RangeTotals {})
+        assert memory.clone().lasting().totals.len() == (if i < 2 { i + 1 } else { 0 })
+    }
+}
+
+test "nothing is kept unless the engine followed the change and hears that it was the only one" {
+    let place: Vec<bloodsheet.calc.CellPlace> = [bloodsheet.calc.CellPlace { sheet: 0, row: 49, col: 1 }]
+    let none: Vec<bloodsheet.calc.CellPlace> = []
+    for (is_followed, touched, others, is_kept) in [(true, none.clone(), none.clone(), true), (true, place.clone(), none.clone(), false), (true, none.clone(), place, false), (false, none.clone(), none, false)] {
+        let document = ruled_document("B1:B80", rule_of("duplicateValues"))?
+        let _ = make_call(mut document, FIRST_ROWS)?
+        if is_followed { let _ = document.session.engine.follow(mut document.session.book, touched, document.session.calculation) }
+        document.session.engine.note_new_contents(others)
+        assert knows_totals(document) == is_kept
+        // That was it. The next change is another one.
+        document.session.engine.note_new_contents([])
+        assert !knows_totals(document)
+    }
+}
+
+test "what one report leaves out is no longer trusted without the other" {
+    for follows in 1..=2u32 {
+        let document = ruled_document("B1:B80", rule_of("duplicateValues"))?
+        let before = make_call(mut document, FIRST_ROWS)?
+        assert document.session.book.sheets[0].set_value(49, 1, .Number { value: 3.0 })
+        for _ in 0..follows { let _ = document.session.engine.follow(mut document.session.book, [], document.session.calculation) }
+        // Only the last of two changes is told.
+        if follows == 2 { document.session.engine.note_new_contents([]) }
+        assert make_call(mut document, FIRST_ROWS)? != before
+    }
+}
+
+test "cells that the engine writes itself are forgotten without anybody telling" {
+    let document = ruled_document("D1:D80", rule_of("duplicateValues"))?
+    let _ = make_call(mut document, TimedCall { args: FIRST_ROWS.args.replace("190", "400"), ..FIRST_ROWS })?
+    document.session.book.sheets[0].set_cell(0, bloodsheet.model.Cell { col: 5, value: .Number { value: 3.0 } })
+    // D80 is what F1 is.
+    let _ = document.session.engine.follow(mut document.session.book, [bloodsheet.calc.CellPlace { sheet: 0, row: 0, col: 5 }], document.session.calculation)
+    document.session.engine.note_new_contents([])
+    assert !knows_totals(document)
+}
+
+test "rules go on from what is kept, each sheet once it is drawn" {
+    let chance = RuleChance { state: 1 }
+    let document = random_document(random_file(mut chance)?)?
+    for sheet in 0..2u32 { document.session.book.sheets[sheet.to_u64()].conditional_formats = ruled_document("A1:A70", rule_of("duplicateValues"))?.session.book.sheets[0].conditional_formats.clone() }
+    let before = [whole_sheet(mut document, 0, IN_2024), whole_sheet(mut document, 1, IN_2024)]
+    let _ = make_call(mut document, typing("F1", "5"))?
+    for i in 0..2u64 { document.session.engine.calc.kept.totals[i].totals = .Counts { counts: bloodsheet.calc.ValueCounts {} } }
+    // Nothing counts as repeated now.
+    assert whole_sheet(mut document, 0, IN_2024) != before[0]
+    assert knows_totals(document)
+    assert whole_sheet(mut document, 1, IN_2024) != before[1]
+}
+
+test "so many changes are not held against every rule" {
+    let area = bloodsheet.calc.Area { sheet: 0, row: 0, col: 0, rows: 9, cols: 1 }
+    let kept = bloodsheet.calc.RuleMemory { totals: [bloodsheet.calc.KeptTotals { sheet: 0, rule: 0, areas: [area], kind: .Holds, totals: .Nothing }], looks_left: 1 }
+    kept.forget(0, 9, 0)
+    assert kept.totals.len() == 1
+    kept.forget(0, 9, 0)
+    assert kept.totals.len() == 0
+}
+
+test "what was found out for a rule is of no use to another one" {
+    let first = "<cfRule type=\"top10\" dxfId=\"0\" priority=\"1\" rank=\"1\"/>"
+    for (range, rule) in [("A1:A80", first.replace("rank=\"1\"", "rank=\"30\"")), ("A1:A5", first.clone()), ("A1:A80", "")] {
+        let document = ruled_document("A1:A80", first)?
+        let changed = ruled_document(range, rule)?
+        let before = make_call(mut document, FIRST_ROWS)?
+        let _ = make_call(mut document, typing("F1", "6"))?
+        assert knows_totals(document)
+        // Nobody tells of this.
+        document.session.book.sheets[0].conditional_formats = changed.session.book.sheets[0].conditional_formats.clone()
+        let after = make_call(mut document, FIRST_ROWS)?
+        assert after == make_call(mut changed, FIRST_ROWS)? && after != before
+    }
+}
+
+/// Numbers that only look random, the same ones each time.
+@derive(Copy)
+struct RuleChance { state: u64 }
+
+const CHANCE_FACTOR: u64 = 48_271
+const CHANCE_LIMIT: u64 = 2_147_483_647
+
+fn RuleChance.below(mut chance: RuleChance, limit: u64) -> u64 {
+    chance.state = chance.state * CHANCE_FACTOR % CHANCE_LIMIT
+    chance.state % limit
+}
+
+fn RuleChance.of(mut chance: RuleChance, choices: [str]) -> str { choices[chance.below(choices.len())].clone() }
+
+/// Rules of every kind, without the number that says how important they are. Formulas are for A1.
+const ANY_RULE: [str; 32] = [
+    "duplicateValues\">", "duplicateValues\">", "uniqueValues\">"
+    "top10\" rank=\"3\">", "top10\" rank=\"20\" percent=\"1\">", "top10\" rank=\"5\" bottom=\"1\">"
+    "aboveAverage\">", "aboveAverage\" aboveAverage=\"0\" equalAverage=\"1\">", "aboveAverage\" stdDev=\"1\">"
+    "colorScale\"><colorScale><cfvo type=\"min\"/><cfvo type=\"max\"/><color rgb=\"FFFF0000\"/><color rgb=\"FF00FF00\"/></colorScale>"
+    "colorScale\"><colorScale><cfvo type=\"num\" val=\"2\"/><cfvo type=\"percentile\" val=\"60\"/><cfvo type=\"percent\" val=\"90\"/><color rgb=\"FFFF0000\"/><color rgb=\"FFFFFF00\"/><color rgb=\"FF00FF00\"/></colorScale>"
+    "dataBar\"><dataBar><cfvo type=\"min\"/><cfvo type=\"max\"/><color rgb=\"FF638EC6\"/></dataBar>"
+    "iconSet\"><iconSet><cfvo type=\"percent\" val=\"0\"/><cfvo type=\"percent\" val=\"33\"/><cfvo type=\"percent\" val=\"67\"/></iconSet>"
+    "cellIs\" operator=\"greaterThan\"><formula>AVERAGE($$B$$1:$$B$$70)</formula>"
+    "cellIs\" operator=\"between\"><formula>MIN($$C$$1:$$C$$70)+2</formula><formula>LARGE($$B$$1:$$B$$70,9)</formula>"
+    "containsText\" operator=\"containsText\" text=\"ab\"><formula>NOT(ISERROR(SEARCH(\"ab\",A1)))</formula>"
+    "expression\"><formula>COUNTIF(A$$1:A$$70,A1)&gt;6</formula>", "expression\"><formula>COUNTIF(A$$1:A$$70,A1)&gt;6</formula>"
+    "expression\"><formula>COUNTIF(A$$1:A1,A1)&gt;3</formula>", "expression\"><formula>COUNTIF($$B:$$B,A1)&gt;5</formula>"
+    "expression\"><formula>COUNTIFS($$A$$1:$$A$$70,$$A1,$$B$$1:$$B$$70,$$B1)&gt;1</formula>"
+    "expression\"><formula>A1*9&gt;SUM(A$$1:A1)</formula>", "expression\"><formula>SUM($$B$$1:$$B$$70)&gt;A1*60</formula>"
+    "expression\"><formula>MATCH(A1,$$C$$1:$$C$$70,0)&gt;5</formula>", "expression\"><formula>ISNA(VLOOKUP(A1,Two!$$A$$1:$$B$$70,2,FALSE))</formula>"
+    "expression\"><formula>COUNTIF(Two!$$A$$1:$$A$$70,A1)&gt;4</formula>", "expression\"><formula>A1*50&gt;SUMIF($$A$$1:$$A$$70,1,$$B$$1)</formula>"
+    "expression\"><formula>COUNTIF(limits,A1)&gt;3</formula>", "expression\"><formula>COUNTIF(INDIRECT(\"B1:B70\"),A1)&gt;7</formula>"
+    "expression\"><formula>COUNTIF(OFFSET($$A$$1,0,$$F$$1,70,1),A1)&gt;7</formula>", "expression\"><formula>MOD(A1+TODAY(),3)=0</formula>"
+    "expression\"><formula>RAND()+A1&gt;4</formula>"
+]
+const ANY_RANGE: [str; 7] = ["A1:A70", "A1:A70", "B1:B70", "A1:C70", "A1:A30 C5:C70", "B:B", "A5:B12"]
+const ANY_INPUT: [str; 25] = ["0", "1", "3", "5", "7.5", "-40", "900", "", "", "ab", "Ab", "cab", "TRUE", "#N/A", "$$5", "1/9", "50%", "=B3*2", "=F1", "=SUM(A1:A9)", "=A2&A3", "=TODAY()", "=Two!A3", "=TRANSPOSE(A1:A6)", "=COUNTIF(A1:A70,3)"]
+/// What can happen besides typing into cells.
+const ANY_OTHER: [str; 14] = [
+    "{'type':'insertRows','sheet':0,'at':7,'count':2}", "{'type':'deleteRows','sheet':0,'at':20,'count':1}", "{'type':'insertCols','sheet':0,'at':1,'count':1}"
+    "{'type':'setDefinedName','name':'limits','refers_to':'Data!$$C$$1:$$C$$70','scope':null,'hidden':null}", "{'type':'addSheet','index':0,'name':'New'}", "{'type':'removeSheet','index':0}", "{'type':'moveSheet','from':1,'to':0}"
+    "{'type':'mergeCells','sheet':0,'range':{'start':{'row':2,'col':0},'end':{'row':3,'col':1}}}", "{'type':'setCell','sheet':0,'at':{'row':8,'col':0},'cell':{'value':{'kind':'number','value':3}}}"
+    "{'type':'fillRange','sheet':0,'source':{'start':{'row':1,'col':0},'end':{'row':1,'col':1}},'destination':{'start':{'row':1,'col':0},'end':{'row':15,'col':1}}}", "{'type':'moveRange','sheet':0,'source':{'start':{'row':4,'col':0},'end':{'row':9,'col':0}},'destination':{'row':30,'col':1}}"
+    "{'type':'patchRangeStyle','sheet':0,'range':{'start':{'row':1,'col':0},'end':{'row':5,'col':1}},'patch':{'bold':true}}", "{'type':'removeConditionalFormat','sheet':0,'id':'2'}"
+    "{'type':'addConditionalFormat','sheet':0,'range':{'start':{'row':0,'col':1},'end':{'row':69,'col':1}},'kind':'expression','formulas':['COUNTIF(B$$1:B$$70,B1)>5'],'format':{'fill':'#123456'}}"
+]
+const COLORS: [str; 5] = ["FF0000", "00FF00", "0000FF", "FFFF00", "00FFFF"]
+const RULED_BOOKS: u64 = 30
+const RULED_STEPS: u64 = 40
+const RULES_PER_SHEET: u64 = 4
+
+fn random_sheet(mut chance: RuleChance) -> str {
+    let rows = ""
+    for row in 1..=70 {
+        rows.push("<row r=\"$row\">")
+        for column in ["A", "B", "C"] {
+            rows.push(match chance.below(8) {
+                0 => ""
+                1 => "<c r=\"$column$row\" t=\"str\"><v>${chance.of(["ab", "AB", "x", "5", "$$5"])}</v></c>"
+                _ => "<c r=\"$column$row\"><v>${chance.below(9)}</v></c>"
+            })
+        }
+        rows.push("</row>")
+    }
+    let rules = ""
+    for i in 1..=RULES_PER_SHEET { rules.push("<conditionalFormatting sqref=\"${chance.of(ANY_RANGE)}\"><cfRule dxfId=\"${chance.below(COLORS.len())}\" priority=\"$i\" type=\"${chance.of(ANY_RULE)}</cfRule></conditionalFormatting>") }
+    "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>$rows</sheetData>$rules</worksheet>"
+}
+
+/// A workbook with two sheets that have rules of any kind, which may look at the other one.
+fn random_file(mut chance: RuleChance) -> Vec<u8> fails { zip.Error } {
+    let changes = ""
+    for color in COLORS { changes.push("<dxf><fill><patternFill><bgColor rgb=\"FF$color\"/></patternFill></fill></dxf>") }
+    let archive = zip.Archive.new()
+    archive.put("[Content_Types].xml", TYPES, .Stored)?
+    archive.put("xl/workbook.xml", BOOK.replace("</sheets>", "<sheet name=\"Two\" sheetId=\"2\" r:id=\"rId2\"/></sheets><definedNames><definedName name=\"limits\">Data!$$B$$1:$$B$$70</definedName></definedNames>"), .Stored)?
+    archive.put("xl/_rels/workbook.xml.rels", "$PACKAGE_RELATIONS<Relationship Id=\"rId1\" Type=\"$OFFICE_RELATIONS/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"$OFFICE_RELATIONS/worksheet\" Target=\"worksheets/sheet2.xml\"/><Relationship Id=\"rId3\" Type=\"$OFFICE_RELATIONS/styles\" Target=\"styles.xml\"/></Relationships>", .Stored)?
+    archive.put("xl/styles.xml", ONE_CHANGE.replace("<dxfs count=\"1\">", "<dxfs count=\"${COLORS.len() + 1}\">$changes"), .Stored)?
+    archive.put("xl/worksheets/sheet1.xml", random_sheet(mut chance), .Stored)?
+    archive.put("xl/worksheets/sheet2.xml", random_sheet(mut chance), .Stored)?
+    archive.to_bytes()
+}
+
+fn random_entry(mut chance: RuleChance) -> str { "'row':${chance.below(74)},'col':${chance.below(7)},'input':${std.json.encode(chance.of(ANY_INPUT))}" }
+
+/// Mostly typing, and now and then all else that can happen.
+fn random_change(mut chance: RuleChance) -> TimedCall {
+    let sheet = chance.below(5) / 4
+    let now = if chance.below(12) == 0 { IN_2025 + chance.below(3).to_f64() } else { IN_2024 }
+    match chance.below(20) {
+        0 | 1 => TimedCall { name: "undoJson", now }
+        2 => TimedCall { name: "redoJson", now }
+        3 => change_of(chance.of(ANY_OTHER))
+        4 | 5 | 6 => TimedCall { name: "editCellsJson", now, args: "{'sheet':$sheet,'edits':[{${random_entry(mut chance)}},{${random_entry(mut chance)}},{${random_entry(mut chance)}}]}" }
+        _ => TimedCall { name: "editCellJson", now, args: "{'sheet':$sheet,${random_entry(mut chance)}}" }
+    }
+}
+
+/// The answer to a call, or why there is none.
+fn outcome_of(mut document: bloodsheet.api.Document, call: TimedCall) -> str { try { make_call(mut document, call)? } catch { bloodsheet.api.BadRequest { reason } => reason } }
+
+fn whole_sheet(mut document: bloodsheet.api.Document, sheet: u32, now: f64) -> str {
+    let call = bloodsheet.api.Call { name: "displayListForJson", args: ["$sheet", "{\"x\":0,\"y\":0,\"width\":500,\"height\":1500}"] }
+    try { document.call(call, bloodsheet.api.Moment { now })? } catch { bloodsheet.api.BadRequest { reason } => reason }
+}
+
+fn random_document(file: Vec<u8>) -> bloodsheet.api.Document fails { bloodsheet.read.BadWorkbook } { bloodsheet.api.Document.start(bloodsheet.edit.Session.start(bloodsheet.api.open_workbook(file.view_of(), bloodsheet.api.OpenOptions {})?, file.clone(), bloodsheet.calc.CalcOptions { now: .Some(IN_2024) }), "test") }
+
+test "whatever happens, rules paint what they do when nothing is kept" {
+    let kept: u64 = 0
+    for seed in 1..=RULED_BOOKS {
+        let chance = RuleChance { state: seed }
+        let file = random_file(mut chance)?
+        let document = random_document(file)?
+        let forgetful = random_document(file)?
+        for _ in 0..RULED_STEPS {
+            let change = random_change(mut chance)
+            assert outcome_of(mut document, change) == outcome_of(mut forgetful, change)
+            if knows_totals(document) { kept += 1 }
+            forgetful.session.engine.note_changes()
+            // Some changes follow each other without a drawing in between, and some sheets aren't looked at.
+            for sheet in 0..2u32 { if chance.below(4) > 0 { assert whole_sheet(mut document, sheet, change.now) == whole_sheet(mut forgetful, sheet, change.now) } }
+        }
+    }
+    assert kept > RULED_BOOKS * RULED_STEPS / 4
+}

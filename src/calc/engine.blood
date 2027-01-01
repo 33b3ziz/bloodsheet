@@ -64,11 +64,13 @@ pub fn Engine.calculate_awaited(mut e: Engine, mut book: bloodsheet.model.Workbo
 /// Works out the formulas that depend on the cells in `touched`, and those that may come to
 /// something else each time.
 pub fn Engine.follow(mut e: Engine, mut book: bloodsheet.model.Workbook, touched: Vec<CellPlace>, options: CalcOptions) -> Report {
+    let kept = e.kept_beside(touched)
     let filled_before = e.filled_from(touched)
     let had_money = e.calc.money.clone()
     e.calc.has_met_vague = false
     e.begin(mut book, options)
     let pass = Pass {}
+    e.calc.kept = kept
     let is_open = if e.calc.money != had_money { std.Vec.filled(e.network.readers.nodes(), true) } else { e.reached_from(touched, filled_before) }
     e.open_kept(mut pass, mut is_open)
     provide { bloodsheet.model.Patience.Alone } { e.run(mut pass, is_open) }

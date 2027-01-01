@@ -1,0 +1,115 @@
+/// What conditional formats keep while cells are typed into.
+///
+/// That takes two to agree: the engine has to have followed the change from cell to cell itself, and
+/// `note_new_contents` has to say that nothing else happened. After anything else all is forgotten.
+/// Only what comes from the contents of known cells is kept. Rules are read and formulas worked out anew.
+namespace bloodsheet.calc
+
+/// What a rule found out about all of its cells.
+struct KeptTotals {
+    sheet: u32
+    /// Which of the sheet's rules it is.
+    rule: u64
+    areas: Vec<Area>
+    kind: RuleTest
+    totals: RuleTotals
+}
+
+struct RuleMemory {
+    totals: Vec<KeptTotals> = []
+    memory: Memory = Memory {}
+    /// The signs of money that decided which texts are numbers.
+    money: Vec<str> = []
+    trust: Trust = .Nothing
+    looks_left: u64 = MOST_LOOKS
+}
+
+/// Whether what is kept is still so.
+@derive(Copy, Eq)
+enum Trust {
+    Nothing
+    /// The engine forgot what a change had to do with, but something else may have changed as well.
+    Followed
+    Confirmed
+}
+
+/// How many cells may be remembered. Ranges that differ for each cell of a rule pile up.
+const MOST_KEPT_CELLS: u64 = 1_048_576
+/// How many times changed cells are held against rules. Beyond that, counting anew is as quick.
+const MOST_LOOKS: u64 = 100_000
+
+/// Takes what was found out while drawing, but for what the cells in `touched` had to do with.
+fn Engine.kept_beside(mut e: Engine, touched: Vec<CellPlace>) -> RuleMemory {
+    let kept = if e.painter.sheets.len() > 0 { e.found_out() } else if e.calc.kept.trust == .Confirmed { std.mem.replace(mut e.calc.kept, RuleMemory {}) } else { RuleMemory {} }
+    for place in touched { kept.forget(place.sheet, place.row, place.col) }
+    kept.trust = .Followed
+    kept
+}
+
+fn Engine.found_out(mut e: Engine) -> RuleMemory {
+    let kept = RuleMemory { money: e.calc.money.clone() }
+    for sheet in e.painter.sheets.keys() {
+        let rules = e.painter.sheets.remove(sheet) ?? continue
+        for i in 0..rules.len() {
+            let .Some(totals) = std.mem.replace(mut rules[i].totals, .None) else { continue }
+            if rules[i].formulas.len() == 0 { kept.totals.push(KeptTotals { sheet, rule: i, areas: rules[i].areas(sheet), kind: rules[i].kind.clone(), totals }) }
+        }
+    }
+    kept.memory = std.mem.replace(mut e.calc.memory, Memory {}).lasting()
+    kept
+}
+
+/// What is sure to depend on nothing but the cells in `covers`. Counting uses starts over, so that ranges
+/// each drawing searches just once don't get an index.
+fn Memory.lasting(move memory: Memory) -> Memory {
+    let tallest: u64 = 0
+    for cover in memory.covers.values_view() { tallest = std.num.max(tallest, (cover.bottom - cover.top).to_u64() + 1) }
+    if (memory.finders.len() + memory.totals.len()) * tallest > MOST_KEPT_CELLS { return Memory {} }
+    Memory { finders: memory.finders, totals: memory.totals, covers: memory.covers }
+}
+
+/// Has to be called for every cell that changes.
+fn RuleMemory.forget(mut kept: RuleMemory, sheet: u32, row: u32, col: u32) {
+    kept.memory.forget(sheet, row, col)
+    let count = kept.totals.len()
+    if count > kept.looks_left {
+        kept.totals.clear()
+        return
+    }
+    kept.looks_left -= count
+    for i in 0..count { if are_about(kept.totals[count - 1 - i].areas, sheet, row, col) { let _ = kept.totals.swap_remove(count - 1 - i) ?? continue } }
+}
+
+fn are_about(areas: Vec<Area>, sheet: u32, row: u32, col: u32) -> bool {
+    for area in areas { if area.sheet == sheet && area.holds(row, col) { return true } }
+    false
+}
+
+/// Has to be called when the cells in `places` hold something else and nothing but cells changed.
+pub fn Engine.note_new_contents(mut e: Engine, places: Vec<CellPlace>) {
+    if e.calc.kept.trust != .Followed { e.note_changes(); return }
+    for place in places { e.calc.kept.forget(place.sheet, place.row, place.col) }
+    e.calc.kept.trust = .Confirmed
+}
+
+/// What formulas may go on from in the first drawing after a change. Totals wait until their sheet is drawn.
+fn Calc.kept_memory(mut c: Calc) -> Memory {
+    if c.kept.trust != .Confirmed { c.kept = RuleMemory {} }
+    let memory = std.mem.replace(mut c.kept.memory, Memory {})
+    if c.kept.money == c.money { memory } else { Memory {} }
+}
+
+fn Rule.areas(rule: Rule, sheet: u32) -> Vec<Area> { [area_of(sheet, range) for range in rule.ranges] }
+
+/// Spares `rules`, which were just read, what is still known about their cells.
+fn Calc.with_kept_totals(mut c: Calc, sheet: u32, move rules: Vec<Rule>) -> Vec<Rule> {
+    let all = rules
+    let others: Vec<KeptTotals> = []
+    loop {
+        let own = c.kept.totals.pop() ?? break
+        if own.sheet != sheet { others.push(own); continue }
+        if own.rule < all.len() && own.kind == all[own.rule].kind && own.areas == all[own.rule].areas(sheet) { all[own.rule].totals = .Some(own.totals) }
+    }
+    c.kept.totals = others
+    all
+}

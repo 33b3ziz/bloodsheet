@@ -1,6 +1,7 @@
 /// Finds out what conditional formats do to cells.
 namespace bloodsheet.calc
 
+@derive(Eq)
 enum RuleTest {
     Compares { operator: Operator }
     LiesBetween { is_inside: bool }
@@ -53,7 +54,10 @@ struct Painter {
 }
 
 /// Has to be called when anything in the workbook changed. Calculating does it as well.
-pub fn Engine.note_changes(mut e: Engine) { e.painter.sheets.clear() }
+pub fn Engine.note_changes(mut e: Engine) {
+    e.painter.sheets.clear()
+    e.calc.kept = RuleMemory {}
+}
 
 /// What conditional formats change about the cells where `rows` and `cols` cross.
 pub fn Engine.painted(mut e: Engine, mut book: bloodsheet.model.Workbook, sheet: u32, rows: Vec<bloodsheet.layout.Run>, cols: Vec<bloodsheet.layout.Run>, options: CalcOptions) -> std.BTreeMap<(u32, u32), bloodsheet.model.StyleChange> {
@@ -61,7 +65,7 @@ pub fn Engine.painted(mut e: Engine, mut book: bloodsheet.model.Workbook, sheet:
     if book.sheets[sheet.to_u64()].conditional_formats.len() == 0 { return painted }
     e.calc.book = std.mem.replace(mut book, bloodsheet.model.Workbook {})
     e.get_ready(options)
-    let rules = if e.painter.sheets.remove(sheet) is .Some(known) { known } else { e.calc.rules_of(sheet) }
+    let rules = if e.painter.sheets.remove(sheet) is .Some(known) { known } else { e.calc.with_kept_totals(sheet, e.calc.rules_of(sheet)) }
     for run in rows { for row in run.first..=run.last { e.calc.paint_row(mut painted, mut rules, sheet, row, cols) } }
     let _ = e.painter.sheets.put(sheet, rules)
     e.calc.is_apart = false
@@ -73,7 +77,7 @@ fn Engine.get_ready(mut e: Engine, options: CalcOptions) {
     if !e.is_current { e.connect() }
     if e.painter.sheets.len() == 0 {
         // Cells may have changed since the last formulas were worked out.
-        e.calc.memory = Memory {}
+        e.calc.memory = e.calc.kept_memory()
         e.calc.forget_used()
     }
     if e.calc.now is .None { e.calc.now = options.now }
