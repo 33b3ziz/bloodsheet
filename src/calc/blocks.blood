@@ -331,8 +331,8 @@ fn Calc.lambda_answer(mut c: Calc, args: Args) -> Answer fails { Wrong } {
 
 const PREFIXES: [str; 3] = ["_xleta.", "_xlfn.", "_xlws."]
 
-/// A function of the engine used as if it were a LAMBDA, like the SUM in `BYROW(A1:B2,SUM)`.
-fn Calc.function_named(mut c: Calc, name: str) -> Answer {
+/// `name` in capitals as functions are called that are handed to others.
+fn handed_function(name: str) -> str {
     let bare = std.text.ascii_lower_str(name)
     let is_bare = false
     while !is_bare {
@@ -344,7 +344,12 @@ fn Calc.function_named(mut c: Calc, name: str) -> Answer {
             }
         }
     }
-    let upper = std.text.ascii_upper_str(bare)
+    std.text.ascii_upper_str(bare)
+}
+
+/// A function of the engine used as if it were a LAMBDA, like the SUM in `BYROW(A1:B2,SUM)`.
+fn Calc.function_named(mut c: Calc, name: str) -> Answer {
+    let upper = handed_function(name)
     let function = c.script.function(upper)
     match function {
         .Unknown | .Union | .Lambda | .Let | .Anchorarray | .Groupby | .Pivotby | .Byrow | .Bycol | .Map | .Reduce | .Scan | .Makearray => return one(wrong(.Name))

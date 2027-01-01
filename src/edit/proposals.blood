@@ -49,7 +49,7 @@ pub struct StaleProposal {
 fn Suggestion.place(wanted: Suggestion) -> bloodsheet.calc.CellPlace { bloodsheet.calc.CellPlace { sheet: wanted.sheet, row: wanted.at.row, col: wanted.at.col } }
 
 /// A copy to try things out on, which works all its formulas out anew.
-fn Session.sketch(s: Session) -> Session { Session { book: s.book.clone(), source: [], calculation: s.calculation } }
+fn Session.sketch(s: Session) -> Session { Session { book: s.book.clone(), source: [], calculation: s.calculation, fixed_formulas: s.fixed_formulas } }
 
 pub fn Session.propose(mut s: Session, agent: str, note: Option<str>, wanted: Vec<Suggestion>) -> Proposal fails { BadEdit } {
     let sketch = s.sketch()

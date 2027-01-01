@@ -25,6 +25,8 @@ struct Reader {
     at: u64 = 0
     values: u64 = 0
     most_values: u64 = MOST_VALUES
+    /// Whether that many may be in each of the outermost values, instead of in all of them together.
+    counts_each: bool = false
 }
 
 fn Reader.left(r: Reader, bytes: [u8]) -> u64 { bytes.len() - r.at }
@@ -120,6 +122,7 @@ fn Reader.count(mut r: Reader, bytes: [u8], problem: str) -> u64 fails { BadUpda
 
 fn Reader.any(mut r: Reader, bytes: [u8], depth: u64) -> Any fails { BadUpdate } {
     if depth >= DEEPEST_VALUE { fail bad("update value nesting exceeds 64 levels") }
+    if depth == 0 && r.counts_each { r.values = 0 }
     r.values += 1
     if r.values > r.most_values { fail bad("update contains too many values") }
     let kind = r.byte(bytes)?

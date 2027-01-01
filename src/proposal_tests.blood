@@ -50,3 +50,70 @@ test "a cell edit and a removed sheet can be one change" {
     let _ = proposal_answer(mut document, "applyOpsJson", "{'ops':[{'type':'addSheet','index':0,'name':'New'},{'type':'setRangeNumberFormat','sheet':1,'range':{'start':{'row':0,'col':0},'end':{'row':1,'col':1}},'format':{'type':'percent'}},{'type':'removeSheet','index':0}]}")?
     assert answer(mut document, "[\"sheetCount\"]")? == sheets
 }
+
+/// Cells to type into that look random and are the same each time.
+struct Typist { state: u64, edited: Vec<bloodsheet.calc.CellPlace> = [] }
+
+fn Typist.pick(mut typist: Typist, count: u32) -> u32 {
+    typist.state = typist.state * 48_271 % 2_147_483_647
+    (typist.state % count.to_u64()).to_u32()
+}
+
+const TYPED_TEXTS: [str; 8] = ["5", "12", "", "two words", "=A1+B2", "=SUM(A1:C4)*2", "=More!B1+C3", "=1/0"]
+
+/// Edits of cells in two sheets, or only in `own_sheet`. Some are about the same cell.
+fn Typist.edits(mut typist: Typist, own_sheet: Option<u32>) -> str {
+    typist.edited.clear()
+    let edits: Vec<str> = []
+    for _ in 0..typist.pick(30) + 1 {
+        let sheet = own_sheet ?? typist.pick(2)
+        let (row, col) = (typist.pick(8), typist.pick(5))
+        typist.edited.push(bloodsheet.calc.CellPlace { sheet, row, col })
+        edits.push("{'sheet':$sheet,'row':$row,'col':$col,'input':'${TYPED_TEXTS[typist.pick(8).to_u64()]}'}")
+    }
+    "[${std.text.join(edits, ",")}]"
+}
+
+/// The cells an answer has to tell about, by comparing each that changed with each that was typed into.
+fn changed_elsewhere(document: bloodsheet.api.Document, edited: Vec<bloodsheet.calc.CellPlace>) -> Vec<str> {
+    let told: Vec<str> = []
+    for place in document.session.report.changed {
+        let is_edited = false
+        for own in edited { if own == place { is_edited = true } }
+        if !is_edited { told.push(document.address(place)) }
+    }
+    told
+}
+
+test "typing into many cells tells which others changed, and accepting suggestions does too" {
+    let document = chart_document()?
+    let _ = proposal_answer(mut document, "applyOpsJson", "{'ops':[{'type':'addSheet','index':1,'name':'More'}]}")?
+    for sheet in 0u32..2 {
+        for row in 0u32..8 {
+            for col in 0u32..5 {
+                let source = bloodsheet.model.CellRef { row, col }.a1()
+                let _ = proposal_answer(mut document, "editCellJson", "{'sheet':$sheet,'row':$row,'col':${col + 5},'input':'=$source&More!A${row + 1}'}")?
+            }
+        }
+    }
+    let typist = Typist { state: 7 }
+    let (left_out, told) = (0u64, 0u64)
+    for round in 0u32..60 {
+        let is_paste = round % 2 == 0
+        let request = if is_paste {
+            let sheet = typist.pick(2)
+            "{'sheet':$sheet,'edits':${typist.edits(.Some(sheet))}}"
+        } else {
+            let _ = proposal_answer(mut document, "proposeJson", "{'agentId':'helper','edits':${typist.edits(.None)}}")?
+            "{'id':'p${(round + 1) / 2}'}"
+        }
+        let before = document.session.changes
+        let given = proposal_answer(mut document, if is_paste { "editCellsJson" } else { "acceptProposalJson" }, request)?
+        let expected = if document.session.changes == before { [] } else { changed_elsewhere(document, typist.edited) }
+        assert given.contains("\"changed\":${std.json.encode(expected)},\"limitedCells\"")
+        told += expected.len()
+        left_out += document.session.report.changed.len() - expected.len()
+    }
+    assert told > 500
+    assert left_out > 100
+}

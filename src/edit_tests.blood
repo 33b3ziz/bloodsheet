@@ -7,17 +7,20 @@ const RELATIONS: str = "<Relationships xmlns=\"http://schemas.openxmlformats.org
 const SHEET: str = "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\" spans=\"1:2\" thickBot=\"1\"><c r=\"A1\"><v>5</v></c><c r=\"B1\"><f>A1*2</f><v>10</v></c></row></sheetData><pageMargins left=\"1\" right=\"1\" top=\"1\" bottom=\"1\" header=\"0\" footer=\"0\"/><unknown note=\"kept\"/></worksheet>"
 
 /// A small file with 5 in A1 and `=A1*2` in B1.
-fn small_file() -> Vec<u8> fails { zip.Error } {
+fn small_file() -> Vec<u8> fails { zip.Error } { file_of(SHEET)? }
+
+fn file_of(sheet: str) -> Vec<u8> fails { zip.Error } {
     let archive = zip.Archive.new()
     archive.put("[Content_Types].xml", TYPES, .Stored)?
     archive.put("xl/workbook.xml", BOOK, .Stored)?
     archive.put("xl/_rels/workbook.xml.rels", RELATIONS, .Stored)?
-    archive.put("xl/worksheets/sheet1.xml", SHEET, .Stored)?
+    archive.put("xl/worksheets/sheet1.xml", sheet, .Stored)?
     archive.to_bytes()
 }
 
-fn small_session() -> bloodsheet.edit.Session fails { zip.Error, bloodsheet.read.BadWorkbook } {
-    let file = small_file()?
+fn small_session() -> bloodsheet.edit.Session fails { zip.Error, bloodsheet.read.BadWorkbook } { session_of(small_file()?)? }
+
+fn session_of(move file: Vec<u8>) -> bloodsheet.edit.Session fails { bloodsheet.read.BadWorkbook } {
     let opened = bloodsheet.api.open_workbook(file.view_of(), bloodsheet.api.OpenOptions {})?
     bloodsheet.edit.Session.start(opened, file, bloodsheet.calc.CalcOptions { now: .Some(45_292.0) })
 }
@@ -317,4 +320,381 @@ test "a new name for a sheet can't make what uses it too long" {
     let is_refused = try { session.apply([.RenameSheet { sheet: 0, name: "A name for data that is longer" }])?; false } catch { bloodsheet.edit.BadEdit { .. } => true }
     assert is_refused
     assert session.book.sheets[0].name == "Data"
+}
+
+/// Has the cell C9 show numbers through `code`.
+fn shown_as(code: str) -> bloodsheet.edit.Edit {
+    let at = bloodsheet.model.CellRef { row: 8, col: 2 }
+    .ChangeFormat { sheet: 0, range: bloodsheet.model.CellRange { start: at, end: at }, choice: .Own { code: code.clone() } }
+}
+
+test "texts become money as soon as an edit brings a number format with their sign" {
+    let session = small_session()?
+    session.enter(0, [entry(2, 0, "'€5"), entry(3, 0, "'£5"), entry(2, 1, "=A3*2"), entry(3, 1, "=A4*2")], .Respected)?
+    assert number_at(session.book, 2, 1) == -1.0
+    let is_refused = try { session.apply([shown_as("0 €"), .SetColumnWidth { sheet: 0, col: 0, width: .Some(999.0) }])?; false } catch { bloodsheet.edit.BadEdit { .. } => true }
+    assert is_refused
+    session.apply([shown_as("0 £")])?
+    assert number_at(session.book, 2, 1) == -1.0
+    assert number_at(session.book, 3, 1) == 10.0
+    session.apply([shown_as("0 €")])?
+    assert number_at(session.book, 2, 1) == 10.0
+    assert session.undo()
+    assert session.undo()
+    session.enter(0, [entry(0, 0, "6")], .Respected)?
+    // Formats stay in the workbook once it has them.
+    assert number_at(session.book, 2, 1) == 10.0
+    assert number_at(session.book, 3, 1) == 10.0
+}
+
+const LINK_RELATION: str = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"w1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"http://x.y/\" TargetMode=\"External\"/></Relationships>"
+
+/// The small file with links in its sheet, which has `w1` to lead to a web page, and with names.
+fn linked_file(links: Vec<str>, names: Vec<str>) -> Vec<u8> fails { zip.Error } {
+    let tail = "<hyperlinks xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">${std.text.join(links, "")}</hyperlinks>"
+    let archive = zip.Archive.new()
+    archive.put("[Content_Types].xml", TYPES, .Stored)?
+    archive.put("xl/workbook.xml", BOOK.replace("</sheets>", "</sheets><definedNames>${std.text.join(names, "")}</definedNames>"), .Stored)?
+    archive.put("xl/_rels/workbook.xml.rels", RELATIONS, .Stored)?
+    archive.put("xl/worksheets/sheet1.xml", SHEET.replace("<pageMargins", "$tail<pageMargins"), .Stored)?
+    archive.put("xl/worksheets/_rels/sheet1.xml.rels", LINK_RELATION, .Stored)?
+    archive.to_bytes()
+}
+
+fn linked_session(links: Vec<str>, names: Vec<str>) -> bloodsheet.edit.Session fails { zip.Error, bloodsheet.read.BadWorkbook } {
+    let file = linked_file(links, names)?
+    let opened = bloodsheet.api.open_workbook(file.view_of(), bloodsheet.api.OpenOptions {})?
+    bloodsheet.edit.Session.start(opened, file, bloodsheet.calc.CalcOptions { now: .Some(45_292.0) })
+}
+
+fn shifted_rows(is_insert: bool, at: u32, count: u32) -> bloodsheet.edit.Edit {
+    .ShiftCells { sheet: 0, shift: bloodsheet.model.Shift { is_row: true, is_insert, at, count } }
+}
+
+/// The tags in an element of a part.
+fn tags_in(part: str, name: str) -> Vec<str> {
+    let inside = part.split("</$name>")[0].split("<$name>")
+    [tag.clone() for tag in inside[inside.len() - 1].replace("><", ">\n<").split("\n")]
+}
+
+test "links keep what the file says about them wherever they go" {
+    let links: Vec<str> = [
+        "<hyperlink ref=\"A3\" r:id=\"w1\" note=\"first\"/>"
+        "<hyperlink ref=\"A3\" r:id=\"w1\" note=\"second\"/>"
+        "<hyperlink ref=\"A3\" r:id=\"w1\" tooltip=\"tip\" note=\"third\"/>"
+        "<hyperlink ref=\"$$A$$3\" r:id=\"w1\" note=\"fixed\"/>"
+        "<hyperlink ref=\"C5:C6\" location=\"Data!A9\" note=\"wide\"/>"
+        "<hyperlink ref=\"C5\" location=\"Data!A1\" note=\"met\"/>"
+        "<hyperlink ref=\"D6\" location=\"Data!A1\" note=\"gone\"/>"
+        "<hyperlink ref=\"D8\" location=\"Data!A1\" display=\"shown\" note=\"removed\"/>"
+    ]
+    let session = linked_session(links, [])?
+    session.apply([shifted_rows(true, 0, 2), shifted_rows(false, 7, 1)])?
+    session.apply([.RemoveLink { sheet: 0, range: bloodsheet.model.CellRange.parse("D9")? }])?
+    let expected: Vec<str> = [
+        "<hyperlink ref=\"A5\" r:id=\"w1\" note=\"first\"/>"
+        "<hyperlink ref=\"A5\" r:id=\"w1\" note=\"first\"/>"
+        "<hyperlink ref=\"A5\" r:id=\"w1\" tooltip=\"tip\" note=\"third\"/>"
+        "<hyperlink ref=\"$$A$$5\" r:id=\"w1\" note=\"fixed\"/>"
+        "<hyperlink ref=\"C7\" location=\"Data!A10\" note=\"wide\"/>"
+        "<hyperlink ref=\"C7\" location=\"Data!A3\" note=\"wide\"/>"
+    ]
+    assert tags_in(part_of(session.save()?, "xl/worksheets/sheet1.xml")?, "hyperlinks") == expected
+    assert session.undo()
+    assert session.undo()
+    assert session.save()? == linked_file(links, [])?
+}
+
+/// More than it takes for 2,000 links or names, and far less than comparing each with every other one does.
+@budget(max_steps: 140_000_000)
+fn saved_in_few_steps(session: bloodsheet.edit.Session) -> Vec<u8> fails { bloodsheet.read.BadWorkbook, bloodsheet.write.CantSave } { session.save()? }
+
+test "many links that moved aren't all compared with each other" {
+    let links: Vec<str> = ["<hyperlink ref=\"A$row\" location=\"Data!B$row\"/>" for row in 1..2001]
+    let session = linked_session(links, [])?
+    session.apply([shifted_rows(true, 0, 2)])?
+    assert tags_in(part_of(saved_in_few_steps(session)?, "xl/worksheets/sheet1.xml")?, "hyperlinks")[1999] == "<hyperlink ref=\"A2002\" location=\"Data!B2002\"/>"
+}
+
+test "names keep what the file says about them when others change" {
+    let names: Vec<str> = [
+        "<definedName name=\"Twice\" comment=\"first\">5</definedName>"
+        "<definedName name=\"Twice\" comment=\"second\">5</definedName>"
+        "<definedName name=\"Twice\" comment=\"own\" localSheetId=\"0\">5</definedName>"
+        "<definedName name=\"Moved\" comment=\"moved\">Data!$$A$$4</definedName>"
+        "<definedName name=\"Still\" comment=\"still\">Data!$$A$$1</definedName>"
+    ]
+    let session = linked_session([], names)?
+    session.apply([shifted_rows(true, 2, 1)])?
+    let expected: Vec<str> = [
+        "<definedName name=\"Twice\" comment=\"second\">5</definedName>"
+        "<definedName name=\"Twice\" comment=\"second\">5</definedName>"
+        "<definedName name=\"Twice\" comment=\"own\" localSheetId=\"0\">5</definedName>"
+        "<definedName name=\"Moved\">Data!$$A$$5</definedName>"
+        "<definedName name=\"Still\" comment=\"still\">Data!$$A$$1</definedName>"
+    ]
+    assert tags_in(part_of(session.save()?, "xl/workbook.xml")?, "definedNames") == expected
+}
+
+test "many names that moved aren't all compared with each other" {
+    let names: Vec<str> = ["<definedName name=\"Name_$row\">Data!$$A$$$row</definedName>" for row in 1..2001]
+    let session = linked_session([], names)?
+    session.apply([shifted_rows(true, 0, 2)])?
+    assert tags_in(part_of(saved_in_few_steps(session)?, "xl/workbook.xml")?, "definedNames")[1999] == "<definedName name=\"Name_2000\">Data!$$A$$2002</definedName>"
+}
+
+/// Whether a text looks like a date, found by taking its parts out.
+fn looks_like_date_by_parts(date: str, puts_day_first: bool) -> bool {
+    let fields: Vec<str> = [""]
+    let has_letters = false
+    for i in 0..date.len() {
+        let byte = date.byte(i)
+        if byte == '/' || byte == '-' || byte == '.' || byte == ',' || byte == ' ' { fields.push(""); continue }
+        if !std.text.is_ascii_alnum(byte) { return false }
+        if std.text.is_ascii_alpha(byte) { has_letters = true }
+        let last = fields.len() - 1
+        fields[last] = "${fields[last]}${date[i..i + 1]}"
+    }
+    let filled = fields.filter { field => field.len() > 0 }.map { field => field.clone() }
+    if filled.len() < 2 || filled.len() > 3 || (filled.len() == 2 && !date.contains("/")) || (date.contains(",") && !has_letters) { return false }
+    !date.contains(".") || (puts_day_first && filled[filled.len() - 1].len() == 4)
+}
+
+/// All texts of up to `most` of these pieces.
+fn texts_of(pieces: Vec<str>, most: u64) -> Vec<str> {
+    let texts: Vec<str> = [""]
+    let start: u64 = 0
+    for _ in 0..most {
+        let end = texts.len()
+        for i in start..end { for piece in pieces { texts.push("${texts[i]}$piece") } }
+        start = end
+    }
+    texts
+}
+
+test "texts look like dates whether their parts are counted or taken out" {
+    let count: u64 = 0
+    let texts = texts_of(["5", "Mai", "2024", "/", "-", ".", ",", " ", ":", "\u{e9}"], 5)
+    texts.append_move(move texts_of(["5", "a", "/", "."], 8))
+    for text in texts {
+        for puts_day_first in [false, true] {
+            let is_date = looks_like_date_by_parts(text, puts_day_first)
+            assert bloodsheet.edit.looks_like_date(text, puts_day_first) == is_date
+            if is_date { count += 1 }
+        }
+    }
+    assert count > 1_000
+}
+
+test "long texts are looked at without taking them apart" {
+    let note = "Customer called about the delivery and asked for a refund. ".repeat(20)
+    let before = std.perf.heap_allocs()
+    assert !bloodsheet.edit.looks_like_date(note, false)
+    assert std.perf.heap_allocs() == before
+}
+
+/// Ways to write numbers and dates, with names and marks that are as odd as a program may ask for.
+fn odd_locales() -> Vec<bloodsheet.format.Locale> {
+    let names: Vec<str> = ["a", "true", "-", ".", "a a", "a-a", "\u{664}", "nan", "", " ", "/", "a."]
+    let words = bloodsheet.format.DateWords { language: "de", short_date: "dd.mm.yyyy", long_date: "d. mmmm yyyy", time: "hh:mm:ss" }
+    let named = bloodsheet.format.DateWords { language: "xx", short_date: "m/d/yyyy", long_date: "mmmm d", time: "h:mm", months: .Some(names.clone()), months_by_day: .Some(names.clone()), short_months: .Some(names) }
+    [
+        bloodsheet.format.Locale {}
+        bloodsheet.format.Locale { decimal: ",", group: ".", dates: .Some(words) }
+        bloodsheet.format.Locale { decimal: "a", group: "'", dates: .Some(named) }
+        bloodsheet.format.Locale { decimal: "-", group: "e" }
+    ]
+}
+
+/// Whether a text stays one, found by typing it into both formats, on a day and on none.
+fn stays_text_everywhere(text: str, code: str, locale: bloodsheet.format.Locale) -> bool {
+    for own in [code.clone(), "General"] {
+        for now in [Option<f64>.None, .Some(45_292.0)] { if !bloodsheet.edit.is_plain_text(text, own, .From1900, now, locale) { return false } }
+    }
+    true
+}
+
+test "texts without digits are never numbers or dates, whatever the country, the format and the day" {
+    let pieces: Vec<str> = ["a", "true", "May", "nan", "inf", "e", "-", "/", ".", ",", " ", ":", "$$", "%", "(", ")", "'", "=", "pm", "\u{664}", "\u{a0}"]
+    let texts = texts_of(pieces, 3)
+    for locale in odd_locales() {
+        for text in texts {
+            let is_text = text != "" && text != "true" && !text.starts_with("'") && !text.starts_with("=")
+            for code in ["General", "@", "d/m/yyyy"] {
+                assert stays_text_everywhere(text, code, locale) == is_text
+                assert bloodsheet.edit.stays_text(text, code, .From1900, locale) == is_text
+            }
+        }
+    }
+}
+
+test "texts with digits stay texts only where no format and no day makes them anything else" {
+    for locale in odd_locales() {
+        for text in texts_of(["3", "2024", "Mar", "a", "-", "/", ".", " ", ":", "%", "'"], 4) {
+            for code in ["General", "@", "d/m/yyyy"] { assert bloodsheet.edit.stays_text(text, code, .From1900, locale) == stays_text_everywhere(text, code, locale) }
+        }
+    }
+}
+
+const DAY_OF_CHANGES: f64 = 45_292.0
+
+/// How many cells working everything out again would make different.
+fn stale_cells(session: bloodsheet.edit.Session) -> u64 { bloodsheet.calc.calculate(session.book.clone(), session.calculation).report.changed.len() }
+
+fn given(row: u32, col: u32, move content: bloodsheet.edit.Content) -> bloodsheet.edit.Edit { .SetCell { sheet: 0, at: bloodsheet.model.CellRef { row, col }, content, formula: .None, style: .None } }
+
+fn given_number(row: u32, col: u32, value: f64) -> bloodsheet.edit.Edit { given(row, col, .Number { value }) }
+
+fn colored(range: bloodsheet.model.CellRange) -> bloodsheet.edit.Edit { .ChangeLook { sheet: 0, range, patch: bloodsheet.edit.LookPatch { is_bold: .Some(true) } } }
+
+/// The small workbook as `calculation` works it out, with 20 to 24 in C1:C5 and `formula` in B3.
+fn session_with(formula: str) -> bloodsheet.edit.Session fails { zip.Error, bloodsheet.read.BadWorkbook, bloodsheet.edit.BadEdit } {
+    let session = small_session()?
+    session.calculation = bloodsheet.calc.CalcOptions { now: .Some(DAY_OF_CHANGES), waits: false }
+    for row in 0u32..5 { session.enter(0, [entry(row, 2, "${row + 20}")], .Respected)? }
+    session.enter(0, [entry(2, 1, formula)], .Respected)?
+    session.calculate()
+    session
+}
+
+test "changes, taken back or not, only have formulas worked out that depend on them" {
+    let session = session_with("=C1+1")?
+    // Nobody but a calculation of everything would put this right.
+    let _ = session.book.sheets[0].set_value(2, 1, .Number { value: -7.0 })
+    session.apply([given_number(0, 0, 6.0)])?
+    assert number_at(session.book, 0, 1) == 12.0
+    assert session.report.changed == [bloodsheet.calc.CellPlace { sheet: 0, row: 0, col: 1 }]
+    assert session.undo()
+    assert number_at(session.book, 0, 1) == 10.0
+    assert session.redo()
+    assert number_at(session.book, 0, 1) == 12.0
+    session.apply([.Fill { sheet: 0, source: cells_from((0, 0), (0, 1)), target: cells_from((0, 0), (1, 1)) }])?
+    assert number_at(session.book, 1, 1) == 12.0
+    session.apply([colored(cells_from((30, 4), (40, 6)))])?
+    assert session.undo()
+    assert number_at(session.book, 2, 1) == -7.0
+    session.apply([given_number(0, 2, 3.0)])?
+    assert number_at(session.book, 2, 1) == 4.0
+}
+
+/// Formulas that may see more than the cells they refer to, or come to nothing certain.
+const DEMANDING: [str; 21] = [
+    "=SUMPRODUCT((C:C=\"\")*1)", "=SUMPRODUCT((4:4=\"\")*1)", "=SUM(C:C)+NOW()", "=RAND()", "=SUMIF(A1:A3,\"<>9\",C1)", "=SUM(OFFSET(C1,0,0,A1,1))"
+    "=INDIRECT(\"B\"&A1)", "=INDIRECT(\"C1\")+1", "=CELL(\"format\",A1)", "=SUBTOTAL(109,A1:C1)", "=B3+A1", "=NOBODYKNOWS(A1)", "=IFERROR(NOBODYKNOWS(1),A1)"
+    "=FORMULATEXT(B1)", "=ISBLANK(A1)", "=VALUE(\"£5\")+A1", "=\"3/4\"+A1", "=SUMIF(A1:A3,\">1\",C1:C3)", "=ROW(Shifting)", "=SUM(Shifting)", "=SUM(MAP({\"C1\"},INDIRECT))"
+]
+
+test "following a change comes to what working everything out does" {
+    let wrong: Vec<str> = []
+    for formula in DEMANDING {
+        let session = session_with("=1")?
+        session.apply([.SetName { name: "Shifting", formula: "OFFSET(Data!$$C$$1,Data!$$A$$1-5,0)", sheet: .None, is_hidden: .None }])?
+        session.enter(0, [entry(2, 1, formula)], .Respected)?
+        let changes: Vec<Vec<bloodsheet.edit.Edit>> = [
+            [given_number(0, 0, 6.0)], [given_number(0, 2, 2.0)], [given_number(1, 2, 2.0)], [given(0, 0, .Empty)], [given(0, 0, .Error { kind: .Num })]
+            [given_number(50, 3, 1.0)], [colored(cells_from((60, 2), (61, 9)))], [.HideRow { sheet: 0, row: 0, is_hidden: true }]
+            [.Merge { sheet: 0, range: cells_from((70, 3), (71, 4)) }, given_number(0, 0, 7.0)]
+            [.ChangeFormat { sheet: 0, range: cells_from((9, 9), (9, 9)), choice: .Own { code: "[$$£-809]0.0" } }]
+            [.ChangeFormat { sheet: 0, range: cells_from((0, 0), (0, 0)), choice: .Own { code: "[$$£-809]0.00" } }, given_number(0, 0, 8.0)]
+            [.SetCell { sheet: 0, at: bloodsheet.model.CellRef { row: 0, col: 1 }, content: .Empty, formula: .Some("A1*3+B3*0"), style: .None }]
+            [.Fill { sheet: 0, source: cells_from((2, 1), (2, 1)), target: cells_from((2, 1), (4, 1)) }]
+        ]
+        for edits in changes {
+            session.apply(edits)?
+            if stale_cells(session) > 0 { wrong.push("$formula after a change") }
+        }
+        for _ in changes {
+            assert session.undo()
+            if stale_cells(session) > 0 { wrong.push("$formula after undo") }
+        }
+        while session.redo() { if stale_cells(session) > 0 { wrong.push("$formula after redo") } }
+    }
+    assert wrong == []
+}
+
+test "a formula filled next to an unknown function doesn't keep what came with it" {
+    let session = session_with("=NOBODYKNOWS(1)")?
+    session.enter(0, [entry(1, 3, "=B2+C2")], .Respected)?
+    session.calculate()
+    session.apply([.Fill { sheet: 0, source: cells_from((1, 3), (1, 3)), target: cells_from((1, 3), (2, 3)) }])?
+    assert (session.book.sheets[0].cell(2, 3) ?? fail std.NotFound {}).value == .Error { kind: .Name }
+}
+
+test "formulas between the ends of a range with a name are worked out before it" {
+    let session = session_with("=1")?
+    session.apply([.SetName { name: "First_one", formula: "Data!$$C$$1", sheet: .None, is_hidden: .None }])?
+    session.apply([.SetCell { sheet: 0, at: bloodsheet.model.CellRef { row: 0, col: 1 }, content: .Empty, formula: .Some("SUM(First_one:C5)"), style: .None }])?
+    session.enter(0, [entry(3, 2, "=A1+1"), entry(4, 2, "=D5+1"), entry(4, 3, "=E5+1")], .Respected)?
+    session.calculate()
+    assert number_at(session.book, 0, 1) == 20.0 + 21.0 + 22.0 + 6.0 + 2.0
+    session.apply([given_number(0, 0, 7.0)])?
+    assert number_at(session.book, 0, 1) == 20.0 + 21.0 + 22.0 + 8.0 + 2.0
+}
+
+test "what a batch changes without saying so is put right by the next change" {
+    let session = session_with("=A1/3")?
+    session.book.has_full_precision = false
+    let batch = session.start_batch()
+    let _ = session.do_part(mut batch, .Make { edits: [.ChangeFormat { sheet: 0, range: cells_from((2, 1), (2, 1)), choice: .Own { code: "0.0" } }] })?
+    session.keep_batch(batch, .Undoable, [], false)?
+    session.apply([given_number(5, 5, 6.0)])?
+    assert number_at(session.book, 2, 1) == 1.7
+}
+
+test "what typing leaves as it was is put right by the next change" {
+    let session = session_with("=SUMPRODUCT((C:C=\"\")*1)")?
+    session.enter(0, [entry(40, 9, "1")], .Respected)?
+    session.apply([given_number(0, 0, 6.0)])?
+    assert stale_cells(session) == 0
+    assert session.undo()
+    assert session.undo()
+    assert stale_cells(session) == 0
+}
+
+test "a formula that was typed again has its result after the next change" {
+    let session = session_with("=C1+1")?
+    session.apply([given_number(0, 0, 6.0)])?
+    // Alone, typing the same again would be no change at all.
+    session.enter(0, [entry(2, 1, "=C1+1"), entry(5, 5, "1")], .Respected)?
+    session.apply([given_number(0, 0, 7.0)])?
+    assert number_at(session.book, 2, 1) == 21.0
+}
+
+test "formulas that saw a sheet when it was larger are worked out again" {
+    let session = session_with("=SUMPRODUCT((C:C=\"\")*1)")?
+    session.enter(0, [entry(3, 1, "=SUMPRODUCT((C:C=\"\")*1)+0*A1")], .Respected)?
+    session.calculate()
+    for (row, col, text) in [(40u32, 9u32, "1"), (0, 0, "6"), (40, 9, "")] { session.enter(0, [entry(row, col, text)], .Respected)? }
+    assert stale_cells(session) == 1
+    session.apply([given_number(4, 0, 1.0)])?
+    assert stale_cells(session) == 0
+}
+
+test "dates without a year move on to the next one with any change" {
+    let session = session_with("=YEAR(\"3/4\")")?
+    session.apply([given_number(0, 0, 6.0)])?
+    assert number_at(session.book, 2, 1) == 2024.0
+    session.calculation = bloodsheet.calc.CalcOptions { now: .Some(DAY_OF_CHANGES + 400.0), waits: false }
+    session.apply([given_number(0, 0, 7.0)])?
+    assert number_at(session.book, 2, 1) == 2025.0
+}
+
+test "cells an array formula fills are filled again when something else is put there" {
+    let session = session_with("=SEQUENCE(3)")?
+    session.book.sheets[0].arrays.insert((2, 1), cells_from((2, 1), (2, 1)))
+    session.apply([.AddSheet { index: 1, name: "More" }])?
+    assert number_at(session.book, 3, 1) == 2.0
+    session.apply([given_number(3, 1, 9.0)])?
+    assert number_at(session.book, 3, 1) == 2.0
+    assert session.undo()
+    assert number_at(session.book, 3, 1) == 2.0
+}
+
+test "results a file came with are worked out by the first change, whatever it is" {
+    let file = small_file()?
+    let opened = bloodsheet.api.open_workbook(file.view_of(), bloodsheet.api.OpenOptions { recalculation: .Stale })?
+    let session = bloodsheet.edit.Session.start(opened, file, bloodsheet.calc.CalcOptions { now: .Some(DAY_OF_CHANGES) })
+    let _ = session.book.sheets[0].set_value(0, 1, .Number { value: 3.0 })
+    session.apply([given_number(5, 5, 6.0)])?
+    assert number_at(session.book, 0, 1) == 10.0
 }

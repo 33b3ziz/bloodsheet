@@ -2,7 +2,7 @@
 namespace bloodsheet.edit
 
 /// What copies don't say, so that cells keep their own.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct KeptParts {
     pub protection: bool = false
     pub parent: bool = false
@@ -16,6 +16,7 @@ pub struct KeptParts {
 }
 
 /// The style that a copied cell had.
+@derive(Eq)
 pub struct LookSource {
     pub look: bloodsheet.model.Look
     /// Its number in the file, or that of the style it was derived from. Neither for a style
@@ -27,6 +28,7 @@ pub struct LookSource {
     pub is_known: bool = true
 }
 
+@derive(Eq)
 pub struct CopiedLook {
     pub look: bloodsheet.model.Look
     pub kept: KeptParts = KeptParts {}
@@ -44,11 +46,22 @@ fn CopiedLooks.check(copied: CopiedLooks) fails { BadEdit } {
     if copied.rows == 0 || copied.cols == 0 || copied.cells.len() != copied.rows.to_u64() * copied.cols.to_u64() { fail BadEdit { reason: "captured format dimensions do not match its cells" } }
 }
 
-/// The look for a cell of `range`, which is covered with copies of the block.
-fn CopiedLooks.at(copied: CopiedLooks, range: bloodsheet.model.CellRange, at: bloodsheet.model.CellRef) -> CopiedLook {
+/// Where in `cells` the look for a cell of `range` is, which is covered with copies of the block.
+fn CopiedLooks.place(copied: CopiedLooks, range: bloodsheet.model.CellRange, at: bloodsheet.model.CellRef) -> u64 {
     let row = (at.row - range.start.row) % copied.rows
     let col = (at.col - range.start.col) % copied.cols
-    copied.cells[row.to_u64() * copied.cols.to_u64() + col.to_u64()].clone()
+    row.to_u64() * copied.cols.to_u64() + col.to_u64()
+}
+
+/// Where the same look as the one at `place` was met first. Only the first look with each style
+/// number, which `firsts` has, is compared. Any other is taken for one of its own.
+fn CopiedLooks.first_alike(copied: CopiedLooks, place: u64, mut firsts: std.Map<Option<u32>, u64>) -> u64 {
+    let style: Option<u32> = if copied.cells[place].source is .Some(source) { source.style } else { .None }
+    let .Some(first) = firsts.get_cloned(style) else {
+        let _ = firsts.put(style, place)
+        return place
+    }
+    if first == place || copied.cells[first] == copied.cells[place] { first } else { place }
 }
 
 /// The copied look on a cell that looks like `before`.

@@ -1,0 +1,83 @@
+/// How many formulas will ask for the same cells by conditions.
+///
+/// It only says what is worth remembering, so it may be wrong without changing any result.
+namespace bloodsheet.calc
+
+/// How many formulas that aren't done yet will ask for sure for what an index or an order is kept
+/// by, with the one at hand. Each time it is asked that is one less.
+fn Calc.askers_left(mut c: Calc, key: (u64, u64)) -> u64 {
+    // Nobody knows how many cells a conditional format will be asked about.
+    if c.is_apart { return 0 }
+    let askers = std.mem.replace(mut c.memory.askers, .None) ?? c.counted_askers()
+    let left = askers.get_cloned(key) ?? 0
+    if left > 0 { let _ = askers.put(key, left - 1) }
+    c.memory.askers = .Some(askers)
+    left
+}
+
+fn Calc.counted_askers(mut c: Calc) -> std.Map<(u64, u64), u64> {
+    let askers: std.Map<(u64, u64), u64> = std.Map.new()
+    let (sheet, at) = (c.sheet, c.at)
+    for formula in c.placed {
+        let cell = c.cells[formula.to_u64()]
+        if cell.progress == .Done { continue }
+        let root = cell.root ?? continue
+        c.sheet = cell.sheet
+        c.at = .Some(bloodsheet.model.CellRef { row: cell.row, col: cell.col })
+        c.count_asker(mut askers, root)
+    }
+    c.sheet = sheet
+    c.at = at
+    askers
+}
+
+/// Counts the ranges that what is under `place` asks for, without parts that may be skipped.
+fn Calc.count_asker(mut c: Calc, mut askers: std.Map<(u64, u64), u64>, place: u32) {
+    match c.node(place) {
+        .Negative { of } | .Positive { of } | .Percent { of } => c.count_asker(mut askers, of)
+        .Pair { left, right, .. } => {
+            c.count_asker(mut askers, left)
+            c.count_asker(mut askers, right)
+        }
+        .Call { function, args, .. } => {
+            let sure = if function.may_skip_arguments() { std.num.min(args.count, 1) } else { args.count }
+            for i in 0..sure { c.count_asker(mut askers, c.arg(args, i)) }
+            let areas: Vec<Area> = []
+            for i in 0..args.count {
+                if !function.searches(i) { continue }
+                let area = c.bounded(c.named_area(c.arg(args, i)) ?? continue)
+                if areas.contains(area) { continue }
+                areas.push(area)
+                for key in [order_key(area), finder_key(area, .Condition)] { let _ = askers.put(key, (askers.get_cloned(key) ?? 0) + 1) }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The range an argument names, be it by a defined name.
+fn Calc.named_area(mut c: Calc, place: u32) -> Option<Area> {
+    let .Name { sheet, name } = c.node(place) else { return c.plain_area(place) }
+    let own = c.named(c.sheet_of(sheet)?, name)?
+    let formula = c.book.names[own].formula.clone()
+    let root = c.script.read(std.text.strip_prefix(formula, "=") ?? formula)?
+    c.plain_area(root)
+}
+
+/// Whether a function may leave out to work out any argument but its first.
+fn Func.may_skip_arguments(function: Func) -> bool {
+    match function {
+        .If | .IfError | .IfNa | .Ifs | .Switch | .Choose => true
+        _ => false
+    }
+}
+
+/// Whether argument `i` is a range that is searched for cells that meet a condition.
+fn Func.searches(function: Func, i: u32) -> bool {
+    match function {
+        .CountIf | .SumIf | .AverageIf => i == 0
+        .CountIfs => i % 2 == 0
+        .SumIfs | .AverageIfs | .MaxIfs | .MinIfs => i % 2 == 1
+        _ => false
+    }
+}

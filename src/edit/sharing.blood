@@ -58,6 +58,7 @@ fn Session.keep_steps(mut s: Session, move steps: Vec<Restore>) {
     if s.is_shared() { s.undo_steps.clear() }
     s.undo_steps.push(steps)
     s.redo_steps.clear()
+    s.fold_steps()
 }
 
 /// Has the shared document follow the change that `steps` lead back from.
@@ -179,8 +180,7 @@ pub fn Session.step(mut s: Session, direction: Direction) -> bool fails { BadEdi
 }
 
 fn Session.step_together(mut s: Session, direction: Direction) -> bool fails { bloodsheet.live.BadShare } {
-    let .Some(before) = s.replica.clone() else { return false }
-    let r = before.clone()
+    let .Some(r) = s.replica.clone() else { return false }
     let stepped = try { r.step(if direction == .Back { .Back } else { .Forward })? } catch { bloodsheet.live.BadShare { reason, kind } => {
         // What can't be taken back isn't tried again.
         s.replica = .Some(r)
@@ -188,7 +188,7 @@ fn Session.step_together(mut s: Session, direction: Direction) -> bool fails { b
     } }
     let .Some(touched) = stepped else { s.replica = .Some(r); return false }
     let changed = Changed {}
-    s.adopt(r, before, .Some(touched), .Here, mut changed)?
+    s.adopt(r, .Some(touched), .Here, mut changed)?
     s.report.changed = changed.list()
     true
 }

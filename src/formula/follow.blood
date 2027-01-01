@@ -3,22 +3,38 @@
 namespace bloodsheet.formula
 
 const BROKEN: str = "#REF!"
+/// A formula seldom gets longer than that much.
+const ROOM_FOR_LONGER_NUMBERS: u64 = 8
 
-/// What a formula follows and where it stands.
-struct Follower {
+/// What formulas follow and where they stand.
+pub struct Follower {
     move_: bloodsheet.model.Move
-    /// The sheet the formula is on. References without a sheet mean that one.
+    /// The sheet the formulas are on. References without a sheet mean that one.
     owner: Option<str>
     /// All sheets, in their order.
     sheets: Vec<str>
+    /// Whether that is the sheet whose rows or columns moved.
+    is_owner_shifted: bool = false
     has_change: bool = false
+}
+
+pub fn Follower.new(change: bloodsheet.model.Move, owner: Option<str>, sheets: Vec<str>) -> Follower {
+    let f = Follower { move_: change.clone(), owner: if owner is .Some(own) { .Some(own.clone()) } else { .None }, sheets: sheets.clone() }
+    if change is .Shifted { sheet, .. } { f.is_owner_shifted = f.is_about(.None, sheet) }
+    f
 }
 
 /// `formula` after `change`, or none if that makes no difference to it.
 pub fn followed(formula: str, change: bloodsheet.model.Move, owner: Option<str>, sheets: Vec<str>) -> Option<str> {
-    let f = Follower { move_: change.clone(), owner: if owner is .Some(own) { .Some(own.clone()) } else { .None }, sheets: sheets.clone() }
+    let f = Follower.new(change, owner, sheets)
+    f.followed(formula)
+}
+
+/// The same for one of several formulas on a sheet.
+pub fn Follower.followed(mut f: Follower, formula: str) -> Option<str> {
+    f.has_change = false
     let source: [u8] = formula
-    let out: Vec<u8> = []
+    let out = Vec.with_capacity<u8>(source.len() + ROOM_FOR_LONGER_NUMBERS)
     let at: u64 = 0
     while at < source.len() {
         let start = at
@@ -97,12 +113,38 @@ fn Follower.is_about(f: Follower, sheet: Option<str>, target: str) -> bool {
 
 fn Follower.operand(mut f: Follower, mut out: Vec<u8>, operand: [u8], is_function: bool) {
     match f.move_ {
-        .Shifted { sheet, shift, .. } => f.shift_operand(mut out, operand, sheet, { start, end, axis => shifted_range(shift, start, end, axis) }, is_function)
+        .Shifted { sheet, shift, .. } => {
+            if f.shift_plain(mut out, operand, shift, is_function) { return }
+            f.shift_operand(mut out, operand, sheet, { start, end, axis => shifted_range(shift, start, end, axis) }, is_function)
+        }
         .CellsMoved { sheet, source, row, col } => f.shift_operand(mut out, operand, sheet, { start, end, axis => carried_range(source, row, col, start, end, axis) }, is_function)
         .Renamed { from, to } => f.rename_operand(mut out, operand, from, to)
         .Removed { sheet, tables } => f.break_operand(mut out, operand, sheet, tables)
         .ColumnRenamed { table, from, to, is_local } => f.rename_column(mut out, operand, table, from, to, is_local)
     }
+}
+
+/// Does what `shift_operand` would with functions, numbers, and cells and ranges that name no sheet.
+/// That is what most operands are, and there is a lot less to find out about them.
+fn Follower.shift_plain(mut f: Follower, mut out: Vec<u8>, operand: [u8], shift: bloodsheet.model.Shift, is_function: bool) -> bool {
+    let colon = std.bytes.find_byte(operand, 0, operand.len(), ':')
+    let is_range = colon < operand.len()
+    if !is_range && (is_function || is_number(operand)) { out.push_bytes(operand); return true }
+    if is_function { return false }
+    let .Some(start) = cell_in(operand[0..colon]) else { return false }
+    let .Some(end) = cell_in(if is_range { operand[colon + 1..] } else { operand }) else { return false }
+    let range = shifted_range(shift, start, end, .Cells)
+    if !f.is_owner_shifted || range == .Some((start, end)) { out.push_bytes(operand); return true }
+    f.has_change = true
+    let .Some(own) = range else { out.push_bytes(BROKEN); return true }
+    out.push_bytes(own.0.a1())
+    if is_range { out.push(':'); out.push_bytes(own.1.a1()) }
+    true
+}
+
+fn is_number(operand: [u8]) -> bool {
+    for i in 0..operand.len() { if !std.text.is_ascii_digit(operand[i]) && operand[i] != '.' { return false } }
+    true
 }
 
 /// An operand cut at its colons. `Jan:Dec!A1` stays in one piece.

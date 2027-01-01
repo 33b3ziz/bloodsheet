@@ -348,6 +348,9 @@ fn SheetReader.keep(mut s: SheetReader, open: OpenCell) {
         if (s.sheet.inherited_style(open.row, open.col) ?? 0) == 0 { return }
         cell.style = .Some(0)
     }
+    // Most rows have as many cells as the one above, and take less memory with no more room than that.
+    let above = s.sheet.rows.len()
+    if above > 0 && s.sheet.rows[above - 1].row < open.row { s.sheet.rows.push(bloodsheet.model.Row { row: open.row, cells: Vec.with_capacity(s.sheet.rows[above - 1].cells.len()) }) }
     s.sheet.set_cell(open.row, cell)
 }
 

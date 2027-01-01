@@ -270,8 +270,9 @@ fn links_replacement(outline: Outline, before: bloodsheet.model.Sheet, after: bl
     let m = Markup { prefix: outline.prefix.clone() }
     m.open("hyperlinks")
     m.inside()
+    let places = trail.places_of_links(before.hyperlinks)
     for link in after.hyperlinks {
-        if trail.place_of_link(before.hyperlinks, link) is .Some(at) && sources.len() == before.hyperlinks.len() {
+        if places.get_cloned(link_key(link, link.range)) is .Some(at) && sources.len() == before.hyperlinks.len() {
             m.raw(if same_link(before.hyperlinks[at], link) { sources[at].view_of() } else { patched_element(sources[at].view_of(), [Patch { name: "ref", value: .Some(link.range.a1()) }, Patch { name: "location", value: if link.location is .Some(own) { .Some(own.clone()) } else { .None } }]).view_of() })
             continue
         }
@@ -294,10 +295,15 @@ fn links_replacement(outline: Outline, before: bloodsheet.model.Sheet, after: bl
 
 const RELATION_NAMES: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 
-/// Which of a file's links `link` is, wherever it went.
-fn Trail.place_of_link(trail: Trail, links: Vec<bloodsheet.model.Hyperlink>, link: bloodsheet.model.Hyperlink) -> Option<u64> {
-    for i in 0..links.len() { if trail.range(links[i].range) == .Some(link.range) && links[i].target == link.target && links[i].tooltip == link.tooltip && links[i].display == link.display { return .Some(i) } }
-    .None
+/// What a link is known by when its cells are at `range`. Its location isn't part of that, as it
+/// can change when other cells move.
+fn link_key(link: bloodsheet.model.Hyperlink, range: bloodsheet.model.CellRange) -> bloodsheet.model.Hyperlink { bloodsheet.model.Hyperlink { range, location: .None, ..link.clone() } }
+
+/// Which of a file's links is which, wherever they went. Of several that are alike, the first counts.
+fn Trail.places_of_links(trail: Trail, links: Vec<bloodsheet.model.Hyperlink>) -> std.Map<bloodsheet.model.Hyperlink, u64> {
+    let places: std.Map<bloodsheet.model.Hyperlink, u64> = std.Map.new()
+    for i in 0..links.len() { if trail.range(links[i].range) is .Some(range) { let _ = places.ensure(link_key(links[i], range), i) } }
+    places
 }
 
 /// Every link's tag as the file has it.

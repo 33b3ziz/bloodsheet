@@ -33,7 +33,11 @@ fn Document.drawn(mut d: Document, mut request: bloodsheet.draw.Request) -> str 
         let window = request.window(d.session.book, d.laid_out[at].grid)
         request.effects = d.session.painted(request.sheet, window)
     }
-    // The grid is lent out, and comes back for the next call.
+    d.drawn_at(at, mut request)?
+}
+
+/// Draws on the layout at `at`. Its grid is lent out, and comes back for the next call.
+fn Document.drawn_at(mut d: Document, at: u64, mut request: bloodsheet.draw.Request) -> str fails { BadRequest } {
     let grid = std.mem.replace(mut d.laid_out[at].grid, bloodsheet.layout.Grid.none())
     let drawing = d.drawn_on(mut request, mut grid)
     std.mem.swap(mut d.laid_out[at].grid, mut grid)

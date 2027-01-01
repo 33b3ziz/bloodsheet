@@ -1,0 +1,287 @@
+/// Random changes to random workbooks, each of them worked out the short way and the long way.
+///
+/// The long way is what happens when the engine is told to doubt everything it knows, and is only
+/// there to compare with. Whatever differs is a change that was followed though it shouldn't be.
+namespace bloodsheet.edit
+
+const ROWS: u64 = 14
+/// Only formulas are right of the first ones.
+const VALUE_COLS: u64 = 3
+const COLS: u64 = 7
+const NOW: f64 = 45_292.0
+/// Nothing is ever put outside of these.
+const LAST_ROW: u32 = 50
+const LAST_COL: u32 = 12
+
+/// Numbers that look random, and are the same every time.
+@derive(Copy)
+struct Chance { state: u64 }
+
+fn Chance.below(mut chance: Chance, limit: u64) -> u64 {
+    chance.state += 1
+    std.hash.wymix(chance.state, 0x9e37_79b9_7f4a_7c15) % limit
+}
+
+fn Chance.is_rare(mut chance: Chance) -> bool { chance.below(6) == 0 }
+
+fn Chance.one_of(mut chance: Chance, all: [str]) -> str { all[chance.below(all.len())].clone() }
+
+/// `#` stands for a cell and `@` for a range.
+const USUAL: [str; 24] = [
+    "=#+#*2", "=SUM(@)", "=IF(#>5,#,#)", "=COUNTBLANK(@)", "=COUNTIF(@,\">3\")", "=SUMIF(@,\">3\")", "=MATCH(#,@,0)", "=#/#", "=#&\"x\"", "=IFERROR(#,\"bad\")"
+    "=SUBTOTAL(103,@)", "=Other!A1+#", "=SUM(Other!A1:B3)", "=ISBLANK(#)", "=ISFORMULA(#)", "=FORMULATEXT(#)", "=SUMPRODUCT(@,@)", "=SUM(INDEX(@,2,1):#)"
+    "=SUM(OFFSET(A1,2,1,3,2))", "=LET(x,#,x+x)", "=ROWS(@)+#", "=SUM(Fixed_area)", "=TEXT(#,\"0.0\")", "=Pounds+#"
+]
+
+/// Formulas that see more than the cells they refer to, or come to nothing certain.
+const UNUSUAL: [str; 30] = [
+    "=SUMPRODUCT((A:A=\"\")*1)", "=SUMPRODUCT((Other!A:C=\"\")*1)", "=SUMPRODUCT((4:4=\"\")*1)", "=SUM(A:B)", "=ROWS(A:A)", "=NOW()", "=RAND()+#", "=IF(#>5,RANDBETWEEN(1,9),#)"
+    "=INDIRECT(\"#\")", "=INDIRECT(\"A\"&#)", "=SUM(OFFSET(A1,0,0,#,1))", "=SUM(#:OFFSET(#,#,0))", "=SUM(Fixed_area:#)", "=CELL(\"format\",#)", "=CELL(\"contents\",#)", "=ROW(Moving)", "=SUM(Moving)"
+    "=SUMIF(A1:A5,\"<9\",#)", "=AVERAGEIF(@,\">1\",@)", "=NOBODYKNOWS(#)", "=IFERROR(NOBODYKNOWS(#),#)", "=INFO(\"system\")", "=INFO(\"system\")&#", "=YEAR(\"3/4\")+#", "=\"3/4\"+#"
+    "=SUM(MAP(A1:A2,INDIRECT))", "=SUM(MAP(A1:A2,LAMBDA(x,INDIRECT(\"B\"&x))))", "=COUNTBLANK(J1:K600000)", "=IF(#>5,COUNTBLANK(J1:K600000),#)", "=#+NOTHING"
+]
+
+fn lettered(row: u64, col: u64) -> str { "${bloodsheet.model.column_letters(col.to_u32())}${row + 1}" }
+
+/// A formula like `pattern` that only looks at columns up to `cols`.
+fn Chance.formula(mut chance: Chance, pattern: str, cols: u64) -> str {
+    let written = ""
+    for i in 0..pattern.len() {
+        let row = chance.below(ROWS)
+        let col = chance.below(cols)
+        if pattern.byte(i) == '#' { written = "$written${lettered(row, col)}" }
+        else if pattern.byte(i) == '@' { written = "$written${lettered(row, col)}:${lettered(row + chance.below(6), std.num.min(col + chance.below(2), cols - 1))}" }
+        else { written = "$written${pattern[i..i + 1]}" }
+    }
+    written
+}
+
+/// One thing someone does.
+enum Deed {
+    Undo
+    Redo
+    Make { edits: Vec<Edit> }
+    Type { entries: Vec<Entry> }
+    /// Nothing but that time goes by.
+    Wait { days: f64 }
+    /// The same as `Make`, but as a batch.
+    Stage { edits: Vec<Edit> }
+}
+
+/// What a workbook is made of, and what is done to it.
+struct Plan {
+    chance: Chance
+    patterns: Vec<str> = []
+    /// Whether formulas may refer to cells right of them, and so to each other in circles.
+    has_circles: bool = false
+}
+
+fn Plan.formula(mut plan: Plan, col: u64) -> str {
+    let pattern = plan.chance.one_of(plan.patterns)
+    plan.chance.formula(pattern, if plan.has_circles { COLS } else { col })
+}
+
+/// What someone types into a cell in column `col`.
+fn Plan.text(mut plan: Plan, col: u64) -> str {
+    if col >= VALUE_COLS && plan.chance.below(3) > 0 { return plan.formula(col) }
+    if plan.chance.is_rare() { plan.chance.one_of(["", "TRUE", "#N/A", "5%", "3/4/2024", "text", "format"]) } else { "${plan.chance.below(12)}" }
+}
+
+fn Plan.place(mut plan: Plan) -> bloodsheet.model.CellRef { bloodsheet.model.CellRef { row: (plan.chance.below(ROWS) + if plan.chance.below(20) == 0 { 30 } else { 0 }).to_u32(), col: plan.chance.below(COLS).to_u32() } }
+
+fn Plan.range(mut plan: Plan) -> bloodsheet.model.CellRange {
+    let start = plan.place()
+    bloodsheet.model.CellRange { start, end: bloodsheet.model.CellRef { row: start.row + plan.chance.below(4).to_u32(), col: start.col + plan.chance.below(2).to_u32() } }
+}
+
+fn Plan.edit(mut plan: Plan) -> Edit {
+    let sheet: u32 = if plan.chance.is_rare() { 1 } else { 0 }
+    let at = plan.place()
+    let range = plan.range()
+    match plan.chance.below(17) {
+        0 | 1 | 2 | 3 | 4 | 5 => .SetCell { sheet, at, content: .Number { value: plan.chance.below(12).to_f64() }, formula: .None, style: .None }
+        6 => .SetCell { sheet, at, content: .Empty, formula: .None, style: .None }
+        7 | 8 => .SetCell { sheet: 0, at: bloodsheet.model.CellRef { row: at.row, col: VALUE_COLS.to_u32() }, content: .Empty, formula: .Some(plan.formula(VALUE_COLS)), style: .None }
+        9 | 10 => .Fill { sheet, source: bloodsheet.model.CellRange { start: range.start, end: bloodsheet.model.CellRef { row: range.start.row, col: range.end.col } }, target: range }
+        11 | 12 => .ChangeLook { sheet, range, patch: LookPatch { is_bold: .Some(plan.chance.below(2) == 0) } }
+        13 => .ChangeFormat { sheet, range, choice: .Own { code: plan.chance.one_of(["0.0", "0%", "[$$£-809]0.0"]) } }
+        14 => .HideRow { sheet, row: at.row, is_hidden: plan.chance.below(2) == 0 }
+        15 => .SetColumnWidth { sheet, col: at.col, width: .Some(20.0) }
+        _ => plan.upheaval(at, range)
+    }
+}
+
+/// A change to more than single cells.
+fn Plan.upheaval(mut plan: Plan, at: bloodsheet.model.CellRef, range: bloodsheet.model.CellRange) -> Edit {
+    match plan.chance.below(12) {
+        0 => .AddSheet { index: plan.chance.below(3).to_u32(), name: "More" }
+        1 => .RemoveSheet { index: 2 }
+        2 => .MoveSheet { from: plan.chance.below(3).to_u32(), to: plan.chance.below(3).to_u32() }
+        3 => .RenameSheet { sheet: 1, name: plan.chance.one_of(["Other", "Another"]) }
+        4 => .SetName { name: "Fixed_area", formula: plan.formula(COLS), sheet: .None, is_hidden: .None }
+        5 => .RemoveName { name: "Fixed_area", sheet: .None }
+        6 => .MoveCells { sheet: 0, source: range, target: at }
+        7 => .SetFilter { sheet: 0, range: if plan.chance.below(2) == 0 { .None } else { .Some(range) } }
+        8 => .Merge { sheet: 0, range }
+        9 => .Unmerge { sheet: 0, range }
+        10 => .SetLink { sheet: 0, link: bloodsheet.model.Hyperlink { range, target: .None, location: .Some("Data!A1"), tooltip: .None, display: .None } }
+        _ => .ShiftCells { sheet: 0, shift: bloodsheet.model.Shift { is_row: plan.chance.below(2) == 0, is_insert: plan.chance.below(2) == 0, at: plan.chance.below(COLS).to_u32(), count: 1 } }
+    }
+}
+
+fn Plan.deed(mut plan: Plan) -> Deed {
+    match plan.chance.below(13) {
+        0 | 1 | 2 | 3 => .Undo
+        4 | 5 => .Redo
+        6 | 7 => {
+            let at = plan.place()
+            .Type { entries: [Entry { at, text: plan.text(at.col.to_u64()) }] }
+        }
+        8 => .Wait { days: plan.chance.below(400).to_f64() }
+        9 => .Stage { edits: [plan.edit()] }
+        _ => .Make { edits: [plan.edit() for _ in 0..1 + plan.chance.below(2)] }
+    }
+}
+
+/// Does it, and tells whether that was possible.
+fn Session.take(mut s: Session, deed: Deed) -> bool {
+    try {
+        match deed {
+            .Undo => { let _ = s.undo() }
+            .Redo => { let _ = s.redo() }
+            .Make { edits } => s.apply(edits)?
+            .Wait { days } => { if s.calculation.now is .Some(now) { s.calculation.now = .Some(now + days) } }
+            .Type { entries } => s.enter(0, entries, .Respected)?
+            .Stage { edits } => {
+                let batch = s.start_batch()
+                let changes = s.do_part(mut batch, .Make { edits: edits.clone() })?
+                s.keep_batch(batch, .Undoable, changes.cells, false)?
+            }
+        }
+        true
+    } catch { BadEdit { .. } => false }
+}
+
+/// A workbook with cells like those that are typed into it later.
+fn Plan.session(mut plan: Plan) -> Session fails { BadEdit } {
+    let calculation = bloodsheet.calc.CalcOptions { now: if plan.chance.is_rare() { .None } else { .Some(NOW) }, seed: .Some(1), waits: plan.chance.is_rare() }
+    let session = Session { book: bloodsheet.model.Workbook { sheets: [bloodsheet.model.Sheet { name: "Data" }, bloodsheet.model.Sheet { name: "Other" }] }, source: [], fixed_formulas: 0, calculation }
+    session.book.names = [named("Fixed_area", "Data!$$A$$2:$$B$$4"), named("Pounds", "VALUE(\"£5\")"), named("Moving", "OFFSET(Data!$$A$$1,Data!$$B$$1,0)")]
+    session.book.iterates = plan.chance.is_rare()
+    session.book.has_full_precision = !plan.chance.is_rare()
+    let entries: Vec<Entry> = []
+    for row in 0..ROWS { for col in 0..COLS { if !plan.chance.is_rare() { entries.push(Entry { at: bloodsheet.model.CellRef { row: row.to_u32(), col: col.to_u32() }, text: plan.text(col) }) } } }
+    if plan.chance.is_rare() { for _ in 0..2 {
+        let at = bloodsheet.model.CellRef { row: plan.chance.below(ROWS).to_u32(), col: VALUE_COLS.to_u32() + plan.chance.below(4).to_u32() }
+        session.book.sheets[0].arrays.insert((at.row, at.col), bloodsheet.model.CellRange { start: at, end: bloodsheet.model.CellRef { row: at.row + 1, col: at.col } })
+        let pattern = plan.chance.one_of(["=@*2", "=SEQUENCE(#)", "=SUM(@*@)"])
+        entries.push(Entry { at, text: plan.chance.formula(pattern, at.col.to_u64()) })
+    } }
+    session.enter(0, entries, .Respected)?
+    session.enter(1, [Entry { at: bloodsheet.model.CellRef { row, col: 0 }, text: "$row" } for row in 0u32..6], .Respected)?
+    session.calculate()
+    session
+}
+
+fn named(name: str, formula: str) -> bloodsheet.model.DefinedName { bloodsheet.model.DefinedName { name: name.clone(), formula: formula.clone(), sheet: .None, is_hidden: false } }
+
+/// Where two workbooks and what is known about them aren't the same, in a few words.
+fn difference(short: Session, long: Session) -> Option<str> {
+    for i in 0..long.book.sheets.len() {
+        for row in 0..LAST_ROW {
+            for col in 0..LAST_COL {
+                let a = short.book.sheets[i].cell(row, col)
+                let b = long.book.sheets[i].cell(row, col)
+                if !is_alike(short.book, a, long.book, b) { return .Some("${lettered(row.to_u64(), col.to_u64())} on sheet $i is ${shown(short.book, a)} and not ${shown(long.book, b)}") }
+            }
+        }
+    }
+    if short.report.changed != long.report.changed { return .Some("other cells are told to have changed") }
+    if short.report.circles != long.report.circles { return .Some("other circles are told") }
+    if short.report.limited != long.report.limited { return .Some("other formulas are told to be too much work") }
+    if short.report.kept != long.report.kept { return .Some("other formulas are told to have kept their values") }
+    .None
+}
+
+fn is_alike(first: bloodsheet.model.Workbook, a: Option<bloodsheet.model.Cell>, second: bloodsheet.model.Workbook, b: Option<bloodsheet.model.Cell>) -> bool {
+    let (.Some(x), .Some(y)) = (a, b) else { return a is .None && b is .None }
+    if x.formula != y.formula { return false }
+    if x.value is .Text { id: one } && y.value is .Text { id: other } { return first.texts[one.to_u64()] == second.texts[other.to_u64()] }
+    x.value == y.value
+}
+
+fn shown(book: bloodsheet.model.Workbook, cell: Option<bloodsheet.model.Cell>) -> str {
+    let own = cell ?? return "nothing"
+    let formula = if own.formula is .Some(id) { " from ${book.formulas[id.to_u64()]}" } else { "" }
+    let value = match own.value {
+        .Empty => "empty"
+        .Number { value } => "$value"
+        .Text { id } => "'${book.texts[id.to_u64()]}'"
+        .Bool { value } => "$value"
+        .Error { kind } => kind.text().clone()
+    }
+    "$value$formula"
+}
+
+/// What came of comparing.
+struct Findings {
+    wrong: Vec<str> = []
+    followed: u64 = 0
+    steps: u64 = 0
+}
+
+/// Does the same to a workbook twice, once without letting it follow changes.
+fn Findings.compare(mut findings: Findings, number: u64, move plan: Plan, steps: u64) fails { BadEdit } {
+    let same = Plan { chance: plan.chance, patterns: plan.patterns.clone(), has_circles: plan.has_circles }
+    let short = plan.session()?
+    let long = same.session()?
+    for step in 0..steps {
+        let deed = plan.deed()
+        long.engine.doubt()
+        findings.steps += 1
+        if short.engine.can_follow(short.book) { findings.followed += 1 }
+        assert short.take(deed) == long.take(deed)
+        if difference(short, long) is .Some(words) {
+            findings.wrong.push("workbook $number, step $step: $words")
+            return
+        }
+    }
+}
+
+const BOOKS: u64 = 300
+const STEPS: u64 = 40
+const MOST_KINDS: u64 = 5
+
+/// Fills column A from row `from` down to row `to`.
+fn filled_down(from: u32, to: u32) -> Edit {
+    let start = bloodsheet.model.CellRef { row: from, col: 0 }
+    .Fill { sheet: 0, source: bloodsheet.model.CellRange { start, end: start }, target: bloodsheet.model.CellRange { start, end: bloodsheet.model.CellRef { row: to, col: 0 } } }
+}
+
+test "a change that makes all formulas together too much work is worked out with all of them" {
+    let session = Session { book: bloodsheet.model.Workbook { sheets: [bloodsheet.model.Sheet { name: "Data" }] }, source: [], fixed_formulas: 0, calculation: bloodsheet.calc.CalcOptions {} }
+    // Each of them counts as a million reads, of which a billion are allowed.
+    session.enter(0, [Entry { at: bloodsheet.model.CellRef { row: 0, col: 0 }, text: "=COUNTBLANK(J1:K500000)" }], .Respected)?
+    session.apply([filled_down(0, 900)])?
+    session.calculate()
+    assert session.report.limited == []
+    session.apply([filled_down(900, 1100)])?
+    assert session.report.is_exhausted
+    assert session.undo()
+    assert session.report.limited == []
+}
+
+test "following random changes comes to what working everything out does" {
+    let findings = Findings {}
+    for number in 0..BOOKS {
+        let plan = Plan { chance: Chance { state: number * 1_000_000 } }
+        plan.has_circles = plan.chance.is_rare()
+        for _ in 0..MOST_KINDS { plan.patterns.push(plan.chance.one_of(USUAL)) }
+        // One of these may be enough to have everything worked out each time.
+        if number % 2 == 0 { plan.patterns.push(UNUSUAL[number / 2 % UNUSUAL.len()].clone()) }
+        findings.compare(number, plan, STEPS)?
+    }
+    assert findings.wrong == []
+    // Otherwise there was little to compare.
+    assert findings.followed > findings.steps / 3
+}

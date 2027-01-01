@@ -71,6 +71,115 @@ test "undo takes back one's own changes and leaves those of others" {
     assert ann.step(.Forward) is .None
 }
 
+/// Whoever changed something once and never came back. Their numbers are in another order than they came in.
+fn past_client(i: u64) -> u64 { 1_000 + i * 7_919 % 1_009 }
+
+const PAST_CLIENTS: u64 = 12
+const NOTES: u64 = 9
+const RANDOM_CHANGES: u64 = 20
+
+/// A document that many others have changed before `client` came.
+fn old_notes(client: u64) -> bloodsheet.share.Doc fails { bloodsheet.share.BadUpdate } {
+    let doc = shared_notes(client)
+    for i in 0..PAST_CLIENTS {
+        let past = shared_notes(past_client(i))
+        send(doc, mut past)?
+        note(mut past, "${i % NOTES}", "$i")
+        line_up(mut past, (i / 2).to_u32(), "item$i")
+        send(past, mut doc)?
+    }
+    doc
+}
+
+/// Changes some notes and items at once, each note only once. It always changes something.
+fn change_some(mut doc: bloodsheet.share.Doc, mut tape: std.Tape) {
+    let notes = doc.root("notes") ?? 0
+    let order = doc.root("order") ?? 0
+    let first = tape.pick(NOTES)
+    doc.begin()
+    doc.set(notes, "$first", .Text("${tape.pick(1_000)}"))
+    for i in 1..1 + tape.pick(5) {
+        let key = "${(first + i) % NOTES}"
+        let length = doc.items(order).len()
+        match tape.pick(4) {
+            0 => doc.unset(notes, key)
+            1 => doc.set(notes, key, .Text("${tape.pick(1_000)}"))
+            2 if length > 0 => doc.remove_item(order, tape.pick(length).to_u32())
+            _ => doc.insert(order, tape.pick(length + 1).to_u32(), [.Text("new"), .Text("newer")])
+        }
+    }
+    let _ = doc.commit(.Tracked)
+}
+
+fn all_there(doc: bloodsheet.share.Doc) -> str {
+    let notes = [noted(doc, "$key") for key in 0..NOTES]
+    "${std.text.join(notes, ",")}: ${lined_up(doc)}"
+}
+
+/// What `blocks_in` has to find, by looking at every change of everyone. A block comes once for each span in it.
+fn blocks_looked_up(doc: bloodsheet.share.Doc, ranges: bloodsheet.share.SparseRanges) -> Vec<u32> {
+    let found: Vec<u32> = []
+    for entry in doc.known() {
+        let peer = doc.peer_of.get_cloned(entry.client) ?? continue
+        for at in doc.peers[peer.to_u64()].blocks {
+            let block = doc.block(at)
+            let was_held = false
+            for clock in block.id.clock..block.id.clock + block.len {
+                let is_held = ranges.holds(bloodsheet.share.Id { peer, clock })
+                if is_held && !was_held && block.is_item() { found.push(at) }
+                was_held = is_held
+            }
+        }
+    }
+    found
+}
+
+fn assert_found_right(doc: bloodsheet.share.Doc, step: bloodsheet.share.Step) {
+    assert doc.blocks_in(step.made) == blocks_looked_up(doc, step.made)
+    assert doc.blocks_in(step.removed) == blocks_looked_up(doc, step.removed)
+}
+
+test "undo and redo bring back exactly what was there, also what many others wrote" (seed: u64, mut tape: std.Tape) {
+    let doc = old_notes(1_500)?
+    for _ in 0..RANDOM_CHANGES {
+        let before = all_there(doc)
+        change_some(mut doc, mut tape)
+        let after = all_there(doc)
+        assert_found_right(doc, doc.undo_steps[doc.undo_steps.len() - 1])
+        assert doc.step(.Back) is .Some(_)
+        assert all_there(doc) == before
+        assert_found_right(doc, doc.redo_steps[0])
+        assert doc.step(.Forward) is .Some(_)
+        assert all_there(doc) == after
+    }
+}
+
+test "sparse ranges hold the same as full ones and list only clients with spans" (seed: u64, mut tape: std.Tape) {
+    let full = bloodsheet.share.Ranges {}
+    for _ in 0..RANDOM_CHANGES {
+        let start = tape.pick(60).to_u32()
+        full.add(tape.pick(PAST_CLIENTS).to_u32(), bloodsheet.share.Span { start, end: start + tape.pick(4).to_u32() })
+        let sparse = full.sparse()
+        let listed: u64 = 0
+        for peer in 0..PAST_CLIENTS + 1 {
+            if peer < full.by_peer.len() && full.by_peer[peer].len() > 0 { listed += 1 }
+            for clock in 0u32..64 {
+                let id = bloodsheet.share.Id { peer: peer.to_u32(), clock }
+                assert sparse.holds(id) == full.holds(id)
+            }
+        }
+        assert sparse.by_peer.len() == listed
+    }
+}
+
+test "a step of undo doesn't grow with the clients that ever changed the document" {
+    let doc = old_notes(1_500)?
+    note(mut doc, "mine", "first")
+    note(mut doc, "mine", "second")
+    let step = doc.undo_steps[doc.undo_steps.len() - 1]
+    assert step.made.by_peer.len() == 1 && step.removed.by_peer.len() == 1
+}
+
 test "damaged updates are refused" {
     let ann = shared_notes(1)
     note(mut ann, "color", "red")

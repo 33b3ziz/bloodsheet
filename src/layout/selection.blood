@@ -129,16 +129,25 @@ pub fn data_around(sheet: bloodsheet.model.Sheet, at: bloodsheet.model.CellRef) 
     })
 }
 
+/// All that is filled or merged. Cells next to each other share an area, and so do equal rows below
+/// each other: what touches one of these cells reaches them all, and large tables stay a few areas.
 fn filled_areas(sheet: bloodsheet.model.Sheet, rows: ShownAxis, cols: ShownAxis) -> Vec<Area> {
     let areas: Vec<Area> = []
+    // Where those begin that the last row ended with.
+    let above: u64 = 0
     for row in sheet.rows {
         if sheet.hides_row(row.row) { continue }
         let place = rows.place(row.row)
+        let start = areas.len()
         for cell in row.cells {
             if !is_filled(cell) || sheet.hides_col(cell.col) { continue }
             let col = cols.place(cell.col)
-            areas.push(Area { rows: Run { first: place, last: place }, cols: Run { first: col, last: col } })
+            let end = areas.len()
+            if end > start && areas[end - 1].cols.last + 1 == col { areas[end - 1].cols.last = col } else { areas.push(Area { rows: Run { first: place, last: place }, cols: Run { first: col, last: col } }) }
         }
+        if !continues(areas, above, start) { above = start; continue }
+        areas.truncate(start)
+        for i in above..start { areas[i].rows.last = place }
     }
     for range in sheet.merges {
         let .Some(own_rows) = rows.places(range.start.row, range.end.row) else { continue }
@@ -146,6 +155,16 @@ fn filled_areas(sheet: bloodsheet.model.Sheet, rows: ShownAxis, cols: ShownAxis)
         areas.push(Area { rows: own_rows, cols: own_cols })
     }
     areas
+}
+
+/// Whether the areas from `start` on are right below those from `above` on, and as wide.
+fn continues(areas: Vec<Area>, above: u64, start: u64) -> bool {
+    if areas.len() - start != start - above { return false }
+    for i in above..start {
+        let below = areas[i + start - above]
+        if areas[i].cols != below.cols || areas[i].rows.last + 1 != below.rows.first { return false }
+    }
+    true
 }
 
 const SIDES: u64 = 4

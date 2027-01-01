@@ -76,7 +76,7 @@ fn Calc.network(mut c: Calc) -> Network {
     for i in 0..network.formulas.len() {
         let reader = i.to_u32()
         let reached = c.references(network.formulas[i])
-        c.cells[network.formulas[i].to_u64()].is_loose = reached.is_loose
+        c.note_reached(network.formulas[i], reached)
         for area in reached.areas {
             network.areas.push(ReadArea { reader, area })
             c.link_area(mut weaving, network, reader, area)

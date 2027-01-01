@@ -1,0 +1,268 @@
+/// SUBTOTAL and AGGREGATE down a list. Going on from the total of a shorter range must never show.
+namespace bloodsheet
+
+const LISTED_ROWS: u32 = 130
+const SPILL_ROW: u32 = 4
+const SPILL_COLUMN: u32 = 2
+/// The first of the columns that ask about A to C. Next to each is one that asks the same the long way.
+const FIRST_ASKING: u32 = 4
+const ASKING_PAIRS: u32 = 4
+const LISTING_SEEDS: u64 = 12
+const LISTING_STEPS: u64 = 12
+
+fn list_formula(mut book: bloodsheet.model.Workbook, sheet: u32, row: u32, col: u32, move formula: str) {
+    book.sheets[sheet.to_u64()].set_cell(row, bloodsheet.model.Cell { col, formula: .Some(book.formulas.len().to_u32()) })
+    book.formulas.push(formula)
+}
+
+/// Two sheets with a number in each row of column A.
+fn two_lists() -> bloodsheet.model.Workbook {
+    let book = bloodsheet.model.Workbook { sheets: [bloodsheet.model.Sheet { name: "Data" }, bloodsheet.model.Sheet { name: "Two" }] }
+    for sheet in 0u64..2 { for row in 0..LISTED_ROWS { book.sheets[sheet].set_cell(row, bloodsheet.model.Cell { col: 0, value: .Number { value: 1.0 } }) } }
+    book
+}
+
+fn listed_value(book: bloodsheet.model.Workbook, row: u32, col: u32) -> bloodsheet.model.Value { if book.sheets[0].cell(row, col) is .Some(cell) { cell.value } else { .Empty } }
+
+fn listed_number(book: bloodsheet.model.Workbook, row: u32, col: u32) -> f64 { if listed_value(book, row, col) is .Number { value } { value } else { std.f64.NAN } }
+
+/// Random choices that come out the same for the same seed.
+@derive(Copy)
+struct ListDice { state: u64 }
+
+fn ListDice.below(mut dice: ListDice, count: u64) -> u64 {
+    dice.state = dice.state * 48_271 % 2_147_483_647
+    dice.state % count
+}
+
+/// Mostly numbers whose sum depends on the order, among everything else a cell may have.
+fn ListDice.value(mut dice: ListDice) -> bloodsheet.model.Value {
+    match dice.below(20) {
+        0 => .Empty
+        1 => .Text { id: 0 }
+        2 => .Bool { value: dice.below(2) == 0 }
+        3 => if dice.below(20) == 0 { .Error { kind: if dice.below(2) == 0 { .Div0 } else { .NotAvailable } } } else { .Number { value: -0.0 } }
+        4 => .Number { value: 1.0e15 }
+        5 => .Number { value: -1.0e15 }
+        _ => .Number { value: dice.below(1_000).to_f64() * 0.1 - 30.0 }
+    }
+}
+
+/// A range that mostly ends at the row it is asked for in, and starts where others do.
+fn ListDice.range(mut dice: ListDice, row: u64) -> str {
+    if dice.below(30) == 0 { return "A:A" }
+    let (top, last) = [("A$$1", "A"), ("A$$1", "A"), ("A$$1", "A"), ("A$$1", "B"), ("Two!A$$1", "A"), ("A$$3", "A"), ("B$$1", "B"), ("C$$1", "C")][dice.below(8)]
+    let end: u64 = match dice.below(8) {
+        0 => LISTED_ROWS.to_u64()
+        1 => 64 + dice.below(60)
+        _ => row
+    }
+    "$top:$last$end"
+}
+
+const LISTING_CALLS: [str; 16] = [
+    "SUBTOTAL(1,", "SUBTOTAL(2,", "SUBTOTAL(3,", "SUBTOTAL(4,", "SUBTOTAL(5,", "SUBTOTAL(6,", "SUBTOTAL(9,", "SUBTOTAL(9,", "SUBTOTAL(103,", "SUBTOTAL(109,", "SUBTOTAL(101,"
+    "AGGREGATE(9,0,", "AGGREGATE(9,4,", "AGGREGATE(3,5,", "AGGREGATE(5,6,", "AGGREGATE(9,7,"
+]
+
+/// An empty cell of its own, which makes a formula read all of its ranges again.
+const LONG_WAY: str = ",$$Z$$1:$$Z$$1"
+
+fn ListDice.ask(mut dice: ListDice, mut book: bloodsheet.model.Workbook, row: u32, pair: u32) {
+    let call = "=${LISTING_CALLS[dice.below(LISTING_CALLS.len())]}${dice.range(row.to_u64() + 1)}"
+    list_formula(mut book, 0, row, FIRST_ASKING + 2 * pair, "$call)")
+    list_formula(mut book, 0, row, FIRST_ASKING + 2 * pair + 1, "$call$LONG_WAY)")
+}
+
+/// What is worked out within the list: also totals, which others leave out or don't.
+fn ListDice.listed_formula(mut dice: ListDice, row: u32) -> str {
+    let number = row + 1
+    match dice.below(6) {
+        0 => "=SUBTOTAL(9,A$$1:A$number)"
+        1 => "=1+AGGREGATE(9,4,A$$1:A$number)"
+        2 => "=SUM(A$$1:A$number)"
+        _ => "=IF(ISNUMBER(A$number),A$number*3,A$number)"
+    }
+}
+
+/// A holds anything, B is worked out and C filled by an array formula that reaches further than is
+/// known. The other columns ask about them.
+fn ListDice.book(mut dice: ListDice) -> bloodsheet.model.Workbook {
+    let book = two_lists()
+    book.texts = ["pear"]
+    for row in 0..LISTED_ROWS {
+        for sheet in 0u64..2 { book.sheets[sheet].set_cell(row, bloodsheet.model.Cell { col: 0, value: dice.value() }) }
+        list_formula(mut book, 0, row, 1, dice.listed_formula(row))
+        for pair in 0..ASKING_PAIRS { dice.ask(mut book, row, pair) }
+    }
+    let start = bloodsheet.model.CellRef { row: SPILL_ROW, col: SPILL_COLUMN }
+    list_formula(mut book, 0, SPILL_ROW, SPILL_COLUMN, "=SEQUENCE(70+COUNT(A1:A9))")
+    book.sheets[0].arrays.insert((SPILL_ROW, SPILL_COLUMN), bloodsheet.model.CellRange { start, end: start })
+    book
+}
+
+fn filter_from(first: u32, last: u32, choices: str) -> bloodsheet.model.AutoFilter {
+    let range = bloodsheet.model.CellRange { start: bloodsheet.model.CellRef { row: first, col: 0 }, end: bloodsheet.model.CellRef { row: last, col: 3 } }
+    bloodsheet.model.AutoFilter { range, source: "<autoFilter ref=\"A1:D9\">$choices</autoFilter>", count: 1, filtered: [], is_sorted: false }
+}
+
+const CHOICES: str = "<filterColumn colId=\"0\"><filters><filter val=\"1\"/></filters></filterColumn>"
+
+/// Hides and shows rows, and now and then filters others.
+fn ListDice.hide(mut dice: ListDice, mut book: bloodsheet.model.Workbook) {
+    for sheet in 0u64..2 {
+        for _ in 0..dice.below(12) {
+            let row = dice.below(LISTED_ROWS.to_u64()).to_u32()
+            if dice.below(3) == 0 { let _ = book.sheets[sheet].row_heights.remove(row) } else { book.sheets[sheet].row_heights.insert(row, 0.0) }
+        }
+        match dice.below(4) {
+            0 => { book.sheets[sheet].auto_filter = .None }
+            1 => { book.sheets[sheet].auto_filter = .Some(filter_from(dice.below(40).to_u32(), 90, "")) }
+            2 => { book.sheets[sheet].auto_filter = .Some(filter_from(dice.below(40).to_u32(), 60 + dice.below(60).to_u32(), CHOICES)) }
+            _ => ()
+        }
+    }
+}
+
+/// Whether two values are the same to the last bit.
+fn have_same_bits(a: bloodsheet.model.Value, b: bloodsheet.model.Value) -> bool { if a is .Number { value: x } && b is .Number { value: y } { x.to_bits() == y.to_bits() } else { a == b } }
+
+fn check_askers(book: bloodsheet.model.Workbook) {
+    for row in 0..LISTED_ROWS {
+        for pair in 0..ASKING_PAIRS {
+            let col = FIRST_ASKING + 2 * pair
+            assert have_same_bits(listed_value(book, row, col), listed_value(book, row, col + 1))
+        }
+    }
+}
+
+test "totals down a list come to the same as reading all of it each time after random changes" {
+    for seed in 1..=LISTING_SEEDS {
+        let dice = ListDice { state: seed * 7_919 }
+        let options = bloodsheet.calc.CalcOptions { waits: seed % 2 == 0 }
+        let book = dice.book()
+        dice.hide(mut book)
+        let done = bloodsheet.calc.calculate(book, options)
+        check_askers(done.book)
+        for _ in 0..LISTING_STEPS {
+            if dice.below(2) == 0 {
+                dice.hide(mut done.book)
+                let _ = done.engine.calculate(mut done.book, options)
+            } else {
+                let place = bloodsheet.calc.CellPlace { sheet: dice.below(2).to_u32(), row: dice.below(LISTED_ROWS.to_u64()).to_u32(), col: 0 }
+                done.book.sheets[place.sheet.to_u64()].set_cell(place.row, bloodsheet.model.Cell { col: 0, value: dice.value() })
+                let _ = done.engine.follow(mut done.book, [place], options)
+            }
+            check_askers(done.book)
+        }
+    }
+}
+
+/// How many cells were read to work out a workbook.
+fn reads_for(move book: bloodsheet.model.Workbook) -> u64 { bloodsheet.calc.MOST_READS_IN_ALL - bloodsheet.calc.calculate(book, bloodsheet.calc.CalcOptions {}).engine.calc.all_reads_left }
+
+/// More than it takes to read short ranges each time and then each cell once or twice.
+const FEW_LISTING_READS: u64 = 5_000
+
+test "totals down a list don't read it again in each row" {
+    for call in ["SUBTOTAL(3,A$$1:A#)", "SUBTOTAL(109,A$$1:A#)", "AGGREGATE(1,5,A$$1:A#)", "SUBTOTAL(9,A$$1:A#)/SUBTOTAL(9,A$$1:A$LISTED_ROWS)", "A#/SUBTOTAL(9,A$$1:A$LISTED_ROWS)"] {
+        let book = two_lists()
+        for row in 0..LISTED_ROWS { list_formula(mut book, 0, row, 1, "=${call.replace("#", "${row + 1}")}") }
+        assert reads_for(book) < FEW_LISTING_READS
+    }
+}
+
+test "ranges that all start somewhere else take only so much room" {
+    let book = two_lists()
+    let count = bloodsheet.calc.MOST_RUNNING.to_u32() + 100
+    for row in 0..count { list_formula(mut book, 0, row, 1, "=SUBTOTAL(9,A${row + 1}:A${row + 100})") }
+    let done = bloodsheet.calc.calculate(book, bloodsheet.calc.CalcOptions {})
+    assert done.engine.calc.memory.running.len() <= bloodsheet.calc.MOST_RUNNING
+    assert listed_number(done.book, 30, 1) == 100.0 && listed_number(done.book, 120, 1) == 10.0
+}
+
+test "numbering rows passes over the hidden ones" {
+    let book = two_lists()
+    for row in 0..LISTED_ROWS { list_formula(mut book, 0, row, 1, "=SUBTOTAL(3,A$$1:A${row + 1})") }
+    for row in 70u32..80 { book.sheets[0].row_heights.insert(row, 0.0) }
+    let done = bloodsheet.calc.calculate(book, bloodsheet.calc.CalcOptions {})
+    assert listed_number(done.book, 129, 1) == 130.0
+    done.book.sheets[0].auto_filter = .Some(filter_from(0, 74, CHOICES))
+    let _ = done.engine.calculate(mut done.book, bloodsheet.calc.CalcOptions {})
+    assert listed_number(done.book, 69, 1) == 70.0
+    assert listed_number(done.book, 129, 1) == 125.0
+}
+
+test "totals see what an array formula fills after they were first worked out" {
+    for waits in [true, false] {
+        let book = two_lists()
+        let start = bloodsheet.model.CellRef { row: SPILL_ROW, col: SPILL_COLUMN }
+        // These come before the array formula, as nobody knows yet that it reaches their range.
+        for row in 0..SPILL_ROW { list_formula(mut book, 0, row, 3, "=SUBTOTAL(9,C6:C${100 + row})") }
+        list_formula(mut book, 0, SPILL_ROW, SPILL_COLUMN, "=SEQUENCE(80)")
+        book.sheets[0].arrays.insert((SPILL_ROW, SPILL_COLUMN), bloodsheet.model.CellRange { start, end: start })
+        let done = bloodsheet.calc.calculate(book, bloodsheet.calc.CalcOptions { waits }).book
+        for row in 0..SPILL_ROW { assert listed_number(done, row, 3) == 3_239.0 }
+    }
+}
+
+test "totals wait for the cells of a list" {
+    let book = two_lists()
+    for row in 0..LISTED_ROWS { list_formula(mut book, 0, row, 1, "=A${row + 1}*3") }
+    // Only working D1 out tells that it needs the cells below it, which need all of column B.
+    list_formula(mut book, 0, 0, 3, "=SUM(OFFSET(D1,COUNT(A1),0,4,1))")
+    for row in 1u32..5 { list_formula(mut book, 0, row, 3, "=SUBTOTAL(9,B1:B${LISTED_ROWS - row})") }
+    assert listed_number(bloodsheet.calc.calculate(book, bloodsheet.calc.CalcOptions {}).book, 0, 3) == 1_530.0
+}
+
+test "cells that stay the same don't hide one that is still to come" {
+    let book = two_lists()
+    for row in 0..LISTED_ROWS { list_formula(mut book, 0, row, 1, "=A${row + 1}*3") }
+    list_formula(mut book, 0, 0, 3, "=SUM(OFFSET(D1,COUNT(A1),0,4,1))")
+    for row in 1u32..5 { list_formula(mut book, 0, row, 3, "=SUBTOTAL(9,B1:B130)") }
+    let saved = bloodsheet.calc.calculate(book, bloodsheet.calc.CalcOptions {}).book
+    // All of column B comes to what it holds already but its last number.
+    saved.sheets[0].set_cell(LISTED_ROWS - 1, bloodsheet.model.Cell { col: 0, value: .Number { value: 2.0 } })
+    list_formula(mut saved, 0, LISTED_ROWS - 1, 1, "=A130*3")
+    assert listed_number(bloodsheet.calc.calculate(saved, bloodsheet.calc.CalcOptions {}).book, 1, 3) == 393.0
+}
+
+test "totals of several ranges take all of them, and whole columns count as far as they are used" {
+    let book = two_lists()
+    let calls: [(str, f64); 4] = [("SUBTOTAL(9,A1:A130,A1:A2)", 132.0), ("SUBTOTAL(3,A1:A130,A1:A2)", 132.0), ("AGGREGATE(9,5,A1:A130,A1:A2)", 132.0), ("SUBTOTAL(9,A:A)+SUBTOTAL(3,A:A)", 260.0)]
+    for i in 0..calls.len() { list_formula(mut book, 0, i.to_u32(), 3, "=${calls[i].0}") }
+    let done = bloodsheet.calc.calculate(book, bloodsheet.calc.CalcOptions {}).book
+    for i in 0..calls.len() { assert listed_number(done, i.to_u32(), 3) == calls[i].1 }
+}
+
+test "a total in the list it adds up comes to 0 and the others count" {
+    for waits in [true, false] {
+        let book = two_lists()
+        list_formula(mut book, 0, 9, 0, "=AGGREGATE(9,4,A1:A130)+5")
+        for row in 0u32..4 { list_formula(mut book, 0, row, 3, "=AGGREGATE(9,4,A1:A130)") }
+        let done = bloodsheet.calc.calculate(book, bloodsheet.calc.CalcOptions { waits }).book
+        assert listed_number(done, 9, 0) == 0.0
+        for row in 0u32..4 { assert listed_number(done, row, 3) == 129.0 }
+    }
+}
+
+test "totals that read too much are given up whether others asked for the same or not" {
+    let book = two_lists()
+    for row in 0u32..4 { list_formula(mut book, 0, row, 3, "=SUBTOTAL(9,A1:A600000)+SUBTOTAL(3,A1:A600000)") }
+    let done = bloodsheet.calc.calculate(book, bloodsheet.calc.CalcOptions {}).book
+    for row in 0u32..4 { assert listed_value(done, row, 3) == .Error { kind: .Num } }
+}
+
+test "rules about cells see which rows are hidden when they are drawn" {
+    let book = two_lists()
+    let rule = bloodsheet.model.ConditionalRule { id: 1, kind: "expression", operator: .None, formulas: ["SUBTOTAL(103,$$A$$1:$$A$$130)>125"], priority: 1, change: .Some(0), source: "" }
+    book.styles.changes.push(bloodsheet.model.StyleChange { is_bold: .Some(true) })
+    book.sheets[0].conditional_formats.push(bloodsheet.model.ConditionalFormat { ranges: "A1:A9", rules: [rule] })
+    let done = bloodsheet.calc.calculate(book, bloodsheet.calc.CalcOptions {})
+    for (is_hidden, painted) in [(false, 9u64), (true, 0), (false, 9)] {
+        for row in 20u32..30 { if is_hidden { done.book.sheets[0].row_heights.insert(row, 0.0) } else { let _ = done.book.sheets[0].row_heights.remove(row) } }
+        let rows: Vec<bloodsheet.layout.Run> = [bloodsheet.layout.Run { first: 0, last: 8 }]
+        let cols: Vec<bloodsheet.layout.Run> = [bloodsheet.layout.Run { first: 0, last: 0 }]
+        assert done.engine.painted(mut done.book, 0, rows, cols, bloodsheet.calc.CalcOptions {}).len() == painted
+    }
+}

@@ -62,6 +62,8 @@ struct FormulaCell {
     group: u32 = NO_GROUP
     /// Whether what it refers to can only be told by working it out.
     is_loose: bool = false
+    /// Whether it may see something else than the cells it is known to refer to.
+    is_vague: bool = false
     /// Whether it kept its value for want of anything better.
     is_kept: bool = false
     /// What it held before anything was worked out, once that is overwritten.
@@ -118,12 +120,17 @@ pub struct Calc {
     used: Vec<Option<(u32, u32)>> = []
     /// The array formula that fills each cell of its range, by sheet and place.
     filled_by: std.Map<u64, u32> = std.Map.new()
+    /// Whether the value of any formula depends on a function nobody knows.
+    has_gaps: bool = false
     /// Whether to remember what cells held, in case a formula is to keep that after all.
     remembers: bool = true
     /// The ranges array formulas fill, by sheet.
     fills: Vec<Vec<Fill>> = []
+    /// The same by the columns they start in.
+    fill_columns: Vec<Vec<FillColumn>> = []
     columns: Vec<Vec<FormulaColumn>> = []
     memory: Memory = Memory {}
+    kept: RuleMemory = RuleMemory {}
     /// The formulas sheet by sheet and row by row.
     placed: Vec<u32> = []
     waits: bool = true
@@ -147,9 +154,15 @@ pub struct Calc {
     waits_for: Option<u32> = .None
     random: Option<u64> = .None
     reads_left: u64 = MOST_READS
+    /// The first ranges it asked an index about.
+    asked: Vec<(u64, u64)> = []
     all_reads_left: u64 = MOST_READS_IN_ALL
     /// Whether a formula was turned away because all of them together read too much.
     is_exhausted: bool = false
+    /// Whether a date without a year took that of today.
+    has_asked_year: bool = false
+    /// Whether any formula was found to be vague since this was last reset.
+    has_met_vague: bool = false
     text_left: u64 = MOST_TEXT
     is_spent: bool = false
     spent_errors: u64 = 0
@@ -179,6 +192,7 @@ fn Calc.restart(mut c: Calc, sheet: u32, at: bloodsheet.model.CellRef) {
     c.waits_for = .None
     c.random = .None
     c.reads_left = MOST_READS
+    c.asked.clear()
     c.text_left = MOST_TEXT
     c.is_spent = false
     c.spent_errors = 0
@@ -403,13 +417,6 @@ fn Calc.walk_lazily(mut c: Calc, area: Area) -> Walk fails { Wrong } {
     let sheet = c.book.sheets[own.sheet.to_u64()]
     let start = sheet.first_row_from(own.row)
     Walk { area: own, at: start, end: sheet.rows.len() }
-}
-
-/// The array formulas that fill some of an area.
-fn Calc.array_cells(c: Calc, area: Area) -> Vec<u32> {
-    let formulas: Vec<u32> = []
-    for fill in c.fills[area.sheet.to_u64()] { if fill.area.overlaps(area) { formulas.push(fill.formula) } }
-    formulas
 }
 
 /// Where a cell is within the area, and what it holds.

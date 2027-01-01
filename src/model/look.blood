@@ -45,10 +45,27 @@ pub enum StyleSource {
 pub fn Styles.source(styles: Styles, style: u32) -> StyleSource { if style.to_u64() < styles.sources.len() { styles.sources[style.to_u64()] } else { .File } }
 
 /// How many styles there are, and how many parts of styles.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct StyleCounts { fonts: u64, fills: u64, borders: u64, formats: u64, cells: u64 }
 
 pub fn Styles.counts(styles: Styles) -> StyleCounts { StyleCounts { fonts: styles.fonts.len(), fills: styles.fills.len(), borders: styles.borders.len(), formats: styles.formats.len(), cells: styles.cells.len() } }
+
+/// Whether what was added since `counts` were taken means something for the rest of `sheet`. Files
+/// may have styles that name fonts and formats that aren't there, and rows with such styles.
+pub fn Styles.fills_gaps_since(styles: Styles, counts: StyleCounts, sheet: Sheet) -> bool {
+    let now = styles.counts()
+    if now.cells == counts.cells && now.fonts == counts.fonts && now.formats == counts.formats { return false }
+    for i in 0..counts.cells {
+        if styles.cells[i].font is .Some(font) && is_new(font, counts.fonts, now.fonts) { return true }
+        let own = styles.cells[i].format ?? continue
+        for at in counts.formats..now.formats { if styles.formats[at].id == own { return true } }
+    }
+    let has_new = false
+    sheet.row_styles.for_each({ _, style => if is_new(style, counts.cells, now.cells) { has_new = true } })
+    has_new
+}
+
+fn is_new(place: u32, before: u64, now: u64) -> bool { place.to_u64() >= before && place.to_u64() < now }
 
 /// Drops what was added since `counts` were taken.
 pub fn Styles.keep_first(mut styles: Styles, counts: StyleCounts) {

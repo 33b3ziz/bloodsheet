@@ -30,10 +30,11 @@ fn names_replacement(outline: Outline, before: bloodsheet.model.Workbook, after:
     let m = Markup { prefix: outline.prefix.clone() }
     m.open("definedNames")
     m.inside()
+    // Of several that are alike, the last counts.
+    let places: std.Map<bloodsheet.model.DefinedName, u64> = std.Map.new()
+    for i in 0..std.num.min(before.names.len(), sources.len()) { let _ = places.put(before.names[i].clone(), i) }
     for own in after.names {
-        let known: Option<u64> = .None
-        for i in 0..before.names.len() { if i < sources.len() && same_name(before.names[i], own) { known = .Some(i) } }
-        if known is .Some(at) { m.raw(sources[at].view_of()); continue }
+        if places.get_cloned(own) is .Some(at) { m.raw(sources[at].view_of()); continue }
         m.open("definedName")
         m.attribute("name", with_x_escapes(own.name))
         m.whole_if("localSheetId", own.sheet)

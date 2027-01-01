@@ -14,6 +14,7 @@ pub struct Engine {
     /// Formulas that took the place of others only because cells they refer to moved.
     followed: Vec<(u32, u32)> = []
     painter: Painter = Painter {}
+    footing: Footing = Footing {}
 }
 
 /// Has to be called when anything but the cells changed: names, tables, sheets, or where things are.
@@ -29,8 +30,20 @@ pub fn Engine.note_new_formula(mut e: Engine, place: CellPlace) {
     if e.is_wired { e.suspects.push(place) }
 }
 
-/// Tells that formula `new` is formula `old`, spelled for where its cells are now.
+/// Tells that formula `new` is formula `old`, spelled for where its cells are now. One that takes
+/// its own place followed several changes at once, after which nothing is known about it any more.
 pub fn Engine.note_followed(mut e: Engine, old: u32, new: u32) { e.followed.push((old, new)) }
+
+/// Whether a formula came to something although it depends on functions nobody knows.
+pub fn Engine.has_answer(e: Engine, formula: u32) -> bool { formula.to_u64() < e.calc.cells.len() && e.calc.cells[formula.to_u64()].answer is .Some(_) }
+
+/// Forgets all formulas but those in `is_kept`, which has to hold all that are in cells. Others may
+/// take their places.
+pub fn Engine.keep_formulas(mut e: Engine, is_kept: Vec<bool>) {
+    e.forget()
+    e.followed.retain({ pair => is_kept[pair.1.to_u64()] })
+    for i in 0..e.calc.cells.len() { if i >= is_kept.len() || !is_kept[i] { e.calc.cells[i] = FormulaCell {} } }
+}
 
 /// Whether formulas have to be worked out because the workbook's formats have other currency
 /// signs in them than last time.
@@ -54,20 +67,29 @@ pub fn Engine.calculate_awaited(mut e: Engine, mut book: bloodsheet.model.Workbo
     }
     let pass = Pass {}
     e.run(mut pass, std.Vec.filled(e.network.readers.nodes(), true))
-    e.finish(mut book)
+    let report = e.calc.finished_report()
+    e.footing = e.calc.new_footing(report)
+    e.give_back(mut book)
+    report
 }
 
 /// Works out the formulas that depend on the cells in `touched`, and those that may come to
 /// something else each time.
 pub fn Engine.follow(mut e: Engine, mut book: bloodsheet.model.Workbook, touched: Vec<CellPlace>, options: CalcOptions) -> Report {
+    let kept = e.kept_beside(touched)
     let filled_before = e.filled_from(touched)
     let had_money = e.calc.money.clone()
+    e.calc.has_met_vague = false
     e.begin(mut book, options)
     let pass = Pass {}
+    e.calc.kept = kept
     let is_open = if e.calc.money != had_money { std.Vec.filled(e.network.readers.nodes(), true) } else { e.reached_from(touched, filled_before) }
     e.open_kept(mut pass, mut is_open)
     provide { bloodsheet.model.Patience.Alone } { e.run(mut pass, is_open) }
-    e.finish(mut book)
+    let report = e.calc.finished_report()
+    e.footing.note_followed(e.calc, report)
+    e.give_back(mut book)
+    report
 }
 
 /// The cells that array formulas in `touched` filled last time.
@@ -87,11 +109,7 @@ fn Engine.begin(mut e: Engine, mut book: bloodsheet.model.Workbook, options: Cal
     e.calc.refresh()
 }
 
-fn Engine.finish(mut e: Engine, mut book: bloodsheet.model.Workbook) -> Report {
-    let report = e.calc.finished_report()
-    book = std.mem.replace(mut e.calc.book, bloodsheet.model.Workbook {})
-    report
-}
+fn Engine.give_back(mut e: Engine, mut book: bloodsheet.model.Workbook) { book = std.mem.replace(mut e.calc.book, bloodsheet.model.Workbook {}) }
 
 /// Finds out anew what all formulas refer to. What is known about their values stays.
 fn Engine.connect(mut e: Engine) {
@@ -99,7 +117,7 @@ fn Engine.connect(mut e: Engine) {
     let c = Calc { book: old.book, now: old.now, seed: old.seed, waits: old.waits, groups: old.groups, script: if old.script.is_overgrown(old.placed.len()) { Script {} } else { old.script } }
     c.prepare()
     for i in 0..std.num.min(old.cells.len(), c.cells.len()) { c.cells[i].inherit(old.cells[i]) }
-    for (from, to) in e.followed { if from.to_u64() < old.cells.len() { c.cells[to.to_u64()].inherit(old.cells[from.to_u64()]) } }
+    for (from, to) in e.followed { if from.to_u64() < old.cells.len() { c.cells[to.to_u64()].inherit(old.cells[from.to_u64()]) } else { c.cells[to.to_u64()].inherit(FormulaCell {}) } }
     e.followed.clear()
     c.forget_used()
     c.note_fills()
@@ -128,12 +146,15 @@ fn Calc.refresh(mut c: Calc) {
     c.memory = Memory {}
     c.all_moved.clear()
     c.early.clear()
+    c.has_gaps = false
     c.report = Report {}
     c.remembers = true
     c.all_reads_left = MOST_READS_IN_ALL
     c.is_exhausted = false
+    c.has_asked_year = false
     for formula in c.placed {
         let i = formula.to_u64()
+        c.has_gaps = c.has_gaps || c.cells[i].missing.len() > 0
         c.cells[i].progress = .Done
         c.cells[i].before = .None
         c.cells[i].is_answered = if c.cells[i].answer is .Some(value) { c.is_same(value, c.own_value(formula)) } else { false }

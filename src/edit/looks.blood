@@ -99,8 +99,21 @@ fn clear_part(mut look: bloodsheet.model.Look, property: Property) {
     }
 }
 
-/// Changes the look of the cell at `at`, one of those in `range`.
-fn change_look(mut look: bloodsheet.model.Look, patch: LookPatch, range: bloodsheet.model.CellRange, at: bloodsheet.model.CellRef) {
+/// Which edges of a range a cell is at.
+@derive(Copy, Eq, Hash)
+struct Edges {
+    is_top: bool
+    is_bottom: bool
+    is_left: bool
+    is_right: bool
+}
+
+fn Edges.of(range: bloodsheet.model.CellRange, at: bloodsheet.model.CellRef) -> Edges {
+    Edges { is_top: at.row == range.start.row, is_bottom: at.row == range.end.row, is_left: at.col == range.start.col, is_right: at.col == range.end.col }
+}
+
+/// Changes the look of a cell at `edges` of the range that is changed.
+fn change_look(mut look: bloodsheet.model.Look, patch: LookPatch, edges: Edges) {
     for property in patch.clear { clear_part(mut look, property) }
     if patch.is_bold is .Some(is_on) { look.font.is_bold = is_on }
     if patch.is_italic is .Some(is_on) { look.font.is_italic = is_on }
@@ -116,7 +129,7 @@ fn change_look(mut look: bloodsheet.model.Look, patch: LookPatch, range: bloodsh
         look.alignment.is_wrapped = wrapping == .Wrap
         look.alignment.is_shrunk = wrapping == .Clip
     }
-    if patch.border is .Some(border) { change_border(mut look, border, range, at) }
+    if patch.border is .Some(border) { change_border(mut look, border, edges) }
 }
 
 fn restyled(line: Option<bloodsheet.model.Line>, patch: BorderPatch) -> Option<bloodsheet.model.Line> {
@@ -126,7 +139,7 @@ fn restyled(line: Option<bloodsheet.model.Line>, patch: BorderPatch) -> Option<b
     .Some(own)
 }
 
-fn change_border(mut look: bloodsheet.model.Look, patch: BorderPatch, range: bloodsheet.model.CellRange, at: bloodsheet.model.CellRef) {
+fn change_border(mut look: bloodsheet.model.Look, patch: BorderPatch, edges: Edges) {
     let .Some(choice) = patch.choice else {
         look.border.left = restyled(look.border.left, patch)
         look.border.right = restyled(look.border.right, patch)
@@ -139,10 +152,10 @@ fn change_border(mut look: bloodsheet.model.Look, patch: BorderPatch, range: blo
     let line = bloodsheet.model.Line { style: patch.style ?? .Thin, color }
     let crosses = choice == .Inner || choice == .Horizontal
     let stands = choice == .Inner || choice == .Vertical
-    if draws(choice, .Top, crosses, at.row == range.start.row) { look.border.top = .Some(line) }
-    if draws(choice, .Bottom, crosses, at.row == range.end.row) { look.border.bottom = .Some(line) }
-    if draws(choice, .Left, stands, at.col == range.start.col) { look.border.left = .Some(line) }
-    if draws(choice, .Right, stands, at.col == range.end.col) { look.border.right = .Some(line) }
+    if draws(choice, .Top, crosses, edges.is_top) { look.border.top = .Some(line) }
+    if draws(choice, .Bottom, crosses, edges.is_bottom) { look.border.bottom = .Some(line) }
+    if draws(choice, .Left, stands, edges.is_left) { look.border.left = .Some(line) }
+    if draws(choice, .Right, stands, edges.is_right) { look.border.right = .Some(line) }
 }
 
 /// Whether a side of a cell gets a line. `is_inner` is for choices that draw between cells.

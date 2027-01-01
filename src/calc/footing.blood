@@ -1,0 +1,75 @@
+/// Knows when following a change comes to the same as working everything out again.
+///
+/// It doesn't after a workbook was opened with the results in its file, or while a formula may
+/// see what the network doesn't tell. One calculation of everything puts that right.
+namespace bloodsheet.calc
+
+struct Footing {
+    /// Whether every formula holds what it would come to if all of them were worked out.
+    is_firm: bool = false
+    /// How many rows and columns of each sheet were in use when formulas asked for that.
+    used: Vec<Option<(u32, u32)>> = []
+    /// How many cells are read at most when everything is worked out.
+    reads: u64 = 0
+}
+
+/// Has to be called when formulas may hold something else than they would come to.
+pub fn Engine.doubt(mut e: Engine) { e.footing.is_firm = false }
+
+/// Whether following a change leaves all of `book` as if everything had been worked out.
+pub fn Engine.can_follow(e: Engine, book: bloodsheet.model.Workbook) -> bool {
+    if !e.footing.is_firm || e.footing.used.len() != book.sheets.len() { return false }
+    for i in 0..book.sheets.len() {
+        if e.footing.used[i] is .Some(known) && known != used_size(book.sheets[i]) { return false }
+    }
+    true
+}
+
+/// Whether working everything out at once might take more reading than is allowed, which leaves
+/// some formulas without an answer.
+pub fn Engine.is_overdrawn(e: Engine) -> bool { e.footing.reads > MOST_READS_IN_ALL }
+
+/// The footing once all formulas were worked out.
+fn Calc.new_footing(c: Calc, report: Report) -> Footing {
+    let footing = Footing { is_firm: !c.holds_vague(), used: std.Vec.filled(c.book.sheets.len(), .None) }
+    footing.note_round(c, report)
+    footing
+}
+
+fn Calc.holds_vague(c: Calc) -> bool {
+    for formula in c.placed { if c.cells[formula.to_u64()].is_vague { return true } }
+    false
+}
+
+/// Takes in what came of working out the formulas that depend on a change. Going through all of
+/// them would take longer than that, so only new ones are asked whether they are vague.
+fn Footing.note_followed(mut footing: Footing, c: Calc, report: Report) {
+    footing.is_firm = footing.is_firm && !c.has_met_vague
+    footing.note_round(c, report)
+}
+
+/// Takes in what came of working out some formulas.
+fn Footing.note_round(mut footing: Footing, c: Calc, report: Report) {
+    if !footing.is_firm { return }
+    footing.reads += MOST_READS_IN_ALL - c.all_reads_left
+    footing.is_firm = footing.agrees_on_sizes(c.used) && !report.has_troubles() && c.is_predictable()
+}
+
+/// Whether formulas saw the sheets as large as those before did.
+fn Footing.agrees_on_sizes(mut footing: Footing, used: Vec<Option<(u32, u32)>>) -> bool {
+    for i in 0..used.len() {
+        if used[i] is .None { continue }
+        if footing.used[i] is .None { footing.used[i] = used[i] } else if footing.used[i] != used[i] { return false }
+    }
+    true
+}
+
+fn Report.has_troubles(report: Report) -> bool { report.circles.len() > 0 || report.limited.len() > 0 || report.kept.len() > 0 }
+
+/// Whether the same formulas and cells always come to the same, but for what is ever new.
+fn Calc.is_predictable(c: Calc) -> bool {
+    // Array formulas depend on what is in their way.
+    if c.has_asked_year { return false }
+    for sheet in c.book.sheets { if sheet.arrays.len() > 0 { return false } }
+    true
+}

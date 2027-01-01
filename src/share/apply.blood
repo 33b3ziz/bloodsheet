@@ -93,10 +93,12 @@ fn Doc.advance(mut d: Doc, mut queue: Queue, pool: Vec<u8>) -> Progress fails { 
 
 fn Doc.near_id(mut d: Doc, id: FarId) -> Id { if id.client == NO_CLIENT { Id {} } else { Id { peer: d.peer(id.client), clock: id.clock } } }
 
+/// What a block builds on: its neighbors, and the list or map it is in.
+fn NewBlock.needs(block: NewBlock) -> [FarId; 3] { [block.origin, block.right_origin, if block.parent is .Inside(id) { id } else { FarId {} }] }
+
 /// The client whose changes a block needs first.
 fn Doc.missing(mut d: Doc, block: NewBlock) -> u32 {
-    let parent = if block.parent is .Inside(id) { id } else { FarId {} }
-    for needed in [block.origin, block.right_origin, parent] {
+    for needed in block.needs() {
         let id = d.near_id(needed)
         if id.peer != NONE && id.clock >= d.clock_of(id.peer) { return id.peer }
     }

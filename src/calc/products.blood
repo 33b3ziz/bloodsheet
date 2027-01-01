@@ -1,0 +1,345 @@
+/// SUMPRODUCT over conditions such as `(A1:A99=x)*B1:B99`, without going over all cells each time.
+///
+/// Where a cell isn't what a condition asks for, everything that is multiplied with the condition
+/// comes to 0, and adding 0 changes no sum. So only the places where an index finds what was asked
+/// for are worked out, in order and by the same steps as ever.
+///
+/// The arguments may be made of single columns, cells and written values, compared with each
+/// other, multiplied or negated, and nothing else. The columns hold no errors, no texts where
+/// numbers are needed, and no numbers whose product could get too large. Whatever isn't like that
+/// fails with `Unsure` and is worked out the long way.
+namespace bloodsheet.calc
+
+/// Why a product has to be worked out the long way.
+@derive(Copy)
+struct Unsure {}
+
+const NOWHERE: u64 = std.u64.MAX
+const NO_NEXT: u32 = std.u32.MAX
+/// What places that hold nothing are found by, and everything else that equals an empty cell.
+const NOTHING_HASH: u64 = 1
+/// Fewer places are as quick to work out again as to look up what they came to.
+const FEWEST_KEPT_PLACES: u64 = 64
+/// Formulas that share their conditions come to few different results.
+const MOST_KEPT_PRODUCTS: u64 = 4_096
+
+/// A piece of an argument that is worked out for one row of the columns at a time. Operands are
+/// what an operator counts with.
+@derive(Copy)
+enum Piece {
+    Column { area: Area, is_operand: bool }
+    Single { value: bloodsheet.model.Value, is_operand: bool }
+    Negated { of: u32 }
+    Paired { operator: Operator, left: u32, right: u32 }
+}
+
+/// The arguments of a SUMPRODUCT taken apart, each piece after those it is made of.
+struct Pieces {
+    all: Vec<Piece> = []
+    /// The pieces that are whole arguments.
+    roots: Vec<u32> = []
+    /// Columns that have to equal a value for the product not to be 0.
+    conditions: Vec<(Area, bloodsheet.model.Value)> = []
+    /// How long all the columns are.
+    rows: Option<u64> = .None
+    /// Whether whole columns of the sheet were cut down to what is used of them.
+    is_cut: bool = false
+}
+
+/// The rows an index has for a value, as a chain through the survey at `survey`.
+@derive(Copy)
+struct Bucket {
+    survey: u64
+    first: u32
+    last: u32
+    count: u64
+}
+
+/// What could keep a product from being 0 where a condition doesn't hold.
+@derive(Copy)
+struct Risks {
+    first_error: u64 = NOWHERE
+    first_text: u64 = NOWHERE
+    /// No number is further from 0.
+    largest: f64 = 0.0
+}
+
+/// What a column holds from some cell down to where formulas asked for so far.
+struct Survey {
+    rows: u64 = 0
+    risks: Risks = Risks {}
+    buckets: std.Map<u64, Bucket> = std.Map.new()
+    /// For each row the next one in its bucket.
+    next: Vec<u32> = []
+}
+
+struct Surveys {
+    /// Where the survey of a column is, by its top cell. It is `NOWHERE` for columns of
+    /// conditions that were met once, as most of those never need one.
+    places: std.Map<u64, u64> = std.Map.new()
+    all: Vec<Survey> = []
+    /// What products came to, by all they were made of.
+    products: std.Map<str, bloodsheet.model.Value> = std.Map.new()
+}
+
+fn Surveys.clear(mut s: Surveys) {
+    s.places.clear()
+    s.all.clear()
+    s.products.clear()
+}
+
+/// Where the survey of the column from the top of `area` on is, which may be a new one.
+fn Surveys.place(mut s: Surveys, area: Area) -> u64 {
+    let key = place_key(area.sheet, area.row, area.col)
+    let known = s.places.get_cloned(key) ?? NOWHERE
+    if known != NOWHERE { return known }
+    let _ = s.places.put(key, s.all.len())
+    s.all.push(Survey {})
+    s.all.len() - 1
+}
+
+/// SUMPRODUCT by the rows where its conditions may hold, unless the long way is as good.
+fn Calc.product_by_rows(mut c: Calc, args: Args) -> Option<bloodsheet.model.Value> fails { Wrong } {
+    try { .Some(c.conditional_product(args)?) } catch {
+        Wrong { kind } => fail Wrong { kind }
+        Unsure => .None
+    }
+}
+
+fn Calc.conditional_product(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong, Unsure } {
+    let pieces = Pieces {}
+    for i in 0..args.count {
+        let root = c.take_apart(mut pieces, c.arg(args, i), false)?
+        if pieces.is_single(root) { fail Unsure {} }
+        pieces.roots.push(root)
+    }
+    // Whole columns by themselves stay larger than what is made of others.
+    if pieces.conditions.len() == 0 || (pieces.is_cut && args.count > 1) { fail Unsure {} }
+    let rows = pieces.rows ?? fail Unsure {}
+    if !c.is_worth_survey(pieces.conditions[0].0, c.script.args_size(args) * rows) { fail Unsure {} }
+    c.check_pieces(pieces)?
+    let bucket = c.bucket_of(pieces.conditions[0])?
+    for i in 1..pieces.conditions.len() {
+        let other = c.bucket_of(pieces.conditions[i])?
+        if other.count < bucket.count { bucket = other }
+    }
+    if bucket.count < FEWEST_KEPT_PLACES { return c.product_in(pieces, c.bucket_rows(bucket, rows))? }
+    let signature = c.signature(pieces)
+    if c.memory.surveys.products.get_cloned(signature) is .Some(known) { return known }
+    let result = c.product_in(pieces, c.bucket_rows(bucket, rows))?
+    if c.memory.surveys.products.len() < MOST_KEPT_PRODUCTS { let _ = c.memory.surveys.products.put(signature, result) }
+    result
+}
+
+/// Whether conditions on the column were met before, or `reads` for the long way would be too many.
+fn Calc.is_worth_survey(mut c: Calc, area: Area, reads: u64) -> bool {
+    let key = place_key(area.sheet, area.row, area.col)
+    let is_known = c.memory.surveys.places.contains(key)
+    let _ = c.memory.surveys.places.ensure(key, NOWHERE)
+    is_known || reads > std.num.min(c.reads_left, c.all_reads_left)
+}
+
+fn Pieces.add(mut pieces: Pieces, piece: Piece) -> u32 {
+    pieces.all.push(piece)
+    pieces.all.len().to_u32() - 1
+}
+
+fn Pieces.is_single(pieces: Pieces, piece: u32) -> bool { pieces.all[piece.to_u64()] is .Single { .. } }
+
+/// Takes `place` apart in the order the long way reads it. Anything that isn't named here fails.
+fn Calc.take_apart(mut c: Calc, mut pieces: Pieces, place: u32, is_operand: bool) -> u32 fails { Unsure } {
+    if is_given(place) { fail Unsure {} }
+    match c.node(place) {
+        .Number { .. } | .Text { .. } | .Bool { .. } => pieces.add(.Single { value: c.evaluate(place), is_operand })
+        .Range { .. } | .Table { .. } => {
+            let area = c.area_at(place) ?? fail Unsure {}
+            if area.count() == 1 { return pieces.add(.Single { value: c.answer(place).first(), is_operand }) }
+            pieces.add(.Column { area: c.column_of(mut pieces, area)?, is_operand })
+        }
+        .Negative { of } => {
+            let piece = c.take_apart(mut pieces, of, true)?
+            if pieces.is_single(piece) { fail Unsure {} }
+            pieces.add(.Negated { of: piece })
+        }
+        .Pair { operator, left, right } => match operator {
+            .Multiply => {
+                let first = c.take_apart(mut pieces, left, true)?
+                let second = c.take_apart(mut pieces, right, true)?
+                if pieces.is_single(first) && pieces.is_single(second) { fail Unsure {} }
+                pieces.add(.Paired { operator, left: first, right: second })
+            }
+            .Equal | .Different | .Less | .AtMost | .More | .AtLeast => {
+                let first = c.take_apart(mut pieces, left, false)?
+                let second = c.take_apart(mut pieces, right, false)?
+                let condition: (Area, bloodsheet.model.Value) = match (pieces.all[first.to_u64()], pieces.all[second.to_u64()]) {
+                    (.Column { area, .. }, .Single { value, .. }) | (.Single { value, .. }, .Column { area, .. }) => (area, value)
+                    _ => fail Unsure {}
+                }
+                if operator == .Equal { pieces.conditions.push(condition) }
+                pieces.add(.Paired { operator, left: first, right: second })
+            }
+            .Add | .Subtract | .Divide | .Raise | .Join => fail Unsure {}
+        }
+        .Error { .. } | .Omitted | .Name { .. } | .Positive { .. } | .Percent { .. } | .Span { .. } | .Constant { .. } | .Call { .. } => fail Unsure {}
+    }
+}
+
+/// The used part of `area`, if it is a column like the others and all its formulas are done.
+fn Calc.column_of(mut c: Calc, mut pieces: Pieces, area: Area) -> Area fails { Unsure } {
+    let own = c.bounded(area)
+    if own.cols != 1 || (pieces.rows ?? own.rows) != own.rows || !c.may_remember(own) { fail Unsure {} }
+    pieces.rows = .Some(own.rows)
+    if own != area { pieces.is_cut = true }
+    own
+}
+
+/// Fails if anything in the columns or next to them could make a difference where the conditions
+/// don't hold: 0 times an error, a text or a number that is too large isn't 0.
+fn Calc.check_pieces(mut c: Calc, pieces: Pieces) fails { Unsure } {
+    let largest: f64 = 1.0
+    for piece in pieces.all {
+        let (found, rows, is_operand): (Risks, u64, bool) = match piece {
+            .Column { area, is_operand } => (c.memory.surveys.all[c.surveyed(area)?].risks, area.rows, is_operand)
+            .Single { value, is_operand } => (Risks {}.with(value, 0), 1, is_operand)
+            .Negated { .. } | .Paired { .. } => continue
+        }
+        if found.first_error < rows || (is_operand && found.first_text < rows) { fail Unsure {} }
+        // No product on the way to the whole one can be larger than this.
+        largest *= std.f64.max(found.largest, 1.0)
+    }
+    if !largest.is_finite() { fail Unsure {} }
+}
+
+/// The same with the value in `row` taken account of.
+fn Risks.with(risks: Risks, value: bloodsheet.model.Value, row: u64) -> Risks {
+    match value {
+        .Empty | .Bool { .. } => risks
+        .Number { value: x } => Risks { largest: std.f64.max(risks.largest, x.abs()), ..risks }
+        .Text { .. } => Risks { first_text: std.num.min(risks.first_text, row), ..risks }
+        .Error { .. } => Risks { first_error: std.num.min(risks.first_error, row), ..risks }
+    }
+}
+
+/// Where the survey of a column is, once that reaches as far down as the column.
+fn Calc.surveyed(mut c: Calc, area: Area) -> u64 fails { Unsure } {
+    let at = c.memory.surveys.place(area)
+    let done = c.memory.surveys.all[at].rows
+    if done >= area.rows { return at }
+    c.must_share(area.rows - done)?
+    let risks = c.memory.surveys.all[at].risks
+    let walk = c.walk_from(area, done)
+    while walk.next(mut c) is .Some(found) { risks = risks.with(found.value, found.row) }
+    c.memory.surveys.all[at].risks = risks
+    c.memory.surveys.all[at].rows = area.rows
+    c.memory.cover(area)
+    at
+}
+
+/// Goes over a column that is done from its row `row` on.
+fn Calc.walk_from(c: Calc, area: Area, row: u64) -> Walk {
+    let sheet = c.book.sheets[area.sheet.to_u64()]
+    Walk { area, at: sheet.first_row_from(area.row + row.to_u32()), end: sheet.rows.len() }
+}
+
+/// Counts reads that later formulas profit from as well, so for the whole workbook alone.
+fn Calc.must_share(mut c: Calc, cells: u64) fails { Unsure } {
+    if cells > c.all_reads_left { fail Unsure {} }
+    c.all_reads_left -= cells
+}
+
+/// The rows where a column may equal a value.
+fn Calc.bucket_of(mut c: Calc, condition: (Area, bloodsheet.model.Value)) -> Bucket fails { Unsure } {
+    let (area, value) = condition
+    let at = c.surveyed(area)?
+    c.index_column(at, area)?
+    c.memory.surveys.all[at].buckets.get_cloned(c.equality_hash(value)?) ?? Bucket { survey: at, first: NO_NEXT, last: NO_NEXT, count: 0 }
+}
+
+/// The same for all values an operator finds equal, and maybe for others.
+fn Calc.equality_hash(c: Calc, value: bloodsheet.model.Value) -> u64 fails { Unsure } {
+    if c.compare(value, .Empty) is .Equal { NOTHING_HASH } else { c.lookup_hash(value) ?? fail Unsure {} }
+}
+
+/// Puts the rows of `area` into buckets that aren't yet.
+fn Calc.index_column(mut c: Calc, at: u64, area: Area) fails { Unsure } {
+    let done = c.memory.surveys.all[at].next.len()
+    if done >= area.rows { return }
+    c.must_share(area.rows - done)?
+    let walk = c.walk_from(area, done)
+    while walk.next(mut c) is .Some(found) {
+        c.memory.surveys.all[at].add_gap(at, found.row)
+        c.memory.surveys.all[at].add_row(at, c.equality_hash(found.value)?)
+    }
+    c.memory.surveys.all[at].add_gap(at, area.rows)
+}
+
+/// Puts the rows before `end` that were passed over into the bucket for nothing.
+fn Survey.add_gap(mut survey: Survey, at: u64, end: u64) { while survey.next.len() < end { survey.add_row(at, NOTHING_HASH) } }
+
+/// Puts the next row into a bucket.
+fn Survey.add_row(mut survey: Survey, at: u64, hash: u64) {
+    let row = survey.next.len().to_u32()
+    let bucket = survey.buckets.get_cloned(hash) ?? Bucket { survey: at, first: row, last: row, count: 0 }
+    if bucket.count > 0 { survey.next[bucket.last.to_u64()] = row }
+    bucket.last = row
+    bucket.count += 1
+    let _ = survey.buckets.put(hash, bucket)
+    survey.next.push(NO_NEXT)
+}
+
+/// The rows of a bucket before `end`, in order.
+fn Calc.bucket_rows(c: Calc, bucket: Bucket, end: u64) -> Vec<u64> {
+    let rows: Vec<u64> = []
+    let at = bucket.first
+    while at != NO_NEXT && at.to_u64() < end {
+        rows.push(at.to_u64())
+        at = c.memory.surveys.all[bucket.survey].next[at.to_u64()]
+    }
+    rows
+}
+
+/// The sum of the arguments' products in `rows`.
+fn Calc.product_in(mut c: Calc, pieces: Pieces, rows: Vec<u64>) -> bloodsheet.model.Value fails { Wrong } {
+    c.must_spend(rows.len())?
+    let sum: f64 = -0.0
+    for row in rows {
+        let product: f64 = 1.0
+        for root in pieces.roots { product *= if c.piece_value(pieces, root, row) is .Number { value } { value } else { 0.0 } }
+        sum += product
+    }
+    num(sum + 0.0)
+}
+
+/// What a piece comes to in one row.
+fn Calc.piece_value(mut c: Calc, pieces: Pieces, piece: u32, row: u64) -> bloodsheet.model.Value {
+    match pieces.all[piece.to_u64()] {
+        .Column { area, .. } => c.value_in(area, row)
+        .Single { value, .. } => value
+        .Negated { of } => {
+            let value = c.piece_value(pieces, of, row)
+            c.negated(value)
+        }
+        .Paired { operator, left, right } => {
+            let first = c.piece_value(pieces, left, row)
+            let second = c.piece_value(pieces, right, row)
+            c.combined(operator, first, second)
+        }
+    }
+}
+
+/// Everything the arguments are made of, in words no other arguments have: as each piece comes
+/// after its own, `a b * c` can't be read in two ways. Texts are spelled out with their lengths,
+/// as new ones have no lasting number.
+fn Calc.signature(c: Calc, pieces: Pieces) -> str {
+    let signature = "${pieces.rows ?? 0}"
+    for piece in pieces.all {
+        let own = match piece {
+            .Column { area, .. } => "${area.sheet}:${area.row}:${area.col}"
+            .Single { value, .. } => if value is .Text { id } { "${c.words(id).len()}'${c.words(id)}" } else { "$value" }
+            .Negated { .. } => "-"
+            .Paired { operator, .. } => "$operator"
+        }
+        signature = "$signature $own"
+    }
+    signature
+}

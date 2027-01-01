@@ -1,21 +1,30 @@
 /// Calls about what is in cells.
 namespace bloodsheet.api
 
-fn JsonWriter.cell_input(mut json: JsonWriter, book: bloodsheet.model.Workbook, shadowed: bloodsheet.formula.ShadowedFunctions, sheet: u32, at: bloodsheet.model.CellRef, locale: Option<bloodsheet.format.Locale>) {
+fn JsonWriter.cell_input(mut json: JsonWriter, book: bloodsheet.model.Workbook, shadowed: bloodsheet.formula.ShadowedFunctions, sheet: u32, at: bloodsheet.model.CellRef, locale: Option<bloodsheet.format.Locale>, is_in_array: bool) {
     let shown = bloodsheet.edit.shown_input_in(locale, book, shadowed, sheet, at)
     json.open('{')
     json.key("a1"); json.text(bloodsheet.model.CellRef { row: at.row, col: at.col }.a1())
     json.key("input"); json.text(shown.text)
     json.key("isFormula"); json.flag(shown.is_formula)
-    if is_in_array(book.sheets[sheet.to_u64()], at) { json.key("isArrayFormula"); json.flag(true) }
+    if is_in_array { json.key("isArrayFormula"); json.flag(true) }
     json.close('}')
 }
 
-/// Whether an array formula fills a cell.
-fn is_in_array(sheet: bloodsheet.model.Sheet, at: bloodsheet.model.CellRef) -> bool {
-    let is_inside = false
-    sheet.arrays.for_each({ _, range => if range.contains(at) { is_inside = true } })
-    is_inside
+/// Whether an array formula fills each cell of a range, row by row. Looks at every array formula once,
+/// because there may be as many of them as cells.
+fn filled_by_arrays(sheet: bloodsheet.model.Sheet, range: bloodsheet.model.CellRange) -> Vec<bool> {
+    let filled = std.Vec.filled(range.area(), false)
+    let width = (range.end.col - range.start.col + 1).to_u64()
+    sheet.arrays.for_each({ _, own =>
+        if own.overlaps(range) {
+            for row in std.num.max(own.start.row, range.start.row)..=std.num.min(own.end.row, range.end.row) {
+                let start = (row - range.start.row).to_u64() * width
+                for col in std.num.max(own.start.col, range.start.col)..=std.num.min(own.end.col, range.end.col) { filled[start + (col - range.start.col).to_u64()] = true }
+            }
+        }
+    })
+    filled
 }
 
 fn Document.cell(d: Document, args: std.json.Value) -> str fails { BadRequest } {
@@ -24,7 +33,8 @@ fn Document.cell(d: Document, args: std.json.Value) -> str fails { BadRequest } 
     check_place(at)?
     let _ = d.sheet_at(sheet)?
     let json = JsonWriter {}
-    json.cell_input(d.session.book, d.shadowed(), sheet, at, .None)
+    let filled = filled_by_arrays(d.session.book.sheets[sheet.to_u64()], bloodsheet.model.CellRange { start: at, end: at })
+    json.cell_input(d.session.book, d.shadowed(), sheet, at, .None, filled[0])
     json.text_of()
 }
 
@@ -35,13 +45,18 @@ fn Document.range_cells(d: Document, args: std.json.Value) -> str fails { BadReq
     check_range(range)?
     let locale: Option<bloodsheet.format.Locale> = if field_if(args, FORMAT_CONVENTIONS) is .Some(_) { .Some(read_locale(args)?) } else { .None }
     let shadowed = d.shadowed()
+    let filled = filled_by_arrays(d.session.book.sheets[sheet.to_u64()], range)
+    let at: u64 = 0
     let json = JsonWriter {}
     json.open('{')
     json.key("cells")
     json.open('[')
     for row in range.start.row..=range.end.row {
         json.open('[')
-        for col in range.start.col..=range.end.col { json.cell_input(d.session.book, shadowed, sheet, bloodsheet.model.CellRef { row, col }, locale) }
+        for col in range.start.col..=range.end.col {
+            json.cell_input(d.session.book, shadowed, sheet, bloodsheet.model.CellRef { row, col }, locale, filled[at])
+            at += 1
+        }
         json.close(']')
     }
     json.close(']')

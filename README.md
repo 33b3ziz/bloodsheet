@@ -44,8 +44,13 @@ blood check
 blood lint
 blood test src/engine_tests.blood
 blood test src/calc_tests.blood
+blood test src/spill_tests.blood
+blood test src/limit_tests.blood
+blood test src/picks_tests.blood
 blood test src/edit_tests.blood
+blood test src/looks_tests.blood
 blood test src/drawing_tests.blood
+blood test src/rule_tests.blood
 blood test src/chart_tests.blood
 blood test src/export_tests.blood
 blood test src/batch_tests.blood
@@ -53,10 +58,16 @@ blood test src/proposal_tests.blood
 blood test src/request_tests.blood
 blood test src/checkpoint_tests.blood
 blood test src/font_tests.blood
+blood test src/name_tests.blood
+blood test src/moving_tests.blood
 blood test src/preflight_tests.blood
 blood test src/share_tests.blood
 blood test src/together_tests.blood
+blood test src/hearing_tests.blood
 blood test src/older_tests.blood
+blood test src/save_tests.blood
+blood test src/subtotal_tests.blood
+blood test src/many_moves_tests.blood
 blood build src/main.blood -o build/bloodsheet --release
 
 # For browsers and Node, next to web/engine.js. This takes a clang that knows wasm32, and wasm-ld.
@@ -145,6 +156,9 @@ node parity/benchmark.mjs build/package/dist $REFERENCE/node_modules/@betteroffi
   held before. `bloodsheet recalculate` does the same as the original.
 - The original stops after reading 10 million cells and answers `#NUM!` from there on. This engine
   stops after a billion, and doesn't count what it remembers.
+- Both stop a single formula after about a million reads. The original counts a whole range each time
+  a value is looked up in it, so that `SUMPRODUCT(1/COUNTIF(C1:C2000,C1:C2000))` comes to `#NUM!`.
+  This engine counts the range once and then only what an index leaves to be read.
 - Places past 4,294,967,295 are out of reach here. The original starts over at 0 there, so that
   `INDEX(A1:C3,4294967297,1)` gives it the first row.
 - RAND and the like draw other numbers.

@@ -1,0 +1,199 @@
+/// Totals of the ranges that names stand for. What is remembered about those must never show.
+namespace bloodsheet
+
+const NAMED_ROWS: u64 = 110
+/// Names of ranges. These always stand for the same cells of the sheet they are asked on.
+const NAMED_RANGES: [(str, str); 7] = [
+    ("Fixed", "Data!$$A$$1:$$A$$90"), ("Loosely", "Data!A2:B81"), ("Whole", "Data!$$B:$$B"), ("Priced", "Prices[Price]")
+    ("Here", "$$A$$1:$$A$$90"), ("Picked", "INDEX(Data!$$A$$1:$$C$$90,0,2)"), ("Spot", "Data!$$A$$5")
+]
+const OTHER_NAMES: [(str, str); 10] = [
+    ("Again", "Fixed"), ("Several", "(Data!$$A$$1:$$A$$70,Data!$$C$$1:$$C$$70)"), ("Broken", "#REF!"), ("Cut", "Data!#REF!"), ("Lost", "Gone!$$A$$1:$$A$$90")
+    ("Drawn", "OFFSET(Data!$$A$$1,0,0,RANDBETWEEN(66,90),1)"), ("Growing", "OFFSET(Data!$$A$$1,0,0,COUNTA(Data!$$A:$$A),1)"), ("Around", "Around"), ("Five", "5"), ("Doubled", "Data!$$A$$1:$$A$$90*2")
+]
+/// Calls a function nobody knows, and what that comes to.
+const CALL_NOBODY_KNOWS: str = "=NOBODYKNOWS(1)"
+const ANSWER_NOBODY_KNOWS: str = "=#NAME?"
+/// `@` stands for a name.
+const ABOUT_NAMES: [str; 17] = [
+    "=PRODUCT(@)", "=SUM((@,$$C$$1:$$C$$70))", "=COUNT(($$C$$1:$$C$$70,@))"
+    "=SUM(@)", "=AVERAGE(@)", "=MIN(@)", "=MAX(@)", "=COUNT(@)", "=COUNTA(@)", "=COUNTA(@,@)-COUNT(@,1)", "=SUM(Two!@)", "=COUNT(two!@)"
+    "=LET(@,7,SUM(@))", "=LET(@,A1:A3,COUNTA(@))", "=SUM(@)-SUM(@,0)", "=IFERROR(SUM(@),COUNT(@))", "=SUM(INDIRECT(\"B\"&MATCH(2,Fixed,0)),@)"
+]
+
+/// Numbers that only look random, so that what fails fails again.
+@derive(Copy)
+struct NameDice { state: u64 }
+
+fn NameDice.below(mut dice: NameDice, count: u64) -> u64 {
+    dice.state = dice.state * 48_271 % 2_147_483_647
+    dice.state % count
+}
+
+fn set_name(name: str, formula: str, sheet: Option<u32>) -> bloodsheet.edit.Edit { .SetName { name: name.clone(), formula: formula.clone(), sheet, is_hidden: .None } }
+
+/// What makes `name` stand for a range. If it `goes_long_way` that is the range from itself to itself.
+/// Only working that out tells where it is, so it isn't remembered while anything depends on a
+/// function nobody knows.
+fn naming(name: str, range: str, sheet: Option<u32>, goes_long_way: bool) -> Vec<bloodsheet.edit.Edit> {
+    if !goes_long_way { return [set_name(name, range, sheet)] }
+    [set_name("${name}_itself", range, sheet), set_name(name, "${name}_itself:${name}_itself", sheet)]
+}
+
+/// Two sheets, a table on the first one, and all those names.
+fn named_session(goes_long_way: bool) -> bloodsheet.edit.Session fails { zip.Error, bloodsheet.read.BadWorkbook, bloodsheet.edit.BadEdit } {
+    let session = small_session()?
+    session.book.tables.push(bloodsheet.model.Table { name: "Prices", sheet: 0, range: bloodsheet.model.CellRange { start: bloodsheet.model.CellRef { row: 0, col: 1 }, end: bloodsheet.model.CellRef { row: 95, col: 2 } }, header_rows: 0, total_rows: 0, columns: ["Price", "Tax"] })
+    session.apply([.AddSheet { index: 1, name: "Two" }])?
+    for (name, range) in NAMED_RANGES { session.apply(naming(name, range, .None, goes_long_way))? }
+    for (name, formula) in OTHER_NAMES { session.apply([set_name(name, formula, .None)])? }
+    session.apply(naming("Fixed", "Two!$$B$$1:$$B$$85", .Some(1), goes_long_way))?
+    session.apply([.AddSheet { index: 2, name: "Three" }])?
+    session.enter(2, [entry(0, 0, if goes_long_way { CALL_NOBODY_KNOWS } else { ANSWER_NOBODY_KNOWS })], .Respected)?
+    session
+}
+
+/// Something a person does, drawn so that it is the same whatever the names say.
+enum NamedStep {
+    Type { sheet: u32, entries: Vec<bloodsheet.edit.Entry> }
+    Change { edits: Vec<bloodsheet.edit.Edit> }
+    Name { name: str, range: str, sheet: Option<u32> }
+    Undo
+    Redo
+}
+
+fn NameDice.content(mut dice: NameDice) -> str {
+    match dice.below(20) {
+        0 => ""
+        1 => "'word"
+        2 => "TRUE"
+        3 => "#N/A"
+        4 => "1e15"
+        5 | 6 => "=A${dice.below(NAMED_ROWS) + 1}*2"
+        7 | 8 | 9 => dice.about_name()
+        _ => "${dice.below(200).to_f64() / 8.0 - 3.3}"
+    }
+}
+
+fn NameDice.about_name(mut dice: NameDice) -> str {
+    let name = if dice.below(3) > 0 { NAMED_RANGES[dice.below(NAMED_RANGES.len())].0 } else { OTHER_NAMES[dice.below(OTHER_NAMES.len())].0 }
+    ABOUT_NAMES[dice.below(ABOUT_NAMES.len())].replace("@", name)
+}
+
+fn NameDice.step(mut dice: NameDice) -> NamedStep {
+    let sheet = (dice.below(4) / 3).to_u32()
+    match dice.below(16) {
+        0 | 1 => .Undo
+        2 => .Redo
+        3 | 4 => {
+            let shift = bloodsheet.model.Shift { is_row: dice.below(4) > 0, is_insert: dice.below(2) == 0, at: dice.below(3).to_u32(), count: 1 }
+            .Change { edits: [.ShiftCells { sheet, shift }] }
+        }
+        5 => .Change { edits: [.RenameSheet { sheet: 1, name: if dice.below(2) == 0 { "Gone" } else { "Two" } }] }
+        6 | 7 => .Name { name: NAMED_RANGES[dice.below(NAMED_RANGES.len())].0.clone(), range: NAMED_RANGES[dice.below(NAMED_RANGES.len())].1.clone(), sheet: if dice.below(3) == 0 { .Some(sheet) } else { .None } }
+        8 | 9 => .Type { sheet, entries: [entry(dice.below(NAMED_ROWS).to_u32(), 5 + dice.below(2).to_u32(), dice.about_name())] }
+        _ => .Type { sheet, entries: [entry(dice.below(NAMED_ROWS).to_u32(), dice.below(3).to_u32(), dice.content())] }
+    }
+}
+
+/// Whether `step` could be made.
+fn take_step(mut session: bloodsheet.edit.Session, step: NamedStep, goes_long_way: bool) -> bool {
+    try {
+        match step {
+            .Type { sheet, entries } => session.enter(sheet, entries, .Respected)?
+            .Change { edits } => session.apply(edits)?
+            .Name { name, range, sheet } => session.apply(naming(name, range, sheet, goes_long_way))?
+            .Undo => return session.undo()
+            .Redo => return session.redo()
+        }
+        true
+    } catch { bloodsheet.edit.BadEdit { .. } => false }
+}
+
+fn exactly(book: bloodsheet.model.Workbook, value: bloodsheet.model.Value) -> str {
+    match value {
+        .Empty => ""
+        .Number { value: number } => "${number.to_bits()}"
+        .Text { id } => "'${book.texts[id.to_u64()]}"
+        .Bool { value: truth } => if truth { "TRUE" } else { "FALSE" }
+        .Error { kind } => kind.text()
+    }
+}
+
+/// The cells of `quick` that don't hold the same as those of `slow`.
+fn unlike_cells(quick: bloodsheet.model.Workbook, slow: bloodsheet.model.Workbook) -> str {
+    let unlike = ""
+    for sheet in 0..quick.sheets.len() {
+        if quick.sheets[sheet].rows.len() != slow.sheets[sheet].rows.len() { unlike = "$unlike Sheet $sheet has other rows." }
+        for row in quick.sheets[sheet].rows {
+            for cell in row.cells {
+                let other = slow.sheets[sheet].cell(row.row, cell.col) ?? bloodsheet.model.Cell { col: cell.col }
+                let (own, right) = (exactly(quick, cell.value), exactly(slow, other.value))
+                if own != right { unlike = "$unlike ${bloodsheet.model.column_letters(cell.col)}${row.row + 1} of sheet $sheet, ${if cell.formula is .Some(id) { quick.formulas[id.to_u64()].clone() } else { "" }}, is $own and not $right." }
+            }
+        }
+    }
+    unlike
+}
+
+/// Fills sheets before anything else happens, so that this can't be undone.
+fn fill_first(mut session: bloodsheet.edit.Session, sheets: [u32], entries: Vec<bloodsheet.edit.Entry>) fails { bloodsheet.edit.BadEdit } {
+    for sheet in sheets { session.enter(sheet, entries, .Respected)? }
+    session.undo_steps.clear()
+}
+
+test "names come to the same whether or not their ranges are remembered" {
+    for seed in 1u64..9 {
+        let dice = NameDice { state: seed * 7_919 }
+        let (quick, slow) = (named_session(false)?, named_session(true)?)
+        quick.calculation.waits = seed % 2 == 0
+        slow.calculation.waits = seed % 2 == 0
+        let entries: Vec<bloodsheet.edit.Entry> = []
+        for row in 0..NAMED_ROWS {
+            for col in 0u32..3 { entries.push(entry(row.to_u32(), col, dice.content())) }
+            entries.push(entry(row.to_u32(), 5, dice.about_name()))
+        }
+        fill_first(mut quick, [0, 1], entries)?
+        fill_first(mut slow, [0, 1], entries)?
+        for _ in 0..40 {
+            assert unlike_cells(quick.book, slow.book) == ""
+            let step = dice.step()
+            assert take_step(mut quick, step, false) == take_step(mut slow, step, true)
+        }
+    }
+}
+
+/// How many cells are read to add up what `name` stands for in every row.
+fn reads_of_name(name: str, goes_long_way: bool) -> u64 fails { zip.Error, bloodsheet.read.BadWorkbook, bloodsheet.edit.BadEdit } {
+    let session = named_session(goes_long_way)?
+    let entries: Vec<bloodsheet.edit.Entry> = []
+    for row in 0..NAMED_ROWS.to_u32() {
+        for col in 0u32..3 { entries.push(entry(row, col, "$row")) }
+        entries.push(entry(row, 5, "=SUM($name)"))
+    }
+    session.enter(0, entries, .Respected)?
+    bloodsheet.calc.MOST_READS_IN_ALL - session.engine.calc.all_reads_left
+}
+
+test "ranges are read once for all formulas that call them by a name" {
+    let most = NAMED_ROWS * 60 / 4
+    for name in ["Fixed", "Loosely", "Whole", "Priced", "Here", "Picked"] {
+        assert reads_of_name(name, false)? < most
+        assert reads_of_name(name, true)? > 4 * most
+    }
+}
+
+test "the range a name draws is only drawn once" {
+    for (formula, equal) in [("=SUM(Drawn)", "=SUM(Drawn,0)"), ("=COUNT(Drawn)", "=ROWS(Drawn)")] {
+        let (once, other) = (named_session(false)?, named_session(false)?)
+        let entries = [entry(row, 0, "$row") for row in 0u32..90]
+        let others = [entry(row, 0, "$row") for row in 0u32..90]
+        for row in 0u32..9 {
+            entries.push(entry(row, 5, formula))
+            others.push(entry(row, 5, equal))
+        }
+        once.enter(0, entries, .Respected)?
+        other.enter(0, others, .Respected)?
+        assert unlike_cells(once.book, other.book) == ""
+    }
+}

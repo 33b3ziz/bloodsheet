@@ -100,6 +100,7 @@ pub fn usual_height(sheet: bloodsheet.model.Sheet) -> f64 { sheet.format.row_hei
 pub fn pixels_of_points(points: f64) -> f32 { (points * PIXELS_PER_POINT).to_f32() }
 
 /// What the layout for paper needs to know about the printer and the usual font.
+@derive(Eq)
 pub struct PrintMetrics {
     pub dpi: f32
     pub digit_width: f32
