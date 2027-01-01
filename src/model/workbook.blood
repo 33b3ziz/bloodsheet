@@ -131,7 +131,7 @@ pub fn Workbook.sheet_key(book: Workbook, place: u32) -> str {
     if key == "" { "sheet:$place" } else { key.clone() }
 }
 
-@derive(Eq, bind.Pack)
+@derive(Eq, Hash, bind.Pack)
 pub struct DefinedName {
     pub name: str
     pub formula: str

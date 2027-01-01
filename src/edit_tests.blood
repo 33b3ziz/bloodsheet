@@ -387,3 +387,30 @@ test "many links that moved aren't all compared with each other" {
     session.apply([shifted_rows(true, 0, 2)])?
     assert tags_in(part_of(saved_in_few_steps(session)?, "xl/worksheets/sheet1.xml")?, "hyperlinks")[1999] == "<hyperlink ref=\"A2002\" location=\"Data!B2002\"/>"
 }
+
+test "names keep what the file says about them when others change" {
+    let names: Vec<str> = [
+        "<definedName name=\"Twice\" comment=\"first\">5</definedName>"
+        "<definedName name=\"Twice\" comment=\"second\">5</definedName>"
+        "<definedName name=\"Twice\" comment=\"own\" localSheetId=\"0\">5</definedName>"
+        "<definedName name=\"Moved\" comment=\"moved\">Data!$$A$$4</definedName>"
+        "<definedName name=\"Still\" comment=\"still\">Data!$$A$$1</definedName>"
+    ]
+    let session = linked_session([], names)?
+    session.apply([shifted_rows(true, 2, 1)])?
+    let expected: Vec<str> = [
+        "<definedName name=\"Twice\" comment=\"second\">5</definedName>"
+        "<definedName name=\"Twice\" comment=\"second\">5</definedName>"
+        "<definedName name=\"Twice\" comment=\"own\" localSheetId=\"0\">5</definedName>"
+        "<definedName name=\"Moved\">Data!$$A$$5</definedName>"
+        "<definedName name=\"Still\" comment=\"still\">Data!$$A$$1</definedName>"
+    ]
+    assert tags_in(part_of(session.save()?, "xl/workbook.xml")?, "definedNames") == expected
+}
+
+test "many names that moved aren't all compared with each other" {
+    let names: Vec<str> = ["<definedName name=\"Name_$row\">Data!$$A$$$row</definedName>" for row in 1..2001]
+    let session = linked_session([], names)?
+    session.apply([shifted_rows(true, 0, 2)])?
+    assert tags_in(part_of(saved_in_few_steps(session)?, "xl/workbook.xml")?, "definedNames")[1999] == "<definedName name=\"Name_2000\">Data!$$A$$2002</definedName>"
+}
