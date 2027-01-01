@@ -4,6 +4,8 @@ namespace bloodsheet.api
 /// A copy starts with this, a version number and a digest of all that comes after the digest.
 const CHECKPOINT_MAGIC: str = "XLSXRECV"
 const CHECKPOINT_VERSION: u8 = 8
+/// The same with folded layouts in it. Releases that don't know those refuse it.
+const FOLDED_VERSION: u8 = 9
 const DIGEST_START: u64 = 9
 const DIGEST_SIZE: u64 = 32
 const BODY_START: u64 = DIGEST_START + DIGEST_SIZE
@@ -29,7 +31,7 @@ pub fn Document.checkpoint(d: Document, place: u64, history: bloodsheet.edit.His
     d.pack_state(history, mut body)
     let out = std.bytes.Bytes.with_capacity(BODY_START + body.len())
     out.push_bytes(CHECKPOINT_MAGIC)
-    out.push_byte(CHECKPOINT_VERSION)
+    out.push_byte(if history == .Kept && d.session.has_folded_steps() { FOLDED_VERSION } else { CHECKPOINT_VERSION })
     let digest = digest_of(body.view_of())
     out.push_bytes(digest[0..DIGEST_SIZE])
     out.push_bytes(body.view_of())
@@ -62,7 +64,7 @@ fn is_marked(bytes: [u8]) -> bool {
 }
 
 fn read_checkpoint(bytes: [u8]) -> (Document, u64) fails { BadRequest } {
-    if bytes.len() <= BODY_START || !is_marked(bytes) || bytes[CHECKPOINT_MAGIC.len()] != CHECKPOINT_VERSION { fail BadRequest { reason: UNKNOWN_CHECKPOINT } }
+    if bytes.len() <= BODY_START || !is_marked(bytes) || (bytes[CHECKPOINT_MAGIC.len()] != CHECKPOINT_VERSION && bytes[CHECKPOINT_MAGIC.len()] != FOLDED_VERSION) { fail BadRequest { reason: UNKNOWN_CHECKPOINT } }
     let digest = digest_of(bytes[BODY_START..])
     if bytes[DIGEST_START..BODY_START] != digest[0..DIGEST_SIZE] { fail BadRequest { reason: DAMAGED_CHECKPOINT } }
     try { unpack_checkpoint(bytes[BODY_START..])? } catch {

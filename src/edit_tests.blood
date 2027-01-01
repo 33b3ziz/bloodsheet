@@ -7,17 +7,20 @@ const RELATIONS: str = "<Relationships xmlns=\"http://schemas.openxmlformats.org
 const SHEET: str = "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\" spans=\"1:2\" thickBot=\"1\"><c r=\"A1\"><v>5</v></c><c r=\"B1\"><f>A1*2</f><v>10</v></c></row></sheetData><pageMargins left=\"1\" right=\"1\" top=\"1\" bottom=\"1\" header=\"0\" footer=\"0\"/><unknown note=\"kept\"/></worksheet>"
 
 /// A small file with 5 in A1 and `=A1*2` in B1.
-fn small_file() -> Vec<u8> fails { zip.Error } {
+fn small_file() -> Vec<u8> fails { zip.Error } { file_of(SHEET)? }
+
+fn file_of(sheet: str) -> Vec<u8> fails { zip.Error } {
     let archive = zip.Archive.new()
     archive.put("[Content_Types].xml", TYPES, .Stored)?
     archive.put("xl/workbook.xml", BOOK, .Stored)?
     archive.put("xl/_rels/workbook.xml.rels", RELATIONS, .Stored)?
-    archive.put("xl/worksheets/sheet1.xml", SHEET, .Stored)?
+    archive.put("xl/worksheets/sheet1.xml", sheet, .Stored)?
     archive.to_bytes()
 }
 
-fn small_session() -> bloodsheet.edit.Session fails { zip.Error, bloodsheet.read.BadWorkbook } {
-    let file = small_file()?
+fn small_session() -> bloodsheet.edit.Session fails { zip.Error, bloodsheet.read.BadWorkbook } { session_of(small_file()?)? }
+
+fn session_of(move file: Vec<u8>) -> bloodsheet.edit.Session fails { bloodsheet.read.BadWorkbook } {
     let opened = bloodsheet.api.open_workbook(file.view_of(), bloodsheet.api.OpenOptions {})?
     bloodsheet.edit.Session.start(opened, file, bloodsheet.calc.CalcOptions { now: .Some(45_292.0) })
 }

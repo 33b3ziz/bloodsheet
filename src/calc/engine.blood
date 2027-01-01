@@ -33,6 +33,17 @@ pub fn Engine.note_new_formula(mut e: Engine, place: CellPlace) {
 /// Tells that formula `new` is formula `old`, spelled for where its cells are now.
 pub fn Engine.note_followed(mut e: Engine, old: u32, new: u32) { e.followed.push((old, new)) }
 
+/// Whether a formula came to something although it depends on functions nobody knows.
+pub fn Engine.has_answer(e: Engine, formula: u32) -> bool { formula.to_u64() < e.calc.cells.len() && e.calc.cells[formula.to_u64()].answer is .Some(_) }
+
+/// Forgets all formulas but those in `is_kept`, which has to hold all that are in cells. Others may
+/// take their places.
+pub fn Engine.keep_formulas(mut e: Engine, is_kept: Vec<bool>) {
+    e.forget()
+    e.followed.retain({ pair => is_kept[pair.1.to_u64()] })
+    for i in 0..e.calc.cells.len() { if i >= is_kept.len() || !is_kept[i] { e.calc.cells[i] = FormulaCell {} } }
+}
+
 /// Whether formulas have to be worked out because the workbook's formats have other currency
 /// signs in them than last time.
 pub fn Engine.has_new_money(e: Engine, book: bloodsheet.model.Workbook) -> bool { money_signs(book) != e.calc.money }

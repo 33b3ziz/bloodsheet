@@ -165,7 +165,7 @@ fn Session.take(mut s: Session, deed: Deed) -> bool {
 /// A workbook with cells like those that are typed into it later.
 fn Plan.session(mut plan: Plan) -> Session fails { BadEdit } {
     let calculation = bloodsheet.calc.CalcOptions { now: if plan.chance.is_rare() { .None } else { .Some(NOW) }, seed: .Some(1), waits: plan.chance.is_rare() }
-    let session = Session { book: bloodsheet.model.Workbook { sheets: [bloodsheet.model.Sheet { name: "Data" }, bloodsheet.model.Sheet { name: "Other" }] }, source: [], calculation }
+    let session = Session { book: bloodsheet.model.Workbook { sheets: [bloodsheet.model.Sheet { name: "Data" }, bloodsheet.model.Sheet { name: "Other" }] }, source: [], fixed_formulas: 0, calculation }
     session.book.names = [named("Fixed_area", "Data!$$A$$2:$$B$$4"), named("Pounds", "VALUE(\"£5\")"), named("Moving", "OFFSET(Data!$$A$$1,Data!$$B$$1,0)")]
     session.book.iterates = plan.chance.is_rare()
     session.book.has_full_precision = !plan.chance.is_rare()
@@ -259,7 +259,7 @@ fn filled_down(from: u32, to: u32) -> Edit {
 }
 
 test "a change that makes all formulas together too much work is worked out with all of them" {
-    let session = Session { book: bloodsheet.model.Workbook { sheets: [bloodsheet.model.Sheet { name: "Data" }] }, source: [], calculation: bloodsheet.calc.CalcOptions {} }
+    let session = Session { book: bloodsheet.model.Workbook { sheets: [bloodsheet.model.Sheet { name: "Data" }] }, source: [], fixed_formulas: 0, calculation: bloodsheet.calc.CalcOptions {} }
     // Each of them counts as a million reads, of which a billion are allowed.
     session.enter(0, [Entry { at: bloodsheet.model.CellRef { row: 0, col: 0 }, text: "=COUNTBLANK(J1:K500000)" }], .Respected)?
     session.apply([filled_down(0, 900)])?

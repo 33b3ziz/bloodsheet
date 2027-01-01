@@ -65,12 +65,16 @@ fn Session.follow(mut s: Session, change: bloodsheet.model.Move) {
     let sheets: Vec<str> = [sheet.name.clone() for sheet in s.book.sheets]
     for i in 0..s.book.sheets.len() {
         let owner = sheets[i].clone()
+        let follower = bloodsheet.formula.Follower.new(change, .Some(owner.clone()), sheets)
         for j in 0..s.book.sheets[i].rows.len() {
             for k in 0..s.book.sheets[i].rows[j].cells.len() {
                 let .Some(id) = s.book.sheets[i].rows[j].cells[k].formula else { continue }
-                let own_change = s.seen_from(change, i.to_u32(), s.book.sheets[i].rows[j].row, s.book.sheets[i].rows[j].cells[k].col)
-                if bloodsheet.formula.followed(s.book.formulas[id.to_u64()], own_change, .Some(owner.clone()), sheets) is .Some(formula) {
-                    let own = s.add_formula(formula)
+                if change is .ColumnRenamed { .. } {
+                    let own_change = s.seen_from(change, i.to_u32(), s.book.sheets[i].rows[j].row, s.book.sheets[i].rows[j].cells[k].col)
+                    follower = bloodsheet.formula.Follower.new(own_change, .Some(owner.clone()), sheets)
+                }
+                if follower.followed(s.book.formulas[id.to_u64()]) is .Some(formula) {
+                    let own = s.reuse_formula(formula)
                     s.engine.note_followed(id, own)
                     s.book.sheets[i].rows[j].cells[k].formula = .Some(own)
                 }
@@ -174,8 +178,14 @@ fn Session.shift(mut s: Session, sheet: u32, shift: bloodsheet.model.Shift, mut 
     check_room(s.book.sheets[place], shift)?
     let tables = s.shifted_tables(sheet, shift)?
     steps.push(.Structure { layout: Apart.of(layout_of(s.book)) })
-    s.follow(.Shifted { sheet: s.book.sheets[place].name.clone(), origin: s.book.sheets[place].origin, shift })
+    s.shift_with_references(sheet, shift)
     s.book.tables = tables
+}
+
+/// Moves everything on a sheet but tables, and what refers to it.
+fn Session.shift_with_references(mut s: Session, sheet: u32, shift: bloodsheet.model.Shift) {
+    let place = sheet.to_u64()
+    s.follow(.Shifted { sheet: s.book.sheets[place].name.clone(), origin: s.book.sheets[place].origin, shift })
     shift_sheet(mut s.book.sheets[place], shift)
 }
 
