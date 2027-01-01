@@ -237,7 +237,7 @@ const TURNS: u64 = 40
 
 test "three people agree after one answer about what is missing, whatever got lost or came twice or late" {
     for seed in 1u64..5 {
-        let dice = Dice { state: seed }
+        let dice = EventDice { state: seed }
         let people = [brief_copy_for(11)?, brief_copy_for(22)?, brief_copy_for(33)?]
         let under_way: [Vec<Vec<u8>>; 3] = [[], [], []]
         for _ in 0..TURNS {

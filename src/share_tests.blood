@@ -87,10 +87,10 @@ test "damaged updates are refused" {
 
 /// Numbers that look random and are the same each time.
 @derive(Copy)
-struct Dice { state: u64 }
+struct EventDice { state: u64 }
 
 /// Any number below `count`.
-fn Dice.below(mut dice: Dice, count: u64) -> u64 {
+fn EventDice.below(mut dice: EventDice, count: u64) -> u64 {
     dice.state = (dice.state * 1_103_515_245 + 12_345) % 2_147_483_648
     dice.state / 65_536 % count
 }
@@ -112,7 +112,7 @@ fn brief_news(mut doc: bloodsheet.share.Doc, known: Vec<bloodsheet.share.Known>)
 }
 
 /// Changes a note or the order in some way, or takes something back.
-fn change_something(mut doc: bloodsheet.share.Doc, mut dice: Dice) {
+fn change_something(mut doc: bloodsheet.share.Doc, mut dice: EventDice) {
     let order = doc.root("order") ?? 0
     let notes = doc.root("notes") ?? 0
     let length = doc.items(order).len()
@@ -134,7 +134,7 @@ fn change_something(mut doc: bloodsheet.share.Doc, mut dice: Dice) {
 const RANDOM_STEPS: u64 = 400
 
 test "whoever hears only brief news knows the same after each step as whoever is told all" {
-    let dice = Dice { state: 7 }
+    let dice = EventDice { state: 7 }
     let people = [shared_notes(1), shared_notes(2), shared_notes(3)]
     let hears_brief = [shared_notes(4), shared_notes(4), shared_notes(4)]
     let hears_all = [shared_notes(4), shared_notes(4), shared_notes(4)]
@@ -164,7 +164,7 @@ test "whoever hears only brief news knows the same after each step as whoever is
 
 test "after lost, doubled and late news, one answer about what is missing makes all the same" {
     for seed in 1u64..9 {
-        let dice = Dice { state: seed }
+        let dice = EventDice { state: seed }
         let people = [shared_notes(1), shared_notes(2), shared_notes(3)]
         let under_way: [Vec<Vec<u8>>; 3] = [[], [], []]
         for _ in 0..RANDOM_STEPS / 4 {
