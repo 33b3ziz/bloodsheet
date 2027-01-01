@@ -1,0 +1,329 @@
+/// How much one formula may read, and that what it finds with an index is right.
+namespace bloodsheet
+
+/// Numbers that look random, and are the same each time.
+@derive(Copy)
+struct Lots { state: u64 }
+
+fn Lots.below(mut lots: Lots, limit: u64) -> u64 {
+    lots.state = (lots.state * 1_103_515_245 + 12_345) % 2_147_483_648
+    lots.state / 65_536 % limit
+}
+
+const LISTED: u32 = 1
+const ASKED_FOR: u32 = 2
+const GIVEN: u32 = 3
+const PAIRED: u32 = 4
+const ANSWERS: u32 = 6
+
+fn added_text(mut book: bloodsheet.model.Workbook, move text: str) -> bloodsheet.model.Value {
+    book.texts.push(text)
+    .Text { id: book.texts.len().to_u32() - 1 }
+}
+
+/// Untidy content: numbers, the same as texts, words in either case, truths, gaps and errors.
+/// There is no 0, 1 or empty text, as those take part in comparisons of their own.
+fn Lots.content(mut lots: Lots, mut book: bloodsheet.model.Workbook, spread: u64, has_errors: bool) -> bloodsheet.model.Value {
+    let number = lots.below(spread) + 2
+    match lots.below(20) {
+        0 => .Bool { value: number % 2 == 0 }
+        1 => if has_errors { .Error { kind: if number % 2 == 0 { .NotAvailable } else { .Div0 } } } else { .Number { value: 2.5 } }
+        2 => if has_errors { .Empty } else { .Number { value: 3.5 } }
+        3 | 4 => added_text(mut book, "$number")
+        5 | 6 | 7 | 8 | 9 => added_text(mut book, "Word $number")
+        10 | 11 => added_text(mut book, "wORD $number")
+        _ => .Number { value: number.to_f64() }
+    }
+}
+
+/// A list in B, keys in C, what belongs to the list in D, and a second list in E.
+fn listed_book(mut lots: Lots, rows: u32, spread: u64, has_odd_keys: bool) -> bloodsheet.model.Workbook {
+    let book = bloodsheet.model.Workbook { sheets: [bloodsheet.model.Sheet { name: "Data" }] }
+    for row in 0..rows {
+        book.sheets[0].set_cell(row, bloodsheet.model.Cell { col: LISTED, value: lots.content(mut book, spread, true) })
+        book.sheets[0].set_cell(row, bloodsheet.model.Cell { col: ASKED_FOR, value: lots.content(mut book, spread, has_odd_keys) })
+        book.sheets[0].set_cell(row, bloodsheet.model.Cell { col: GIVEN, value: .Number { value: row.to_f64() * 3.0 } })
+        book.sheets[0].set_cell(row, bloodsheet.model.Cell { col: PAIRED, value: lots.content(mut book, 3, false) })
+    }
+    book
+}
+
+fn enter_formula(mut book: bloodsheet.model.Workbook, row: u32, col: u32, formula: str) {
+    let value = if book.sheets[0].cell(row, col) is .Some(cell) { cell.value } else { bloodsheet.model.Value.Empty }
+    book.sheets[0].set_cell(row, bloodsheet.model.Cell { col, value, formula: .Some(book.formulas.len().to_u32()) })
+    book.formulas.push(formula.clone())
+}
+
+/// Puts an array formula into G that fills as many rows.
+fn spill(mut book: bloodsheet.model.Workbook, rows: u32, formula: str) {
+    enter_formula(mut book, 0, ANSWERS, formula)
+    book.sheets[0].arrays.insert((0, ANSWERS), bloodsheet.model.CellRange { start: bloodsheet.model.CellRef { row: 0, col: ANSWERS }, end: bloodsheet.model.CellRef { row: rows - 1, col: ANSWERS } })
+}
+
+fn worked_out(move book: bloodsheet.model.Workbook) -> bloodsheet.calc.Calculated { bloodsheet.calc.calculate(book, bloodsheet.calc.CalcOptions {}) }
+
+fn held(book: bloodsheet.model.Workbook, row: u32, col: u32) -> bloodsheet.model.Value { if book.sheets[0].cell(row, col) is .Some(cell) { cell.value } else { .Empty } }
+
+fn value_name(book: bloodsheet.model.Workbook, value: bloodsheet.model.Value) -> str {
+    match value {
+        .Empty => "nothing"
+        .Number { value: number } => "$number"
+        .Text { id } => "text ${book.texts[id.to_u64()]}"
+        .Bool { value: is_true } => if is_true { "TRUE" } else { "FALSE" }
+        .Error { kind } => kind.text()
+    }
+}
+
+fn shown_column(book: bloodsheet.model.Workbook, rows: u32, col: u32) -> Vec<str> { [value_name(book, held(book, row, col)) for row in 0..rows] }
+
+/// What makes two values the same to a lookup.
+fn lookup_names(book: bloodsheet.model.Workbook, rows: u32, col: u32) -> Vec<str> { [value_name(book, held(book, row, col)).lower() for row in 0..rows] }
+
+const NO_NUMBER: f64 = -1.0
+
+/// What makes them the same to a condition, for which digits are numbers even as text.
+fn condition_names(book: bloodsheet.model.Workbook, rows: u32, col: u32) -> Vec<str> {
+    let names: Vec<str> = []
+    for name in lookup_names(book, rows, col) {
+        let number = std.num.parse_f64(std.text.strip_prefix(name, "text ") ?? name) ?? NO_NUMBER
+        names.push(if number == NO_NUMBER { name.clone() } else { "$number" })
+    }
+    names
+}
+
+fn first_place(list: [str], key: str) -> Option<u64> {
+    for i in 0..list.len() { if list[i] == key { return .Some(i) } }
+    .None
+}
+
+fn last_place(list: [str], key: str) -> Option<u64> {
+    for i in 0..list.len() { if list[list.len() - 1 - i] == key { return .Some(list.len() - 1 - i) } }
+    .None
+}
+
+fn times(list: [str], key: str) -> u64 {
+    let count: u64 = 0
+    for own in list { if own == key { count += 1 } }
+    count
+}
+
+/// More rows than the formulas below could do before only what they read counted.
+const MANY_ROWS: u32 = 1_500
+
+fn assert_spilled(book: bloodsheet.model.Workbook, formula: str, right: Vec<str>) {
+    let own = book.clone()
+    spill(mut own, MANY_ROWS, formula)
+    let done = worked_out(own)
+    assert done.report.limited.len() == 0
+    assert shown_column(done.book, MANY_ROWS, ANSWERS) == right
+}
+
+test "what a formula looks up in long lists is what going through them finds" {
+    let lots = Lots { state: 1 }
+    for spread in [40u64, 3_000] {
+        let book = listed_book(mut lots, MANY_ROWS, spread, false)
+        let list = lookup_names(book, MANY_ROWS, LISTED)
+        let keys = lookup_names(book, MANY_ROWS, ASKED_FOR)
+        let given = shown_column(book, MANY_ROWS, GIVEN)
+        let places = [first_place(list, key) for key in keys]
+        let last_places = [last_place(list, key) for key in keys]
+        assert_spilled(book, "=MATCH(C1:C1500,B1:B1500,0)", [if place is .Some(at) { "${(at + 1).to_f64()}" } else { "#N/A" } for place in places])
+        assert_spilled(book, "=VLOOKUP(C1:C1500,B1:D1500,3,FALSE)", [if place is .Some(at) { given[at].clone() } else { "#N/A" } for place in places])
+        assert_spilled(book, "=_xlfn.XMATCH(C1:C1500,B1:B1500)", [if place is .Some(at) { "${(at + 1).to_f64()}" } else { "#N/A" } for place in places])
+        assert_spilled(book, "=_xlfn.XLOOKUP(C1:C1500,B1:B1500,D1:D1500,\"none\")", [if place is .Some(at) { given[at].clone() } else { "text none" } for place in places])
+        assert_spilled(book, "=_xlfn.XLOOKUP(C1:C1500,B1:B1500,D1:D1500,\"none\",0,-1)", [if place is .Some(at) { given[at].clone() } else { "text none" } for place in last_places])
+    }
+}
+
+test "what a formula counts and sums in long lists is what going through them finds" {
+    let lots = Lots { state: 2 }
+    let book = listed_book(mut lots, MANY_ROWS, 400, false)
+    let list = condition_names(book, MANY_ROWS, LISTED)
+    let keys = condition_names(book, MANY_ROWS, ASKED_FOR)
+    let pairs = condition_names(book, MANY_ROWS, PAIRED)
+    let counts: Vec<str> = []
+    let sums: Vec<str> = []
+    let joint: Vec<str> = []
+    for i in 0..keys.len() {
+        let sum = 0.0
+        let both: u64 = 0
+        for at in 0..list.len() {
+            if list[at] != keys[i] { continue }
+            sum += at.to_f64() * 3.0
+            if pairs[at] == pairs[i] { both += 1 }
+        }
+        counts.push("${times(list, keys[i]).to_f64()}")
+        sums.push("$sum")
+        joint.push("${both.to_f64()}")
+    }
+    assert_spilled(book, "=COUNTIF(B1:B1500,C1:C1500)", counts)
+    assert_spilled(book, "=SUMIF(B1:B1500,C1:C1500,D1:D1500)", sums)
+    assert_spilled(book, "=COUNTIFS(B1:B1500,C1:C1500,E1:E1500,E1:E1500)", joint)
+    assert_spilled(book, "=COUNTIFS(E1:E1500,E1:E1500,B1:B1500,C1:C1500)", joint)
+}
+
+const DISTINCT: str = "=ROUND(SUMPRODUCT(1/COUNTIF(C1:C1500,C1:C1500)),6)"
+
+fn distinct_keys(book: bloodsheet.model.Workbook) -> u64 {
+    let names = condition_names(book, MANY_ROWS, ASKED_FOR)
+    let count: u64 = 0
+    for i in 0..names.len() { if first_place(names, names[i]) == .Some(i) { count += 1 } }
+    count
+}
+
+test "a distinct count follows what is typed, and doesn't keep what the file had" {
+    let lots = Lots { state: 3 }
+    let book = listed_book(mut lots, MANY_ROWS, 400, false)
+    let before = distinct_keys(book)
+    enter_formula(mut book, 0, ANSWERS, DISTINCT)
+    let _ = book.sheets[0].set_value(0, ANSWERS, .Number { value: before.to_f64() })
+    let done = worked_out(book)
+    assert done.report.limited.len() == 0
+    assert value_name(done.book, held(done.book, 0, ANSWERS)) == "${before.to_f64()}"
+    let engine = done.engine
+    let own = done.book
+    own.texts.push("new here")
+    let _ = own.sheets[0].set_value(7, ASKED_FOR, .Text { id: own.texts.len().to_u32() - 1 })
+    let after = distinct_keys(own)
+    let report = engine.follow(mut own, [bloodsheet.calc.CellPlace { sheet: 0, row: 7, col: ASKED_FOR }], bloodsheet.calc.CalcOptions {})
+    assert report.limited.len() == 0
+    assert value_name(own, held(own, 0, ANSWERS)) == "${after.to_f64()}"
+}
+
+const FEW_ROWS: u32 = 300
+
+test "every way to look for many values finds the same as looking for each among all" {
+    let lots = Lots { state: 4 }
+    for spread in [5u64, 200] {
+        let book = listed_book(mut lots, FEW_ROWS, spread, true)
+        let calc = bloodsheet.calc.Calc { book: book.clone() }
+        let values = [held(book, row, LISTED) for row in 0..FEW_ROWS]
+        for mode in [0i64, -1, 1, 2] {
+            for way in [1i64, -1] {
+                let own = book.clone()
+                spill(mut own, FEW_ROWS, "=_xlfn.XMATCH(C1:C300,B1:B300,$mode,$way)")
+                let done = worked_out(own).book
+                for row in 0..FEW_ROWS {
+                    let place = calc.searched(values, held(book, row, ASKED_FOR), bloodsheet.calc.Search { mode, is_reverse: way < 0 }, true)
+                    let right = if place is .Some(at) { "${(at + 1).to_f64()}" } else { "#N/A" }
+                    assert value_name(done, held(done, row, ANSWERS)) == right
+                }
+            }
+        }
+    }
+}
+
+const MOST_READS: u64 = 1_100_000
+const MOST_READS_IN_ALL: u64 = 1_000_000_000
+
+/// How much a formula in G1 may still read at the end, when it is the last one.
+fn left_after(book: bloodsheet.model.Workbook, formula: str) -> (u64, str) {
+    let own = book.clone()
+    spill(mut own, FEW_ROWS, formula)
+    let done = worked_out(own)
+    let answers = ""
+    for answer in shown_column(done.book, FEW_ROWS, ANSWERS) { answers = "$answers|$answer" }
+    (done.engine.calc.reads_left, answers)
+}
+
+const HELPERS: u32 = 7
+const HELPER_ROWS: u32 = 6
+
+test "what a formula may read doesn't depend on what others have read" {
+    let lots = Lots { state: 5 }
+    let formulas: [str; 9] = [
+        "COUNTIF(B1:B300,C1:C300)", "COUNTIFS(B1:B300,C1:C300,E1:E300,E1:E300)", "COUNTIFS(E1:E300,E1:E300,B1:B300,C1:C300)", "SUMIFS(D1:D300,B1:B300,C1:C300,E1:E300,E1:E300)"
+        "MATCH(C1:C300,B1:B300,0)", "VLOOKUP(C1:C300,B1:D300,3,FALSE)", "_xlfn.XLOOKUP(C1:C300,B1:B300,D1:D300,0)", "_xlfn.XMATCH(C1:C300,B1:B300,0,-1)"
+        "COUNTIF(B1:B300,C1:C300)+MATCH(C1:C300,B1:B300,0)"
+    ]
+    for round in 0..4 {
+        let book = listed_book(mut lots, FEW_ROWS, if round % 2 == 0 { 5 } else { 200 }, true)
+        for row in 0..HELPER_ROWS { book.sheets[0].set_cell(row, bloodsheet.model.Cell { col: HELPERS, value: .Number { value: 1.0 } }) }
+        for formula in formulas {
+            let asked = "=IFERROR($formula,-1)+0*COUNT(H1:H6)"
+            let alone = left_after(book, asked)
+            let helped = book.clone()
+            for row in 0..HELPER_ROWS {
+                let at = lots.below(FEW_ROWS.to_u64()) + 1
+                let helper = match lots.below(6) {
+                    0 | 1 => "=COUNTIF(B1:B300,C$at)"
+                    2 => "=COUNTIF(E1:E300,E$at)"
+                    3 => "=COUNTIFS(B1:B300,C$at,E1:E300,E$at)"
+                    _ => "=MATCH(C$at,B1:B300,0)"
+                }
+                enter_formula(mut helped, row, HELPERS, helper)
+            }
+            assert left_after(helped, asked) == alone
+        }
+    }
+}
+
+/// How many reads `formula` counts for, by itself and for the workbook.
+fn reads_counted(book: bloodsheet.model.Workbook, formula: str) -> (u64, u64) {
+    let own = book.clone()
+    enter_formula(mut own, 0, ANSWERS, formula)
+    own.sheets[0].arrays.insert((0, ANSWERS), bloodsheet.model.CellRange { start: bloodsheet.model.CellRef { row: 0, col: ANSWERS }, end: bloodsheet.model.CellRef { row: 0, col: ANSWERS } })
+    let done = worked_out(own)
+    (MOST_READS - done.engine.calc.reads_left, MOST_READS_IN_ALL - done.engine.calc.all_reads_left)
+}
+
+/// Different numbers in B, and the same one everywhere in C.
+fn numbered_book(rows: u32) -> bloodsheet.model.Workbook {
+    let book = bloodsheet.model.Workbook { sheets: [bloodsheet.model.Sheet { name: "Data" }] }
+    for row in 0..rows {
+        book.sheets[0].set_cell(row, bloodsheet.model.Cell { col: LISTED, value: .Number { value: row.to_f64() + 1.0 } })
+        book.sheets[0].set_cell(row, bloodsheet.model.Cell { col: ASKED_FOR, value: .Number { value: 1.0 } })
+    }
+    book
+}
+
+test "a formula's reads are those that an index leaves to be done, and never more than without one" {
+    let book = numbered_book(200)
+    // The keys and a call for each. Then all cells once, and for each other key the index and what it finds.
+    assert reads_counted(book, "=SUM(COUNTIF(B1:B100,B1:B100))") == (100 + 100 + 100 + 99 * 2, 100 + 100 + 100 + 99)
+    assert reads_counted(book, "=SUM(MATCH(B1:B100,B1:B100,0))") == (100 + 100 + 100 + 99 * 2, 100 + 100 + 100 + 99)
+    assert reads_counted(book, "=SUM(MATCH(C1:C100,C1:C100,0))") == (100 + 100 + 100 + 99 * 2, 100 + 100 + 100 + 99)
+    // Where all are the same, each time finds all when they are counted.
+    assert reads_counted(book, "=SUM(COUNTIF(C1:C100,C1:C100))") == (100 + 100 + 100 * 100, 100 + 100 + 100 + 99)
+    // Looking from the end for what is there takes no more than from the start.
+    assert reads_counted(book, "=SUM(_xlfn.XMATCH(C1:C100,C1:C100,0,1))") == (100 + 100 + 100 + 99, 100 + 100 + 100 + 99)
+    assert reads_counted(book, "=SUM(_xlfn.XMATCH(C1:C100,C1:C100,0,-1))") == (100 + 100 + 100 + 99, 100 + 100 + 100 + 99)
+    // Going over a whole block that was read takes a 16th of reading it, and so does looking for what is nearest.
+    assert reads_counted(book, "=COUNT(_xlfn.XMATCH(-B1:B10,B1:B100))").0 == 10 + reads_counted(book, "=COUNT(_xlfn.XMATCH(B1:B10,B1:B100,1))").0
+    assert reads_counted(book, "=COUNT(_xlfn.XMATCH(B1:B10,B1:B100,1))").0 == 10 + 100 + 10 + 9 * 6
+}
+
+/// Counts of something that isn't there in `ranges` ranges, three times each.
+fn counted_ranges(ranges: u64) -> str {
+    let sum = "0"
+    for i in 1..=ranges { sum = "$sum+COUNTIF(B$i:B${i + 99},_xlpm.x)" }
+    "=SUM(_xlfn.MAP(_xlfn.SEQUENCE(3),_xlfn.LAMBDA(_xlpm.x,_xlpm.x*0+COUNTIF(B1:B1,_xlpm.x)*0+$sum)))".replace("_xlpm.x)", "-_xlpm.x)")
+}
+
+test "a formula that asks about ever new ranges has only the first of them remembered" {
+    let book = numbered_book(200)
+    let reads = [reads_counted(book, counted_ranges(ranges)).0 for ranges in [15u64, 16, 17]]
+    let (known, unknown) = (reads[1] - reads[0], reads[2] - reads[1])
+    // All three times the 17th range counts as a whole, and the 16th only once.
+    assert unknown - known == 2 * 99
+}
+
+test "formulas that would go on for too long are still given up" {
+    let book = numbered_book(MANY_ROWS)
+    for formula in ["=SUM(COUNTIF(C1:C1500,C1:C1500))", "=SUM(COUNTIF(B1:B1500,_xlfn.SEQUENCE(1000,500)))", "=SUM(_xlfn.XLOOKUP(_xlfn.SEQUENCE(1000,500),B1:B1500,C1:C1500,0))"] {
+        let own = book.clone()
+        enter_formula(mut own, 0, ANSWERS, formula)
+        let done = worked_out(own)
+        assert done.report.limited.len() == 1
+        assert value_name(done.book, held(done.book, 0, ANSWERS)) == "#NUM!"
+    }
+}
+
+test "an index is only made for many keys" {
+    let book = numbered_book(MANY_ROWS)
+    for (keys, indexes) in [(10u64, 0u64), (1_500, 1)] {
+        let own = book.clone()
+        enter_formula(mut own, 0, ANSWERS, "=SUM(_xlfn.XMATCH(B1:B$keys,B1:B1500))")
+        assert worked_out(own).engine.calc.memory.finders.len() == indexes
+    }
+}

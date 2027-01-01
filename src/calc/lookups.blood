@@ -42,7 +42,7 @@ fn wide_length(text: str) -> u64 {
 /// The first line of cells holding what is looked for.
 fn Calc.exact_line(mut c: Calc, line: Area, target: bloodsheet.model.Value) -> Option<u64> fails { Wrong } {
     let pattern = c.sought_pattern(target)
-    if pattern is .None && c.indexed_hit(c.bounded(line), target, false)? is .Some(hit) { return hit }
+    if pattern is .None && c.indexed_hit(c.bounded(line), target, false, c.bounded(line).count())? is .Some(hit) { return hit }
     let awaited = c.first_awaited(c.bounded(line))
     let walk = c.walk_lazily(line)?
     while walk.next(mut c) is .Some(found) {
@@ -219,8 +219,42 @@ fn Calc.searched(c: Calc, values: [bloodsheet.model.Value], target: bloodsheet.m
 
 /// The same among the cells of a bounded area.
 fn Calc.searched_area(mut c: Calc, area: Area, target: bloodsheet.model.Value, search: Search) -> Option<u64> fails { Wrong } {
-    if search.mode == 0 && c.indexed_hit(area, target, search.is_reverse)? is .Some(hit) { return hit }
+    if search.mode == 0 && c.indexed_hit(area, target, search.is_reverse, area.count())? is .Some(hit) { return hit }
     c.searched(c.area_values(area)?, target, search, true)
+}
+
+/// A block that one value after the other is looked for in.
+struct Hunt {
+    block: Block
+    search: Search
+    is_found: bool
+    /// The cells its values come from, if an index of them can be asked.
+    source: Option<Area>
+    /// How many of its values were looked at.
+    looks: u64 = 0
+}
+
+/// How often all values are looked at before an index is made, which takes about as long.
+const PASSES_BEFORE_INDEX: u64 = 16
+
+fn Calc.hunt(mut c: Calc, args: Args, i: u32, move block: Block, is_found: bool, search: Search) -> Hunt {
+    let source: Option<Area> = if search.mode == 0 && c.plain_area(c.arg(args, i)) is .Some(area) { .Some(c.bounded(area)) } else { .None }
+    Hunt { block, search, is_found, source }
+}
+
+/// Where the next value is. The first one costs no more than reading the block did.
+fn Calc.hunted(mut c: Calc, mut hunt: Hunt, target: bloodsheet.model.Value) -> Option<u64> fails { Wrong } {
+    let size = hunt.block.cells.len()
+    let steps = size / STEPS_PER_READ
+    // An index knows nothing of errors, which are found here.
+    let is_asked = hunt.looks >= PASSES_BEFORE_INDEX * size && !is_wrong(target)
+    if is_asked && hunt.source is .Some(area) && c.indexed_hit(area, target, hunt.search.is_reverse, steps)? is .Some(hit) { return hit }
+    let place = c.searched(hunt.block.cells, target, hunt.search, hunt.is_found)
+    let looks = if hunt.search.mode == 0 && place is .Some(at) { if hunt.search.is_reverse { size - at } else { at + 1 } } else { size }
+    // Where there is no index yet this counts for as much as if there were.
+    if hunt.looks > 0 { c.must_spend(if is_asked { steps } else { std.num.min(steps, looks / STEPS_PER_READ + 1) })? }
+    hunt.looks += looks
+    place
 }
 
 fn Calc.xmatch_value(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wrong } {
@@ -241,12 +275,12 @@ fn Calc.xmatch_block(mut c: Calc, args: Args) -> Answer fails { Wrong } {
     let search = search_of(c.optional_number(args, 2, 0.0)?.trunc(), c.optional_number(args, 3, 1.0)?.trunc())?
     let (rows, cols) = keys.size()
     c.must_spend(checked_size(rows, cols)?)?
+    let hunt = c.hunt(args, 1, block, is_found, search)
     let cells: Vec<bloodsheet.model.Value> = []
     for row in 0..rows {
         for col in 0..cols {
             c.must_go_on()?
-            if row + col > 0 { c.must_step(block.cells.len())? }
-            cells.push(placed_or_missing(c.searched(block.cells, keys.stretched(row, col), search, is_found)))
+            cells.push(placed_or_missing(c.hunted(mut hunt, keys.stretched(row, col))?))
         }
     }
     block_answer(rows, cols, cells)
@@ -284,19 +318,19 @@ fn Calc.xlookup_block(mut c: Calc, args: Args) -> Answer fails { Wrong } {
     c.xlookup_in(args, keys, block, is_found, data)?
 }
 
-fn Calc.xlookup_in(mut c: Calc, args: Args, keys: Answer, block: Block, is_found: bool, data: Block) -> Answer fails { Wrong } {
+fn Calc.xlookup_in(mut c: Calc, args: Args, keys: Answer, move block: Block, is_found: bool, data: Block) -> Answer fails { Wrong } {
     let search = c.xlookup_search(args)?
     let is_down = data_way(block.rows, block.cols, data.rows, data.cols) ?? fail Wrong { kind: .Value }
     let missing: Option<bloodsheet.model.Value> = .None
     let width = if is_down { data.cols } else { data.rows }
     let (key_rows, key_cols): (u64, u64) = if width == 1 { keys.size() } else { (1, 1) }
     c.must_spend(checked_size(key_rows, key_cols)?)?
+    let hunt = c.hunt(args, 1, block, is_found, search)
     let cells: Vec<bloodsheet.model.Value> = []
     for row in 0..key_rows {
         for col in 0..key_cols {
             c.must_go_on()?
-            if row + col > 0 { c.must_step(block.cells.len())? }
-            if c.searched(block.cells, keys.stretched(row, col), search, is_found) is .Some(at) {
+            if c.hunted(mut hunt, keys.stretched(row, col))? is .Some(at) {
                 for i in 0..width { cells.push(if is_down { data.at(at, i) } else { data.at(i, at) }) }
                 continue
             }

@@ -8,6 +8,8 @@ namespace bloodsheet.calc
 const FEWEST_REMEMBERED: u64 = 64
 /// Which time the same cells are searched an index gets made for them.
 const USES_BEFORE_INDEX: u64 = 2
+/// How many ranges a formula gets to ask about again for no more than that takes.
+const MOST_ASKED: u64 = 16
 const EXTENT_BITS: u32 = 20
 const NO_CANDIDATE: u32 = std.u32.MAX
 
@@ -92,6 +94,19 @@ fn Calc.must_spend_part(mut c: Calc, cells: u64, done: u64) fails { Wrong } {
     c.must_spend(cells)?
     c.all_reads_left += cells - std.num.min(cells, done)
 }
+
+/// Whether the formula at hand asked about `area` before. From then on there is an index of it.
+fn Calc.asks_again(mut c: Calc, area: Area, matching: Matching) -> bool {
+    let key = finder_key(area, matching)
+    if c.asked.contains(key) { return true }
+    if c.asked.len() < MOST_ASKED { c.asked.push(key) }
+    false
+}
+
+/// Counts what an index took to answer: the places it looked at, or all that `cells` stands for
+/// the first time a formula asks. That is so even when other formulas had the index made, as what
+/// a formula comes to must not depend on which others were worked out before it.
+fn Calc.must_spend_looks(mut c: Calc, cells: u64, looks: u64, is_again: bool) fails { Wrong } { c.must_spend_part(if is_again { std.num.min(cells, looks + 1) } else { cells }, 1)? }
 
 /// The range an argument plainly names.
 fn Calc.plain_area(mut c: Calc, place: u32) -> Option<Area> {
@@ -231,16 +246,31 @@ fn Calc.candidates(c: Calc, area: Area, matching: Matching, hash: Option<u64>) -
 fn Calc.value_in(c: Calc, area: Area, place: u64) -> bloodsheet.model.Value { c.held_value(area.sheet, area.row + (place / area.cols).to_u32(), area.col + (place % area.cols).to_u32()) }
 
 /// Where `target` is in a bounded area, by its index. The outer value is missing without one.
-fn Calc.indexed_hit(mut c: Calc, area: Area, target: bloodsheet.model.Value, is_reverse: bool) -> Option<Option<u64>> fails { Wrong } {
-    if target is .Empty || !c.has_finder(area, .Lookup) { return .None }
-    c.must_spend_part(area.count(), 1)?
-    let hit: Option<u64> = .None
-    for place in c.candidates(area, .Lookup, c.lookup_hash(target)) {
-        if !c.is_hit(c.value_in(area, place), target, true) { continue }
-        hit = .Some(place)
-        if !is_reverse { break }
-    }
+/// `cells` is what finding it counts for without an index.
+fn Calc.indexed_hit(mut c: Calc, area: Area, target: bloodsheet.model.Value, is_reverse: bool, cells: u64) -> Option<Option<u64>> fails { Wrong } {
+    if target is .Empty { return .None }
+    let is_again = c.asks_again(area, .Lookup)
+    if !c.has_finder(area, .Lookup) { return .None }
+    let (hit, looks) = c.looked_up(area, target, is_reverse)
+    c.must_spend_looks(cells, looks, is_again)?
     .Some(hit)
+}
+
+/// What the index of `area` finds, and how many places it took. Going on after the first hit
+/// would be work that nobody counts.
+fn Calc.looked_up(c: Calc, area: Area, target: bloodsheet.model.Value, is_reverse: bool) -> (Option<u64>, u64) {
+    let hit: Option<u64> = .None
+    let looks: u64 = 0
+    let hash = c.lookup_hash(target) ?? return (hit, looks)
+    let .Some(finder) = c.memory.finders.get_view(finder_key(area, .Lookup)) else { return (hit, looks) }
+    let at = finder.first.get_cloned(hash) ?? NO_CANDIDATE
+    while at != NO_CANDIDATE && (is_reverse || hit is .None) {
+        let link = finder.entries[at.to_u64()]
+        looks += 1
+        if c.is_hit(c.value_in(area, link.place.to_u64()), target, true) { hit = .Some(link.place.to_u64()) }
+        at = link.next
+    }
+    (hit, looks)
 }
 
 /// What an index finds the cells that meet a condition by, if it can.
@@ -254,13 +284,17 @@ fn Criterion.hash(criterion: Criterion) -> Option<u64> {
 /// The places where all conditions hold, by the index of the first range that has one.
 fn Calc.indexed_places(mut c: Calc, picking: Picking) -> Option<Vec<u64>> fails { Wrong } {
     for area in picking.areas { if !c.may_remember(area) { return .None } }
+    // The first index that can find anything is there once the formula asked about its range.
+    let is_again: Option<bool> = .None
     for i in 0..picking.areas.len() {
         let hash = picking.criteria[i].hash() ?? continue
         let area = picking.areas[i]
+        if is_again is .None { is_again = .Some(c.asks_again(area, .Condition)) }
         if !c.has_finder(area, .Condition) { continue }
         let places: Vec<u64> = []
-        for place in c.candidates(area, .Condition, .Some(hash)) { if c.meets_all(picking, place) { places.push(place) } }
-        for own in picking.areas { c.must_spend_part(own.count(), 1)? }
+        let candidates = c.candidates(area, .Condition, .Some(hash))
+        for own in picking.areas { c.must_spend_looks(own.count(), candidates.len(), is_again ?? false)? }
+        for place in candidates { if c.meets_all(picking, place) { places.push(place) } }
         return .Some(places)
     }
     .None
