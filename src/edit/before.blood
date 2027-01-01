@@ -1,0 +1,44 @@
+/// Has a workbook as it was when an update of others can't be taken in.
+namespace bloodsheet.edit
+
+/// What a workbook was before an update.
+struct Before {
+    /// All of it except for what `swap_bulk` names.
+    book: bloodsheet.model.Workbook
+    proposals: Vec<Proposal>
+    texts: u64
+    formulas: u64
+}
+
+/// Exchanges what is too large to be copied for every update: the sheets, which go back step by
+/// step, the lists of texts and formulas, which only grow, and what is only ever read from the file.
+/// Whatever isn't named here is copied, so forgetting something takes time and nothing else.
+fn swap_bulk(mut a: bloodsheet.model.Workbook, mut b: bloodsheet.model.Workbook) {
+    std.mem.swap(mut a.sheets, mut b.sheets)
+    std.mem.swap(mut a.texts, mut b.texts)
+    std.mem.swap(mut a.formulas, mut b.formulas)
+    std.mem.swap(mut a.rich_texts, mut b.rich_texts)
+    std.mem.swap(mut a.odd_texts, mut b.odd_texts)
+    std.mem.swap(mut a.uncached, mut b.uncached)
+    std.mem.swap(mut a.chart_sources, mut b.chart_sources)
+}
+
+/// What the workbook is now, to go back to.
+fn Session.before(mut s: Session) -> Before {
+    let bulk = bloodsheet.model.Workbook {}
+    swap_bulk(mut bulk, mut s.book)
+    let book = s.book.clone()
+    swap_bulk(mut bulk, mut s.book)
+    Before { book, proposals: s.proposals.clone(), texts: s.book.texts.len(), formulas: s.book.formulas.len() }
+}
+
+/// Goes back to `before`, where `steps` lead the sheets.
+fn Session.go_back(mut s: Session, move before: Before, move steps: Vec<Restore>) {
+    let _ = s.put_back(steps)
+    let book = before.book
+    swap_bulk(mut book, mut s.book)
+    book.texts.truncate(before.texts)
+    book.formulas.truncate(before.formulas)
+    s.book = book
+    s.proposals = before.proposals
+}

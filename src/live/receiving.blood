@@ -17,19 +17,32 @@ const SIZE_PER_CHANGE: u64 = 32
 
 pub fn check_share_size(size: u64) fails { BadShare } { if size > LARGEST_SHARE { fail BadShare { kind: .TooLarge, reason: "collaboration payload is $size bytes, exceeds the $LARGEST_SHARE-byte limit" } } }
 
+/// The changes in the bytes of an update.
+pub fn read_share(bytes: [u8]) -> bloodsheet.share.Update fails { BadShare } {
+    let update = bloodsheet.share.Update {}
+    try { update.read(bytes, .Anyone)? } catch { bloodsheet.share.BadUpdate { reason } => { fail bad_update(reason) } }
+    update
+}
+
+fn bad_update(reason: str) -> BadShare { BadShare { kind: .Update, reason: "invalid Yrs v1 update: $reason" } }
+
 /// Takes an update into the document, as far as that is possible. The workbook has to follow with `hear`.
-pub fn Replica.receive(mut r: Replica, bytes: [u8]) -> Received fails { BadShare } {
+pub fn Replica.receive(mut r: Replica, bytes: [u8]) -> Received fails { BadShare } { r.take_in(read_share(bytes)?)? }
+
+/// The same for an update that was read already.
+pub fn Replica.take_in(mut r: Replica, move update: bloodsheet.share.Update) -> Received fails { BadShare } {
     let known = r.doc.known()
     try {
-        let update = bloodsheet.share.Update {}
-        update.read(bytes, .Anyone)?
         r.doc.begin()
         let outcome = r.doc.apply(update)?
         let touched = r.doc.commit(.Untracked)
         let is_news = touched.len() > 0 || r.doc.known() != known
         Received { touched, is_waiting: outcome == .Waiting, is_news }
-    } catch { bloodsheet.share.BadUpdate { reason } => { fail BadShare { kind: .Update, reason: "invalid Yrs v1 update: $reason" } } }
+    } catch { bloodsheet.share.BadUpdate { reason } => { fail bad_update(reason) } }
 }
+
+/// What becomes of an update if nothing of it can be taken in now.
+pub fn Replica.idle_outcome(r: Replica, update: bloodsheet.share.Update) -> Option<bloodsheet.share.Outcome> { r.doc.idle_outcome(update) }
 
 /// Makes sure that the document isn't larger than it may be.
 pub fn Replica.check_total(r: Replica) fails { BadShare } {

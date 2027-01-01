@@ -56,6 +56,7 @@ blood test src/font_tests.blood
 blood test src/preflight_tests.blood
 blood test src/share_tests.blood
 blood test src/together_tests.blood
+blood test src/hearing_tests.blood
 blood test src/older_tests.blood
 blood build src/main.blood -o build/bloodsheet --release
 
