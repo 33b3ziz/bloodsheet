@@ -1,0 +1,69 @@
+/// Finds the array formulas that fill some of an area without looking at all those of the sheet.
+namespace bloodsheet.calc
+
+/// How far down the range of an array formula reaches.
+@derive(Copy)
+struct Reach {
+    /// Where it is among the sheet's `fills`.
+    place: u32
+    row: u32
+    last_row: u32
+    /// How many there are in the column down to the nearest one above that reaches further down.
+    before: u32
+}
+
+/// The array formulas whose ranges start in one column, from the top down.
+struct FillColumn {
+    col: u32
+    /// The last column any of them fills.
+    last_col: u32
+    reaches: Vec<Reach> = []
+}
+
+/// Groups `fills`, which are in order, by the columns they start in.
+fn fill_columns_of(fills: Vec<Fill>) -> Vec<FillColumn> {
+    let columns: Vec<FillColumn> = []
+    for place in 0..fills.len() {
+        let area = fills[place].area
+        let at = std.slice.partition_point(columns, { column => column.col < area.col })
+        if at == columns.len() || columns[at].col != area.col { columns.insert(at, FillColumn { col: area.col, last_col: area.last_col() }) ?? () }
+        columns[at].add(place, area)
+    }
+    columns
+}
+
+fn FillColumn.add(mut column: FillColumn, place: u64, area: Area) {
+    let before = column.reaching(column.reaches.len(), area.last_row() + 1).to_u32()
+    column.reaches.push(Reach { place: place.to_u32(), row: area.row, last_row: area.last_row(), before })
+    column.last_col = std.num.max(column.last_col, area.last_col())
+}
+
+/// Leaves out the last ones among the first `count` until one reaches down to `row`, and returns
+/// how many are left. However many end above it, one that is taller than they are leads past them.
+fn FillColumn.reaching(column: FillColumn, count: u64, row: u32) -> u64 {
+    let left = count
+    while left > 0 && column.reaches[left - 1].last_row < row { left = column.reaches[left - 1].before.to_u64() }
+    left
+}
+
+/// The same for all that start no lower than `area` ends, if they may reach it at all.
+fn FillColumn.reaching_area(column: FillColumn, area: Area) -> u64 {
+    if column.col > area.last_col() || column.last_col < area.col { return 0 }
+    column.reaching(std.slice.partition_point(column.reaches, { reach => reach.row <= area.last_row() }), area.row)
+}
+
+/// The array formulas that fill some of an area, in the order of `fills`.
+fn Calc.array_cells(c: Calc, area: Area) -> Vec<u32> {
+    let sheet = area.sheet.to_u64()
+    let places: Vec<u64> = []
+    for column in c.fill_columns[sheet] {
+        let left = column.reaching_area(area)
+        while left > 0 {
+            let place = column.reaches[left - 1].place.to_u64()
+            if c.fills[sheet][place].area.overlaps(area) { places.push(place) }
+            left = column.reaching(left - 1, area.row)
+        }
+    }
+    std.slice.sort_u64(mut places)
+    [c.fills[sheet][place].formula for place in places]
+}
