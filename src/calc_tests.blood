@@ -186,7 +186,7 @@ test "products that differ in one thing are told apart" {
     ]
     for i in 0..products.len() {
         // The index is only made once a second formula asks for it, and never with a `+`.
-        for (col, mark) in [(8u32, ""), (9u32, ""), (10u32, "+")] { add_formula(mut book, 0, i.to_u32(), col, "=SUMPRODUCT(${std.text.replace(products[i], "@", mark)})") }
+        for (col, mark) in [(8u32, ""), (9u32, ""), (10u32, "+")] { add_product(mut book, 0, i.to_u32(), col, "=SUMPRODUCT(${std.text.replace(products[i], "@", mark)})") }
     }
     for i in 1..=products.len() { assert "$i ${result(book.clone(), "J$i")?}" == "$i ${result(book.clone(), "K$i")?}" }
 }
@@ -260,7 +260,7 @@ fn random_value(mut chance: std.rand.Rng, mut book: bloodsheet.model.Workbook, k
     }
 }
 
-fn add_formula(mut book: bloodsheet.model.Workbook, sheet: u64, row: u32, col: u32, formula: str) {
+fn add_product(mut book: bloodsheet.model.Workbook, sheet: u64, row: u32, col: u32, formula: str) {
     book.sheets[sheet].set_cell(row, bloodsheet.model.Cell { col, formula: .Some(book.formulas.len().to_u32()) })
     book.formulas.push(formula.clone())
 }
@@ -277,13 +277,13 @@ fn random_book(mut chance: std.rand.Rng, rows: u32) -> bloodsheet.model.Workbook
                 if is_filled {
                     if row == 40 {
                         let start = bloodsheet.model.CellRef { row, col }
-                        add_formula(mut book, sheet, row, col, "=SEQUENCE(20)")
+                        add_product(mut book, sheet, row, col, "=SEQUENCE(20)")
                         let end = if chance.below(2) == 0 { start } else { bloodsheet.model.CellRef { row: 59, col } }
                         book.sheets[sheet].arrays.insert((row, col), bloodsheet.model.CellRange { start, end })
                     }
                     continue
                 }
-                if chance.below(40) == 0 { add_formula(mut book, sheet, row, col, "=Data!F${1 + chance.below(rows.to_u64())}"); continue }
+                if chance.below(40) == 0 { add_product(mut book, sheet, row, col, "=Data!F${1 + chance.below(rows.to_u64())}"); continue }
                 let value: bloodsheet.model.Value = if chance.below(3_000) == 0 { .Error { kind: .Div0 } } else { random_value(mut chance, mut book, kind) }
                 book.sheets[sheet].set_cell(row, bloodsheet.model.Cell { col, value })
             }
@@ -347,7 +347,7 @@ fn random_products(mut chance: std.rand.Rng, rows: u64) -> Vec<str> {
 /// `source` with the products in it. The index doesn't know what to do with `+`, which changes
 /// nothing else, so with that as their mark they are worked out the long way.
 fn session_of_products(move source: bloodsheet.model.Workbook, products: Vec<str>, mark: str) -> bloodsheet.edit.Session fails { zip.Error } {
-    for row in 0..RANDOM_PRODUCTS { add_formula(mut source, 0, row, PRODUCT_COLUMN, std.text.replace(products[row.to_u64()], "@", mark)) }
+    for row in 0..RANDOM_PRODUCTS { add_product(mut source, 0, row, PRODUCT_COLUMN, std.text.replace(products[row.to_u64()], "@", mark)) }
     bloodsheet.edit.Session.start(bloodsheet.calc.calculate(source, bloodsheet.calc.CalcOptions {}), small_file()?, bloodsheet.calc.CalcOptions {})
 }
 
