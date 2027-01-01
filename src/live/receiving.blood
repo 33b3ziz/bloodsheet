@@ -18,11 +18,16 @@ const SIZE_PER_CHANGE: u64 = 32
 pub fn check_share_size(size: u64) fails { BadShare } { if size > LARGEST_SHARE { fail BadShare { kind: .TooLarge, reason: "collaboration payload is $size bytes, exceeds the $LARGEST_SHARE-byte limit" } } }
 
 /// Takes an update into the document, as far as that is possible. The workbook has to follow with `hear`.
-pub fn Replica.receive(mut r: Replica, bytes: [u8]) -> Received fails { BadShare } {
+pub fn Replica.receive(mut r: Replica, bytes: [u8]) -> Received fails { BadShare } { r.receive_from(.Anyone, bytes)? }
+
+/// The same for all of a document that this library wrote. It may have grown past what anyone may send at once.
+pub fn Replica.receive_own(mut r: Replica, bytes: [u8]) -> Received fails { BadShare } { r.receive_from(.Ourselves, bytes)? }
+
+fn Replica.receive_from(mut r: Replica, source: bloodsheet.share.Source, bytes: [u8]) -> Received fails { BadShare } {
     let known = r.doc.known()
     try {
         let update = bloodsheet.share.Update {}
-        update.read(bytes, .Anyone)?
+        update.read(bytes, source)?
         r.doc.begin()
         let outcome = r.doc.apply(update)?
         let touched = r.doc.commit(.Untracked)
