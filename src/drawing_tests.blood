@@ -207,12 +207,12 @@ test "styles that fill a gap in the file count for cells nobody touched" {
 
 /// Numbers that look random and are the same each time.
 @derive(Copy)
-struct Dice { state: u64 }
+struct LayoutDice { state: u64 }
 
 const DICE_FACTOR: u64 = 48_271
 const DICE_LIMIT: u64 = 2_147_483_647
 
-fn Dice.below(mut dice: Dice, limit: u32) -> u32 {
+fn LayoutDice.below(mut dice: LayoutDice, limit: u32) -> u32 {
     dice.state = dice.state * DICE_FACTOR % DICE_LIMIT
     (dice.state % limit.to_u64()).to_u32()
 }
@@ -221,7 +221,7 @@ const INPUTS: [str; 9] = ["two words", "12", "", LONG_TEXT, "=A1&B2&C3", "=SUM(A
 const PATCHES: [str; 8] = ["'fontFamily':'Arial'", "'bold':true", "'fontSize':20", "'fontSize':8", "'textWrapping':'wrap'", "'textWrapping':'overflow'", "'fillColor':'#FFCC00'", "'clear':['fontSize']"]
 
 /// Any change to the sheet at `sheet`, which has to be one of two.
-fn any_change(mut dice: Dice, sheet: u32) -> (str, str) {
+fn any_change(mut dice: LayoutDice, sheet: u32) -> (str, str) {
     let row = dice.below(8)
     let col = dice.below(5)
     let corner = "'start':{'row':$row,'col':$col}"
@@ -309,7 +309,7 @@ fn two_sheets() -> bloodsheet.api.Document fails { zip.Error, bloodsheet.read.Ba
 }
 
 /// Columns may be much narrower on paper, so that text takes more lines there.
-fn any_printer(mut dice: Dice) -> str {
+fn any_printer(mut dice: LayoutDice) -> str {
     let metrics = printer(if dice.below(2) == 0 { 96 } else { 600 }, if dice.below(2) == 0 { "Calibri" } else { "Arial" })
     if dice.below(2) == 0 { metrics } else { metrics.replace("'maxDigitWidth':7,", "'maxDigitWidth':4,") }
 }
@@ -323,7 +323,7 @@ test "whatever is done and taken back, sheets and pages look as if they were lai
         let document = two_sheets()?
         for at in 0u64..2 { document.session.book.sheets[at].format = formats[i] }
         document.laid_out.clear()
-        let dice = Dice { state: i + 7 }
+        let dice = LayoutDice { state: i + 7 }
         let metrics = printer(96, "Calibri")
         let kept: u64 = 0
         for _ in 0..STEPS {
