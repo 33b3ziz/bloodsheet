@@ -202,6 +202,38 @@ test "what one report leaves out is no longer trusted without the other" {
     }
 }
 
+test "cells that the engine writes itself are forgotten without anybody telling" {
+    let document = ruled_document("D1:D80", rule_of("duplicateValues"))?
+    let _ = make_call(mut document, TimedCall { args: FIRST_ROWS.args.replace("190", "400"), ..FIRST_ROWS })?
+    document.session.book.sheets[0].set_cell(0, bloodsheet.model.Cell { col: 5, value: .Number { value: 3.0 } })
+    // D80 is what F1 is.
+    let _ = document.session.engine.follow(mut document.session.book, [bloodsheet.calc.CellPlace { sheet: 0, row: 0, col: 5 }], document.session.calculation)
+    document.session.engine.note_new_contents([])
+    assert !knows_totals(document)
+}
+
+test "rules go on from what is kept, each sheet once it is drawn" {
+    let chance = Chance { state: 1 }
+    let document = random_document(random_file(mut chance)?)?
+    for sheet in 0..2u32 { document.session.book.sheets[sheet.to_u64()].conditional_formats = ruled_document("A1:A70", rule_of("duplicateValues"))?.session.book.sheets[0].conditional_formats.clone() }
+    let before = [whole_sheet(mut document, 0, IN_2024), whole_sheet(mut document, 1, IN_2024)]
+    let _ = make_call(mut document, typing("F1", "5"))?
+    for i in 0..2u64 { document.session.engine.calc.kept.totals[i].totals = .Counts { counts: bloodsheet.calc.ValueCounts {} } }
+    // Nothing counts as repeated now.
+    assert whole_sheet(mut document, 0, IN_2024) != before[0]
+    assert knows_totals(document)
+    assert whole_sheet(mut document, 1, IN_2024) != before[1]
+}
+
+test "so many changes are not held against every rule" {
+    let area = bloodsheet.calc.Area { sheet: 0, row: 0, col: 0, rows: 9, cols: 1 }
+    let kept = bloodsheet.calc.RuleMemory { totals: [bloodsheet.calc.KeptTotals { sheet: 0, rule: 0, areas: [area], kind: .Holds, totals: .Nothing }], looks_left: 1 }
+    kept.forget(0, 9, 0)
+    assert kept.totals.len() == 1
+    kept.forget(0, 9, 0)
+    assert kept.totals.len() == 0
+}
+
 test "what was found out for a rule is of no use to another one" {
     let first = "<cfRule type=\"top10\" dxfId=\"0\" priority=\"1\" rank=\"1\"/>"
     for (range, rule) in [("A1:A80", first.replace("rank=\"1\"", "rank=\"30\"")), ("A1:A5", first.clone()), ("A1:A80", "")] {
