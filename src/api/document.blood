@@ -6,6 +6,8 @@ struct LaidOut {
     grid: bloodsheet.layout.Grid
     /// The part of the sheet that has something in it.
     used: Option<bloodsheet.model.CellRange>
+    /// How many styles there were.
+    styles: bloodsheet.model.StyleCounts
 }
 
 pub struct Document {
@@ -273,7 +275,7 @@ fn Document.sheet_at(d: Document, sheet: u32) -> u64 fails { BadRequest } {
 /// Lays a sheet out unless that is done already, and tells where in `laid_out` it is.
 fn Document.lay_out(mut d: Document, sheet: u32) -> u64 {
     for i in 0..d.laid_out.len() { if d.laid_out[i].sheet == sheet { return i } }
-    d.laid_out.push(LaidOut { sheet, grid: bloodsheet.layout.screen_grid(d.session.book, sheet), used: d.session.book.sheets[sheet.to_u64()].used_range() })
+    d.laid_out.push(LaidOut { sheet, grid: bloodsheet.layout.screen_grid(d.session.book, sheet), used: d.session.book.sheets[sheet.to_u64()].used_range(), styles: d.session.book.styles.counts() })
     d.laid_out.len() - 1
 }
 
@@ -291,7 +293,7 @@ fn Document.forget_drawings(mut d: Document) {
 /// How many cells can change before it's quicker to lay sheets out anew.
 const MOST_FOLLOWED_CELLS: u64 = 256
 
-/// The same when only the cells in `places` hold something else.
+/// The same when only the cells in `places` hold something else or look different.
 fn Document.note_new_contents(mut d: Document, places: Vec<bloodsheet.calc.CellPlace>) {
     d.forget_drawings()
     if places.len() > MOST_FOLLOWED_CELLS { d.laid_out.clear() }
@@ -306,6 +308,8 @@ fn Document.note_new_contents(mut d: Document, places: Vec<bloodsheet.calc.CellP
 /// Brings a layout up to date. False if it has to be made anew.
 fn LaidOut.follows(mut laid: LaidOut, book: bloodsheet.model.Workbook, places: Vec<bloodsheet.calc.CellPlace>) -> bool {
     let sheet = book.sheets[laid.sheet.to_u64()]
+    if book.styles.fills_gaps_since(laid.styles, sheet) { return false }
+    laid.styles = book.styles.counts()
     let rows = std.Set.new<u32>()
     for place in places {
         if place.sheet != laid.sheet { continue }

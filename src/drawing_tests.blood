@@ -78,3 +78,154 @@ test "pictures and pages are drawn from ranges, but not from too much" {
     }
     assert refusal.contains("displayTooLarge")
 }
+
+/// Far below everything that is drawn, where nothing but a mark is ever that high.
+const MARKED_ROW: u32 = 9_000
+const MARK: f32 = 77.0
+
+/// Gives a sheet that is laid out a row that only this very layout has.
+fn mark_layouts(mut document: bloodsheet.api.Document) { for i in 0..document.laid_out.len() { document.laid_out[i].grid.rows.add(MARKED_ROW, MARK) } }
+
+/// Takes the mark away again.
+fn unmark_layouts(mut document: bloodsheet.api.Document) {
+    for i in 0..document.laid_out.len() {
+        let others = document.laid_out[i].grid.rows.places.len() - 1
+        document.laid_out[i].grid.rows.places.truncate(others)
+        document.laid_out[i].grid.rows.sizes.truncate(others)
+        document.laid_out[i].grid.rows.sums.truncate(others + 1)
+    }
+}
+
+/// Whether the first sheet is still laid out as it was when it was marked.
+fn has_marked_layout(document: bloodsheet.api.Document) -> bool {
+    for laid in document.laid_out { if laid.sheet == 0 && laid.grid.rows.size(MARKED_ROW) == MARK { return true } }
+    false
+}
+
+/// What a sheet looks like and where its cells are, also for people of another country.
+fn looks_of(mut document: bloodsheet.api.Document, sheet: u32) -> Vec<str> fails { bloodsheet.api.BadRequest, std.json.Bad } {
+    [
+        answer(mut document, "[\"displayListForJson\",$sheet,\"{\\\"x\\\":0,\\\"y\\\":0,\\\"width\\\":900,\\\"height\\\":700}\"]")?
+        answer(mut document, "[\"displayListForJson\",$sheet,${std.json.encode("{'x':70,'y':90,'width':500,'height':300,$GERMAN}".replace("'", "\""))}]")?
+        proposal_answer(mut document, "cellRectJson", "{'sheet':$sheet,'row':30,'col':6}")?
+        answer(mut document, "[\"sheetInfoForJson\",$sheet]")?
+    ]
+}
+
+/// The same when every sheet is laid out anew for it.
+fn looks_anew(document: bloodsheet.api.Document, sheet: u32) -> Vec<str> fails { bloodsheet.api.BadRequest, std.json.Bad } {
+    let other = document.clone()
+    other.laid_out.clear()
+    looks_of(mut other, sheet)?
+}
+
+const LONG_TEXT: str = "some words that do not fit into a single narrow column of this sheet, whoever reads them"
+
+fn typed(row: u32, col: u32, input: str) -> (str, str) { ("editCellJson", "{'sheet':0,'row':$row,'col':$col,'input':'$input'}") }
+
+fn styled(range: str, patch: str) -> (str, str) { ("patchRangeStyleJson", "{'sheet':0,'range':'$range','patch':{$patch}}") }
+
+fn changed_by(op: str) -> (str, str) { ("applyOpsJson", "{'ops':[{$op}]}") }
+
+/// Goes back or forward.
+const BACK: (str, str) = ("undoJson", "")
+const FORTH: (str, str) = ("redoJson", "")
+
+fn step(mut document: bloodsheet.api.Document, change: (str, str)) -> str fails { bloodsheet.api.BadRequest, std.json.Bad } { if change.1 == "" { answer(mut document, "[\"${change.0}\"]")? } else { proposal_answer(mut document, change.0, change.1)? } }
+
+test "a sheet stays laid out while changes and steps back leave it as it is, and only then" {
+    let document = document_of("rect")?
+    let _ = step(mut document, typed(4, 1, LONG_TEXT))?
+    let _ = step(mut document, typed(40, 9, "far"))?
+    // Each with whether the layout from before is still right.
+    let changes: Vec<((str, str), bool)> = [
+        (styled("C3", "'bold':true"), true), (BACK, true), (FORTH, true)
+        (styled("C3", "'fontSize':30"), false), (BACK, false), (FORTH, false), (BACK, false)
+        (styled("B5", "'textWrapping':'wrap'"), false), (styled("B5", "'italic':true"), true), (BACK, true), (BACK, false), (FORTH, false)
+        (typed(4, 1, "short"), false), (BACK, false), (FORTH, false)
+        (typed(41, 10, "farther"), true), (BACK, false), (FORTH, true), (styled("K42", "'fillColor':'#FFCC00'"), true)
+        (typed(6, 2, "=A1+A2"), true), (typed(1, 0, "11"), true), (BACK, true), (BACK, true), (FORTH, true)
+        // Here another row gets higher than the one that is typed into.
+        (typed(7, 2, "=REPT(B5,A2-2)"), true), (styled("C8", "'textWrapping':'wrap'"), true), (typed(1, 0, "11"), false), (BACK, false), (FORTH, false)
+        (changed_by("'type':'setRangeNumberFormat','sheet':0,'range':{'start':{'row':0,'col':0},'end':{'row':1,'col':0}},'format':{'type':'percent'}"), true), (BACK, true)
+        (changed_by("'type':'setColWidth','sheet':0,'col':1,'width':40"), false), (BACK, false), (FORTH, false)
+        (changed_by("'type':'setRowHeight','sheet':0,'row':2,'height':44"), false), (BACK, false)
+        (changed_by("'type':'mergeCells','sheet':0,'range':{'start':{'row':2,'col':2},'end':{'row':4,'col':3}}"), false), (BACK, false), (FORTH, false)
+        (changed_by("'type':'insertRows','sheet':0,'at':1,'count':2"), false), (BACK, false), (FORTH, false), (BACK, false)
+        (styled("A1:A300", "'bold':true"), false), (BACK, false)
+    ]
+    for (change, is_kept) in changes {
+        let _ = looks_of(mut document, 0)?
+        mark_layouts(mut document)
+        let _ = step(mut document, change)?
+        assert "${change.0} ${change.1}: ${has_marked_layout(document)}" == "${change.0} ${change.1}: $is_kept"
+        if is_kept { unmark_layouts(mut document) }
+        assert looks_of(mut document, 0)? == looks_anew(document, 0)?
+    }
+}
+
+test "styles that fill a gap in the file count for cells nobody touched" {
+    // A row in a style that isn't there yet, and a style with a font that isn't.
+    for has_odd_row in [true, false] {
+        let document = document_of("rect")?
+        document.session.book.styles.cells.push(bloodsheet.model.CellStyle {})
+        if has_odd_row { document.session.book.sheets[0].row_styles.insert(6, 1) } else {
+            document.session.book.styles.fonts.push(bloodsheet.model.Font {})
+            document.session.book.styles.cells.push(bloodsheet.model.CellStyle { font: .Some(1) })
+            document.session.book.sheets[0].row_styles.insert(6, 1)
+        }
+        // So nothing about the row of the change itself changes.
+        document.session.book.sheets[0].row_heights.insert(0, 20.0)
+        let before = looks_of(mut document, 0)?
+        let _ = step(mut document, styled("A1", "'fontSize':40"))?
+        let after = looks_of(mut document, 0)?
+        assert after == looks_anew(document, 0)?
+        let _ = step(mut document, BACK)?
+        assert looks_of(mut document, 0)? == looks_anew(document, 0)?
+        assert before != looks_of(mut document, 0)?
+    }
+}
+
+/// Numbers that look random and are the same each time.
+@derive(Copy)
+struct Dice { state: u64 }
+
+const DICE_FACTOR: u64 = 48_271
+const DICE_LIMIT: u64 = 2_147_483_647
+
+fn Dice.below(mut dice: Dice, limit: u32) -> u32 {
+    dice.state = dice.state * DICE_FACTOR % DICE_LIMIT
+    (dice.state % limit.to_u64()).to_u32()
+}
+
+const INPUTS: [str; 8] = ["12", "", LONG_TEXT, "=A1&B2&C3", "=SUM(A1:C9)", "=TRANSPOSE(A1:C2)", "=1/0", "1/2/2024"]
+const PATCHES: [str; 7] = ["'bold':true", "'fontSize':20", "'fontSize':8", "'textWrapping':'wrap'", "'textWrapping':'overflow'", "'fillColor':'#FFCC00'", "'clear':['fontSize']"]
+
+/// Any change to the sheet at `sheet`, which has to be one of two.
+fn any_change(mut dice: Dice, sheet: u32) -> (str, str) {
+    let row = dice.below(8)
+    let col = dice.below(5)
+    let corner = "'start':{'row':$row,'col':$col}"
+    let range = "{$corner,'end':{'row':${row + dice.below(3)},'col':${col + dice.below(2)}}}"
+    match dice.below(16) {
+        0 | 1 | 2 | 3 => ("editCellJson", "{'sheet':$sheet,'row':$row,'col':$col,'input':'${INPUTS[dice.below(8).to_u64()]}'}")
+        4 | 5 | 6 => BACK
+        7 | 8 => FORTH
+        9 | 10 | 11 => changed_by("'type':'patchRangeStyle','sheet':$sheet,'range':$range,'patch':{${PATCHES[dice.below(7).to_u64()]}}")
+        12 => changed_by("'type':'setColWidth','sheet':$sheet,'col':$col,'width':${4 + dice.below(30)}")
+        13 => changed_by("'type':'setRowHeight','sheet':$sheet,'row':$row,'height':${dice.below(40)}")
+        14 => changed_by("'type':'mergeCells','sheet':$sheet,'range':{$corner,'end':{'row':${row + 1},'col':${col + 1}}}")
+        _ => changed_by("'type':'insertRows','sheet':$sheet,'at':$row,'count':1")
+    }
+}
+
+test "whatever is done and taken back, sheets look as if they were laid out anew" {
+    let document = document_of("rect")?
+    let _ = step(mut document, changed_by("'type':'addSheet','index':1,'name':'More'"))?
+    let _ = step(mut document, ("editCellJson", "{'sheet':1,'row':2,'col':1,'input':'=Data!A1&Data!B2'}"))?
+    let dice = Dice { state: 7 }
+    for _ in 0..300 {
+        let _ = step(mut document, any_change(mut dice, dice.below(2)))?
+        for sheet in 0u32..2 { assert looks_of(mut document, sheet)? == looks_anew(document, sheet)? }
+    }
+}
