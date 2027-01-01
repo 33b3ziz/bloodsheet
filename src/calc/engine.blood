@@ -21,8 +21,6 @@ pub fn Engine.forget(mut e: Engine) {
     e.is_current = false
     e.is_wired = false
     e.calc.script = Script {}
-    // The rules had their formulas in there.
-    e.note_changes()
 }
 
 /// Has to be called when a cell got another formula, or lost the one it had.
@@ -62,10 +60,12 @@ pub fn Engine.calculate_awaited(mut e: Engine, mut book: bloodsheet.model.Workbo
 /// Works out the formulas that depend on the cells in `touched`, and those that may come to
 /// something else each time.
 pub fn Engine.follow(mut e: Engine, mut book: bloodsheet.model.Workbook, touched: Vec<CellPlace>, options: CalcOptions) -> Report {
+    let kept = e.kept_beside(touched)
     let filled_before = e.filled_from(touched)
     let had_money = e.calc.money.clone()
     e.begin(mut book, options)
     let pass = Pass {}
+    e.calc.kept = kept
     let is_open = if e.calc.money != had_money { std.Vec.filled(e.network.readers.nodes(), true) } else { e.reached_from(touched, filled_before) }
     e.open_kept(mut pass, mut is_open)
     provide { bloodsheet.model.Patience.Alone } { e.run(mut pass, is_open) }
@@ -80,7 +80,7 @@ fn Engine.filled_from(e: Engine, touched: Vec<CellPlace>) -> Vec<Area> {
 }
 
 fn Engine.begin(mut e: Engine, mut book: bloodsheet.model.Workbook, options: CalcOptions) {
-    e.painter.expect_news()
+    e.note_changes()
     e.calc.book = std.mem.replace(mut book, bloodsheet.model.Workbook {})
     e.calc.now = options.now
     e.calc.seed = options.seed
@@ -98,9 +98,7 @@ fn Engine.finish(mut e: Engine, mut book: bloodsheet.model.Workbook) -> Report {
 /// Finds out anew what all formulas refer to. What is known about their values stays.
 fn Engine.connect(mut e: Engine) {
     let old = std.mem.replace(mut e.calc, Calc {})
-    let is_overgrown = old.script.is_overgrown(old.placed.len())
-    if is_overgrown { e.note_changes() }
-    let c = Calc { book: old.book, now: old.now, seed: old.seed, waits: old.waits, groups: old.groups, script: if is_overgrown { Script {} } else { old.script } }
+    let c = Calc { book: old.book, now: old.now, seed: old.seed, waits: old.waits, groups: old.groups, script: if old.script.is_overgrown(old.placed.len()) { Script {} } else { old.script } }
     c.prepare()
     for i in 0..std.num.min(old.cells.len(), c.cells.len()) { c.cells[i].inherit(old.cells[i]) }
     for (from, to) in e.followed { if from.to_u64() < old.cells.len() { c.cells[to.to_u64()].inherit(old.cells[from.to_u64()]) } }

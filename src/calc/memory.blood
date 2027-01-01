@@ -10,8 +10,6 @@ const FEWEST_REMEMBERED: u64 = 64
 const USES_BEFORE_INDEX: u64 = 2
 const EXTENT_BITS: u32 = 20
 const NO_CANDIDATE: u32 = std.u32.MAX
-/// How many places indexes may hold that are kept although something changed.
-const MOST_KEPT_PLACES: u64 = 1_048_576
 
 /// What the numbers from the top of a range down to some row come to.
 @derive(Copy)
@@ -79,16 +77,6 @@ fn Memory.forget(mut m: Memory, sheet: u32, row: u32, col: u32) {
     m.longest.clear()
     m.finders.clear()
     m.covers.clear()
-}
-
-/// Forgets what the cells in `places` had to do with, and everything if it takes much room.
-fn Memory.outlast(mut m: Memory, places: Vec<CellPlace>) {
-    for place in places { m.forget(place.sheet, place.row, place.col) }
-    // Counting starts over, so that ranges each drawing searches just once don't get an index.
-    m.uses.clear()
-    let kept: u64 = 0
-    for finder in m.finders.values_view() { kept += finder.entries.len() }
-    if kept > MOST_KEPT_PLACES { m = Memory {} }
 }
 
 /// Whether what was read from `area`, which is bounded, may be remembered.

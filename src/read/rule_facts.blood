@@ -2,7 +2,7 @@
 namespace bloodsheet.read
 
 /// Where a color of a color scale belongs.
-@derive(Copy)
+@derive(Copy, Eq)
 pub enum ScalePlace {
     Least
     Most
@@ -11,7 +11,7 @@ pub enum ScalePlace {
     Percentile { value: f64 }
 }
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct ScalePoint {
     pub place: ScalePlace
     pub color: bloodsheet.model.Color

@@ -177,6 +177,7 @@ fn Calc.put_value(mut c: Calc, sheet: u32, row: u32, col: u32, value: bloodsheet
     let before = c.held_value(sheet, row, col)
     if c.is_same(before, stored) { return false }
     c.memory.forget(sheet, row, col)
+    c.kept.forget(sheet, row, col)
     c.report.changed.push(CellPlace { sheet, row, col })
     if stored is .Text { id } && id >= FIRST_NEW_TEXT {
         c.book.texts.push(c.words(id).to_owned())
