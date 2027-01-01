@@ -135,6 +135,48 @@ test "conditions add up values that are only there after all" {
     assert result(book, "G1")? == "TRUE"
 }
 
+test "what is kept goes when any cell it came from changes" {
+    let changed: bloodsheet.model.Value = .Number { value: 7.0 }
+    for col in 0..3u32 {
+        let c = asking(sheet_to_search())
+        let whole = [area_from(0, own, LONG_COLUMN, 1) for own in 0..3u32]
+        let picking = bloodsheet.calc.Picking { areas: [whole[1], whole[0]], criteria: [c.criterion_from("common"), c.criterion_from("<>7")], values: whole[2], unread: 0 }
+        for _ in 0..MANY_TIMES { let _ = told(mut c, picking, true) }
+        assert c.memory.picks.len() == 1
+        let _ = c.book.sheets[0].set_value(1, col, changed)
+        c.memory.forget(0, 1, col)
+        assert c.memory.picks.len() == 0
+        let quick = told(mut c, picking, true)
+        assert quick == told(mut c, picking, false)
+    }
+}
+
+test "an index of several ranges goes when any of them changes" {
+    for col in 0..2u32 {
+        let c = asking(sheet_to_search())
+        assert c.joint_finder([area_from(0, 0, LONG_COLUMN, 1), area_from(0, 1, LONG_COLUMN, 1)], LONG_COLUMN.to_u64() * 4) is .Some(_)
+        c.memory.forget(0, 1, col)
+        assert c.memory.joints.len() == 0
+    }
+}
+
+test "nothing is kept of values that have yet to be worked out" {
+    let book = sheet_to_search()
+    put_formula(mut book, 9, 2, "=1+1")
+    put_formula(mut book, 0, FORMULA_COLUMN, "=1")
+    let c = asking(book)
+    c.is_apart = false
+    c.waits = true
+    c.current = 1
+    c.cells[1].progress = .Running
+    let picking = common_until(c, LONG_COLUMN)
+    for is_done in [false, true] {
+        c.cells[0].progress = if is_done { .Done } else { .Waiting }
+        for _ in 0..MANY_TIMES { let _ = told(mut c, picking, true) }
+        assert (c.memory.picks.len() > 0) == is_done
+    }
+}
+
 /// A question about the first `rows` rows of `sheet_to_search`.
 fn common_until(c: bloodsheet.calc.Calc, rows: u32) -> bloodsheet.calc.Picking { bloodsheet.calc.Picking { areas: [area_from(0, 1, rows, 1)], criteria: [c.criterion_from("common")], values: area_from(0, 2, rows, 1), unread: 0 } }
 

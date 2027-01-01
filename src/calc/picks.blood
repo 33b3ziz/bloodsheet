@@ -172,6 +172,5 @@ fn Calc.picked_total(mut c: Calc, picking: Picking, kind: Total) -> bloodsheet.m
     let route = c.shortest_route(picking)
     let .Some(kept) = c.kept_pick(picking, route)? else { return reduced(kind, c.picked_numbers(picking, route)?) }
     c.must_spend_part(kept.reads, 1)?
-    if kept.totals.error is .Some(error) { fail Wrong { kind: error } }
     kept.totals.reduced(kind)
 }
