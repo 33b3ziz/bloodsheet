@@ -1,7 +1,7 @@
 /// SUBTOTAL and AGGREGATE, which can leave out hidden rows and other totals.
 namespace bloodsheet.calc
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, Hash)
 enum HiddenRows {
     Counted
     /// Only rows a filter hides are left out.
@@ -93,20 +93,72 @@ fn Calc.is_total(c: Calc, mut left_out: LeftOut, formula: u32) -> bool {
 
 fn Calc.is_hidden_row(c: Calc, sheet: u32, row: u32) -> bool { c.book.sheets[sheet.to_u64()].row_heights.get_cloned(row) is .Some(height) && !(height > 0.0) }
 
+/// Whether a cell on a walk counts, as far as `rows` may be hidden.
+fn Calc.is_kept(c: Calc, area: Area, rows: Option<RowSpan>, mut left_out: LeftOut, found: Found) -> bool {
+    let row = area.row + found.row.to_u32()
+    if rows is .Some(span) && row >= span.first && row <= span.last && c.is_hidden_row(area.sheet, row) { return false }
+    !(left_out.has_totals && found.formula is .Some(formula) && c.is_total(mut left_out, formula))
+}
+
 /// The values of `areas` that aren't left out. Empty cells don't show up.
 fn Calc.kept_cells(mut c: Calc, areas: Vec<Area>, mut left_out: LeftOut) -> Vec<bloodsheet.model.Value> fails { Wrong } {
     let values: Vec<bloodsheet.model.Value> = []
     for area in areas {
         let rows = c.hideable_rows(area, left_out.hidden)
         let walk = c.walk(area)?
-        while walk.next(mut c) is .Some(found) {
-            let row = area.row + found.row.to_u32()
-            if rows is .Some(span) && row >= span.first && row <= span.last && c.is_hidden_row(area.sheet, row) { continue }
-            if left_out.has_totals && found.formula is .Some(formula) && c.is_total(mut left_out, formula) { continue }
-            values.push(found.value)
-        }
+        while walk.next(mut c) is .Some(found) { if c.is_kept(area, rows, mut left_out, found) { values.push(found.value) } }
     }
     values
+}
+
+/// How many lists are remembered at a time. Ranges that all start somewhere else have nothing to go on from.
+const MOST_RUNNING: u64 = 1_024
+
+/// What two ranges with the same top come to, as far as it isn't left out. While the shorter one
+/// grows from formula to formula, others can keep asking for the whole list.
+@derive(Copy)
+struct RunningTotals {
+    shorter: RangeTotals = RangeTotals {}
+    longer: RangeTotals = RangeTotals {}
+}
+
+/// The longest of both that `rows` rows can go on from.
+fn RunningTotals.start_for(known: RunningTotals, rows: u64) -> RangeTotals {
+    if known.longer.rows <= rows { return known.longer }
+    if known.shorter.rows <= rows { known.shorter } else { RangeTotals {} }
+}
+
+fn RunningTotals.note(mut known: RunningTotals, totals: RangeTotals) { if totals.rows >= known.longer.rows { known.longer = totals } else { known.shorter = totals } }
+
+/// What tells apart ranges with the same top that have to be added up apart: how wide they are
+/// and what is left out.
+fn LeftOut.kind_of(left_out: LeftOut, area: Area) -> (u64, HiddenRows, bool) { (area.cols, left_out.hidden, left_out.has_totals) }
+
+/// What the cells of a range that aren't left out come to, if it is worth remembering. A range
+/// that only reaches further down than one before goes on from there. Which rows are hidden
+/// can't change while formulas are worked out, but between drawings it can.
+fn Calc.running_totals(mut c: Calc, place: u32, mut left_out: LeftOut) -> Option<RangeTotals> fails { Wrong } {
+    if c.is_apart { return .None }
+    let own = c.bounded(c.plain_area(place) ?? return .None)
+    if !c.may_remember(own) { return .None }
+    let key = (place_key(own.sheet, own.row, own.col), left_out.kind_of(own))
+    let known = c.memory.running.get_cloned(key) ?? RunningTotals {}
+    let totals = known.start_for(own.rows)
+    if totals.rows == own.rows {
+        c.must_spend_part(own.count(), 1)?
+        return .Some(totals)
+    }
+    c.must_spend_part(own.count(), (own.rows - totals.rows) * own.cols)?
+    let sheet = c.book.sheets[own.sheet.to_u64()]
+    let walk = Walk { area: own, at: sheet.first_row_from(own.row + totals.rows.to_u32()), end: sheet.rows.len() }
+    let rows = c.hideable_rows(own, left_out.hidden)
+    while walk.next(mut c) is .Some(found) { if c.is_kept(own, rows, mut left_out, found) { totals.add(found.value) } }
+    totals.rows = own.rows
+    known.note(totals)
+    if c.memory.running.len() >= MOST_RUNNING { c.memory.running.clear() }
+    let _ = c.memory.running.put(key, known)
+    c.memory.cover(own)
+    .Some(totals)
 }
 
 /// The numbers of arguments `first` to `end`.
@@ -212,6 +264,18 @@ fn summary_of(code: i64, last: i64) -> Summary fails { Wrong } {
 /// Whether a summary also takes which number or how far along.
 fn Summary.takes_place(s: Summary) -> bool { s == .Large || s == .Small || s == .Percentile || s == .Quartile }
 
+/// What can be added to when a range gets longer.
+fn Summary.total(s: Summary) -> Option<Total> {
+    match s {
+        .Average => .Some(.Average)
+        .Count | .CountAny => .Some(.Count)
+        .Most => .Some(.Most)
+        .Least => .Some(.Least)
+        .Sum => .Some(.Sum)
+        _ => .None
+    }
+}
+
 fn summarized(summary: Summary, numbers: Vec<f64>) -> bloodsheet.model.Value fails { Wrong } {
     match summary {
         .Average => reduced(.Average, numbers)
@@ -251,6 +315,9 @@ fn Calc.subtotal(mut c: Calc, args: Args) -> bloodsheet.model.Value fails { Wron
 }
 
 fn Calc.summary(mut c: Calc, args: Args, first: u32, summary: Summary, mut left_out: LeftOut) -> bloodsheet.model.Value fails { Wrong } {
+    if args.count == first + 1 && summary.total() is .Some(kind) && c.running_totals(c.arg(args, first), mut left_out)? is .Some(totals) {
+        return if summary == .CountAny { count(totals.filled) } else { totals.reduced(kind) }
+    }
     if summary == .Count || summary == .CountAny { return count(c.kept_count(args, first, summary == .CountAny, mut left_out)?) }
     if !summary.takes_place() { return summarized(summary, c.kept_numbers(args, first, args.count, mut left_out)?)? }
     if args.count != first + 2 { fail Wrong { kind: .Value } }

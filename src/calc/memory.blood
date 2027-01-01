@@ -52,6 +52,8 @@ struct Cover {
 
 struct Memory {
     totals: std.Map<(u64, u64), RangeTotals> = std.Map.new()
+    /// What SUBTOTAL and AGGREGATE came to, by the top of the range and by `LeftOut.kind_of`.
+    running: std.Map<(u64, (u64, HiddenRows, bool)), RunningTotals> = std.Map.new()
     /// The longest range from each top so far, by that and its width.
     longest: std.Map<(u64, u64), RangeTotals> = std.Map.new()
     finders: std.Map<(u64, u64), Finder> = std.Map.new()
@@ -75,6 +77,7 @@ fn Memory.forget(mut m: Memory, sheet: u32, row: u32, col: u32) {
     if row < cover.top || row > cover.bottom { return }
     m.totals.clear()
     m.longest.clear()
+    m.running.clear()
     m.finders.clear()
     m.covers.clear()
 }
