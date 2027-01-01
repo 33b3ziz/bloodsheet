@@ -30,7 +30,8 @@ pub fn Engine.note_new_formula(mut e: Engine, place: CellPlace) {
     if e.is_wired { e.suspects.push(place) }
 }
 
-/// Tells that formula `new` is formula `old`, spelled for where its cells are now.
+/// Tells that formula `new` is formula `old`, spelled for where its cells are now. One that takes
+/// its own place followed several changes at once, after which nothing is known about it any more.
 pub fn Engine.note_followed(mut e: Engine, old: u32, new: u32) { e.followed.push((old, new)) }
 
 /// Whether a formula came to something although it depends on functions nobody knows.
@@ -116,7 +117,7 @@ fn Engine.connect(mut e: Engine) {
     let c = Calc { book: old.book, now: old.now, seed: old.seed, waits: old.waits, groups: old.groups, script: if old.script.is_overgrown(old.placed.len()) { Script {} } else { old.script } }
     c.prepare()
     for i in 0..std.num.min(old.cells.len(), c.cells.len()) { c.cells[i].inherit(old.cells[i]) }
-    for (from, to) in e.followed { if from.to_u64() < old.cells.len() { c.cells[to.to_u64()].inherit(old.cells[from.to_u64()]) } }
+    for (from, to) in e.followed { if from.to_u64() < old.cells.len() { c.cells[to.to_u64()].inherit(old.cells[from.to_u64()]) } else { c.cells[to.to_u64()].inherit(FormulaCell {}) } }
     e.followed.clear()
     c.forget_used()
     c.note_fills()

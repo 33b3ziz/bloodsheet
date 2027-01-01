@@ -17,6 +17,22 @@ fn Trace.between(from: Vec<bloodsheet.model.MoveRecord>, to: Vec<bloodsheet.mode
     Trace { record: .Some(longer[longer.len() - 1].clone()), is_undone }
 }
 
+/// The same one by one where several changes are between the two, in the order that leads from a
+/// cell to where it came from.
+fn traces_between(from: Vec<bloodsheet.model.MoveRecord>, to: Vec<bloodsheet.model.MoveRecord>) -> Vec<Trace> {
+    let is_undone = from.len() > to.len()
+    let traces: Vec<Trace> = [Trace { record: .Some(record.clone()), is_undone } for record in if is_undone { from[to.len()..].to_vec() } else { to[from.len()..].to_vec() }]
+    if !is_undone { traces.reverse() }
+    traces
+}
+
+/// Where a cell came from through all of `traces`, if it was there.
+fn origin_through(traces: Vec<Trace>, sheet: u32, at: bloodsheet.model.CellRef) -> Option<(u32, bloodsheet.model.CellRef)> {
+    let place = (sheet, at)
+    for trace in traces { place = trace.origin(place.0, place.1)? }
+    .Some(place)
+}
+
 /// Where a cell came from, if it was there.
 fn Trace.origin(trace: Trace, sheet: u32, at: bloodsheet.model.CellRef) -> Option<(u32, bloodsheet.model.CellRef)> {
     let .Some(record) = trace.record else { return .Some((sheet, at)) }
@@ -42,13 +58,13 @@ fn place_of(names: Vec<str>, wanted: str) -> Option<u64> {
 
 /// Formulas that `old`, whose place this layout took, has too keep the values they had there.
 fn Session.carry_values(mut s: Session, old: Layout) {
-    let trace = Trace.between(old.moves, s.book.moves)
+    let traces = traces_between(old.moves, s.book.moves)
     for i in 0..s.book.sheets.len() {
         for j in 0..s.book.sheets[i].rows.len() {
             for k in 0..s.book.sheets[i].rows[j].cells.len() {
                 let cell = s.book.sheets[i].rows[j].cells[k]
                 if cell.formula is .None { continue }
-                let (sheet, at) = trace.origin(i.to_u32(), bloodsheet.model.CellRef { row: s.book.sheets[i].rows[j].row, col: cell.col }) ?? continue
+                let (sheet, at) = origin_through(traces, i.to_u32(), bloodsheet.model.CellRef { row: s.book.sheets[i].rows[j].row, col: cell.col }) ?? continue
                 if sheet.to_u64() >= old.sheets.len() { continue }
                 let was = old.sheets[sheet.to_u64()].cell(at.row, at.col) ?? continue
                 // A layout that was folded names other places for formulas that are the same.

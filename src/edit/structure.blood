@@ -33,6 +33,60 @@ fn layout_of(book: bloodsheet.model.Workbook) -> Layout {
     Layout { sheets, names: book.names.clone(), tables: book.tables.clone(), moves: book.moves.clone() }
 }
 
+/// How many shifts in a row keep a layout each. Those of that few may still be folded one day. Of
+/// more, only the first is kept, or there would be no room for all of them.
+const MOST_LAYOUTS: u64 = 4
+
+/// Keeps where everything is before some of it is changed.
+fn Session.keep_layout(mut s: Session, mut steps: Vec<Restore>) {
+    s.passing = []
+    steps.push(.Structure { layout: Apart.of(layout_of(s.book)) })
+}
+
+/// The same before `next`, unless the first of several changes like it leads back past it too.
+fn Session.keep_layout_before(mut s: Session, next: bloodsheet.model.Move, mut steps: Vec<Restore>) {
+    let known = s.layouts_before(next, steps)
+    if next is .ColumnRenamed { .. } && known.len() > 0 { return }
+    if known.len() > 0 && steps[known[0]] is .Structure { layout } && s.book.moves.len() - layout.view().moves.len() > 1 { return }
+    if known.len() < MOST_LAYOUTS || s.has_text_format() { s.keep_layout(mut steps); return }
+    for i in 0..known.len() - 1 { let _ = bloodsheet.model.take_out(mut steps, known[i]) }
+}
+
+/// Where the last layouts are, from the latest on, if nothing but changes like `next` came after
+/// them.
+fn Session.layouts_before(s: Session, next: bloodsheet.model.Move, steps: Vec<Restore>) -> Vec<u64> {
+    let places: Vec<u64> = []
+    let at = steps.len()
+    while at > 0 && places.len() < MOST_LAYOUTS {
+        at -= 1
+        match steps[at] {
+            .Proposals { .. } => ()
+            // A shift would leave cells that were written before it in the wrong places.
+            .Cell { .. } => { if !(next is .ColumnRenamed { .. }) { break } }
+            .Structure { layout } => {
+                for i in layout.view().moves.len()..s.book.moves.len() { if !is_followed_alike(s.book.moves[i].change, next) { return places } }
+                places.push(at)
+            }
+            _ => break
+        }
+    }
+    places
+}
+
+/// Whether `next` can't make of a formula again what it was before `change`. So one that is the same
+/// before and after many of them was so all the time, and keeps what it came to.
+fn is_followed_alike(change: bloodsheet.model.Move, next: bloodsheet.model.Move) -> bool {
+    if change is .Shifted { shift: a, .. } && next is .Shifted { shift: b, .. } { return a.is_insert == b.is_insert }
+    change is .ColumnRenamed { table: a, to, .. } && next is .ColumnRenamed { table: b, from, .. } && !(a == b && to.lower() == from.lower())
+}
+
+/// Whether cells can have the format that takes formulas for text. What a proposal means depends
+/// on it, and so on where cells were between two shifts.
+fn Session.has_text_format(s: Session) -> bool {
+    for i in 0..s.book.styles.cells.len() { if !(read_typed("=A1", typing_code(s.book.styles, .Some(i.to_u32())), s.book.date_system, .None) is .Formula { .. }) { return true } }
+    false
+}
+
 /// Puts another layout in place and gives the one there was.
 fn Session.swap_layout(mut s: Session, move layout: Layout) -> Layout {
     let removal: Option<Removal> = if layout.removal is .Some(own) { .Some(own.turned(s.book.active_sheet)) } else { .None }
@@ -62,6 +116,13 @@ fn Session.active_around(s: Session, removal: Removal) -> u32 {
 
 /// Has everything that refers to cells follow `change`, which isn't made yet.
 fn Session.follow(mut s: Session, change: bloodsheet.model.Move) {
+    s.passing = []
+    s.follow_on(change)
+}
+
+/// The same after `keep_layout_before`. What formulas became since the last layout is kept nowhere,
+/// so that it can be written over.
+fn Session.follow_on(mut s: Session, change: bloodsheet.model.Move) {
     let sheets: Vec<str> = [sheet.name.clone() for sheet in s.book.sheets]
     for i in 0..s.book.sheets.len() {
         let owner = sheets[i].clone()
@@ -74,9 +135,7 @@ fn Session.follow(mut s: Session, change: bloodsheet.model.Move) {
                     follower = bloodsheet.formula.Follower.new(own_change, .Some(owner.clone()), sheets)
                 }
                 if follower.followed(s.book.formulas[id.to_u64()]) is .Some(formula) {
-                    let own = s.reuse_formula(formula)
-                    s.engine.note_followed(id, own)
-                    s.book.sheets[i].rows[j].cells[k].formula = .Some(own)
+                    s.book.sheets[i].rows[j].cells[k].formula = .Some(s.add_followed(id, formula))
                 }
             }
         }
@@ -102,6 +161,32 @@ fn Session.follow(mut s: Session, change: bloodsheet.model.Move) {
     }
     let origins: Vec<Option<u32>> = [sheet.origin for sheet in s.book.sheets]
     s.book.moves.push(bloodsheet.model.MoveRecord { change: change.clone(), sheets, origins })
+}
+
+/// What became of a formula since the last layout was kept.
+@derive(Copy, Eq)
+enum Passing {
+    /// It is as old as that layout, or it was typed.
+    No
+    /// It followed a change, so that only its own cell knows it.
+    Once
+    Again
+}
+
+/// Adds what formula `old` became because cells moved.
+fn Session.add_followed(mut s: Session, old: u32, move formula: str) -> u32 {
+    let known = if old.to_u64() < s.passing.len() { s.passing[old.to_u64()] } else { Passing.No }
+    if known == .No {
+        let own = s.reuse_formula(formula)
+        s.engine.note_followed(old, own)
+        while s.passing.len() <= own.to_u64() { s.passing.push(.No) }
+        s.passing[own.to_u64()] = .Once
+        return own
+    }
+    s.book.formulas[old.to_u64()] = formula
+    if known == .Once { s.engine.note_followed(old, old) }
+    s.passing[old.to_u64()] = .Again
+    old
 }
 
 /// The change as a formula in one cell has to follow it.
@@ -146,8 +231,9 @@ fn Session.write_header(mut s: Session, sheet: u32, at: bloodsheet.model.CellRef
     if std.text.char_count(name) > LONGEST_HEADER { fail BadEdit { reason: "table header edit is unsupported: table column name exceeds Excel's $LONGEST_HEADER-character limit" } }
     let old = s.book.tables[place].columns[column].clone()
     if old != name {
-        steps.push(.Structure { layout: Apart.of(layout_of(s.book)) })
-        if old.lower() != name.lower() { s.follow(.ColumnRenamed { table: s.book.tables[place].name.clone(), from: old, to: name.clone(), is_local: true }) }
+        let change: bloodsheet.model.Move = .ColumnRenamed { table: s.book.tables[place].name.clone(), from: old.clone(), to: name.clone(), is_local: true }
+        s.keep_layout_before(change, mut steps)
+        if old.lower() != name.lower() { s.follow_on(change) }
         s.book.tables[place].columns[column] = name.clone()
     }
     let value = s.add_text(name)
@@ -177,17 +263,21 @@ fn Session.shift(mut s: Session, sheet: u32, shift: bloodsheet.model.Shift, mut 
     let place = sheet.to_u64()
     check_room(s.book.sheets[place], shift)?
     let tables = s.shifted_tables(sheet, shift)?
-    steps.push(.Structure { layout: Apart.of(layout_of(s.book)) })
-    s.shift_with_references(sheet, shift)
+    let change = s.move_of(place, shift)
+    s.keep_layout_before(change, mut steps)
+    s.follow_on(change)
     s.book.tables = tables
+    shift_sheet(mut s.book.sheets[place], shift)
 }
 
 /// Moves everything on a sheet but tables, and what refers to it.
 fn Session.shift_with_references(mut s: Session, sheet: u32, shift: bloodsheet.model.Shift) {
     let place = sheet.to_u64()
-    s.follow(.Shifted { sheet: s.book.sheets[place].name.clone(), origin: s.book.sheets[place].origin, shift })
+    s.follow(s.move_of(place, shift))
     shift_sheet(mut s.book.sheets[place], shift)
 }
+
+fn Session.move_of(s: Session, place: u64, shift: bloodsheet.model.Shift) -> bloodsheet.model.Move { .Shifted { sheet: s.book.sheets[place].name.clone(), origin: s.book.sheets[place].origin, shift } }
 
 fn no_room(shift: bloodsheet.model.Shift) -> BadEdit { BadEdit { reason: "${if shift.is_row { "row" } else { "column" }} insertion would discard content at the sheet boundary" } }
 

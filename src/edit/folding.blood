@@ -138,7 +138,7 @@ fn Session.foretold(mut s: Session, move next: Layout, trace: Trace) -> Layout {
 
 /// What tells `own` from the layout that is foretold from `next`, if it comes back exactly.
 fn Session.folded(mut s: Session, own: Layout, move next: Layout) -> Option<FoldedLayout> {
-    if next.sheet_names() != own.sheet_names() { return .None }
+    if next.sheet_names() != own.sheet_names() || traces_between(next.moves, own.moves).len() > 1 { return .None }
     let trace = Trace.between(next.moves, own.moves)
     let guess = s.foretold(next, trace)
     let folded = FoldedLayout { trace, names: if guess.names == own.names { .None } else { .Some(own.names.clone()) }, tables: if guess.tables == own.tables { .None } else { .Some(own.tables.clone()) }, sheets: [] }
