@@ -145,12 +145,16 @@ fn RangeTotals.reduced(totals: RangeTotals, kind: Total) -> bloodsheet.model.Val
     }
 }
 
-const NUMBER_SEED: u64 = 1
+const HALF_BITS: u32 = 32
 const TEXT_SEED: u64 = 2
 const TRUTH_SEED: u64 = 3
 
-/// 0 and -0 are the same number.
-fn number_hash(x: f64) -> u64 { std.hash.wymix(if x == 0.0 { 0 } else { x.to_bits() }, NUMBER_SEED) }
+/// Tells numbers apart as their bits do: no two share one, but for 0 and -0. The bits of whole numbers
+/// end in zeros, which a map would crowd into a few places.
+fn number_hash(x: f64) -> u64 {
+    let bits = (x + 0.0).to_bits()
+    bits ^ (bits >> HALF_BITS)
+}
 
 fn text_hash(lower: str) -> u64 { std.hash.wyhash(std.bytes.of_str(lower).view_of(), TEXT_SEED) }
 

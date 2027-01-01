@@ -223,7 +223,7 @@ fn tallies(numbers: Vec<f64>) -> Vec<(f64, u64)> {
     let places: std.Map<u64, u64> = std.Map.new()
     let counts: Vec<(f64, u64)> = []
     for x in numbers {
-        let key = (x + 0.0).to_bits()
+        let key = number_hash(x)
         if places.get_cloned(key) is .Some(place) {
             counts[place].1 += 1
         } else {

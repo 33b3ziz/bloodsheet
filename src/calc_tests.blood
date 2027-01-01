@@ -65,6 +65,41 @@ test "a cell with an unknown function keeps its value" {
     assert result(book, "A1")? == "7"
 }
 
+/// Numbers from everywhere, and some that differ in a single bit of one half or of both.
+const FAR_APART: [f64; 12] = [0.0, 1.0, -1.0, 0.1, 9999.0, 45_000.5, 9_007_199_254_740_993.0, 1e300, 5e-324, std.f64.from_bits(0x3FF0_0000_0000_0001), std.f64.from_bits(0x3FF0_0001_0000_0000), std.f64.from_bits(0x3FF0_0001_0000_0001)]
+const HALF: u32 = 32
+
+test "no two numbers share what they are found by, except 0 and -0" {
+    for number in FAR_APART {
+        let hash = bloodsheet.calc.number_hash(number)
+        // The number can be had back from it.
+        assert hash ^ (hash >> HALF) == number.to_bits()
+    }
+    assert bloodsheet.calc.number_hash(-0.0) == bloodsheet.calc.number_hash(0.0)
+}
+
+test "whole numbers don't crowd into a few places of a map" {
+    // Maps go by what is in the lower half, or works its way up from there.
+    let halves: std.Set<u32> = std.Set.new()
+    for number in 0..10_000 { let _ = halves.insert((bloodsheet.calc.number_hash(number.to_f64()) & std.u32.MAX.to_u64()).to_u32()) }
+    assert halves.len() == 10_000
+}
+
+/// One number a row. Some are as near to each other as numbers get.
+const ALIKE: [f64; 8] = [7.0, 1.0, std.f64.from_bits(0x3FF0_0000_0000_0001), -0.0, 3.0, 1.0, 0.0, 7.0]
+
+test "only the same numbers are duplicates, and the first of the most frequent ones is the mode" {
+    let book = sheet_of([("B1", "=MODE(A1:A8)")])?
+    for row in 0..ALIKE.len() { book.sheets[0].set_cell(row.to_u32(), bloodsheet.model.Cell { col: 0, value: .Number { value: ALIKE[row] } }) }
+    assert result(book.clone(), "B1")? == "7"
+    book.styles.changes = [bloodsheet.model.StyleChange { is_bold: .Some(true) }]
+    let rule = bloodsheet.model.ConditionalRule { id: 1, kind: "duplicateValues", operator: .None, formulas: [], priority: 1, change: .Some(0), source: "" }
+    book.sheets[0].conditional_formats = [bloodsheet.model.ConditionalFormat { ranges: "A1:A8", rules: [rule] }]
+    let engine = bloodsheet.calc.Engine {}
+    let painted = engine.painted(mut book, 0, [bloodsheet.layout.Run { first: 0, last: 7 }], [bloodsheet.layout.Run { first: 0, last: 0 }], bloodsheet.calc.CalcOptions {})
+    assert [painted.contains((row, 0)) for row in 0u32..8] == [true, true, false, true, false, true, true, true]
+}
+
 const LONG_COLUMN: u32 = 200
 
 /// Long enough for what is read from it to be remembered.
