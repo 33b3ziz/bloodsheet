@@ -7,15 +7,6 @@ struct KnownPrinting {
     rules: Option<bloodsheet.layout.RowRules>
 }
 
-/// A sheet as it is laid out for a printer. It is asked for page by page.
-struct PrintedSheet {
-    sheet: u32
-    metrics: bloodsheet.layout.PrintMetrics
-    /// Whether the file says how it wants the rows printed.
-    has_rules: bool
-    grid: bloodsheet.layout.Grid
-}
-
 /// Draws what a picture of the window shows.
 fn Document.picture_list(mut d: Document, request: std.json.Value) -> str fails { BadRequest } {
     let viewport = read_viewport(request)?
@@ -49,17 +40,13 @@ fn Document.print_list(mut d: Document, args: std.json.Value) -> str fails { Bad
     let metrics = read_metrics(printer)?
     let has_gridlines = flag_if(args, "gridlines")? ?? fail bad("missing field `gridlines`")
     let place = d.sheet_at(sheet)?
-    let printed = d.take_printed(sheet, metrics)
+    let at = d.lay_out_on_paper(sheet, metrics)
     let paper = bloodsheet.draw.Paper { metrics, has_gridlines }
-    let window = try { bloodsheet.draw.printed_window(d.session.book.sheets[place], printed.grid, range, MOST_SHOWN_CELLS)? } catch { problem => {
-        let has_rules = printed.has_rules
-        d.printed = .Some(printed)
-        if !has_rules { fail refused_drawing(problem) }
+    let window = try { bloodsheet.draw.printed_window(d.session.book.sheets[place], d.laid_out[at].grid, range, MOST_SHOWN_CELLS)? } catch { problem => {
+        if d.row_rules(place) is .None { fail refused_drawing(problem) }
         return d.print_without_rules(sheet, range, paper)?
     } }
-    let drawing = d.drawn_on(mut page_over(window, sheet, paper), mut printed.grid)
-    d.printed = .Some(printed)
-    drawing ?? fail too_many_strokes()
+    d.drawn_at(at, mut page_over(window, sheet, paper))?
 }
 
 /// Draws a range as if the file didn't say how it wants the rows printed.
@@ -71,16 +58,13 @@ fn Document.print_without_rules(mut d: Document, sheet: u32, range: bloodsheet.m
 
 fn page_over(viewport: bloodsheet.layout.Viewport, sheet: u32, move paper: bloodsheet.draw.Paper) -> bloodsheet.draw.Request { bloodsheet.draw.Request { sheet, viewport, most_cells: bloodsheet.layout.ALL, paper: .Some(paper) } }
 
-/// Takes out the sheet that was printed last, or lays this one out if that was another one or for
-/// another printer.
-fn Document.take_printed(mut d: Document, sheet: u32, metrics: bloodsheet.layout.PrintMetrics) -> PrintedSheet {
-    let known = std.mem.replace(mut d.printed, .None) ?? return d.lay_out_printed(sheet, metrics)
-    if known.sheet == sheet && known.metrics == metrics { known } else { d.lay_out_printed(sheet, metrics) }
-}
-
-fn Document.lay_out_printed(mut d: Document, sheet: u32, metrics: bloodsheet.layout.PrintMetrics) -> PrintedSheet {
+/// The same as `lay_out` for a printer. Only the last one is kept, as sheets are asked for page by page.
+fn Document.lay_out_on_paper(mut d: Document, sheet: u32, metrics: bloodsheet.layout.PrintMetrics) -> u64 {
+    if d.find_layout(sheet, .Some(metrics.clone())) is .Some(at) { return at }
+    d.laid_out.retain({ laid => laid.printer is .None })
     let rules = d.row_rules(sheet.to_u64())
-    PrintedSheet { sheet, metrics: metrics.clone(), has_rules: rules is .Some(_), grid: bloodsheet.layout.printed_grid(d.session.book, sheet, metrics, rules) }
+    d.laid_out.push(LaidOut { sheet, printer: .Some(metrics.clone()), changes: d.session.changes, grid: bloodsheet.layout.printed_grid(d.session.book, sheet, metrics, rules), used: .None, styles: d.session.book.styles.counts() })
+    d.laid_out.len() - 1
 }
 
 /// Tells screens how much too large it is, so that they can ask for less.

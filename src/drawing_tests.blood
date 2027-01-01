@@ -32,11 +32,12 @@ fn file_with(drawing: str, preset: str) -> Vec<u8> fails { zip.Error } {
     archive.to_bytes()
 }
 
-fn document_of(preset: str) -> bloodsheet.api.Document fails { zip.Error, bloodsheet.read.BadWorkbook } {
-    let file = drawn_file(preset)?
-    let opened = bloodsheet.api.open_workbook(file.view_of(), bloodsheet.api.OpenOptions {})?
-    bloodsheet.api.Document.start(bloodsheet.edit.Session.start(opened, file, bloodsheet.calc.CalcOptions { now: .Some(45_292.0) }), "test")
+fn opened(move file: Vec<u8>) -> bloodsheet.api.Document fails { bloodsheet.read.BadWorkbook } {
+    let book = bloodsheet.api.open_workbook(file.view_of(), bloodsheet.api.OpenOptions {})?
+    bloodsheet.api.Document.start(bloodsheet.edit.Session.start(book, file, bloodsheet.calc.CalcOptions { now: .Some(45_292.0) }), "test")
 }
+
+fn document_of(preset: str) -> bloodsheet.api.Document fails { zip.Error, bloodsheet.read.BadWorkbook } { opened(drawn_file(preset)?)? }
 
 /// What the window at the top left of the only sheet draws.
 fn drawing_of(preset: str) -> str fails { zip.Error, bloodsheet.read.BadWorkbook, bloodsheet.api.BadRequest, std.json.Bad } {
@@ -83,8 +84,8 @@ test "pictures and pages are drawn from ranges, but not from too much" {
 const MARKED_ROW: u32 = 9_000
 const MARK: f32 = 77.0
 
-/// Gives a sheet that is laid out a row that only this very layout has.
-fn mark_layouts(mut document: bloodsheet.api.Document) { for i in 0..document.laid_out.len() { document.laid_out[i].grid.rows.add(MARKED_ROW, MARK) } }
+/// Gives layouts for the screen or for a printer a row that only these very ones have.
+fn mark_layouts(mut document: bloodsheet.api.Document, is_printed: bool) { for i in 0..document.laid_out.len() { if (document.laid_out[i].printer is .Some(_)) == is_printed { document.laid_out[i].grid.rows.add(MARKED_ROW, MARK) } } }
 
 /// Takes the mark away again.
 fn unmark_layouts(mut document: bloodsheet.api.Document) {
@@ -96,9 +97,14 @@ fn unmark_layouts(mut document: bloodsheet.api.Document) {
     }
 }
 
+fn has_layout(document: bloodsheet.api.Document, sheet: u32, is_printed: bool) -> bool {
+    for laid in document.laid_out { if laid.sheet == sheet && (laid.printer is .Some(_)) == is_printed { return true } }
+    false
+}
+
 /// Whether the first sheet is still laid out as it was when it was marked.
-fn has_marked_layout(document: bloodsheet.api.Document) -> bool {
-    for laid in document.laid_out { if laid.sheet == 0 && laid.grid.rows.size(MARKED_ROW) == MARK { return true } }
+fn has_marked_layout(document: bloodsheet.api.Document, is_printed: bool) -> bool {
+    for laid in document.laid_out { if laid.sheet == 0 && (laid.printer is .Some(_)) == is_printed && laid.grid.rows.size(MARKED_ROW) == MARK { return true } }
     false
 }
 
@@ -156,12 +162,25 @@ test "a sheet stays laid out while changes and steps back leave it as it is, and
     ]
     for (change, is_kept) in changes {
         let _ = looks_of(mut document, 0)?
-        mark_layouts(mut document)
+        mark_layouts(mut document, false)
         let _ = step(mut document, change)?
-        assert "${change.0} ${change.1}: ${has_marked_layout(document)}" == "${change.0} ${change.1}: $is_kept"
+        assert "${change.0} ${change.1}: ${has_marked_layout(document, false)}" == "${change.0} ${change.1}: $is_kept"
         if is_kept { unmark_layouts(mut document) }
         assert looks_of(mut document, 0)? == looks_anew(document, 0)?
     }
+}
+
+test "a number format that fills a gap in the file counts for cells nobody touched" {
+    let document = document_of("rect")?
+    document.session.book.styles.cells.push(bloodsheet.model.CellStyle {})
+    document.session.book.styles.cells.push(bloodsheet.model.CellStyle { format: .Some(bloodsheet.model.FIRST_OWN_FORMAT), alignment: .Some(bloodsheet.model.Alignment { is_wrapped: true }) })
+    let _ = step(mut document, typed(6, 1, "two"))?
+    document.session.book.sheets[0].set_cell(6, bloodsheet.model.Cell { style: .Some(1), ..(document.session.book.sheets[0].cell(6, 1) ?? bloodsheet.model.Cell { col: 1 }) })
+    let before = looks_of(mut document, 0)?
+    let _ = step(mut document, changed_by("'type':'setRangeNumberFormat','sheet':0,'range':{'start':{'row':0,'col':0},'end':{'row':0,'col':0}},'format':{'type':'custom','pattern':'@\\\" words that need more than one line of a column\\\"'}"))?
+    let after = looks_of(mut document, 0)?
+    assert after == looks_anew(document, 0)?
+    assert before[2] != after[2]
 }
 
 test "styles that fill a gap in the file count for cells nobody touched" {
@@ -198,8 +217,8 @@ fn Dice.below(mut dice: Dice, limit: u32) -> u32 {
     (dice.state % limit.to_u64()).to_u32()
 }
 
-const INPUTS: [str; 8] = ["12", "", LONG_TEXT, "=A1&B2&C3", "=SUM(A1:C9)", "=TRANSPOSE(A1:C2)", "=1/0", "1/2/2024"]
-const PATCHES: [str; 7] = ["'bold':true", "'fontSize':20", "'fontSize':8", "'textWrapping':'wrap'", "'textWrapping':'overflow'", "'fillColor':'#FFCC00'", "'clear':['fontSize']"]
+const INPUTS: [str; 9] = ["two words", "12", "", LONG_TEXT, "=A1&B2&C3", "=SUM(A1:C9)", "=TRANSPOSE(A1:C2)", "=1/0", "1/2/2024"]
+const PATCHES: [str; 8] = ["'fontFamily':'Arial'", "'bold':true", "'fontSize':20", "'fontSize':8", "'textWrapping':'wrap'", "'textWrapping':'overflow'", "'fillColor':'#FFCC00'", "'clear':['fontSize']"]
 
 /// Any change to the sheet at `sheet`, which has to be one of two.
 fn any_change(mut dice: Dice, sheet: u32) -> (str, str) {
@@ -207,26 +226,20 @@ fn any_change(mut dice: Dice, sheet: u32) -> (str, str) {
     let col = dice.below(5)
     let corner = "'start':{'row':$row,'col':$col}"
     let range = "{$corner,'end':{'row':${row + dice.below(3)},'col':${col + dice.below(2)}}}"
-    match dice.below(16) {
-        0 | 1 | 2 | 3 => ("editCellJson", "{'sheet':$sheet,'row':$row,'col':$col,'input':'${INPUTS[dice.below(8).to_u64()]}'}")
+    match dice.below(21) {
+        0 | 1 | 2 | 3 => ("editCellJson", "{'sheet':$sheet,'row':$row,'col':$col,'input':'${INPUTS[dice.below(9).to_u64()]}'}")
         4 | 5 | 6 => BACK
         7 | 8 => FORTH
-        9 | 10 | 11 => changed_by("'type':'patchRangeStyle','sheet':$sheet,'range':$range,'patch':{${PATCHES[dice.below(7).to_u64()]}}")
+        9 | 10 | 11 => changed_by("'type':'patchRangeStyle','sheet':$sheet,'range':$range,'patch':{${PATCHES[dice.below(8).to_u64()]}}")
         12 => changed_by("'type':'setColWidth','sheet':$sheet,'col':$col,'width':${4 + dice.below(30)}")
         13 => changed_by("'type':'setRowHeight','sheet':$sheet,'row':$row,'height':${dice.below(40)}")
         14 => changed_by("'type':'mergeCells','sheet':$sheet,'range':{$corner,'end':{'row':${row + 1},'col':${col + 1}}}")
-        _ => changed_by("'type':'insertRows','sheet':$sheet,'at':$row,'count':1")
-    }
-}
-
-test "whatever is done and taken back, sheets look as if they were laid out anew" {
-    let document = document_of("rect")?
-    let _ = step(mut document, changed_by("'type':'addSheet','index':1,'name':'More'"))?
-    let _ = step(mut document, ("editCellJson", "{'sheet':1,'row':2,'col':1,'input':'=Data!A1&Data!B2'}"))?
-    let dice = Dice { state: 7 }
-    for _ in 0..300 {
-        let _ = step(mut document, any_change(mut dice, dice.below(2)))?
-        for sheet in 0u32..2 { assert looks_of(mut document, sheet)? == looks_anew(document, sheet)? }
+        15 => changed_by("'type':'insertRows','sheet':$sheet,'at':$row,'count':1")
+        16 => changed_by("'type':'setRowVisibility','sheet':$sheet,'row':$row,'hidden':${dice.below(2) == 0}")
+        17 => changed_by("'type':'setColVisibility','sheet':$sheet,'col':$col,'hidden':${dice.below(2) == 0}")
+        18 => changed_by("'type':'setRangeNumberFormat','sheet':$sheet,'range':$range,'format':{'type':'percent'}")
+        19 => changed_by("'type':'unmergeCells','sheet':$sheet,'range':$range")
+        _ => changed_by("'type':'setRowHeight','sheet':$sheet,'row':$row,'height':null")
     }
 }
 
@@ -239,15 +252,6 @@ fn page_of(mut document: bloodsheet.api.Document, sheet: u32, range: str, metric
         _ => ?
     }
 }
-
-/// Gives the sheet that was printed last a row that only this very layout has.
-fn mark_printed(mut document: bloodsheet.api.Document) {
-    let printed = std.mem.replace(mut document.printed, .None) ?? return
-    printed.grid.rows.add(MARKED_ROW, MARK)
-    document.printed = .Some(printed)
-}
-
-fn has_marked_print(document: bloodsheet.api.Document) -> bool { if document.printed is .Some(printed) { printed.grid.rows.size(MARKED_ROW) == MARK } else { false } }
 
 const PAGES: [str; 4] = ["A1:D4", "B5:H9", "A1:ZZ9999", "A2:C6"]
 
@@ -262,19 +266,122 @@ test "all pages of a sheet are laid out at once, unless the printer or the workb
         document.printing = [bloodsheet.api.KnownPrinting { sheet: 0, rules }]
         for change in [styled("B5", "'textWrapping':'wrap'"), changed_by("'type':'setRowHeight','sheet':0,'row':1,'height':40"), BACK, FORTH, styled("C3", "'fontSize':30"), typed(5, 2, "7"), BACK] {
             let _ = step(mut document, change)?
-            assert document.printed is .None
+            assert !has_layout(document, 0, true)
             for metrics in [printer(96, "Calibri"), printer(600, "Calibri"), printer(96, "Arial")] {
                 for range in PAGES {
                     let other = document.clone()
-                    other.printed = .None
-                    assert has_marked_print(document) == (range != PAGES[0])
+                    other.laid_out.clear()
                     assert page_of(mut document, 0, range, metrics)? == page_of(mut other, 0, range, metrics)?
-                    if range == PAGES[0] { mark_printed(mut document) }
+                    assert has_marked_layout(document, true) == (range != PAGES[0])
+                    if range == PAGES[0] { mark_layouts(mut document, true) }
                 }
-                assert has_marked_print(document)
-                assert page_of(mut document, 1, PAGES[0], metrics)? == page_of(mut document.clone(), 1, PAGES[0], metrics)?
-                assert !has_marked_print(document)
             }
+            assert page_of(mut document, 1, PAGES[0], printer(96, "Arial"))? == page_of(mut document.clone(), 1, PAGES[0], printer(96, "Arial"))?
+            assert !has_layout(document, 0, true)
+            let _ = page_of(mut document, 0, PAGES[0], printer(96, "Calibri"))?
         }
     }
+}
+
+/// Every sheet as it looks, from near and far, and one page of each.
+fn all_looks(mut document: bloodsheet.api.Document, metrics: str) -> Vec<str> fails { bloodsheet.api.BadRequest, std.json.Bad } {
+    let looks: Vec<str> = []
+    for sheet in 0u32..2 {
+        looks.append_move(move looks_of(mut document, sheet)?)
+        looks.push(page_of(mut document, sheet, "A1:F12", metrics)?)
+    }
+    looks.push(proposal_answer(mut document, "rangePngDisplayListJson", "{'range':'A1:F12','scale':1.5}")?)
+    looks
+}
+
+fn all_looks_anew(document: bloodsheet.api.Document, metrics: str) -> Vec<str> fails { bloodsheet.api.BadRequest, std.json.Bad } {
+    let other = document.clone()
+    other.laid_out.clear()
+    all_looks(mut other, metrics)?
+}
+
+/// A document with two sheets that refer to each other.
+fn two_sheets() -> bloodsheet.api.Document fails { zip.Error, bloodsheet.read.BadWorkbook, bloodsheet.api.BadRequest, std.json.Bad } {
+    let document = document_of("rect")?
+    let _ = step(mut document, changed_by("'type':'addSheet','index':1,'name':'More'"))?
+    let _ = step(mut document, ("editCellJson", "{'sheet':1,'row':2,'col':1,'input':'=Data!A1&Data!B2'}"))?
+    document
+}
+
+/// Columns may be much narrower on paper, so that text takes more lines there.
+fn any_printer(mut dice: Dice) -> str {
+    let metrics = printer(if dice.below(2) == 0 { 96 } else { 600 }, if dice.below(2) == 0 { "Calibri" } else { "Arial" })
+    if dice.below(2) == 0 { metrics } else { metrics.replace("'maxDigitWidth':7,", "'maxDigitWidth':4,") }
+}
+
+const STEPS: u64 = 300
+
+test "whatever is done and taken back, sheets and pages look as if they were laid out anew" {
+    // Sheets may hide rows that say nothing, or give them a height that no row can have.
+    let formats: Vec<bloodsheet.model.SheetFormat> = [bloodsheet.model.SheetFormat {}, bloodsheet.model.SheetFormat { hides_rows: true }, bloodsheet.model.SheetFormat { row_height: .Some(500.0) }]
+    for i in 0..formats.len() {
+        let document = two_sheets()?
+        for at in 0u64..2 { document.session.book.sheets[at].format = formats[i] }
+        document.laid_out.clear()
+        let dice = Dice { state: i + 7 }
+        let metrics = printer(96, "Calibri")
+        let kept: u64 = 0
+        for _ in 0..STEPS {
+            let _ = step(mut document, any_change(mut dice, dice.below(2)))?
+            // Nobody asks for the sheet that isn't shown while a change is made.
+            if has_layout(document, 1, false) { kept += 1 }
+            assert all_looks(mut document, metrics)? == all_looks_anew(document, metrics)?
+            if dice.below(4) != 0 { continue }
+            metrics = any_printer(mut dice)
+            assert all_looks(mut document, metrics)? == all_looks_anew(document, metrics)?
+        }
+        // So both ways were tried often, where there are two.
+        if formats[i].row_height is .None { assert kept > STEPS / 4 && kept < STEPS * 3 / 4 }
+    }
+}
+
+test "a change that nobody tells the layouts about has them made anew" {
+    let metrics = printer(96, "Calibri")
+    let wide: Vec<bloodsheet.edit.Edit> = [.SetColumnWidth { sheet: 0, col: 0, width: .Some(40.0) }, .SetRowHeight { sheet: 0, row: 1, height: .Some(50.0) }]
+    for is_told_of_next in [true, false] {
+        let document = two_sheets()?
+        let before = all_looks(mut document, metrics)?
+        document.session.apply(wide)?
+        if is_told_of_next { let _ = step(mut document, typed(4, 1, "7"))? }
+        let after = all_looks(mut document, metrics)?
+        assert after == all_looks_anew(document, metrics)?
+        assert after[0] != before[0] && after[4] != before[4]
+    }
+    // Counting on from somewhere else may lead to a number that was there before.
+    let document = document_of("rect")?
+    let _ = answer(mut document, "[\"adoptPeerVersion\",\"peer-1\"]")?
+    let before = looks_of(mut document, 0)?
+    let _ = answer(mut document, "[\"adoptPeerVersion\",\"peer-0\"]")?
+    document.session.apply(wide)?
+    assert document.version() == "peer-1"
+    assert looks_of(mut document, 0)? == looks_anew(document, 0)?
+    assert before != looks_of(mut document, 0)?
+}
+
+const GAP_STYLES: str = "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts><font><sz val=\"11\"/><name val=\"Calibri\"/></font><font><sz val=\"40\"/><name val=\"Calibri\"/></font></fonts><cellXfs><xf fontId=\"0\"/><xf fontId=\"1\" applyFont=\"1\"/></cellXfs></styleSheet>"
+/// Row 7 has the third of two styles.
+const GAP_SHEET: str = "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\" ht=\"60\" customHeight=\"1\"><c r=\"A1\" s=\"1\"><v>5</v></c></row><row r=\"7\" s=\"2\" customFormat=\"1\"><c r=\"B7\"><v>1</v></c></row></sheetData></worksheet>"
+
+/// Typing a percentage makes the style that the file lacks. The layout from before is wrong then:
+/// the file that is saved now is laid out like one that is made anew.
+test "a sheet looks like its saved file after typing fills a gap in the styles" {
+    let archive = zip.Archive.new()
+    archive.put("[Content_Types].xml", TYPES, .Stored)?
+    archive.put("xl/workbook.xml", BOOK, .Stored)?
+    archive.put("xl/_rels/workbook.xml.rels", RELATIONS.replace("</Relationships>", "<Relationship Id=\"rId2\" Type=\"$OFFICE_RELATIONS/styles\" Target=\"styles.xml\"/></Relationships>"), .Stored)?
+    archive.put("xl/styles.xml", GAP_STYLES, .Stored)?
+    archive.put("xl/worksheets/sheet1.xml", GAP_SHEET, .Stored)?
+    let document = opened(archive.to_bytes())?
+    let place = "{'sheet':0,'row':7,'col':0}"
+    let before = proposal_answer(mut document, "cellRectJson", place)?
+    let _ = step(mut document, typed(0, 0, "50%"))?
+    let saved = opened(document.saved()?)?
+    let after = proposal_answer(mut document, "cellRectJson", place)?
+    assert after == proposal_answer(mut saved, "cellRectJson", place)?
+    assert after != before
 }

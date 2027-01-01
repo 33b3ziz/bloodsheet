@@ -132,4 +132,12 @@ test "both see sheets as if they were laid out anew, whoever changes them or tak
         assert looks_of(mut ann, 0)? == looks_anew(ann, 0)?
         assert looks_of(mut ben, 0)? == looks_anew(ben, 0)?
     }
+    // Nobody tells which cells the shared document took back, so that is laid out anew.
+    let _ = step(mut ann, styled("C3", "'italic':true"))?
+    for change in [BACK, FORTH] {
+        mark_layouts(mut ann, false)
+        let _ = step(mut ann, change)?
+        assert !has_marked_layout(ann, false)
+        let _ = looks_of(mut ann, 0)?
+    }
 }
