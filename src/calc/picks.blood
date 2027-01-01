@@ -6,6 +6,11 @@ namespace bloodsheet.calc
 
 /// Any number whose bits are well mixed will do.
 const JOINT_SEED: u64 = 0xa076_1d64_78bd_642f
+/// Making an index of several ranges takes no longer than looking up this many cells for each one in
+/// them, and much less where many cells share their texts.
+const LOOKS_PER_JOINED: u64 = 2
+/// Where nobody knows how many formulas will still ask, so many times the cost has to be spent before.
+const TIMES_SPENT: u64 = 4
 /// A whole range and one that reaches further down in each row often ask for the same.
 const PICKS_PER_TRAIL: u64 = 2
 
@@ -40,20 +45,12 @@ enum Route {
     Portion { portion: Portion }
 }
 
-/// Adds what one more range is asked for. A cell with TRUE counts as 1 and as a text, so both are
-/// one here. Whoever follows a trail looks at each cell on it anyway.
-fn joint_with(known: u64, hash: u64) -> u64 {
-    let own = if hash == text_hash("true") { number_hash(1.0) } else if hash == text_hash("false") { number_hash(0.0) } else { hash }
-    std.hash.wymix(known ^ own, JOINT_SEED)
-}
+/// Adds what one more range is asked for.
+fn joint_with(known: u64, hash: u64) -> u64 { std.hash.wymix(known ^ hash, JOINT_SEED) }
 
-/// What a place is found by when conditions ask for a certain value in each of `areas`. Cells that
-/// are empty or hold an error meet none of those.
-fn Calc.joint_hash(c: Calc, areas: Vec<Area>, place: u64) -> Option<u64> {
-    let hash = JOINT_SEED
-    for area in areas { hash = joint_with(hash, c.counted_hashes(c.value_in(area, place)).0 ?? return .None) }
-    .Some(hash)
-}
+/// A cell with TRUE counts as 1 and as a text, so both are one in an index of several ranges.
+/// Whoever follows a trail looks at each cell on it anyway.
+fn text_as_truth(hash: u64) -> u64 { if hash == text_hash("true") { number_hash(1.0) } else if hash == text_hash("false") { number_hash(0.0) } else { hash } }
 
 /// Where the candidates start for all conditions together that ask for a certain value. `left` is
 /// how many cells have to be looked at otherwise.
@@ -61,7 +58,7 @@ fn Calc.joint_trail(mut c: Calc, picking: Picking, left: u64) -> Option<Trail> {
     let areas: Vec<Area> = []
     let wanted = JOINT_SEED
     for i in 0..picking.areas.len() {
-        wanted = joint_with(wanted, picking.criteria[i].hash() ?? continue)
+        wanted = joint_with(wanted, text_as_truth(picking.criteria[i].hash() ?? continue))
         areas.push(picking.areas[i])
     }
     if areas.len() < 2 { return .None }
@@ -77,7 +74,7 @@ fn Calc.joint_finder(mut c: Calc, areas: Vec<Area>, left: u64) -> Option<u64> {
     if rows >= areas[0].rows { return joint.finder }
     joint.uses += 1
     joint.looks += left
-    let cost = (areas[0].rows - rows) * areas[0].cols * areas.len() * LOOKS_PER_INDEXED
+    let cost = (areas[0].rows - rows) * areas[0].cols * areas.len() * LOOKS_PER_JOINED
     let is_made = (rows > 0 && cost <= left) || c.is_joint_worth_it(joint, areas, cost)
     if is_made && joint.finder is .None {
         joint.finder = .Some(c.memory.finders.len())
@@ -98,7 +95,7 @@ fn Calc.joint_finder(mut c: Calc, areas: Vec<Area>, left: u64) -> Option<u64> {
 fn Calc.is_joint_worth_it(mut c: Calc, joint: JointIndex, areas: Vec<Area>, cost: u64) -> bool {
     if joint.uses < FEWEST_MISSED { return false }
     let askers = c.most_askers(areas)
-    let uses_left = std.num.max(askers - std.num.min(joint.uses, askers), joint.uses / TIMES_MISSED)
+    let uses_left = std.num.max(askers - std.num.min(joint.uses, askers), joint.uses / TIMES_SPENT)
     joint.looks / joint.uses * uses_left >= cost
 }
 
@@ -112,15 +109,35 @@ fn Calc.most_askers(mut c: Calc, areas: Vec<Area>) -> u64 {
     most
 }
 
+/// Adds the rows that the index doesn't know about yet. Cells that are empty or hold an error meet no
+/// condition it is asked about.
 fn Calc.extend_jointly(mut c: Calc, mut finder: Finder, areas: Vec<Area>) {
-    let area = areas[0]
-    let sheet = c.book.sheets[area.sheet.to_u64()]
-    let walk = Walk { area, at: sheet.first_row_from(area.row + finder.rows.to_u32()), end: sheet.rows.len() }
-    while walk.next(mut c) is .Some(found) {
-        let place = found.row * area.cols + found.col
-        finder.add(c.joint_hash(areas, place), place)
+    let first = finder.rows * areas[0].cols
+    let count = areas[0].count() - first
+    let hashes: Vec<u64> = std.Vec.filled(count, JOINT_SEED)
+    let met: Vec<u32> = std.Vec.filled(count, 0)
+    // The same few texts are in many cells.
+    let texts: std.Map<u32, u64> = std.Map.new()
+    for area in areas {
+        let sheet = c.book.sheets[area.sheet.to_u64()]
+        let walk = Walk { area, at: sheet.first_row_from(area.row + finder.rows.to_u32()), end: sheet.rows.len() }
+        while walk.next(mut c) is .Some(found) {
+            let at = found.row * area.cols + found.col - first
+            hashes[at] = joint_with(hashes[at], c.known_hash(mut texts, found.value) ?? continue)
+            met[at] += 1
+        }
     }
-    finder.rows = area.rows
+    for at in 0..count { if met[at].to_u64() == areas.len() { finder.add(.Some(hashes[at]), first + at) } }
+    finder.rows = areas[0].rows
+}
+
+/// What a condition finds a value by. The hashes of texts go to `texts`.
+fn Calc.known_hash(c: Calc, mut texts: std.Map<u32, u64>, value: bloodsheet.model.Value) -> Option<u64> {
+    let .Text { id } = value else { return c.counted_hashes(value).0 }
+    if texts.get_cloned(id) is .Some(known) { return .Some(known) }
+    let hash = text_as_truth(c.counted_hashes(value).0?)
+    let _ = texts.put(id, hash)
+    .Some(hash)
 }
 
 /// Whether an area is another one that may reach further down.
