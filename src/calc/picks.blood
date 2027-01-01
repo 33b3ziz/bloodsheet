@@ -9,10 +9,11 @@ const JOINT_SEED: u64 = 0xa076_1d64_78bd_642f
 /// A whole range and one that reaches further down in each row often ask for the same.
 const PICKS_PER_TRAIL: u64 = 2
 
-/// An index of several ranges at once, if there is one yet.
+/// An index of several ranges at once, if there is one yet, and what was done for want of it.
 @derive(Copy)
 struct JointIndex {
-    /// How many cells were looked at for want of it.
+    uses: u64 = 0
+    /// How many cells were looked at.
     looks: u64 = 0
     finder: Option<u64> = .None
 }
@@ -72,22 +73,43 @@ fn Calc.joint_trail(mut c: Calc, picking: Picking, left: u64) -> Option<Trail> {
 fn Calc.joint_finder(mut c: Calc, areas: Vec<Area>, left: u64) -> Option<u64> {
     let key = [finder_key(area, .Condition) for area in areas]
     let joint = c.memory.joints.get_cloned(key) ?? JointIndex {}
-    if joint.finder is .None {
-        joint.looks += left
-        if joint.looks >= LOOKS_PER_INDEXED * areas.len() * areas[0].count() {
-            joint.finder = .Some(c.memory.finders.len())
-            c.memory.finders.push(Finder {})
-        }
-        let _ = c.memory.joints.put(key, joint)
+    let rows = if joint.finder is .Some(place) { c.memory.finders[place].rows } else { 0 }
+    if rows >= areas[0].rows { return joint.finder }
+    joint.uses += 1
+    joint.looks += left
+    let cost = (areas[0].rows - rows) * areas[0].cols * areas.len() * LOOKS_PER_INDEXED
+    let is_made = (rows > 0 && cost <= left) || c.is_joint_worth_it(joint, areas, cost)
+    if is_made && joint.finder is .None {
+        joint.finder = .Some(c.memory.finders.len())
+        c.memory.finders.push(Finder {})
     }
-    let place = joint.finder ?? return .None
-    if c.memory.finders[place].rows < areas[0].rows {
-        let finder = std.mem.replace(mut c.memory.finders[place], Finder {})
-        c.extend_jointly(mut finder, areas)
-        c.memory.finders[place] = finder
-        for area in areas { c.memory.cover(area) }
-    }
-    .Some(place)
+    let _ = c.memory.joints.put(key, joint)
+    if !is_made { return .None }
+    let place = joint.finder?
+    let finder = std.mem.replace(mut c.memory.finders[place], Finder {})
+    c.extend_jointly(mut finder, areas)
+    c.memory.finders[place] = finder
+    for area in areas { c.memory.cover(area) }
+    joint.finder
+}
+
+/// Whether the formulas that may still ask for all of `areas` would look at more cells than making
+/// their index takes.
+fn Calc.is_joint_worth_it(mut c: Calc, joint: JointIndex, areas: Vec<Area>, cost: u64) -> bool {
+    if joint.uses < FEWEST_MISSED { return false }
+    let askers = c.most_askers(areas)
+    let uses_left = std.num.max(askers - std.num.min(joint.uses, askers), joint.uses / TIMES_MISSED)
+    joint.looks / joint.uses * uses_left >= cost
+}
+
+/// How many formulas ask for all of `areas` at most.
+fn Calc.most_askers(mut c: Calc, areas: Vec<Area>) -> u64 {
+    if c.is_apart { return 0 }
+    let askers = std.mem.replace(mut c.memory.askers, .None) ?? c.counted_askers()
+    let most = std.u64.MAX
+    for area in areas { most = std.num.min(most, askers.get_cloned(finder_key(area, .Condition)) ?? 0) }
+    c.memory.askers = .Some(askers)
+    most
 }
 
 fn Calc.extend_jointly(mut c: Calc, mut finder: Finder, areas: Vec<Area>) {

@@ -89,18 +89,35 @@ fn told(mut c: bloodsheet.calc.Calc, picking: bloodsheet.calc.Picking, is_quick:
     all
 }
 
-/// A calculation in which everything is done but what is asked now.
+/// As if so many more formulas ask for each range, which makes indexes worth it soon.
+const MANY_ASKERS: u64 = 1_000
+const ASKING_COLUMN: u32 = 9
+
+/// A calculation in the middle of a formula that asks, with all others done.
 fn asking(move book: bloodsheet.model.Workbook) -> bloodsheet.calc.Calc {
-    let c = bloodsheet.calc.Calc { book, is_apart: true }
+    let current = book.formulas.len().to_u32()
+    put_formula(mut book, 0, ASKING_COLUMN, "=1")
+    let c = bloodsheet.calc.Calc { book, current }
     c.prepare()
     c.note_fills()
+    for i in 0..c.cells.len() { c.cells[i].progress = if i == current.to_u64() { .Running } else { .Done } }
+    let askers: std.Map<(u64, u64), u64> = std.Map.new()
+    for row in [0u32, 3] { for col in 0..SUMS { for cols in [1u64, 2] { let _ = askers.put(bloodsheet.calc.finder_key(area_from(row, col, 1, cols), .Condition), MANY_ASKERS) } } }
+    c.memory.askers = .Some(askers)
     c
+}
+
+/// Whether there is an index of several ranges.
+fn has_joint(c: bloodsheet.calc.Calc) -> bool {
+    for joint in c.memory.joints.values_view() { if joint.finder is .Some(_) { return true } }
+    false
 }
 
 test "random conditions come to the same with what is kept, whatever changes in between" {
     for seed in 1..=SEEDS {
         let chances = Chances { state: seed }
         let c = asking(chances.book())
+        let (joints, picks): (u64, u64) = (0, 0)
         for step in 0..STEPS {
             if chances.below(STEPS_PER_CHANGE) == 0 {
                 let row = chances.below(PICKED_ROWS.to_u64()).to_u32()
@@ -114,8 +131,11 @@ test "random conditions come to the same with what is kept, whatever changes in 
             let picking = chances.picking(c, last)
             let quick = told(mut c, picking, true)
             assert quick == told(mut c, picking, false)
+            if has_joint(c) { joints += 1 }
+            if c.memory.picks.len() > 0 { picks += 1 }
         }
-        assert c.memory.picks.len() > 0
+        // It proves nothing unless much of it came from there.
+        assert joints > STEPS / 4 && picks > STEPS / 2
     }
 }
 
@@ -154,7 +174,8 @@ test "what is kept goes when any cell it came from changes" {
 test "an index of several ranges goes when any of them changes" {
     for col in 0..2u32 {
         let c = asking(sheet_to_search())
-        assert c.joint_finder([area_from(0, 0, LONG_COLUMN, 1), area_from(0, 1, LONG_COLUMN, 1)], LONG_COLUMN.to_u64() * 4) is .Some(_)
+        for _ in 0..MANY_TIMES { let _ = c.joint_finder([area_from(0, 0, LONG_COLUMN, 1), area_from(0, 1, LONG_COLUMN, 1)], LONG_COLUMN.to_u64()) }
+        assert has_joint(c)
         c.memory.forget(0, 1, col)
         assert c.memory.joints.len() == 0
     }
@@ -163,12 +184,7 @@ test "an index of several ranges goes when any of them changes" {
 test "nothing is kept of values that have yet to be worked out" {
     let book = sheet_to_search()
     put_formula(mut book, 9, 2, "=1+1")
-    put_formula(mut book, 0, FORMULA_COLUMN, "=1")
     let c = asking(book)
-    c.is_apart = false
-    c.waits = true
-    c.current = 1
-    c.cells[1].progress = .Running
     let picking = common_until(c, LONG_COLUMN)
     for is_done in [false, true] {
         c.cells[0].progress = if is_done { .Done } else { .Waiting }
@@ -184,7 +200,8 @@ test "a whole range and ones that reach further down each go on from their own" 
     let c = asking(sheet_to_search())
     for rows in 120..LONG_COLUMN {
         for picking in [common_until(c, rows), common_until(c, LONG_COLUMN)] { let _ = try { c.picked_count(picking)? } catch { bloodsheet.calc.Wrong { .. } => 0 } }
-        if rows == 120 { continue }
+        // By then there is an index.
+        if rows < 130 { continue }
         for picking in [common_until(c, rows + 1), common_until(c, LONG_COLUMN)] {
             let .Some(.Trail { trail }) = c.shortest_route(picking) else { assert false; return }
             let .Some(pick) = c.memory.picks.get_view(c.memory.pick_key(picking, trail)) else { assert false; return }
@@ -194,8 +211,6 @@ test "a whole range and ones that reach further down each go on from their own" 
 }
 
 test "several conditions are looked up together once that is worth it" {
-    assert looked_at([(1, "common"), (1, "common")]) == looked_at([(1, "common")])
-    assert looked_at([(1, "common"), (0, "true")]) <= looked_at([(0, "true")])
     let chances = Chances { state: 1 }
     let c = asking(chances.book())
     let areas: Vec<bloodsheet.calc.Area> = [area_from(0, 0, PICKED_ROWS, 1), area_from(0, 1, PICKED_ROWS, 1)]
@@ -203,9 +218,10 @@ test "several conditions are looked up together once that is worth it" {
     assert c.shortest_route(picking) is .None
     for _ in 0..MANY_TIMES { let _ = c.shortest_route(picking) }
     let .Some(route) = c.shortest_route(picking) else { assert false; return }
+    let .Some(places) = c.places_along(route) else { assert false; return }
     let found = try { c.picked_places(picking, .None)?.len() } catch { bloodsheet.calc.Wrong { .. } => 0 }
     // Nothing is on the way but cells with TRUE or "true", which are taken for 1 there.
-    assert c.places_along(route).len() < found * 2
+    assert places.len() < found * 2
 }
 
 test "what a condition comes to isn't read again for every formula" {

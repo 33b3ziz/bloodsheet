@@ -12,8 +12,13 @@ const EXTENT_BITS: u32 = 20
 const NO_CANDIDATE: u32 = std.u32.MAX
 /// With no more cells left to look at than this, no other condition has to narrow them down.
 const FEW_CANDIDATES: u64 = 64
-/// Making an index takes about as long as looking up this many cells for each one in its range.
-const LOOKS_PER_INDEXED: u64 = 2
+/// Making an index takes about as long as looking up this many cells for each one in it.
+const LOOKS_PER_INDEXED: u64 = 6
+/// Comparing this many cells in a row with a text or number takes about as long as looking up one.
+const COMPARED_PER_LOOK: u64 = 2
+/// Where nobody knows how often something will be of use, it has to have been missed this many
+/// times as much as it costs to make. So it never costs much more than what was done before.
+const TIMES_MISSED: u64 = 20
 
 /// What the numbers from the top of a range down to some row come to.
 @derive(Copy)
@@ -32,16 +37,22 @@ struct RangeTotals {
 struct Candidate {
     place: u32
     next: u32
-    /// The last one that may hold the same, and how many do. Only the first one knows.
+}
+
+/// The last place on a trail, and how many there are on it.
+@derive(Copy)
+struct TrailEnd {
     last: u32
     count: u32
 }
 
-/// Finds the places in a range that may hold a value by the value's hash. It serves all ranges that
-/// start there and are as wide, and grows as they reach further down.
+/// Finds the places in a range that may hold a value by the value's hash. For conditions it serves
+/// all ranges that start there and are as wide, and grows as they reach further down.
 struct Finder {
     first: std.Map<u64, u32> = std.Map.new()
     entries: Vec<Candidate> = []
+    /// Where the trail ends that starts with each entry. Only right for the first one of a trail.
+    ends: Vec<TrailEnd> = []
     /// How many rows it knows about.
     rows: u64 = 0
 }
@@ -49,14 +60,12 @@ struct Finder {
 /// What was done so far for want of an index or an order.
 @derive(Copy)
 struct Want {
-    /// How many cells were looked up.
+    uses: u64 = 0
+    /// How many cells would not have been looked up with it.
     looks: u64 = 0
     /// Whether the numbers turned out not to be in order by themselves.
     is_mixed: bool = false
 }
-
-/// Whether making what was missing would have taken no longer.
-fn Want.is_enough(want: Want, area: Area) -> bool { want.looks >= LOOKS_PER_INDEXED * area.count() }
 
 /// Where the candidates for a value start in an index, and how many there are at most.
 @derive(Copy)
@@ -92,6 +101,8 @@ struct Memory {
     limit_orders: std.Map<(u64, u64), Order> = std.Map.new()
     /// By the keys of finders and orders, which never are the same.
     wants: std.Map<(u64, u64), Want> = std.Map.new()
+    /// How many formulas will still ask for each of them, once that was counted.
+    askers: Option<std.Map<(u64, u64), u64>> = .None
     covers: std.Map<u64, Cover> = std.Map.new()
     /// By the keys of single ranges.
     joints: std.Map<Vec<(u64, u64)>, JointIndex> = std.Map.new()
@@ -118,6 +129,7 @@ fn Memory.forget(mut m: Memory, sheet: u32, row: u32, col: u32) {
     m.finders.clear()
     m.finder_places.clear()
     m.limit_orders.clear()
+    m.wants.clear()
     m.covers.clear()
     m.joints.clear()
     m.picks.clear()
@@ -222,12 +234,12 @@ fn Calc.counted_hashes(c: Calc, value: bloodsheet.model.Value) -> (Option<u64>, 
 fn Finder.add(mut finder: Finder, hash: Option<u64>, place: u64) {
     let .Some(own) = hash else { return }
     let at = finder.entries.len().to_u32()
-    finder.entries.push(Candidate { place: place.to_u32(), next: NO_CANDIDATE, last: at, count: 1 })
-    if finder.first.get_cloned(own) is .Some(known) {
-        let first = known.to_u64()
-        finder.entries[finder.entries[first].last.to_u64()].next = at
-        finder.entries[first].last = at
-        finder.entries[first].count += 1
+    finder.entries.push(Candidate { place: place.to_u32(), next: NO_CANDIDATE })
+    finder.ends.push(TrailEnd { last: at, count: 1 })
+    if finder.first.get_cloned(own) is .Some(first) {
+        let end = finder.ends[first.to_u64()]
+        finder.entries[end.last.to_u64()].next = at
+        finder.ends[first.to_u64()] = TrailEnd { last: at, count: end.count + 1 }
         return
     }
     let _ = finder.first.put(own, at)
@@ -237,40 +249,49 @@ fn Finder.add(mut finder: Finder, hash: Option<u64>, place: u64) {
 fn extent_of(area: Area) -> u64 { (area.rows << EXTENT_BITS) | area.cols }
 
 fn finder_key(area: Area, matching: Matching) -> (u64, u64) {
-    (place_key(area.sheet, area.row, area.col), (area.cols << 1) | (if matching == .Lookup { 0 } else { 1 }))
+    let top = place_key(area.sheet, area.row, area.col)
+    if matching == .Lookup { (top, extent_of(area) << 1) } else { (top, (area.cols << 1) | 1) }
 }
 
-/// The place of an index of `area`. One is made of cells from the same top on once that is worth
-/// it, and reaches further down when it has to. `left` is how many cells have to be looked at
-/// without it, if that isn't all of them.
-fn Calc.finder_of(mut c: Calc, area: Area, matching: Matching, left: Option<u64>) -> Option<u64> {
-    if !c.may_remember(area) { return .None }
+/// The place of the index of `area`, if there is one that reaches far enough down.
+fn Calc.known_finder(c: Calc, area: Area, matching: Matching) -> Option<u64> {
+    let place = c.memory.finder_places.get_cloned(finder_key(area, matching))?
+    if c.memory.finders[place].rows < area.rows { .None } else { .Some(place) }
+}
+
+/// Makes an index of `area`, or has the one from its top on reach further down.
+fn Calc.make_finder(mut c: Calc, area: Area, matching: Matching) -> u64 {
     let key = finder_key(area, matching)
     let place = c.memory.finder_places.get_cloned(key) ?? c.memory.finders.len()
     if place == c.memory.finders.len() {
-        if !c.memory.needs_finder(key, area, left) { return .None }
         c.memory.finders.push(Finder {})
         let _ = c.memory.finder_places.put(key, place)
     }
-    if c.memory.finders[place].rows < area.rows {
-        let finder = std.mem.replace(mut c.memory.finders[place], Finder {})
-        c.extend(mut finder, area, matching)
-        c.memory.finders[place] = finder
-        c.memory.cover(area)
-    }
-    .Some(place)
+    let finder = std.mem.replace(mut c.memory.finders[place], Finder {})
+    c.extend(mut finder, area, matching)
+    c.memory.finders[place] = finder
+    c.memory.cover(area)
+    place
 }
 
-fn Memory.needs_finder(mut m: Memory, key: (u64, u64), area: Area, left: Option<u64>) -> bool {
-    let .Some(looks) = left else {
-        let uses = (m.uses.get_cloned(key) ?? 0) + 1
-        let _ = m.uses.put(key, uses)
-        return uses >= USES_BEFORE_INDEX
-    }
-    let want = m.wants.get_cloned(key) ?? Want {}
-    want.looks += looks
-    let _ = m.wants.put(key, want)
-    want.is_enough(area)
+/// Whether all of `area` was gone over before for want of an index.
+fn Memory.is_used_again(mut m: Memory, area: Area, matching: Matching) -> bool {
+    let key = (place_key(area.sheet, area.row, area.col), (extent_of(area) << 1) | (if matching == .Lookup { 0 } else { 1 }))
+    let uses = (m.uses.get_cloned(key) ?? 0) + 1
+    let _ = m.uses.put(key, uses)
+    uses >= USES_BEFORE_INDEX
+}
+
+/// Whether to make an index for a condition on `area` that leaves about `with` cells, or to have
+/// the one there is reach further down. `fewest` is how many cells another condition leaves.
+fn Calc.is_finder_worth_it(mut c: Calc, area: Area, with: u64, fewest: Option<u64>) -> bool {
+    let key = finder_key(area, .Condition)
+    let known = if c.memory.finder_places.get_cloned(key) is .Some(place) { c.memory.finders[place].rows } else { 0 }
+    let cost = (area.rows - known) * area.cols * LOOKS_PER_INDEXED
+    let without = fewest ?? area.count() / COMPARED_PER_LOOK
+    if known > 0 && cost <= without { return true }
+    if fewest is .None && c.memory.is_used_again(area, .Condition) { return true }
+    c.is_worth_it(key, without - std.num.min(with, without), cost)
 }
 
 /// Adds the rows of `area` that an index doesn't know about yet.
@@ -290,7 +311,7 @@ fn Calc.extend(mut c: Calc, mut finder: Finder, area: Area, matching: Matching) 
 /// The places in `area` that may hold what `hash` stands for, by the index at `place`.
 fn Calc.trail_of(c: Calc, place: u64, area: Area, hash: u64) -> Trail {
     let first = c.memory.finders[place].first.get_cloned(hash) ?? return Trail { finder: place, end: 0 }
-    let count = c.memory.finders[place].entries[first.to_u64()].count.to_u64()
+    let count = c.memory.finders[place].ends[first.to_u64()].count.to_u64()
     Trail { finder: place, first, count: std.num.min(count, area.count()), end: area.count() }
 }
 
@@ -312,8 +333,10 @@ fn Calc.value_in(c: Calc, area: Area, place: u64) -> bloodsheet.model.Value { c.
 
 /// Where `target` is in a bounded area, by its index. The outer value is missing without one.
 fn Calc.indexed_hit(mut c: Calc, area: Area, target: bloodsheet.model.Value, is_reverse: bool) -> Option<Option<u64>> fails { Wrong } {
-    if target is .Empty { return .None }
-    let finder = c.finder_of(area, .Lookup, .None) ?? return .None
+    if target is .Empty || !c.may_remember(area) { return .None }
+    let known = c.known_finder(area, .Lookup)
+    if known is .None && !c.memory.is_used_again(area, .Lookup) { return .None }
+    let finder = known ?? c.make_finder(area, .Lookup)
     c.must_spend_part(area.count(), 1)?
     let hit: Option<u64> = .None
     let hash = c.lookup_hash(target) ?? return .Some(hit)
@@ -336,15 +359,23 @@ fn Criterion.hash(criterion: Criterion) -> Option<u64> {
 /// The places where all conditions hold, if there is a route to the ones to look at.
 fn Calc.indexed_places(mut c: Calc, picking: Picking, route: Option<Route>) -> Option<Vec<u64>> fails { Wrong } {
     let places: Vec<u64> = []
-    for place in c.places_along(route ?? return .None) { if c.meets_all(picking, place) { places.push(place) } }
+    for place in c.places_along(route ?? return .None)? { if c.meets_all(picking, place) { places.push(place) } }
     for own in picking.areas { c.must_spend_part(own.count(), 1)? }
     .Some(places)
 }
 
+/// A condition on a range that has no index yet, and about how many cells it leaves.
+@derive(Copy)
+struct Unindexed {
+    area: Area
+    hash: u64
+    expected: u64
+}
+
 /// The places on a route, in order.
-fn Calc.places_along(c: Calc, route: Route) -> Vec<u64> {
+fn Calc.places_along(c: Calc, route: Route) -> Option<Vec<u64>> {
     match route {
-        .Trail { trail } => c.candidates(trail)
+        .Trail { trail } => .Some(c.candidates(trail))
         .Portion { portion } => c.places_in(portion)
     }
 }
@@ -354,25 +385,32 @@ fn Calc.places_along(c: Calc, route: Route) -> Vec<u64> {
 fn Calc.shortest_route(mut c: Calc, picking: Picking) -> Option<Route> {
     for area in picking.areas { if !c.may_remember(area) { return .None } }
     let best: Option<Trail> = .None
-    let fewest: Option<u64> = .None
+    let other: Option<Unindexed> = .None
     for i in 0..picking.areas.len() {
         let hash = picking.criteria[i].hash() ?? continue
-        if is_few(fewest) { break }
-        let finder = c.finder_of(picking.areas[i], .Condition, fewest) ?? continue
-        let trail = c.trail_of(finder, picking.areas[i], hash)
-        if best is .Some(known) && known.count <= trail.count { continue }
-        best = .Some(trail)
-        fewest = .Some(trail.count)
+        let area = picking.areas[i]
+        if c.known_finder(area, .Condition) is .Some(finder) {
+            best = shorter_trail(best, c.trail_of(finder, area, hash))
+            if is_few(best) { break }
+            continue
+        }
+        let expected = c.expected_within(picking, area)
+        if !(other is .Some(known) && known.expected <= expected) { other = .Some(Unindexed { area, hash, expected }) }
     }
-    if fewest is .Some(count) && !is_few(fewest) && c.joint_trail(picking, count) is .Some(trail) {
-        best = .Some(trail)
-        fewest = .Some(trail.count)
+    if !is_few(best) && other is .Some(own) && c.is_finder_worth_it(own.area, own.expected, cells_on(best)) {
+        let finder = c.make_finder(own.area, .Condition)
+        best = shorter_trail(best, c.trail_of(finder, own.area, own.hash))
     }
-    if !is_few(fewest) && c.shortest_portion(picking, fewest) is .Some(portion) { return .Some(.Portion { portion }) }
+    if !is_few(best) && best is .Some(own) && c.joint_trail(picking, own.count) is .Some(trail) { best = shorter_trail(best, trail) }
+    if !is_few(best) && c.shortest_portion(picking, cells_on(best)) is .Some(portion) { return .Some(.Portion { portion }) }
     .Some(.Trail { trail: best ?? return .None })
 }
 
-fn is_few(cells: Option<u64>) -> bool { if cells is .Some(count) { count <= FEW_CANDIDATES } else { false } }
+fn shorter_trail(known: Option<Trail>, other: Trail) -> Option<Trail> { if known is .Some(own) && own.count <= other.count { known } else { .Some(other) } }
+
+fn cells_on(trail: Option<Trail>) -> Option<u64> { if trail is .Some(own) { .Some(own.count) } else { .None } }
+
+fn is_few(trail: Option<Trail>) -> bool { if trail is .Some(own) { own.count <= FEW_CANDIDATES } else { false } }
 
 fn Calc.meets_all(c: Calc, picking: Picking, place: u64) -> bool {
     for i in 0..picking.areas.len() { if !c.meets(c.value_in(picking.areas[i], place), picking.criteria[i]) { return false } }
