@@ -39,49 +39,28 @@ printed pages with their headers and footers, and drawing PNG files without a br
 
 ## Installing
 
-The package isn't on npm yet, so you build it once and install the file. It has the name, the
-version and the types of `@betteroffice/xlsx` 0.8.1: an app that already uses the original keeps its
-imports. It runs in browsers and in Node 20 or later.
-
-### 1. Make the package
-
-You need [Blood](https://github.com/anomalyco/blood) 0.0.30, Node with npm, git, a clang that knows
-wasm32, and `wasm-ld`. On a Mac, Homebrew has the last two:
-
 ```sh
-brew install llvm lld
-export PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH"
+npm install @33b3ziz/bloodsheet
+pnpm add @33b3ziz/bloodsheet     # with pnpm
 ```
 
-Then, in this folder:
+It runs in browsers and in Node 20 or later, and brings its own types.
+
+An app that already uses `@betteroffice/xlsx` can keep its imports. This installs Bloodsheet under
+the original's name, with the API of its version 0.8.1:
 
 ```sh
-blood build bloodsheet_web --target wasm32-unknown-unknown --emit cdylib --release -o build/bloodsheet.wasm
-blood build bloodsheet_preflight --target wasm32-unknown-unknown --emit cdylib --release -o build/preflight.wasm
-node npm/build.mjs
-npm pack ./build/package --pack-destination build   # makes build/betteroffice-xlsx-0.8.1.tgz
+npm install @betteroffice/xlsx@npm:@33b3ziz/bloodsheet
+npm install @betteroffice/xlsx@0.8.1     # to go back
 ```
 
-### 2. Install it in your app
-
-Copy the file into your app, for example to `vendor/`, and commit it there, so that the app also
-installs on other computers:
-
-```sh
-npm install ./vendor/betteroffice-xlsx-0.8.1.tgz
-pnpm add ./vendor/betteroffice-xlsx-0.8.1.tgz    # with pnpm
-```
-
-This takes the place of the original if the app had it. To go back, run
-`npm install @betteroffice/xlsx@0.8.1`.
-
-### 3. Use it
+### Using it
 
 In Node:
 
 ```js
 import { readFile, writeFile } from 'node:fs/promises'
-import { initWasm, openWorkbook } from '@betteroffice/xlsx'
+import { initWasm, openWorkbook } from '@33b3ziz/bloodsheet'
 
 await initWasm()
 const book = openWorkbook(new Uint8Array(await readFile('book.xlsx')))
@@ -93,7 +72,7 @@ book.dispose()
 In a browser, drawing the top of the active sheet into `<canvas id="sheet"></canvas>`:
 
 ```js
-import { initWasm, openWorkbook, paintDisplayList } from '@betteroffice/xlsx'
+import { initWasm, openWorkbook, paintDisplayList } from '@33b3ziz/bloodsheet'
 
 await initWasm()
 const file = await fetch('/book.xlsx')
@@ -111,6 +90,28 @@ paintDisplayList(canvas.getContext('2d'), book.displayList({ x: 0, y: 0, width: 
 Vite 8 needs no settings for this. The engine is a file of 5.8 MB, or 2.1 MB with gzip, so let your
 server compress `.wasm` files. Everything else is as in the
 [original's guide](https://github.com/openooxml/betteroffice/tree/main/packages/xlsx#readme).
+
+### Making the package yourself
+
+You need [Blood](https://github.com/anomalyco/blood) 0.0.30, Node with npm, git, a clang that knows
+wasm32, and `wasm-ld`. On a Mac, Homebrew has the last two:
+
+```sh
+brew install llvm lld
+export PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH"
+```
+
+Then, in this folder:
+
+```sh
+blood build bloodsheet_web --target wasm32-unknown-unknown --emit cdylib --release -o build/bloodsheet.wasm
+blood build bloodsheet_preflight --target wasm32-unknown-unknown --emit cdylib --release -o build/preflight.wasm
+node npm/build.mjs
+npm pack ./build/package --pack-destination build   # makes a file that npm install takes
+```
+
+To release it, raise `VERSION` in `npm/build.mjs`, make the package again, and run
+`npm publish ./build/package`.
 
 ### If it doesn't work
 
@@ -169,7 +170,7 @@ build/bloodsheet api book.xlsx calls.json   # answers the original's JSON calls
 
 ## The package
 
-`npm/build.mjs` makes a package that takes the place of `@betteroffice/xlsx`. It fetches the
+`npm/build.mjs` makes the package, which can take the place of `@betteroffice/xlsx`. It fetches the
 original's TypeScript in the state this engine is checked against, puts both WebAssembly modules
 into it, and builds it as the original does, in `build/package`. [Installing](#installing) tells how
 to use it.
