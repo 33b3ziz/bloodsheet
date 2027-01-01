@@ -90,24 +90,24 @@ fn Session.show_shared(mut s: Session, r: bloodsheet.live.Replica, reach: bloods
     }
     if has_charts {
         let charts = r.all_charts()?
-        for i in 0..charts.len() { s.book.sheets[i].charts = charts[i].clone() }
+        for i in 0..charts.len() { s.book.show_charts(i, charts[i]) }
     }
     if has_names { s.book.names = r.names_with_filters(s.book.sheets)? }
     s.note_keys(r)
 }
 
 /// Has every sheet called what others call it.
-fn Session.note_keys(mut s: Session, r: bloodsheet.live.Replica) { for i in 0..r.keys.len() { if s.book.sheets[i].key != r.keys[i] { s.book.sheets[i].key = r.keys[i].clone() } } }
+fn Session.note_keys(mut s: Session, r: bloodsheet.live.Replica) { for i in 0..r.keys.len() { if s.book.sheets[i].key != r.keys[i] { s.book.name_key(i, r.keys[i]) } } }
 
 /// The same for the parts of a sheet that don't depend on others.
 fn Session.show_parts(mut s: Session, r: bloodsheet.live.Replica, own: bloodsheet.live.ReachedParts) fails { bloodsheet.live.BadShare } {
     let place = own.sheet.to_u64()
     let key = r.keys[place].clone()
-    if own.pane { s.book.sheets[place].frozen = r.pane(key)? }
-    if own.merges { s.book.sheets[place].merges = r.merges(key)? }
-    if own.links { s.book.sheets[place].hyperlinks = r.links(key)? }
-    if own.rules { s.book.sheets[place].conditional_formats = r.rules(key, mut s.book.styles)? }
-    if own.filter { s.book.sheets[place].auto_filter = r.filter(key)? }
+    if own.pane { let pane = r.pane(key)?; s.book.change_sheet(place) { mut sheet => sheet.frozen = pane } }
+    if own.merges { let merges = r.merges(key)?; s.book.change_sheet(place) { mut sheet => sheet.merges = merges.clone() } }
+    if own.links { let links = r.links(key)?; s.book.change_sheet(place) { mut sheet => sheet.hyperlinks = links.clone() } }
+    if own.rules { let rules = r.rules(key, mut s.book.styles)?; s.book.change_sheet(place) { mut sheet => sheet.conditional_formats = rules.clone() } }
+    if own.filter { let filter = r.filter(key)?; s.book.change_sheet(place) { mut sheet => sheet.auto_filter = filter.clone() } }
 }
 
 /// Someone who isn't there to be told now can still ask later.

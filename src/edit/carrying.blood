@@ -50,7 +50,7 @@ fn Session.carry_values(mut s: Session, old: Layout) {
                 let (sheet, at) = trace.origin(i.to_u32(), bloodsheet.model.CellRef { row: s.book.sheets[i].rows[j].row, col: cell.col }) ?? continue
                 if sheet.to_u64() >= old.sheets.len() { continue }
                 let was = old.sheets[sheet.to_u64()].cell(at.row, at.col) ?? continue
-                if was.formula == cell.formula { s.book.sheets[i].rows[j].cells[k].value = was.value }
+                if was.formula == cell.formula { let _ = s.book.set_value(i, s.book.sheets[i].rows[j].row, cell.col, was.value) }
             }
         }
     }

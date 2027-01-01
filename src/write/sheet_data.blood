@@ -226,7 +226,7 @@ fn rows_to_write(source: SourceRows, sheet: bloodsheet.model.Sheet, trail: Trail
 /// `<sheetData>` with everything that changed written anew.
 fn sheet_data(part: [u8], prefix: str, before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook, pair: SheetPair, trail: Trail) -> Vec<u8> fails { bloodsheet.read.BadWorkbook } {
     let source = SourceRows.of(part)?
-    let w = RowWriter { m: Markup { prefix: prefix.clone() }, shadowed: bloodsheet.formula.ShadowedFunctions.of(after.names), known_formulas: before.formulas.len().to_u32() }
+    let w = RowWriter { m: Markup { prefix: prefix.clone() }, shadowed: bloodsheet.formula.ShadowedFunctions.of(after.names), known_formulas: before.formulas_read().to_u32() }
     w.note_broken(source, before, after, pair, trail)
     w.m.open("sheetData")
     w.m.inside()

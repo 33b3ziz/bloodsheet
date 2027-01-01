@@ -161,7 +161,7 @@ fn Calc.restore(mut c: Calc, formula: u32) {
         }
         c.all_moved = kept
     }
-    if authored is .Some(range) { c.book.sheets[sheet.to_u64()].arrays.insert((row, col), range) }
+    if authored is .Some(range) { c.book.set_array(sheet.to_u64(), (row, col), range) }
 }
 
 /// The formulas that depend on what changed after they were worked out.

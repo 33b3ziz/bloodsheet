@@ -221,8 +221,8 @@ test "a table's header names its column everywhere" {
 test "array formulas keep what they fill when a look is taken back" {
     let session = small_session()?
     session.enter(0, [entry(7, 2, "1")], .Respected)?
-    session.book.sheets[0].arrays.insert((0, 1), cells_from((0, 1), (0, 1)))
-    session.book.formulas[0] = "1:1"
+    session.book.set_array(0, (0, 1), cells_from((0, 1), (0, 1)))
+    session.book.set_formula(0, 0, 1, session.book.add_formula("1:1"))
     session.apply([.SetColumnWidth { sheet: 0, col: 5, width: .Some(9.0) }])?
     session.apply([.SetColumnWidth { sheet: 0, col: 5, width: .Some(8.0) }])?
     let filled = session.book.sheets[0].arrays.get_cloned((0, 1))
@@ -234,7 +234,7 @@ test "array formulas keep what they fill when a look is taken back" {
 
 test "a protected sheet can only be changed where it isn't locked" {
     let session = small_session()?
-    session.book.sheets[0].facts.allowed = .Some([])
+    session.book.change_sheet(0) { mut sheet => sheet.facts.allowed = .Some([]) }
     let is_refused = try { session.enter(0, [entry(0, 0, "7")], .Respected)?; false } catch { bloodsheet.edit.BadEdit { reason } => reason == "A1 is locked on protected sheet \"Data\"" }
     assert is_refused
     session.enter(0, [entry(0, 0, "7")], .Ignored)?
@@ -317,4 +317,154 @@ test "a new name for a sheet can't make what uses it too long" {
     let is_refused = try { session.apply([.RenameSheet { sheet: 0, name: "A name for data that is longer" }])?; false } catch { bloodsheet.edit.BadEdit { .. } => true }
     assert is_refused
     assert session.book.sheets[0].name == "Data"
+}
+
+const MAIN_SPACE: str = "xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\""
+const DATA_SHEET: str = "<sheetData><row r=\"1\"><c r=\"A1\"><v>5</v></c><c r=\"B1\"><f>A1*2</f><v>10</v></c></row></sheetData>"
+/// The cell with the shared formula leaves out what new functions are marked with in files.
+const SHARING_SHEET: str = "<sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"B1\" t=\"str\"><f t=\"shared\" ref=\"B1:B2\" si=\"0\">CONCAT(A1)</f><v>1</v></c></row><row r=\"2\"><c r=\"A2\"><v>2</v></c><c r=\"B2\" t=\"str\"><f t=\"shared\" si=\"0\"/><v>2</v></c></row></sheetData>"
+/// It names a style, though there are none, and has a rule about a cell of the first sheet.
+const FOLLOWING_SHEET: str = "<sheetData><row r=\"1\"><c r=\"A1\" s=\"0\"><f>Data!A1+1</f><v>6</v></c><c r=\"B1\" t=\"inlineStr\"><is><t>kept</t></is></c></row></sheetData><dataValidations count=\"1\"><dataValidation type=\"whole\" sqref=\"C1\"><formula1>Data!$$A$$1</formula1></dataValidation></dataValidations>"
+const WITHOUT_STYLES: [str; 3] = [DATA_SHEET, SHARING_SHEET, FOLLOWING_SHEET]
+
+/// A file with the sheets Data, Sheet2, Sheet3 and so on, whose parts hold `sheets`, and the order in which
+/// to work out the formula of the first.
+fn file_of(sheets: [str]) -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    let (listed, relations) = ("", "")
+    for i in 1..=sheets.len() {
+        listed.push("<sheet name=\"${if i == 1 { "Data" } else { "Sheet$i" }}\" sheetId=\"$i\" r:id=\"rId$i\"/>")
+        relations.push("<Relationship Id=\"rId$i\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet$i.xml\"/>")
+        archive.put("xl/worksheets/sheet$i.xml", "<worksheet $MAIN_SPACE>${sheets[i - 1]}</worksheet>", .Stored)?
+    }
+    relations.push("<Relationship Id=\"order\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain\" Target=\"calcChain.xml\"/>")
+    archive.put("xl/calcChain.xml", "<calcChain $MAIN_SPACE><c r=\"B1\" i=\"1\"/></calcChain>", .Stored)?
+    archive.put("[Content_Types].xml", TYPES, .Stored)?
+    archive.put("xl/workbook.xml", "<workbook $MAIN_SPACE xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>$listed</sheets></workbook>", .Stored)?
+    archive.put("xl/_rels/workbook.xml.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">$relations</Relationships>", .Stored)?
+    archive.to_bytes()
+}
+
+fn session_of(file: Vec<u8>) -> bloodsheet.edit.Session fails { bloodsheet.read.BadWorkbook } {
+    bloodsheet.edit.Session.start(bloodsheet.api.open_workbook(file.view_of(), bloodsheet.api.OpenOptions {})?, file.clone(), bloodsheet.calc.CalcOptions { now: .Some(45_292.0) })
+}
+
+/// What saving gives when it looks at every sheet.
+fn saved_in_full(session: bloodsheet.edit.Session) -> Vec<u8> fails { bloodsheet.read.BadWorkbook, bloodsheet.write.CantSave } {
+    let book = session.book.clone()
+    let _ = book.swap_sheets(session.book.sheets.clone())
+    assert unchanged_sheets(book) == 0
+    bloodsheet.write.save_workbook(session.source.view_of(), book)?
+}
+
+/// How many sheets saving doesn't look at.
+fn unchanged_sheets(book: bloodsheet.model.Workbook) -> u64 {
+    let known = book.still_as_read()
+    [i for i in 0..book.sheets.len() if known.has_sheet(i)].len()
+}
+
+test "saving looks only at sheets that something changed on" {
+    let session = session_of(file_of(WITHOUT_STYLES)?)?
+    assert unchanged_sheets(session.book) == 3
+    session.enter(0, [entry(4, 0, "9")], .Respected)?
+    assert unchanged_sheets(session.book) == 2
+    // The third sheet has a formula about this cell.
+    session.enter(0, [entry(0, 0, "9")], .Respected)?
+    assert unchanged_sheets(session.book) == 1
+    session.apply([.AddSheet { index: 0, name: "New" }, .MoveSheet { from: 3, to: 1 }])?
+    assert unchanged_sheets(session.book) == 1
+    session.apply([.ShiftCells { sheet: 0, shift: bloodsheet.model.Shift { is_row: true, at: 0, count: 1, is_insert: true } }])?
+    assert unchanged_sheets(session.book) == 0
+    assert session.undo()
+    assert unchanged_sheets(session.book) == 0
+}
+
+test "the order of calculation stays as long as no formula changes" {
+    let session = session_of(file_of(WITHOUT_STYLES)?)?
+    session.enter(1, [entry(4, 0, "9")], .Respected)?
+    let file = session.save()?
+    assert part_of(file, "xl/calcChain.xml")?.contains("B1")
+    assert file == saved_in_full(session)?
+}
+
+test "a sheet that is put in or has another formula counts as changed" {
+    let book = bloodsheet.read.read_workbook(file_of(WITHOUT_STYLES)?.view_of())?
+    let .Some(taken) = book.remove_sheet(0) else { fail std.NotFound {} }
+    assert unchanged_sheets(book) == 2
+    book.insert_sheet(0, taken)
+    assert unchanged_sheets(book) == 2
+    book.set_formula(2, 0, 0, book.add_formula("1"))
+    assert unchanged_sheets(book) == 1
+}
+
+test "a text that isn't among the shared ones is never another sheet's" {
+    let texts = "<sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>mine</t></is></c><c r=\"B1\" t=\"s\"><v>0</v></c></row></sheetData>"
+    let session = session_of(file_of([texts.clone(), texts])?)?
+    assert session.book.sheets[1].cell(0, 1) is .None
+    session.enter(1, [entry(4, 0, "9")], .Respected)?
+    assert session.save()? == saved_in_full(session)?
+}
+
+test "no sheet counts as unchanged once one has another name" {
+    let book = bloodsheet.read.read_workbook(file_of(WITHOUT_STYLES)?.view_of())?
+    book.moves.push(bloodsheet.model.MoveRecord { change: .Renamed { from: "Data", to: "New" }, sheets: ["Data"], origins: [.Some(0)] })
+    assert unchanged_sheets(book) == 0
+}
+
+test "every kind of change is saved as if saving looked at all sheets" {
+    let range = cells_from((0, 0), (1, 1))
+    let pane = bloodsheet.model.FrozenPane { rows: 1, cols: 0, top_left: bloodsheet.model.CellRef { row: 1, col: 0 } }
+    let link = bloodsheet.model.Hyperlink { range, target: .Some("https://example.com/"), location: .None, tooltip: .None, display: .None }
+    let bold = bloodsheet.edit.LookPatch { is_bold: .Some(true) }
+    let edits: Vec<bloodsheet.edit.Edit> = [
+        .SetCell { sheet: 0, at: range.start, content: .Number { value: 8.0 }, formula: .None, style: .None }
+        .SetCell { sheet: 2, at: bloodsheet.model.CellRef { row: 0, col: 1 }, content: .Empty, formula: .None, style: .None }
+        .SetColumnWidth { sheet: 0, col: 2, width: .Some(20.0) }
+        .SetRowHeight { sheet: 0, row: 2, height: .Some(20.0) }
+        .HideColumn { sheet: 0, col: 1, is_hidden: true }
+        .HideRow { sheet: 0, row: 0, is_hidden: true }
+        .Freeze { sheet: 0, pane: .Some(pane) }
+        .SetLink { sheet: 0, link }
+        .Merge { sheet: 0, range }
+        .ChangeLook { sheet: 0, range, patch: bold }
+        .SetName { name: "Rate", formula: "Data!$$A$$1", sheet: .None, is_hidden: .None }
+        .SetFilter { sheet: 0, range: .Some(range) }
+        .Fill { sheet: 0, source: range, target: cells_from((0, 0), (5, 1)) }
+        .AddSheet { index: 1, name: "New" }
+        .MoveSheet { from: 0, to: 2 }
+        .RenameSheet { sheet: 0, name: "Renamed" }
+        .RemoveSheet { index: 0 }
+        .ShiftCells { sheet: 0, shift: bloodsheet.model.Shift { is_row: false, at: 0, count: 1, is_insert: true } }
+    ]
+    let file = file_of(WITHOUT_STYLES)?
+    for edit in edits {
+        for place in 0u32..3 {
+            let session = session_of(file)?
+            session.enter(place, [entry(9, 3, "typed")], .Respected)?
+            session.apply([edit.clone()])?
+            assert session.save()? == saved_in_full(session)?
+            assert session.undo()
+            assert session.save()? == saved_in_full(session)?
+        }
+    }
+}
+
+test "formulas of the file stay as they are written when other sheets aren't read" {
+    let session = session_of(file_of([SHARING_SHEET, SHARING_SHEET, DATA_SHEET])?)?
+    session.enter(1, [entry(0, 1, "=1+1")], .Respected)?
+    assert unchanged_sheets(session.book) == 2
+    let file = session.save()?
+    assert part_of(file, "xl/worksheets/sheet2.xml")?.contains("<f>CONCAT(A2)</f>")
+    assert file == saved_in_full(session)?
+}
+
+test "a copy of a session that is opened again is saved the same" {
+    let session = session_of(file_of(WITHOUT_STYLES)?)?
+    session.enter(1, [entry(4, 0, "9")], .Respected)?
+    let state: buf<u8> = std.buf.new()
+    session.pack_state(.Kept, mut state)
+    let r = bind.reader_with_limit(state.view_of(), state.len())?
+    let again = bloodsheet.edit.Session.unpack_state(session.source.clone(), session.calculation, state.view_of(), mut r)?
+    assert unchanged_sheets(again.book) == 0
+    assert again.save()? == session.save()?
 }

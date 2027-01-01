@@ -66,7 +66,8 @@ struct SheetReader {
 /// Reads a sheet into `book`, whose shared strings and styles are already there.
 fn read_worksheet(part: [u8], move name: str, relations: std.BTreeMap<str, Relation>, eyes: Eyes, mut book: bloodsheet.model.Workbook) -> bloodsheet.model.Sheet fails { BadWorkbook } {
     let s = SheetReader { eyes, sheet: bloodsheet.model.Sheet { name } }
-    let shared_texts = book.texts.len()
+    // Not all texts there are by now, since a sheet has to read the same whether or not others were.
+    let shared_texts = book.shared_texts
     let r = Reader.over(part)
     loop {
         match r.next()? {
@@ -80,7 +81,7 @@ fn read_worksheet(part: [u8], move name: str, relations: std.BTreeMap<str, Relat
             .Done => break
         }
     }
-    s.shared.settle(mut s.sheet, mut book.formulas)?
+    s.shared.settle(mut s.sheet, mut book)?
     s.sheet.merges = without_overlaps(s.sheet.merges)
     if s.has_unfilled_array() { book.needs_calculation = true }
     s.sheet.facts = s.facts.done()
@@ -300,8 +301,7 @@ fn SheetReader.read_cell_part(mut s: SheetReader, mut r: Reader, mut cell: OpenC
 }
 
 fn pooled(move text: str, mut book: bloodsheet.model.Workbook) -> bloodsheet.model.Value {
-    book.texts.push(text)
-    .Text { id: book.texts.len().to_u32() - 1 }
+    .Text { id: book.add_text(text) }
 }
 
 fn value_of(kind: CellKind, text: str, mut book: bloodsheet.model.Workbook, shared_texts: u64) -> bloodsheet.model.Value fails { BadWorkbook } {
@@ -337,8 +337,7 @@ fn SheetReader.read_formula(mut s: SheetReader, mut r: Reader, mut cell: OpenCel
     if kind == "array" && reference is .Some(filled) && known_range(filled) is .Some(range) {
         if range.area() <= LARGEST_ARRAY && range.contains(bloodsheet.model.CellRef { row: cell.row, col: cell.col }) { s.sheet.arrays.insert((cell.row, cell.col), range) } else { book.needs_calculation = true }
     } else if kind == "array" { book.needs_calculation = true }
-    cell.formula = .Some(book.formulas.len().to_u32())
-    book.formulas.push(text)
+    cell.formula = .Some(book.add_formula(text))
 }
 
 /// Blank cells are dropped, except where they keep their row's or column's style away.

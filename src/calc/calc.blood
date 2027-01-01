@@ -106,7 +106,7 @@ struct NameValue {
 }
 
 pub struct Calc {
-    book: bloodsheet.model.Workbook = bloodsheet.model.Workbook {}
+    book: bloodsheet.model.Workbook = bloodsheet.model.Workbook.of([])
     script: Script = Script {}
     cells: Vec<FormulaCell> = []
     names: std.Map<str, u64> = std.Map.new()

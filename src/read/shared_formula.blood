@@ -47,7 +47,7 @@ fn SharedFormulas.spend(mut shared: SharedFormulas, size: u64) fails { BadWorkbo
 }
 
 /// Gives every cell of a group its own formula.
-fn SharedFormulas.settle(mut shared: SharedFormulas, mut sheet: bloodsheet.model.Sheet, mut formulas: Vec<str>) fails { BadWorkbook } {
+fn SharedFormulas.settle(mut shared: SharedFormulas, mut sheet: bloodsheet.model.Sheet, mut book: bloodsheet.model.Workbook) fails { BadWorkbook } {
     for ((row, col), group) in shared.members.entries_cloned() {
         let .Some(master) = shared.masters.get_view(group) else { fail BadWorkbook { reason: "A shared formula is missing" } }
         if !master.range.contains(bloodsheet.model.CellRef { row, col }) { fail BadWorkbook { reason: "A cell is outside its shared formula's range" } }
@@ -56,8 +56,7 @@ fn SharedFormulas.settle(mut shared: SharedFormulas, mut sheet: bloodsheet.model
         if formula.len() > LONGEST_FORMULA { fail BadWorkbook { reason: "A shared formula is too long" } }
         shared.spend(formula.len())?
         let .Some(cell) = sheet.cell(row, col) else { fail BadWorkbook { reason: "A cell with a shared formula is missing" } }
-        cell.formula = .Some(formulas.len().to_u32())
-        formulas.push(formula)
+        cell.formula = .Some(book.add_formula(formula))
         sheet.set_cell(row, cell)
     }
 }

@@ -48,16 +48,16 @@ fn Session.make_only(mut s: Session, edit: Edit, mut steps: Vec<Restore>) fails 
         .SetColumnWidth { sheet, col, width } => {
             let own = s.frame_beside(sheet, col, bloodsheet.model.MAX_COLS, "column", mut steps)?
             check_size(width, WIDEST_COLUMN, "column width")?
-            resize(mut s.book.sheets[own].col_widths, mut s.book.sheets[own].hidden_col_widths, col, width)
+            s.book.change_sheet(own) { mut changed => resize(mut changed.col_widths, mut changed.hidden_col_widths, col, width) }
         }
         .SetRowHeight { sheet, row, height } => {
             let own = s.frame_beside(sheet, row, bloodsheet.model.MAX_ROWS, "row", mut steps)?
             check_size(height, TALLEST_ROW, "row height")?
-            resize(mut s.book.sheets[own].row_heights, mut s.book.sheets[own].hidden_row_heights, row, height)
+            s.book.change_sheet(own) { mut changed => resize(mut changed.row_heights, mut changed.hidden_row_heights, row, height) }
         }
         .HideColumn { sheet, col, is_hidden } => {
             let own = s.frame_beside(sheet, col, bloodsheet.model.MAX_COLS, "column", mut steps)?
-            hide(mut s.book.sheets[own].col_widths, mut s.book.sheets[own].hidden_col_widths, col, is_hidden)
+            s.book.change_sheet(own) { mut changed => hide(mut changed.col_widths, mut changed.hidden_col_widths, col, is_hidden) }
         }
         .HideRow { sheet, row, is_hidden } => {
             let own = s.frame_beside(sheet, row, bloodsheet.model.MAX_ROWS, "row", mut steps)?
@@ -66,18 +66,19 @@ fn Session.make_only(mut s: Session, edit: Edit, mut steps: Vec<Restore>) fails 
         .Freeze { sheet, pane } => {
             let own = s.frame(sheet, mut steps)?
             check_pane(pane)?
-            s.book.sheets[own].frozen = pane
+            s.book.change_sheet(own) { mut changed => changed.frozen = pane }
         }
         .SetLink { sheet, link } => {
             let own = s.frame(sheet, mut steps)?
             check_link(link)?
-            set_link(mut s.book.sheets[own].hyperlinks, link)
+            s.book.change_sheet(own) { mut changed => set_link(mut changed.hyperlinks, link) }
         }
         .RemoveLink { sheet, range } => {
             let own = s.frame(sheet, mut steps)?
             let wanted = plain_range(range)
             check_range(wanted)?
-            s.book.sheets[own].hyperlinks = s.book.sheets[own].hyperlinks.filter { link => link.range != wanted }.map { link => link.clone() }
+            let kept = s.book.sheets[own].hyperlinks.filter { link => link.range != wanted }.map { link => link.clone() }
+            s.book.change_sheet(own) { mut changed => changed.hyperlinks = kept.clone() }
         }
         .Merge { sheet, range } => {
             let own = s.frame(sheet, mut steps)?
@@ -86,14 +87,14 @@ fn Session.make_only(mut s: Session, edit: Edit, mut steps: Vec<Restore>) fails 
             if wanted.start == wanted.end { fail BadEdit { reason: "merged range must contain at least two cells" } }
             let kept: Vec<bloodsheet.model.CellRange> = [merged for merged in s.book.sheets[own].merges if !merged.overlaps(wanted)]
             kept.push(wanted)
-            s.book.sheets[own].merges = kept
+            s.book.change_sheet(own) { mut changed => changed.merges = kept.clone() }
         }
         .Unmerge { sheet, range } => {
             let own = s.frame(sheet, mut steps)?
             let wanted = plain_range(range)
             check_range(wanted)?
             let kept: Vec<bloodsheet.model.CellRange> = [merged for merged in s.book.sheets[own].merges if merged != wanted]
-            s.book.sheets[own].merges = kept
+            s.book.change_sheet(own) { mut changed => changed.merges = kept.clone() }
         }
         .ChangeLook { sheet, range, patch } => { patch.check()?; s.change_looks(sheet, plain_range(range), .Look { patch: patch.clone() }, mut steps)? }
         .CopyLooks { sheet, range, looks } => { looks.check()?; s.change_looks(sheet, plain_range(range), .Copied { looks: looks.clone() }, mut steps)? }
@@ -172,10 +173,11 @@ fn hide(mut sizes: std.BTreeMap<u32, f64>, mut hidden: std.BTreeMap<u32, f64>, a
 fn Session.hide_row(mut s: Session, sheet: u64, row: u32, is_hidden: bool) {
     let format = s.book.sheets[sheet].format
     let has_height = s.book.sheets[sheet].row_heights.contains(row)
-    hide(mut s.book.sheets[sheet].row_heights, mut s.book.sheets[sheet].hidden_row_heights, row, is_hidden)
+    s.book.change_sheet(sheet) { mut changed => hide(mut changed.row_heights, mut changed.hidden_row_heights, row, is_hidden) }
     if is_hidden || !format.hides_rows { return }
     if s.book.sheets[sheet].row_heights.contains(row) && has_height { return }
-    s.book.sheets[sheet].row_heights.insert(row, if (format.row_height ?? 0.0) > 0.0 { format.row_height ?? USUAL_HEIGHT } else { USUAL_HEIGHT })
+    let height = if (format.row_height ?? 0.0) > 0.0 { format.row_height ?? USUAL_HEIGHT } else { USUAL_HEIGHT }
+    s.book.change_sheet(sheet) { mut changed => changed.row_heights.insert(row, height) }
 }
 
 fn check_pane(pane: Option<bloodsheet.model.FrozenPane>) fails { BadEdit } {
@@ -284,15 +286,9 @@ fn Session.kept_style(s: Session, sheet: u32, at: bloodsheet.model.CellRef, is_e
     if is_emptied && cell.style is .None && (inherited ?? 0) != 0 { .Some(0) } else { cell.style }
 }
 
-fn Session.add_text(mut s: Session, text: str) -> bloodsheet.model.Value {
-    s.book.texts.push(text.clone())
-    .Text { id: s.book.texts.len().to_u32() - 1 }
-}
+fn Session.add_text(mut s: Session, text: str) -> bloodsheet.model.Value { .Text { id: s.book.add_text(text.clone()) } }
 
-fn Session.add_formula(mut s: Session, formula: str) -> u32 {
-    s.book.formulas.push(formula.clone())
-    s.book.formulas.len().to_u32() - 1
-}
+fn Session.add_formula(mut s: Session, formula: str) -> u32 { s.book.add_formula(formula.clone()) }
 
 fn check_text(text: str) fails { BadEdit } { if text.len() > LONGEST_TEXT && std.text.char_count(text) > LONGEST_TEXT { fail BadEdit { reason: "cell text exceeds Excel's length limit" } } }
 
@@ -475,7 +471,7 @@ fn Session.check_sheet_name(s: Session, name: str) fails { BadEdit } {
 
 /// Puts a sheet in, and moves everything on that names sheets by their number.
 fn Session.give_sheet(mut s: Session, index: u32, move sheet: bloodsheet.model.Sheet) {
-    s.book.sheets.insert(index.to_u64(), sheet) ?? ()
+    s.book.insert_sheet(index.to_u64(), sheet)
     for i in 0..s.book.names.len() { if s.book.names[i].sheet is .Some(own) && own >= index { s.book.names[i].sheet = .Some(own + 1) } }
     for i in 0..s.book.tables.len() { if s.book.tables[i].sheet >= index { s.book.tables[i].sheet += 1 } }
     if s.book.active_sheet >= index && s.book.sheets.len() > 1 { s.book.active_sheet += 1 }
@@ -483,7 +479,7 @@ fn Session.give_sheet(mut s: Session, index: u32, move sheet: bloodsheet.model.S
 
 /// Takes a sheet out again that nothing belongs to yet.
 fn Session.take_sheet(mut s: Session, index: u32) -> bloodsheet.model.Sheet {
-    let sheet = s.book.sheets.remove(index.to_u64()) ?? bloodsheet.model.Sheet { name: "" }
+    let sheet = s.book.remove_sheet(index.to_u64()) ?? bloodsheet.model.Sheet { name: "" }
     s.book.names = s.book.names.filter { name => name.sheet != .Some(index) }.map { name => name.clone() }
     for i in 0..s.book.names.len() { if s.book.names[i].sheet is .Some(own) && own > index { s.book.names[i].sheet = .Some(own - 1) } }
     for i in 0..s.book.tables.len() { if s.book.tables[i].sheet > index { s.book.tables[i].sheet -= 1 } }
@@ -499,8 +495,7 @@ fn moved_place(own: u32, from: u32, to: u32) -> u32 {
 }
 
 fn Session.move_sheet(mut s: Session, from: u32, to: u32) {
-    let sheet = s.book.sheets.remove(from.to_u64()) ?? return
-    s.book.sheets.insert(to.to_u64(), sheet) ?? ()
+    if !s.book.move_sheet(from.to_u64(), to.to_u64()) { return }
     for i in 0..s.book.names.len() { if s.book.names[i].sheet is .Some(own) { s.book.names[i].sheet = .Some(moved_place(own, from, to)) } }
     for i in 0..s.book.tables.len() { s.book.tables[i].sheet = moved_place(s.book.tables[i].sheet, from, to) }
     s.book.active_sheet = moved_place(s.book.active_sheet, from, to)

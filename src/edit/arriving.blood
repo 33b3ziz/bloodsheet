@@ -200,7 +200,7 @@ fn Session.put_sheet_names_in(mut s: Session, r: bloodsheet.live.Replica, mut st
         if names[i] == s.book.sheets[i].name { continue }
         if !is_sheet_name(names[i]) { fail bloodsheet.live.BadShare { reason: "invalid sheet name: ${bloodsheet.model.quoted(names[i])}" } }
         s.sheet_frame(i.to_u32(), mut steps)?
-        s.book.sheets[i].name = names[i].clone()
+        s.book.change_sheet(i) { mut sheet => sheet.name = names[i].clone() }
     }
 }
 
@@ -243,9 +243,9 @@ fn Session.put_size_in(mut s: Session, own: bloodsheet.live.ArrivedSize, mut ste
     s.sheet_frame(own.at.sheet, mut steps)?
     let place = own.at.sheet.to_u64()
     if own.at.axis == .Rows {
-        resize(mut s.book.sheets[place].row_heights, mut s.book.sheets[place].hidden_row_heights, own.at.at, own.size)
+        s.book.change_sheet(place) { mut sheet => resize(mut sheet.row_heights, mut sheet.hidden_row_heights, own.at.at, own.size) }
     } else {
-        resize(mut s.book.sheets[place].col_widths, mut s.book.sheets[place].hidden_col_widths, own.at.at, own.size)
+        s.book.change_sheet(place) { mut sheet => resize(mut sheet.col_widths, mut sheet.hidden_col_widths, own.at.at, own.size) }
     }
 }
 
@@ -265,7 +265,7 @@ fn Session.put_parts_in(mut s: Session, arrived: bloodsheet.live.Arrived, r: blo
         for i in 0..charts.len() {
             if charts[i] == s.book.sheets[i].charts { continue }
             s.sheet_frame(i.to_u32(), mut steps)?
-            s.book.sheets[i].charts = charts[i].clone()
+            s.book.show_charts(i, charts[i])
         }
     }
     if !has_names { return }

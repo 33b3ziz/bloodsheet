@@ -50,8 +50,10 @@ fn Session.change_chart(mut s: Session, change: ChartChange, mut steps: Vec<Rest
     let text = bloodsheet.chart.current_text(chart, s.book, sheet) ?? fail BadEdit { reason: "chart part ${chart.part} has no source" }
     let edited = try { bloodsheet.chart.edited_text(text, change.edit, s.book, sheet)? } catch { bloodsheet.chart.BadChart { reason } => { fail BadEdit { reason } } }
     let place = s.frame(change.sheet, mut steps)?
-    s.book.sheets[place].charts[change.chart].references = bloodsheet.chart.references_in(edited) ?? []
-    s.book.sheets[place].charts[change.chart].source = .Some(edited)
+    let shown = s.book.sheets[place].charts.clone()
+    shown[change.chart].references = bloodsheet.chart.references_in(edited) ?? []
+    shown[change.chart].source = .Some(edited)
+    s.book.show_charts(place, shown)
 }
 
 fn Session.check_charts_editable(s: Session, sheet: u64) fails { BadEdit } {
@@ -99,5 +101,7 @@ pub fn Session.placing(s: Session, id: str, placement: bloodsheet.model.Placemen
 
 fn Session.place_chart(mut s: Session, sheet: u32, id: str, placement: bloodsheet.model.Placement, mut steps: Vec<Restore>) fails { BadEdit } {
     let place = s.frame(sheet, mut steps)?
-    for chart in mut s.book.sheets[place].charts { if chart.id() == id { chart.placement = placement } }
+    let shown = s.book.sheets[place].charts.clone()
+    for chart in mut shown { if chart.id() == id { chart.placement = placement } }
+    s.book.show_charts(place, shown)
 }

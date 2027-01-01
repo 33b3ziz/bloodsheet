@@ -55,7 +55,7 @@ test "an earlier document doesn't replace what someone has done" {
 test "an earlier document about another file is refused" {
     let ann = bloodsheet.shared_copy_for(11)?
     let book = bloodsheet.read.read_workbook(ann.session.source.view_of())?
-    book.sheets[0].name = "Elsewhere"
+    book.change_sheet(0) { mut sheet => sheet.name = "Elsewhere" }
     let doc = seeded(book, Fingerprint { client: OLD_STARTER, text: fingerprint_by(recipes(Reading {}, CHARTS_LAYOUT, Defaults.of(book))[0], book, book.styles).text })
     let reason = try { let _ = ann.apply_update(doc.write().view_of(), bloodsheet.SOME_MOMENT)?; "" } catch { bloodsheet.api.BadRequest { reason } => reason }
     assert reason.contains("fingerprint does not match")

@@ -26,10 +26,10 @@ fn Session.set_filter(mut s: Session, sheet: u32, range: Option<bloodsheet.model
         let _ = bloodsheet.model.take_out(mut s.book.names, at)
     }
     let own_place = s.frame(sheet, mut steps)?
-    let .Some(own) = range else { s.book.sheets[own_place].auto_filter = .None; return }
+    let .Some(own) = range else { s.book.change_sheet(own_place) { mut changed => changed.auto_filter = .None }; return }
     let filter = previous ?? bloodsheet.model.AutoFilter { range: own, source: "", count: 1, filtered: [], is_sorted: false }
     filter.range = plain_range(own)
-    s.book.sheets[own_place].auto_filter = .Some(filter)
+    s.book.change_sheet(own_place) { mut changed => changed.auto_filter = .Some(filter.clone()) }
 }
 
 /// The hidden name that says where the filter of a sheet is.
@@ -113,10 +113,13 @@ fn Session.add_rule(mut s: Session, sheet: u32, rule: NewRule, mut steps: Vec<Re
     let change = s.book.styles.changes.len().to_u32() - 1
     let own = bloodsheet.model.ConditionalRule { id: id + 1, kind: rule.kind.clone(), operator: rule.operator.clone(), formulas, priority: priority + 1, change: .Some(change), source: "", given_text_color: rule.given_text_color.clone(), given_fill: rule.given_fill.clone() }
     let ranges = plain_range(rule.range).a1()
-    for i in 0..s.book.sheets[place].conditional_formats.len() {
-        if s.book.sheets[place].conditional_formats[i].ranges == ranges { s.book.sheets[place].conditional_formats[i].rules.push(own); return }
-    }
-    s.book.sheets[place].conditional_formats.push(bloodsheet.model.ConditionalFormat { ranges, rules: [own] })
+    s.book.change_sheet(place) { mut changed => put_rule(mut changed.conditional_formats, ranges, own) }
+}
+
+/// Puts a rule behind those there are for the same ranges.
+fn put_rule(mut formats: Vec<bloodsheet.model.ConditionalFormat>, ranges: str, rule: bloodsheet.model.ConditionalRule) {
+    for format in mut formats { if format.ranges == ranges { format.rules.push(rule.clone()); return } }
+    formats.push(bloodsheet.model.ConditionalFormat { ranges: ranges.clone(), rules: [rule.clone()] })
 }
 
 fn Session.remove_rule(mut s: Session, sheet: u32, id: str, mut steps: Vec<Restore>) fails { BadEdit } {
@@ -133,7 +136,7 @@ fn Session.remove_rule(mut s: Session, sheet: u32, id: str, mut steps: Vec<Resto
         if kept.len() > 0 { formats.push(bloodsheet.model.ConditionalFormat { rules: kept, ..format.clone() }) }
     }
     if !is_found { fail BadEdit { reason: "conditional format $id not found" } }
-    s.book.sheets[place].conditional_formats = formats
+    s.book.change_sheet(place) { mut changed => changed.conditional_formats = formats.clone() }
 }
 
 /// A table to make out of cells that are there.

@@ -59,13 +59,13 @@ pub fn Engine.note_changes(mut e: Engine) { e.painter.sheets.clear() }
 pub fn Engine.painted(mut e: Engine, mut book: bloodsheet.model.Workbook, sheet: u32, rows: Vec<bloodsheet.layout.Run>, cols: Vec<bloodsheet.layout.Run>, options: CalcOptions) -> std.BTreeMap<(u32, u32), bloodsheet.model.StyleChange> {
     let painted: std.BTreeMap<(u32, u32), bloodsheet.model.StyleChange> = std.BTreeMap.new()
     if book.sheets[sheet.to_u64()].conditional_formats.len() == 0 { return painted }
-    e.calc.book = std.mem.replace(mut book, bloodsheet.model.Workbook {})
+    e.calc.book = std.mem.replace(mut book, bloodsheet.model.Workbook.of([]))
     e.get_ready(options)
     let rules = if e.painter.sheets.remove(sheet) is .Some(known) { known } else { e.calc.rules_of(sheet) }
     for run in rows { for row in run.first..=run.last { e.calc.paint_row(mut painted, mut rules, sheet, row, cols) } }
     let _ = e.painter.sheets.put(sheet, rules)
     e.calc.is_apart = false
-    book = std.mem.replace(mut e.calc.book, bloodsheet.model.Workbook {})
+    book = std.mem.replace(mut e.calc.book, bloodsheet.model.Workbook.of([]))
     painted
 }
 

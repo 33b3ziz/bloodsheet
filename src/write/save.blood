@@ -21,7 +21,10 @@ struct Changes {
 /// `book` as a file, made from `source`, which is the file it was read from.
 pub fn save_workbook(source: [u8], book: bloodsheet.model.Workbook) -> Vec<u8> fails { bloodsheet.read.BadWorkbook, CantSave } {
     let package = bloodsheet.read.Package.open(source)?
-    let before = bloodsheet.read.read_workbook(source)?
+    let known = book.still_as_read()
+    let before = bloodsheet.read.read_workbook_but(source, known)?
+    // Charts are written anew if the cells they show hold something else than before.
+    if book.has_charts() { before.fill_unread(known, book) }
     let paths = package.sheet_paths()?
     let changes = Changes {}
     let book_relations = package.relations(bloodsheet.read.WORKBOOK_PART)?
@@ -31,7 +34,7 @@ pub fn save_workbook(source: [u8], book: bloodsheet.model.Workbook) -> Vec<u8> f
     for i in 0..book.sheets.len() {
         if book.sheets[i].origin is .Some(origin) {
             ids.push(.None)
-            changes.write_sheet(package, paths[origin.to_u64()], before, book, SheetPair { before: origin.to_u64(), after: i })?
+            changes.write_sheet(package, paths[origin.to_u64()], before, book, known, SheetPair { before: origin.to_u64(), after: i })?
         } else { ids.push(.Some(changes.write_new_sheet(package, book, i, book_relations, mut added, mut used)?)) }
     }
     changes.write_tables(package, paths, book)?
@@ -41,7 +44,7 @@ pub fn save_workbook(source: [u8], book: bloodsheet.model.Workbook) -> Vec<u8> f
     changes.write_styles(package, before, book, book_relations, mut added)?
     let plan = changes.select_tabs(package, paths, used, before, book)?
     if package.find(bloodsheet.read.WORKBOOK_PART) is .Some(at) && workbook_part(package.bytes(at)?, before, book, ids, plan)? is .Some(part) { changes.written.insert(package.name(at), part) }
-    let dropped = changes.drop_unused(package, paths, before, book, book_relations)?
+    let dropped = changes.drop_unused(package, paths, before, book, known, book_relations)?
     if added.len() > 0 || dropped.len() > 0 { changes.write_relations(package, bloodsheet.read.WORKBOOK_PART, added, dropped)? }
     if changes.written.len() == 0 && changes.removed.len() == 0 { return source.to_vec() }
     changes.write_types(package)?
@@ -64,12 +67,12 @@ fn Changes.select_tabs(mut changes: Changes, package: bloodsheet.read.Package, p
     .Some(plan)
 }
 
-fn Changes.write_sheet(mut changes: Changes, package: bloodsheet.read.Package, path: str, before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook, pair: SheetPair) fails { bloodsheet.read.BadWorkbook } {
+fn Changes.write_sheet(mut changes: Changes, package: bloodsheet.read.Package, path: str, before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook, known: bloodsheet.model.AsRead, pair: SheetPair) fails { bloodsheet.read.BadWorkbook } {
     let .Some(at) = package.find(path) else { return }
     let added: Vec<NewRelation> = []
     let trail = trail_of(after.moves, .Some(pair.before.to_u32()))
     let relations = package.relations(path)?
-    if sheet_part(package.bytes(at)?, before, after, pair, trail, relations, mut added)? is .Some(part) { changes.written.insert(package.name(at), part) }
+    if !known.has_sheet(pair.before) && sheet_part(package.bytes(at)?, before, after, pair, trail, relations, mut added)? is .Some(part) { changes.written.insert(package.name(at), part) }
     if added.len() > 0 { changes.write_relations(package, path, added, [])? }
     changes.write_drawings(package, path, relations, trail, before.sheets[pair.before], after.sheets[pair.after])?
     if trail.moves.len() > 0 { changes.follow_related(package, path, relations, trail)? }
@@ -239,7 +242,7 @@ fn Changes.write_new_sheet(mut changes: Changes, package: bloodsheet.read.Packag
     while package.find("xl/worksheets/sheet$number.xml") is .Some(_) || used.contains("xl/worksheets/sheet$number.xml") { number += 1 }
     let path = "xl/worksheets/sheet$number.xml"
     used.push(path.clone())
-    let blank = bloodsheet.model.Workbook { sheets: [bloodsheet.model.Sheet { name: "" }] }
+    let blank = bloodsheet.model.Workbook.of([bloodsheet.model.Sheet { name: "" }])
     let links: Vec<NewRelation> = []
     let part = std.bytes.of_str(EMPTY_SHEET)
     if sheet_part(part.clone(), blank, book, SheetPair { before: 0, after: index }, trail_of([], .None), std.BTreeMap.new(), mut links)? is .Some(filled) { part = filled }
@@ -267,14 +270,14 @@ fn Changes.write_styles(mut changes: Changes, package: bloodsheet.read.Package, 
 /// Takes out the parts of sheets that are gone and the order of calculation, which Excel works
 /// out anew but takes for damaged when it names cells without a formula. Gives the relations
 /// that led to them.
-fn Changes.drop_unused(mut changes: Changes, package: bloodsheet.read.Package, paths: Vec<str>, before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook, relations: std.BTreeMap<str, bloodsheet.read.Relation>) -> Vec<str> fails { bloodsheet.read.BadWorkbook } {
+fn Changes.drop_unused(mut changes: Changes, package: bloodsheet.read.Package, paths: Vec<str>, before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook, known: bloodsheet.model.AsRead, relations: std.BTreeMap<str, bloodsheet.read.Relation>) -> Vec<str> fails { bloodsheet.read.BadWorkbook } {
     let gone_paths: Vec<str> = []
     for i in 0..paths.len() {
         let is_there = false
         for sheet in after.sheets { if sheet.origin == .Some(i.to_u32()) { is_there = true } }
         if !is_there { gone_paths.push(paths[i].clone()) }
     }
-    let drops_order = has_other_formulas(before, after)
+    let drops_order = has_other_formulas(before, after, known)
     let dropped: Vec<str> = []
     for (id, relation) in relations.entries_cloned() {
         if relation.is_external { continue }
@@ -321,9 +324,9 @@ fn reached_parts(package: bloodsheet.read.Package, without: Vec<str>) -> Vec<str
 }
 
 /// Whether other cells have a formula than before.
-fn has_other_formulas(before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook) -> bool {
+fn has_other_formulas(before: bloodsheet.model.Workbook, after: bloodsheet.model.Workbook, known: bloodsheet.model.AsRead) -> bool {
     if !has_same_sheets(before, after) { return true }
-    for i in 0..after.sheets.len() { if formula_places(before.sheets[i]) != formula_places(after.sheets[i]) { return true } }
+    for i in 0..after.sheets.len() { if !known.has_sheet(i) && formula_places(before.sheets[i]) != formula_places(after.sheets[i]) { return true } }
     false
 }
 
