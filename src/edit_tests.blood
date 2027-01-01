@@ -361,10 +361,10 @@ test "changes, taken back or not, only have formulas worked out that depend on t
 }
 
 /// Formulas that may see more than the cells they refer to, or come to nothing certain.
-const DEMANDING: [str; 20] = [
+const DEMANDING: [str; 21] = [
     "=SUMPRODUCT((C:C=\"\")*1)", "=SUMPRODUCT((4:4=\"\")*1)", "=SUM(C:C)+NOW()", "=RAND()", "=SUMIF(A1:A3,\"<>9\",C1)", "=SUM(OFFSET(C1,0,0,A1,1))"
     "=INDIRECT(\"B\"&A1)", "=INDIRECT(\"C1\")+1", "=CELL(\"format\",A1)", "=SUBTOTAL(109,A1:C1)", "=B3+A1", "=NOBODYKNOWS(A1)", "=IFERROR(NOBODYKNOWS(1),A1)"
-    "=FORMULATEXT(B1)", "=ISBLANK(A1)", "=VALUE(\"$$5\")+A1", "=\"3/4\"+A1", "=SUMIF(A1:A3,\">1\",C1:C3)", "=ROW(Shifting)", "=SUM(Shifting)"
+    "=FORMULATEXT(B1)", "=ISBLANK(A1)", "=VALUE(\"£5\")+A1", "=\"3/4\"+A1", "=SUMIF(A1:A3,\">1\",C1:C3)", "=ROW(Shifting)", "=SUM(Shifting)", "=SUM(MAP({\"C1\"},INDIRECT))"
 ]
 
 test "following a change comes to what working everything out does" {
@@ -377,7 +377,8 @@ test "following a change comes to what working everything out does" {
             [given_number(0, 0, 6.0)], [given_number(0, 2, 2.0)], [given_number(1, 2, 2.0)], [given(0, 0, .Empty)], [given(0, 0, .Error { kind: .Num })]
             [given_number(50, 3, 1.0)], [colored(cells_from((60, 2), (61, 9)))], [.HideRow { sheet: 0, row: 0, is_hidden: true }]
             [.Merge { sheet: 0, range: cells_from((70, 3), (71, 4)) }, given_number(0, 0, 7.0)]
-            [.ChangeFormat { sheet: 0, range: cells_from((0, 0), (0, 0)), choice: .Own { code: "[$$$-409]0.00" } }, given_number(0, 0, 8.0)]
+            [.ChangeFormat { sheet: 0, range: cells_from((9, 9), (9, 9)), choice: .Own { code: "[$$£-809]0.0" } }]
+            [.ChangeFormat { sheet: 0, range: cells_from((0, 0), (0, 0)), choice: .Own { code: "[$$£-809]0.00" } }, given_number(0, 0, 8.0)]
             [.SetCell { sheet: 0, at: bloodsheet.model.CellRef { row: 0, col: 1 }, content: .Empty, formula: .Some("A1*3+B3*0"), style: .None }]
             [.Fill { sheet: 0, source: cells_from((2, 1), (2, 1)), target: cells_from((2, 1), (4, 1)) }]
         ]
@@ -392,6 +393,34 @@ test "following a change comes to what working everything out does" {
         while session.redo() { if stale_cells(session) > 0 { wrong.push("$formula after redo") } }
     }
     assert wrong == []
+}
+
+test "a formula filled next to an unknown function doesn't keep what came with it" {
+    let session = session_with("=NOBODYKNOWS(1)")?
+    session.enter(0, [entry(1, 3, "=B2+C2")], .Respected)?
+    session.calculate()
+    session.apply([.Fill { sheet: 0, source: cells_from((1, 3), (1, 3)), target: cells_from((1, 3), (2, 3)) }])?
+    assert (session.book.sheets[0].cell(2, 3) ?? fail std.NotFound {}).value == .Error { kind: .Name }
+}
+
+test "formulas between the ends of a range with a name are worked out before it" {
+    let session = session_with("=1")?
+    session.apply([.SetName { name: "First_one", formula: "Data!$$C$$1", sheet: .None, is_hidden: .None }])?
+    session.apply([.SetCell { sheet: 0, at: bloodsheet.model.CellRef { row: 0, col: 1 }, content: .Empty, formula: .Some("SUM(First_one:C5)"), style: .None }])?
+    session.enter(0, [entry(3, 2, "=A1+1"), entry(4, 2, "=D5+1"), entry(4, 3, "=E5+1")], .Respected)?
+    session.calculate()
+    assert number_at(session.book, 0, 1) == 20.0 + 21.0 + 22.0 + 6.0 + 2.0
+    session.apply([given_number(0, 0, 7.0)])?
+    assert number_at(session.book, 0, 1) == 20.0 + 21.0 + 22.0 + 8.0 + 2.0
+}
+
+test "a batch that changes how results are rounded rounds them, whatever it says it changed" {
+    let session = session_with("=A1/3")?
+    session.book.has_full_precision = false
+    let batch = session.start_batch()
+    let _ = session.do_part(mut batch, .Make { edits: [.ChangeFormat { sheet: 0, range: cells_from((2, 1), (2, 1)), choice: .Own { code: "0.0" } }] })?
+    session.keep_batch(batch, .Undoable, [], false)?
+    assert number_at(session.book, 2, 1) == 1.7
 }
 
 test "what typing leaves as it was is put right by the next change" {

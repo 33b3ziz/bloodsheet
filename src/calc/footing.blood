@@ -20,11 +20,14 @@ pub fn Engine.doubt(mut e: Engine) { e.footing.is_firm = false }
 pub fn Engine.can_follow(e: Engine, book: bloodsheet.model.Workbook) -> bool {
     if !e.footing.is_firm || e.footing.used.len() != book.sheets.len() { return false }
     for i in 0..book.sheets.len() {
-        if e.calc.sheets.lookup_str(book.sheets[i].name.lower()) != .Some(i.to_u32()) { return false }
         if e.footing.used[i] is .Some(known) && known != used_size(book.sheets[i]) { return false }
     }
     true
 }
+
+/// Whether working everything out at once might take more reading than is allowed, which leaves
+/// some formulas without an answer.
+pub fn Engine.is_overdrawn(e: Engine) -> bool { e.footing.reads > MOST_READS_IN_ALL }
 
 /// The footing once all formulas were worked out.
 fn Calc.new_footing(c: Calc, report: Report) -> Footing {
@@ -49,7 +52,7 @@ fn Footing.note_followed(mut footing: Footing, c: Calc, report: Report) {
 fn Footing.note_round(mut footing: Footing, c: Calc, report: Report) {
     if !footing.is_firm { return }
     footing.reads += MOST_READS_IN_ALL - c.all_reads_left
-    footing.is_firm = footing.reads <= MOST_READS_IN_ALL && footing.agrees_on_sizes(c.used) && !report.has_troubles() && c.is_predictable()
+    footing.is_firm = footing.agrees_on_sizes(c.used) && !report.has_troubles() && c.is_predictable()
 }
 
 /// Whether formulas saw the sheets as large as those before did.
@@ -61,12 +64,12 @@ fn Footing.agrees_on_sizes(mut footing: Footing, used: Vec<Option<(u32, u32)>>) 
     true
 }
 
-fn Report.has_troubles(report: Report) -> bool { report.is_exhausted || report.circles.len() > 0 || report.limited.len() > 0 || report.kept.len() > 0 }
+fn Report.has_troubles(report: Report) -> bool { report.circles.len() > 0 || report.limited.len() > 0 || report.kept.len() > 0 }
 
 /// Whether the same formulas and cells always come to the same, but for what is ever new.
 fn Calc.is_predictable(c: Calc) -> bool {
-    // Array formulas depend on what is in their way, and rounded results on formats.
-    if c.has_asked_year || !c.book.has_full_precision { return false }
+    // Array formulas depend on what is in their way.
+    if c.has_asked_year { return false }
     for sheet in c.book.sheets { if sheet.arrays.len() > 0 { return false } }
     true
 }

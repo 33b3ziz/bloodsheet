@@ -117,10 +117,17 @@ fn Session.catch_up_with(mut s: Session, was_undone: bool, ends: Vec<Option<bloo
     let wake = s.wake_of(s.last_steps(was_undone))
     let is_seen = wake.effect != .None || s.has_other_ends(s.last_steps(was_undone), ends)
     s.tell_engine(wake)
-    let has_new_money = s.engine.has_new_money(s.book)
-    if !is_seen && !has_new_money { s.report.changed.clear() }
-    else if has_new_money || !s.engine.can_follow(s.book) { s.calculate() }
-    else { s.follow_cells(wake.touched) }
+    if !is_seen && !s.engine.has_new_money(s.book) { s.report.changed.clear() }
+    else if !s.engine.can_follow(s.book) { s.calculate() }
+    else {
+        s.follow_cells(wake.touched)
+        if s.engine.is_overdrawn() {
+            let changed = s.report.changed.clone()
+            s.calculate()
+            changed.append_move(s.report.changed.clone())
+            s.report.changed = bloodsheet.calc.in_order(changed)
+        }
+    }
 }
 
 /// Tells the engine what a change means for what it knows.

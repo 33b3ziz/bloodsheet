@@ -138,7 +138,7 @@ pub fn Session.drop_batch(mut s: Session, move batch: Batch) {
     s.book.styles = batch.styles
 }
 
-/// Keeps the batch and works out what depends on it. `seeds` are the cells that got other
+/// Keeps the batch and works out what depends on it. `seeds` are the cells that were given
 /// contents, and `is_far` tells whether any formula may be concerned.
 pub fn Session.keep_batch(mut s: Session, move batch: Batch, recording: Recording, seeds: Vec<bloodsheet.calc.CellPlace>, is_far: bool) fails { BadEdit } {
     try { s.tell_others(batch.steps, if recording == .Undoable { .Undoable } else { .Lasting })? } catch { BadEdit { reason } => {
@@ -150,9 +150,9 @@ pub fn Session.keep_batch(mut s: Session, move batch: Batch, recording: Recordin
     if recording == .Undoable { s.keep_steps(batch.steps) }
     s.count_change()
     if is_far || wake.is_far || wake.effect == .References { s.calculate() } else {
-        s.follow_cells(seeds)
-        // What counts as other contents is up to whoever made the batch.
-        s.engine.doubt()
+        // What counts as given is up to whoever made the batch, so what really changed is added.
+        wake.touched.append_move(seeds.clone())
+        s.follow_cells(wake.touched)
     }
 }
 

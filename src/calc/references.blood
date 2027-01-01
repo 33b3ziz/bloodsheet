@@ -65,7 +65,8 @@ fn Calc.reach(mut c: Calc, mut reached: Reached, place: u32) {
             let is_fixed_offset = function == .Offset && c.is_fixed_place(place)
             if is_fixed_offset && c.area_at(place) is .Some(area) { reached.add(area) }
             if (function == .Offset && !is_fixed_offset) || function.is_ever_new() { reached.is_loose = true }
-            if (function == .Offset && !is_fixed_offset) || function == .Indirect || function == .Cell || c.may_stretch(function, args) { reached.is_vague = true }
+            let sight = function.sight()
+            if (sight == .Anywhere && !is_fixed_offset) || (sight == .Stretched && c.may_stretch(args)) { reached.is_vague = true }
             if function == .Rand || function == .Randbetween || function == .Randarray { reached.is_random = true }
         }
         .Number { .. } | .Text { .. } | .Bool { .. } | .Error { .. } | .Omitted => {}
@@ -99,7 +100,11 @@ fn Calc.widest_place(mut c: Calc, place: u32) -> Option<(Option<u32>, Area)> {
 
 fn Calc.reach_name(mut c: Calc, mut reached: Reached, sheet: Option<u32>, name: u32) {
     let .Some(from) = c.sheet_of(sheet) else { return }
-    let .Some(place) = c.named(from, name) else { return }
+    let .Some(place) = c.named(from, name) else {
+        // Functions can be handed to others by their names.
+        if c.script.function(handed_function(c.script.words[name.to_u64()])).sight() == .Anywhere { reached.is_vague = true }
+        return
+    }
     if reached.names.contains((place, from)) { return }
     reached.names.push((place, from))
     let formula = c.book.names[place].formula.clone()
@@ -111,17 +116,12 @@ fn Calc.reach_name(mut c: Calc, mut reached: Reached, sheet: Option<u32>, name: 
 }
 
 /// Whether a function can give something else each time without its arguments changing.
-fn Func.is_ever_new(function: Func) -> bool {
-    match function {
-        .Today | .Now | .Rand | .Randbetween | .Randarray | .Indirect => true
-        _ => false
-    }
-}
+fn Func.is_ever_new(function: Func) -> bool { function.sight() == .Anew || function == .Indirect }
 
-/// Whether a function may take values from beyond the range it is given, to have as many as there
-/// are cells to test.
-fn Calc.may_stretch(mut c: Calc, function: Func, args: Args) -> bool {
-    if (function != .SumIf && function != .AverageIf) || args.count < 3 { return false }
+/// Whether SUMIF or AVERAGEIF may take values from beyond the range it is given, to have as many as
+/// there are cells to test.
+fn Calc.may_stretch(mut c: Calc, args: Args) -> bool {
+    if args.count < 3 { return false }
     let tested = c.written_area(c.arg(args, 0))
     let values = c.written_area(c.arg(args, 2))
     if tested is .Some(a) && values is .Some(b) { a.rows != b.rows || a.cols != b.cols } else { true }

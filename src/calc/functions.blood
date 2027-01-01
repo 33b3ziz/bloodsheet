@@ -972,6 +972,77 @@ const FUNCTION_NAMES: [(str, Func); 503] = [
     ("_TRO_TRAILING", Func.TroTrailing)
 ]
 
+/// What a function may look at to come to its answer.
+@derive(Copy, Eq)
+enum Sight {
+    /// Its arguments, and nothing that could change without the engine hearing of it.
+    Arguments
+    /// The same, but also cells next to a range that is smaller than another one.
+    Stretched
+    /// The clock or chance.
+    Anew
+    /// Any cell, or what cells look like.
+    Anywhere
+}
+
+/// There is no `_` here on purpose. Changes are only followed where this is known to be all that a
+/// formula sees, so a new function has to be thought about. One that isn't about its arguments
+/// alone belongs in `src/following_tests.blood` too.
+fn Func.sight(f: Func) -> Sight {
+    match f {
+        .Anchorarray | .Cell | .Indirect | .Offset => .Anywhere
+        .Now | .Rand | .Randarray | .Randbetween | .Today => .Anew
+        .AverageIf | .SumIf => .Stretched
+        .Union | .Unknown | .Abs | .AccrInt | .AccrIntM | .Acos | .Acosh | .Acot | .Acoth | .Address | .Aggregate
+            | .AmorDegrc | .AmorLinc | .And | .Arabic | .Areas | .ArrayToText | .Asc | .Asin | .Asinh
+            | .Atan | .Atan2 | .Atanh | .AveDev | .Average | .AverageA | .AverageIfs | .BahtText | .Base | .BesselI
+            | .BesselJ | .BesselK | .BesselY | .BetaDist | .BetaDistOld | .BetaInv | .Bin2Dec | .Bin2Hex | .Bin2Oct
+            | .BinomDist | .BinomDistRange | .BinomInv | .BitAnd | .BitLshift | .BitOr | .BitRshift | .BitXor
+            | .Bycol | .Byrow | .Ceiling | .CeilingMath | .CeilingPrecise | .Char | .ChisqDist | .ChisqDistRt
+            | .ChisqInv | .ChisqInvRt | .ChisqTest | .Choose | .Choosecols | .Chooserows | .Clean | .Code | .Column
+            | .Columns | .Combin | .Combina | .Complex | .Concat | .ConfidenceNorm | .ConfidenceT | .Convert
+            | .Correl | .Cos | .Cosh | .Cot | .Coth | .Count | .CountA | .CountBlank | .CountIf | .CountIfs
+            | .CoupDayBs | .CoupDays | .CoupDaysNc | .CoupNcd | .CoupNum | .CoupPcd | .CovarianceP | .CovarianceS
+            | .Csc | .Csch | .CumIpmt | .CumPrinc | .DAverage | .DCount | .DCountA | .DGet | .DMax | .DMin
+            | .DProduct | .DStdev | .DStdevP | .DSum | .DVar | .DVarP | .Date | .DateDif | .DateValue | .Day | .Days
+            | .Days360 | .Db | .Ddb | .Dec2Bin | .Dec2Hex | .Dec2Oct | .Decimal | .Degrees | .Delta | .DevSq | .Disc
+            | .Dollar | .DollarDe | .DollarFr | .Drop | .Duration | .Edate | .Effect | .EncodeUrl | .Eomonth | .Erf
+            | .ErfPrecise | .Erfc | .ErrorType | .EuroConvert | .Even | .Exact | .Exp | .Expand | .ExponDist | .FDist
+            | .FDistRt | .FInv | .FInvRt | .FTest | .Fact | .FactDouble | .False | .Filter | .Find | .Fisher
+            | .FisherInv | .Fixed | .Floor | .FloorMath | .FloorPrecise | .Forecast | .FormulaText | .Frequency | .Fv
+            | .FvSchedule | .Gamma | .GammaDist | .GammaInv | .GammaLn | .Gauss | .Gcd | .GeStep | .GeoMean
+            | .Groupby | .Growth | .HarMean | .Hex2Bin | .Hex2Dec | .Hex2Oct | .Hlookup | .Hour | .Hstack
+            | .HypGeomDist | .HypGeomDistOld | .Hyperlink | .If | .IfError | .IfNa | .Ifs | .ImAbs | .ImArgument
+            | .ImConjugate | .ImCos | .ImCosh | .ImCot | .ImCsc | .ImCsch | .ImDiv | .ImExp | .ImLn | .ImLog10
+            | .ImLog2 | .ImPower | .ImProduct | .ImReal | .ImSec | .ImSech | .ImSin | .ImSinh | .ImSqrt | .ImSub
+            | .ImSum | .ImTan | .Imaginary | .Index | .Info | .Int | .IntRate | .Intercept | .Ipmt | .Irr | .IsBlank
+            | .IsErr | .IsError | .IsEven | .IsFormula | .IsLogical | .IsNa | .IsNonText | .IsNumber | .IsOdd
+            | .IsOmitted | .IsRef | .IsText | .IsoWeekNum | .Ispmt | .Jis | .Kurt | .Lambda | .Large | .Lcm | .Left
+            | .Len | .Let | .Linest | .Ln | .Log | .Log10 | .LogNormDist | .LogNormDistOld | .LogNormInv | .Logest
+            | .LongText | .Lookup | .Lower | .MDuration | .Makearray | .Map | .Match | .Max | .MaxA | .MaxIfs
+            | .Mdeterm | .Median | .Mid | .Min | .MinA | .MinIfs | .Minute | .Minverse | .Mirr | .Mmult | .Mod
+            | .Mode | .ModeMult | .Month | .Mround | .Multinomial | .Munit | .N | .Na | .NegBinomDist
+            | .NegBinomDistOld | .Networkdays | .NetworkdaysIntl | .Nominal | .NormDist | .NormInv | .NormSDist
+            | .NormSDistOld | .NormSInv | .Not | .Nper | .Npv | .NumberValue | .Oct2Bin | .Oct2Dec | .Oct2Hex | .Odd
+            | .OddFPrice | .OddFYield | .OddLPrice | .OddLYield | .Or | .Pduration | .PercentOf | .PercentRankExc
+            | .PercentRankInc | .Percentile | .PercentileExc | .Permut | .Permutationa | .Phi | .Phonetic | .Pi
+            | .Pivotby | .Pmt | .PoissonDist | .Power | .Ppmt | .Price | .PriceDisc | .PriceMat | .Prob | .Product
+            | .Proper | .Pv | .Quartile | .QuartileExc | .Quotient | .Radians | .Rank | .RankAvg | .Rate | .Received
+            | .Reduce | .Replace | .Rept | .Right | .Roman | .Round | .RoundDown | .RoundUp | .Row | .Rows | .Rri
+            | .Rsq | .Scan | .Search | .Sec | .Sech | .Second | .Sequence | .SeriesSum | .Sheet | .Sheets | .Sign
+            | .Sin | .Sinh | .Skew | .SkewP | .Sln | .Slope | .Small | .Sort | .Sortby | .Sqrt | .SqrtPi
+            | .Standardize | .StdevA | .StdevP | .StdevPA | .StdevS | .Steyx | .Substitute | .Subtotal | .Sum
+            | .SumIfs | .SumProduct | .SumSq | .SumX2My2 | .SumX2Py2 | .SumXMy2 | .Switch | .Syd | .T | .TDist
+            | .TDist2T | .TDistOld | .TDistRt | .TInv | .TInv2T | .TTest | .Take | .Tan | .Tanh | .TbillEq
+            | .TbillPrice | .TbillYield | .Text | .TextAfter | .TextBefore | .TextJoin | .Textsplit | .Time
+            | .TimeValue | .Tocol | .Torow | .Transpose | .Trend | .Trim | .TrimMean | .Trimrange | .TroAll
+            | .TroLeading | .TroTrailing | .True | .Trunc | .Type | .Unichar | .Unicode | .Unique | .Upper | .Value
+            | .ValueToText | .VarA | .VarP | .VarPA | .VarS | .Vdb | .Vlookup | .Vstack | .WeekNum | .Weekday
+            | .WeibullDist | .Workday | .WorkdayIntl | .Wrapcols | .Wraprows | .XMatch | .Xirr | .Xlookup | .Xnpv
+            | .Xor | .Year | .YearFrac | .Yield | .YieldDisc | .YieldMat | .ZTest => .Arguments
+    }
+}
+
 /// Functions with their own way of working on whole blocks.
 pub fn Func.takes_blocks(f: Func) -> bool {
     match f {
