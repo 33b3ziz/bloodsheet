@@ -206,7 +206,7 @@ test "rules are read again once formulas that nothing uses are thrown away" {
 }
 
 /// How much reading it took to draw last.
-fn reads_of(document: bloodsheet.api.Document) -> u64 { bloodsheet.calc.MOST_READS_IN_ALL - document.session.engine.calc.all_reads_left }
+fn reads_by(document: bloodsheet.api.Document) -> u64 { bloodsheet.calc.MOST_READS_IN_ALL - document.session.engine.calc.all_reads_left }
 
 fn knows_totals(document: bloodsheet.api.Document) -> bool {
     let .Some(rules) = document.session.engine.painter.sheets.get_view(0) else { return false }
@@ -225,11 +225,11 @@ test "what was worked out for a rule is only forgotten when it has to be" {
 test "what rules read from large ranges is only read again when it has to be" {
     let document = ruled_document("A1:A80", rule_where("COUNTIF($$A$$1:$$A$$80,A1)>8"))?
     let _ = make_call(mut document, FIRST_ROWS)?
-    let all_reads = reads_of(document)
+    let all_reads = reads_by(document)
     for (at, is_kept) in [("F1", true), ("A80", false)] {
         let _ = make_call(mut document, typing(at, "5"))?
         let _ = make_call(mut document, FIRST_ROWS)?
-        assert (reads_of(document) < all_reads) == is_kept
+        assert (reads_by(document) < all_reads) == is_kept
     }
 }
 
