@@ -35,6 +35,8 @@ const LEAP_DAY: f64 = 45_292.0
 
 /// Whether typing `text` gives just that text, in this format and in none.
 fn stays_text(text: str, code: str, system: bloodsheet.model.DateSystem, locale: bloodsheet.format.Locale) -> bool {
+    // Numbers, dates and times all have a digit, so the format and the day don't matter to a text without one.
+    if !bloodsheet.calc.has_digit(text) { return is_plain_text(text, "General", system, .None, locale) }
     for own in [code.clone(), "General"] {
         if !is_plain_text(text, own, system, .None, locale) || !is_plain_text(text, own, system, .Some(LEAP_DAY), locale) { return false }
     }

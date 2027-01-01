@@ -135,21 +135,33 @@ fn moment(text: str, code: str, system: bloodsheet.model.DateSystem, now: Option
     .Some(TypedNumber { value: day, format: .Some(DATE) })
 }
 
+/// A day, a month and a year.
+const MOST_DATE_PARTS: u64 = 3
+
+/// Counts the parts of a text instead of taking them out of it: any text that is typed or copied comes by here.
 fn looks_like_date(date: str, puts_day_first: bool) -> bool {
-    let fields: Vec<str> = [""]
+    let bytes: [u8] = date
+    let parts: u64 = 0
+    // Of the last part that has anything in it.
+    let length: u64 = 0
+    let is_in_part = false
     let has_letters = false
-    for i in 0..date.len() {
-        let byte = date.byte(i)
-        if byte == '/' || byte == '-' || byte == '.' || byte == ',' || byte == ' ' { fields.push(""); continue }
+    for byte in bytes {
+        if byte == '/' || byte == '-' || byte == '.' || byte == ',' || byte == ' ' { is_in_part = false; continue }
         if !std.text.is_ascii_alnum(byte) { return false }
         if std.text.is_ascii_alpha(byte) { has_letters = true }
-        fields[fields.len() - 1] = "${fields[fields.len() - 1]}${date[i..i + 1]}"
+        if !is_in_part {
+            if parts == MOST_DATE_PARTS { return false }
+            parts += 1
+            length = 0
+            is_in_part = true
+        }
+        length += 1
     }
-    let filled: Vec<str> = fields.filter { field => field.len() > 0 }.map { field => field.clone() }
-    if filled.len() < 2 || filled.len() > 3 { return false }
-    if filled.len() == 2 && !date.contains("/") { return false }
+    if parts < 2 { return false }
+    if parts == 2 && !date.contains("/") { return false }
     if date.contains(",") && !has_letters { return false }
-    !date.contains(".") || (puts_day_first && filled[filled.len() - 1].len() == 4)
+    !date.contains(".") || (puts_day_first && length == 4)
 }
 
 /// Whether a format shows the day before the month. Names of days only count with `counts_names`.

@@ -356,7 +356,7 @@ fn whole_range(first: str, last: str) -> Option<(bloodsheet.model.CellRange, boo
     .None
 }
 
-fn has_digit(text: str) -> bool {
+pub fn has_digit(text: str) -> bool {
     for i in 0..text.len() { if std.text.is_ascii_digit(text.byte(i)) { return true } }
     false
 }

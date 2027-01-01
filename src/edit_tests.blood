@@ -319,6 +319,99 @@ test "a new name for a sheet can't make what uses it too long" {
     assert session.book.sheets[0].name == "Data"
 }
 
+/// Whether a text looks like a date, found by taking its parts out.
+fn looks_like_date_by_parts(date: str, puts_day_first: bool) -> bool {
+    let fields: Vec<str> = [""]
+    let has_letters = false
+    for i in 0..date.len() {
+        let byte = date.byte(i)
+        if byte == '/' || byte == '-' || byte == '.' || byte == ',' || byte == ' ' { fields.push(""); continue }
+        if !std.text.is_ascii_alnum(byte) { return false }
+        if std.text.is_ascii_alpha(byte) { has_letters = true }
+        let last = fields.len() - 1
+        fields[last] = "${fields[last]}${date[i..i + 1]}"
+    }
+    let filled = fields.filter { field => field.len() > 0 }.map { field => field.clone() }
+    if filled.len() < 2 || filled.len() > 3 || (filled.len() == 2 && !date.contains("/")) || (date.contains(",") && !has_letters) { return false }
+    !date.contains(".") || (puts_day_first && filled[filled.len() - 1].len() == 4)
+}
+
+/// All texts of up to `most` of these pieces.
+fn texts_of(pieces: Vec<str>, most: u64) -> Vec<str> {
+    let texts: Vec<str> = [""]
+    let start: u64 = 0
+    for _ in 0..most {
+        let end = texts.len()
+        for i in start..end { for piece in pieces { texts.push("${texts[i]}$piece") } }
+        start = end
+    }
+    texts
+}
+
+test "texts look like dates whether their parts are counted or taken out" {
+    let count: u64 = 0
+    let texts = texts_of(["5", "Mai", "2024", "/", "-", ".", ",", " ", ":", "\u{e9}"], 5)
+    texts.append_move(move texts_of(["5", "a", "/", "."], 8))
+    for text in texts {
+        for puts_day_first in [false, true] {
+            let is_date = looks_like_date_by_parts(text, puts_day_first)
+            assert bloodsheet.edit.looks_like_date(text, puts_day_first) == is_date
+            if is_date { count += 1 }
+        }
+    }
+    assert count > 1_000
+}
+
+test "long texts are looked at without taking them apart" {
+    let note = "Customer called about the delivery and asked for a refund. ".repeat(20)
+    let before = std.perf.heap_allocs()
+    assert !bloodsheet.edit.looks_like_date(note, false)
+    assert std.perf.heap_allocs() == before
+}
+
+/// Ways to write numbers and dates, with names and marks that are as odd as a program may ask for.
+fn odd_locales() -> Vec<bloodsheet.format.Locale> {
+    let names: Vec<str> = ["a", "true", "-", ".", "a a", "a-a", "\u{664}", "nan", "", " ", "/", "a."]
+    let words = bloodsheet.format.DateWords { language: "de", short_date: "dd.mm.yyyy", long_date: "d. mmmm yyyy", time: "hh:mm:ss" }
+    let named = bloodsheet.format.DateWords { language: "xx", short_date: "m/d/yyyy", long_date: "mmmm d", time: "h:mm", months: .Some(names.clone()), months_by_day: .Some(names.clone()), short_months: .Some(names) }
+    [
+        bloodsheet.format.Locale {}
+        bloodsheet.format.Locale { decimal: ",", group: ".", dates: .Some(words) }
+        bloodsheet.format.Locale { decimal: "a", group: "'", dates: .Some(named) }
+        bloodsheet.format.Locale { decimal: "-", group: "e" }
+    ]
+}
+
+/// Whether a text stays one, found by typing it into both formats, on a day and on none.
+fn stays_text_everywhere(text: str, code: str, locale: bloodsheet.format.Locale) -> bool {
+    for own in [code.clone(), "General"] {
+        for now in [Option<f64>.None, .Some(45_292.0)] { if !bloodsheet.edit.is_plain_text(text, own, .From1900, now, locale) { return false } }
+    }
+    true
+}
+
+test "texts without digits are never numbers or dates, whatever the country, the format and the day" {
+    let pieces: Vec<str> = ["a", "true", "May", "nan", "inf", "e", "-", "/", ".", ",", " ", ":", "$$", "%", "(", ")", "'", "=", "pm", "\u{664}", "\u{a0}"]
+    let texts = texts_of(pieces, 3)
+    for locale in odd_locales() {
+        for text in texts {
+            let is_text = text != "" && text != "true" && !text.starts_with("'") && !text.starts_with("=")
+            for code in ["General", "@", "d/m/yyyy"] {
+                assert stays_text_everywhere(text, code, locale) == is_text
+                assert bloodsheet.edit.stays_text(text, code, .From1900, locale) == is_text
+            }
+        }
+    }
+}
+
+test "texts with digits stay texts only where no format and no day makes them anything else" {
+    for locale in odd_locales() {
+        for text in texts_of(["3", "2024", "Mar", "a", "-", "/", ".", " ", ":", "%", "'"], 4) {
+            for code in ["General", "@", "d/m/yyyy"] { assert bloodsheet.edit.stays_text(text, code, .From1900, locale) == stays_text_everywhere(text, code, locale) }
+        }
+    }
+}
+
 const DAY_OF_CHANGES: f64 = 45_292.0
 
 /// How many cells working everything out again would make different.
