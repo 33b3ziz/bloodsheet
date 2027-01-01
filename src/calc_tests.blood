@@ -131,7 +131,7 @@ fn sheet_to_search() -> bloodsheet.model.Workbook {
     book
 }
 
-fn add_formula(mut book: bloodsheet.model.Workbook, row: u32, col: u32, move formula: str) {
+fn put_formula(mut book: bloodsheet.model.Workbook, row: u32, col: u32, move formula: str) {
     book.sheets[0].set_cell(row, bloodsheet.model.Cell { col, formula: .Some(book.formulas.len().to_u32()) })
     book.formulas.push(formula)
 }
@@ -187,9 +187,9 @@ test "conditions come to the same with and without what is remembered" {
                 for condition in CONDITIONS {
                     // Both longer and shorter ones than before, with some before the last.
                     let rows = if is_running { LONG_COLUMN - 5 * (time * 7 % MANY_TIMES) } else { LONG_COLUMN }
-                    add_formula(mut book, row, FORMULA_COLUMN, conditional(shape, condition, rows, true))
+                    put_formula(mut book, row, FORMULA_COLUMN, conditional(shape, condition, rows, true))
                     // The first and the last time will do.
-                    if time == 0 || time + 1 == MANY_TIMES { add_formula(mut book, row, FORMULA_COLUMN + 1, conditional(shape, condition, rows, false)) }
+                    if time == 0 || time + 1 == MANY_TIMES { put_formula(mut book, row, FORMULA_COLUMN + 1, conditional(shape, condition, rows, false)) }
                     row += 1
                 }
             }
@@ -203,20 +203,20 @@ test "conditions come to the same with and without what is remembered" {
 fn add_pair(mut book: bloodsheet.model.Workbook, row: u32, first: u32, last: u32) {
     let range = "D$$${first}:D$last"
     let source = "=COUNTIF([D],D$last)+SUMIFS([D],[D],\">3\",[D],\"<=90\")/7"
-    add_formula(mut book, row, FORMULA_COLUMN, source.replace("[D]", range))
-    add_formula(mut book, row, FORMULA_COLUMN + 1, source.replace("[D]", "INDIRECT(\"$range\")"))
+    put_formula(mut book, row, FORMULA_COLUMN, source.replace("[D]", range))
+    put_formula(mut book, row, FORMULA_COLUMN + 1, source.replace("[D]", "INDIRECT(\"$range\")"))
 }
 
 test "conditions see cells that were worked out in between" {
     let book = sheet_to_search()
-    add_formula(mut book, 0, 3, "=5")
+    put_formula(mut book, 0, 3, "=5")
     add_pair(mut book, 0, 1, 1)
     for row in 1..LONG_COLUMN {
-        add_formula(mut book, row, 3, "=MOD(D$row*7+INT(E$row),101)")
+        put_formula(mut book, row, 3, "=MOD(D$row*7+INT(E$row),101)")
         add_pair(mut book, row, 1, row + 1)
     }
     assert unlike_neighbours(book.clone()) == ""
-    add_formula(mut book, 0, 7, "=ISNUMBER(E200)")
+    put_formula(mut book, 0, 7, "=ISNUMBER(E200)")
     assert result(book, "H1")? == "TRUE"
 }
 
@@ -224,24 +224,24 @@ test "conditions see what array formulas filled after all" {
     let book = sheet_to_search()
     // Its turn comes after the conditions, which can't know yet that it fills what they are about.
     let start = bloodsheet.model.CellRef { row: MANY_TIMES, col: 3 }
-    add_formula(mut book, start.row, start.col, "=SEQUENCE($LONG_COLUMN)")
+    put_formula(mut book, start.row, start.col, "=SEQUENCE($LONG_COLUMN)")
     book.sheets[0].arrays.insert((start.row, start.col), bloodsheet.model.CellRange { start, end: start })
     for row in 0..MANY_TIMES { add_pair(mut book, row, MANY_TIMES + 2, LONG_COLUMN) }
     assert unlike_neighbours(book.clone()) == ""
-    add_formula(mut book, MANY_TIMES, FORMULA_COLUMN, "=ROUND(E1,0)")
+    put_formula(mut book, MANY_TIMES, FORMULA_COLUMN, "=ROUND(E1,0)")
     assert result(book, "E13")? == "585"
 }
 
 test "conditions see cells that wait for each other" {
     let book = sheet_to_search()
     for row in 0..LONG_COLUMN { book.sheets[0].set_cell(row, bloodsheet.model.Cell { col: 3, value: .Number { value: (row % 9).to_f64() } }) }
-    add_formula(mut book, 150, 3, "=H1+1")
-    add_formula(mut book, 0, 7, "=COUNTIF(D$1:D$LONG_COLUMN,\">3\")+COUNTIF(D$1:D$LONG_COLUMN,1)")
+    put_formula(mut book, 150, 3, "=H1+1")
+    put_formula(mut book, 0, 7, "=COUNTIF(D$1:D$LONG_COLUMN,\">3\")+COUNTIF(D$1:D$LONG_COLUMN,1)")
     for row in 0..MANY_TIMES { add_pair(mut book, row, 1, LONG_COLUMN) }
     assert unlike_neighbours(book.clone()) == ""
     assert result(book.clone(), "D151")? == "0"
     // There are 23 ones. The others come to 660 without the circle, which has a 0 in place of a 6.
-    add_formula(mut book, MANY_TIMES, FORMULA_COLUMN, "=ROUND((E1-23)*7,6)")
+    put_formula(mut book, MANY_TIMES, FORMULA_COLUMN, "=ROUND((E1-23)*7,6)")
     assert result(book, "E13")? == "654"
 }
 
@@ -274,7 +274,7 @@ test "the condition that leaves the fewest cells is looked up" {
 /// How many cells are read to work out one formula in each row, in which `@` is the row.
 fn reads_of(formula: str) -> u64 {
     let book = sheet_to_search()
-    for row in 0..LONG_COLUMN { add_formula(mut book, row, FORMULA_COLUMN, formula.replace("@", "${row + 1}")) }
+    for row in 0..LONG_COLUMN { put_formula(mut book, row, FORMULA_COLUMN, formula.replace("@", "${row + 1}")) }
     bloodsheet.calc.MOST_READS_IN_ALL - bloodsheet.calc.calculate(book, bloodsheet.calc.CalcOptions {}).engine.calc.all_reads_left
 }
 
