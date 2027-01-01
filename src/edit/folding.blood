@@ -9,7 +9,7 @@ namespace bloodsheet.edit
 /// How many cells the layouts may have together that stay whole anyway. The next one to be put
 /// back always does, as there is none to tell it from. So taking back what was done last is the
 /// same as ever.
-pub const MOST_WHOLE_CELLS: u64 = 4_000_000
+pub const MOST_WHOLE_CELLS: u64 = 1_000_000
 
 /// What tells a layout from the next one.
 @derive(bind.Pack)
