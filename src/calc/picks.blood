@@ -17,12 +17,19 @@ struct JointIndex {
     finder: Option<u64> = .None
 }
 
-/// What the cells come to where some conditions hold.
+/// What the cells come to where some conditions hold, as far as a trail was followed.
+@derive(Copy)
+struct Kept {
+    totals: RangeTotals = RangeTotals {}
+    /// How many of them have to be read for that, which is none after an error.
+    reads: u64 = 0
+    /// The last place on the trail that was looked at.
+    last: u32 = NO_CANDIDATE
+}
+
 struct Pick {
     picking: Picking
-    totals: RangeTotals
-    /// The last place on the trail that was looked at.
-    last: u32
+    kept: Kept
 }
 
 /// The way to the fewest places that have to be looked at.
@@ -101,9 +108,9 @@ fn Area.goes_on_from(area: Area, other: Area) -> bool {
     cut == other && area.rows >= other.rows
 }
 
-/// Whether the same is asked as in `other`, but for how far down the ranges reach.
+/// Whether the same conditions are asked about as in `other`, but for how far down they reach.
 fn Picking.goes_on_from(picking: Picking, other: Picking) -> bool {
-    if picking.criteria != other.criteria || !picking.values.goes_on_from(other.values) { return false }
+    if picking.criteria != other.criteria { return false }
     for i in 0..picking.areas.len() { if !picking.areas[i].goes_on_from(other.areas[i]) { return false } }
     true
 }
@@ -121,51 +128,50 @@ fn Memory.pick_key(m: Memory, picking: Picking, trail: Trail) -> (u64, u64, u64)
 
 /// What the cells come to where all conditions hold, if many have to be looked at to find out. It
 /// goes on from where the last formula stopped that asked for the same.
-fn Calc.kept_totals(mut c: Calc, picking: Picking, route: Option<Route>) -> Option<RangeTotals> fails { Wrong } {
+fn Calc.kept_pick(mut c: Calc, picking: Picking, route: Option<Route>) -> Option<Kept> fails { Wrong } {
     let .Some(.Trail { trail }) = route else { return .None }
     if trail.count <= FEW_CANDIDATES || !c.may_remember(picking.values) { return .None }
     for area in picking.areas { c.must_spend_part(area.count(), 1)? }
     let key = c.memory.pick_key(picking, trail)
-    let totals = RangeTotals {}
-    let last = NO_CANDIDATE
-    if c.memory.picks.get_view(key) is .Some(pick) && picking.goes_on_from(pick.picking) {
-        totals = pick.totals
-        last = pick.last
-    }
-    if totals.rows == picking.values.rows { return .Some(totals) }
-    c.follow_trail(mut totals, mut last, picking, trail)
+    let kept = Kept {}
+    if c.memory.picks.get_view(key) is .Some(pick) && picking.goes_on_from(pick.picking) { kept = pick.kept }
+    if kept.totals.rows == picking.values.rows { return .Some(kept) }
+    c.follow_trail(mut kept, picking, trail)
     for area in picking.areas { c.memory.cover(area) }
     c.memory.cover(picking.values)
-    let _ = c.memory.picks.put(key, Pick { picking: picking.clone(), totals, last })
-    .Some(totals)
+    let _ = c.memory.picks.put(key, Pick { picking: picking.clone(), kept })
+    .Some(kept)
 }
 
-/// Takes in the cells behind the `last` one on the trail where all conditions hold.
-fn Calc.follow_trail(c: Calc, mut totals: RangeTotals, mut last: u32, picking: Picking, trail: Trail) {
-    let at = if last == NO_CANDIDATE { trail.first } else { c.memory.finders[trail.finder].entries[last.to_u64()].next }
+/// Takes in the cells on the rest of the trail where all conditions hold.
+fn Calc.follow_trail(c: Calc, mut kept: Kept, picking: Picking, trail: Trail) {
+    let at = if kept.last == NO_CANDIDATE { trail.first } else { c.memory.finders[trail.finder].entries[kept.last.to_u64()].next }
     while at != NO_CANDIDATE {
         let link = c.memory.finders[trail.finder].entries[at.to_u64()]
         let place = link.place.to_u64()
         if place >= trail.end { break }
-        if c.meets_all(picking, place) { totals.add(c.value_in(picking.values, place)) }
-        last = at
+        if c.meets_all(picking, place) {
+            if kept.totals.error is .None { kept.reads += 1 }
+            kept.totals.add(c.value_in(picking.values, place))
+        }
+        kept.last = at
         at = link.next
     }
-    totals.rows = picking.values.rows
+    kept.totals.rows = picking.values.rows
 }
 
 /// How many cells there are where all conditions hold.
 fn Calc.picked_count(mut c: Calc, picking: Picking) -> u64 fails { Wrong } {
     let route = c.shortest_route(picking)
-    if c.kept_totals(picking, route)? is .Some(totals) { return totals.filled }
+    if c.kept_pick(picking, route)? is .Some(kept) { return kept.totals.filled }
     c.picked_places(picking, route)?.len()
 }
 
 /// What the numbers come to where all conditions hold.
 fn Calc.picked_total(mut c: Calc, picking: Picking, kind: Total) -> bloodsheet.model.Value fails { Wrong } {
     let route = c.shortest_route(picking)
-    let .Some(totals) = c.kept_totals(picking, route)? else { return reduced(kind, c.picked_numbers(picking, route)?) }
-    if totals.error is .Some(error) { fail Wrong { kind: error } }
-    c.must_spend_part(totals.filled, 1)?
-    totals.reduced(kind)
+    let .Some(kept) = c.kept_pick(picking, route)? else { return reduced(kind, c.picked_numbers(picking, route)?) }
+    c.must_spend_part(kept.reads, 1)?
+    if kept.totals.error is .Some(error) { fail Wrong { kind: error } }
+    kept.totals.reduced(kind)
 }
