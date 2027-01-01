@@ -74,8 +74,8 @@ struct Survey {
 }
 
 struct Surveys {
-    /// Where the survey of a column is, by its top cell. Conditions make one when they are met
-    /// for the first time, and use it from the second time on.
+    /// Where the survey of a column is, by its top cell. It is `NOWHERE` for columns of
+    /// conditions that were met once, as most of those never need one.
     places: std.Map<u64, u64> = std.Map.new()
     all: Vec<Survey> = []
     /// What products came to, by all they were made of.
@@ -90,10 +90,12 @@ fn Surveys.clear(mut s: Surveys) {
 
 /// Where the survey of the column from the top of `area` on is, which may be a new one.
 fn Surveys.place(mut s: Surveys, area: Area) -> u64 {
-    let at = s.places.ensure(place_key(area.sheet, area.row, area.col), s.all.len())
-    let place = s.places.values_view()[at]
-    if place == s.all.len() { s.all.push(Survey {}) }
-    place
+    let key = place_key(area.sheet, area.row, area.col)
+    let known = s.places.get_cloned(key) ?? NOWHERE
+    if known != NOWHERE { return known }
+    let _ = s.places.put(key, s.all.len())
+    s.all.push(Survey {})
+    s.all.len() - 1
 }
 
 /// SUMPRODUCT by the rows where its conditions may hold, unless the long way is as good.
@@ -131,8 +133,9 @@ fn Calc.conditional_product(mut c: Calc, args: Args) -> bloodsheet.model.Value f
 
 /// Whether conditions on the column were met before, or `reads` for the long way would be too many.
 fn Calc.is_worth_survey(mut c: Calc, area: Area, reads: u64) -> bool {
-    let is_known = c.memory.surveys.places.contains(place_key(area.sheet, area.row, area.col))
-    let _ = c.memory.surveys.place(area)
+    let key = place_key(area.sheet, area.row, area.col)
+    let is_known = c.memory.surveys.places.contains(key)
+    let _ = c.memory.surveys.places.ensure(key, NOWHERE)
     is_known || reads > std.num.min(c.reads_left, c.all_reads_left)
 }
 
