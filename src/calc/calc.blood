@@ -124,7 +124,7 @@ pub struct Calc {
     fills: Vec<Vec<Fill>> = []
     columns: Vec<Vec<FormulaColumn>> = []
     memory: Memory = Memory {}
-    kept: Kept = Kept {}
+    kept: RuleMemory = RuleMemory {}
     /// The formulas sheet by sheet and row by row.
     placed: Vec<u32> = []
     waits: bool = true

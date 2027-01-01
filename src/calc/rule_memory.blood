@@ -15,7 +15,7 @@ struct KeptTotals {
     totals: RuleTotals
 }
 
-struct Kept {
+struct RuleMemory {
     totals: Vec<KeptTotals> = []
     memory: Memory = Memory {}
     /// The signs of money that decided which texts are numbers.
@@ -39,15 +39,15 @@ const MOST_KEPT_CELLS: u64 = 1_048_576
 const MOST_LOOKS: u64 = 100_000
 
 /// Takes what was found out while drawing, but for what the cells in `touched` had to do with.
-fn Engine.kept_beside(mut e: Engine, touched: Vec<CellPlace>) -> Kept {
-    let kept = if e.painter.sheets.len() > 0 { e.found_out() } else if e.calc.kept.trust == .Confirmed { std.mem.replace(mut e.calc.kept, Kept {}) } else { Kept {} }
+fn Engine.kept_beside(mut e: Engine, touched: Vec<CellPlace>) -> RuleMemory {
+    let kept = if e.painter.sheets.len() > 0 { e.found_out() } else if e.calc.kept.trust == .Confirmed { std.mem.replace(mut e.calc.kept, RuleMemory {}) } else { RuleMemory {} }
     for place in touched { kept.forget(place.sheet, place.row, place.col) }
     kept.trust = .Followed
     kept
 }
 
-fn Engine.found_out(mut e: Engine) -> Kept {
-    let kept = Kept { money: e.calc.money.clone() }
+fn Engine.found_out(mut e: Engine) -> RuleMemory {
+    let kept = RuleMemory { money: e.calc.money.clone() }
     for sheet in e.painter.sheets.keys() {
         let rules = e.painter.sheets.remove(sheet) ?? continue
         for i in 0..rules.len() {
@@ -69,7 +69,7 @@ fn Memory.lasting(move memory: Memory) -> Memory {
 }
 
 /// Has to be called for every cell that changes.
-fn Kept.forget(mut kept: Kept, sheet: u32, row: u32, col: u32) {
+fn RuleMemory.forget(mut kept: RuleMemory, sheet: u32, row: u32, col: u32) {
     kept.memory.forget(sheet, row, col)
     let count = kept.totals.len()
     if count > kept.looks_left {
@@ -94,7 +94,7 @@ pub fn Engine.note_new_contents(mut e: Engine, places: Vec<CellPlace>) {
 
 /// What formulas may go on from in the first drawing after a change. Totals wait until their sheet is drawn.
 fn Calc.kept_memory(mut c: Calc) -> Memory {
-    if c.kept.trust != .Confirmed { c.kept = Kept {} }
+    if c.kept.trust != .Confirmed { c.kept = RuleMemory {} }
     let memory = std.mem.replace(mut c.kept.memory, Memory {})
     if c.kept.money == c.money { memory } else { Memory {} }
 }

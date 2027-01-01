@@ -266,8 +266,8 @@ const ANY_OTHER: [str; 14] = [
     "{'type':'addConditionalFormat','sheet':0,'range':{'start':{'row':0,'col':1},'end':{'row':69,'col':1}},'kind':'expression','formulas':['COUNTIF(B$$1:B$$70,B1)>5'],'format':{'fill':'#123456'}}"
 ]
 const COLORS: [str; 5] = ["FF0000", "00FF00", "0000FF", "FFFF00", "00FFFF"]
-const RANDOM_BOOKS: u64 = 30
-const RANDOM_STEPS: u64 = 40
+const RULED_BOOKS: u64 = 30
+const RULED_STEPS: u64 = 40
 const RULES_PER_SHEET: u64 = 4
 
 fn random_sheet(mut chance: Chance) -> str {
@@ -329,12 +329,12 @@ fn random_document(file: Vec<u8>) -> bloodsheet.api.Document fails { bloodsheet.
 
 test "whatever happens, rules paint what they do when nothing is kept" {
     let kept: u64 = 0
-    for seed in 1..=RANDOM_BOOKS {
+    for seed in 1..=RULED_BOOKS {
         let chance = Chance { state: seed }
         let file = random_file(mut chance)?
         let document = random_document(file)?
         let forgetful = random_document(file)?
-        for _ in 0..RANDOM_STEPS {
+        for _ in 0..RULED_STEPS {
             let change = random_change(mut chance)
             assert outcome_of(mut document, change) == outcome_of(mut forgetful, change)
             if knows_totals(document) { kept += 1 }
@@ -343,5 +343,5 @@ test "whatever happens, rules paint what they do when nothing is kept" {
             for sheet in 0..2u32 { if chance.below(4) > 0 { assert whole_sheet(mut document, sheet, change.now) == whole_sheet(mut forgetful, sheet, change.now) } }
         }
     }
-    assert kept > RANDOM_BOOKS * RANDOM_STEPS / 4
+    assert kept > RULED_BOOKS * RULED_STEPS / 4
 }

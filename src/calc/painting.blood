@@ -56,7 +56,7 @@ struct Painter {
 /// Has to be called when anything in the workbook changed. Calculating does it as well.
 pub fn Engine.note_changes(mut e: Engine) {
     e.painter.sheets.clear()
-    e.calc.kept = Kept {}
+    e.calc.kept = RuleMemory {}
 }
 
 /// What conditional formats change about the cells where `rows` and `cols` cross.
