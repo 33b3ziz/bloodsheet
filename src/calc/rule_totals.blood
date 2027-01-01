@@ -84,7 +84,7 @@ fn Calc.value_counts(c: Calc, rule: Rule, sheet: u32) -> ValueCounts {
         each_value(c.book.sheets[sheet.to_u64()], range, { value =>
             match value {
                 .Number { value: number } => {
-                    let key = (number + 0.0).to_bits()
+                    let key = number_hash(number)
                     let _ = counts.numbers.put(key, (counts.numbers.get_cloned(key) ?? 0) + 1)
                 }
                 .Text { .. } => {
@@ -105,7 +105,7 @@ fn Calc.lowered(c: Calc, value: bloodsheet.model.Value) -> str { if value is .Te
 /// How many cells hold the same as this one.
 fn Calc.times_of(c: Calc, counts: ValueCounts, value: bloodsheet.model.Value) -> u32 {
     match value {
-        .Number { value: number } => counts.numbers.get_cloned((number + 0.0).to_bits()) ?? 0
+        .Number { value: number } => counts.numbers.get_cloned(number_hash(number)) ?? 0
         .Text { .. } => counts.texts.get_cloned(c.lowered(value)) ?? 0
         .Bool { value: is_true } => if is_true { counts.yes } else { counts.no }
         .Empty | .Error { .. } => 0
